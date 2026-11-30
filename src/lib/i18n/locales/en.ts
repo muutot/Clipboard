@@ -772,6 +772,8 @@ const en: LocaleDefinition = {
     copyFailed: "Copy failed",
     copySourceMissing: "The file behind this entry is no longer on disk",
     pasteFailed: "Paste failed",
+    pasteRestoreFailedCopied:
+      "Could not restore the previous application; the content was copied instead",
     bulkCopySuccess: "Copied {count} items",
     bulkFavoriteSuccess: "Favorited {count} items",
     bulkUnfavoriteSuccess: "Unfavorited {count} items",

@@ -757,9 +757,12 @@ async function pasteToPreviousApp(
     showToast(t(pasted ? resolvedKeys.paste : resolvedKeys.copy), pasted ? "success" : "info");
     return pasted ? "pasted" : "copied";
   } catch (error) {
+    // The write already succeeded, so the content is sitting on the
+    // clipboard; only restoring the previous application failed. Fall back
+    // to the copy outcome instead of reporting a total failure.
     console.error("Unable to restore the previous application and paste", error);
-    showToast(t(resolvedKeys.failed), "error");
-    return "failed";
+    showToast(t("toast.pasteRestoreFailedCopied"), "info");
+    return "copied";
   }
 }
 

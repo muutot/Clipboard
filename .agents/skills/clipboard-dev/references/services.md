@@ -66,7 +66,12 @@ Owns the record boundary and list operations:
 
 Paste returns `PasteOutcome` (`pasted`, `copied`, `failed`) through every mode and
 fallback. A successful OS write with unavailable target/browser preview is `copied`;
-hydration, write or target errors are `failed`. Existing single-row callers retain
+a refused restore (no target) also reports the copy-success toast and `copied`;
+hydration or write errors are `failed`. When the OS write succeeded but restoring
+the previous application itself fails (focus/hide/injection error), the single-item
+path falls back to `copied` with the `pasteRestoreFailedCopied` info toast — the
+content is already on the clipboard, so a failure toast would be false. The bulk
+merged path keeps `failed` for delivery errors because nothing was delivered. Existing single-row callers retain
 their toast behavior. Bulk paste is merged, not looped: `planBulkPaste`
 (`utils/store/bulk-actions.ts`) joins the hydrated selection into ONE payload —
 plain text when no row carries HTML (rows separated by a single newline, the same

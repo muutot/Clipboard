@@ -703,6 +703,7 @@ export interface LocaleDefinition {
     copyFailed: string;
     copySourceMissing: string;
     pasteFailed: string;
+    pasteRestoreFailedCopied: string;
     bulkCopySuccess: string;
     bulkFavoriteSuccess: string;
     bulkUnfavoriteSuccess: string;

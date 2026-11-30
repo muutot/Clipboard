@@ -135,6 +135,18 @@ describe("paste outcomes", () => {
     );
     expect(await pasteClipboardItem({ ...item, htmlContent: null }, "format")).toBe("copied");
   });
+  it.each(["plain", "clean", "format", "auto"] as const)(
+    "falls back to copied when restoring the previous application fails in %s mode",
+    async (mode) => {
+      bridge.cleaning = false;
+      bridge.invoke.mockImplementation(async (command: string) => {
+        if (command === "paste_to_previous_application") throw new Error("fixture denied focus");
+        return true;
+      });
+      expect(await pasteClipboardItem(item, mode)).toBe("copied");
+      expect(bridge.toast).toHaveBeenCalledWith(t("toast.pasteRestoreFailedCopied"), "info");
+    },
+  );
   it("reports hydration failure as an explicit outcome", async () => {
     bridge.invoke.mockResolvedValue(null);
     expect(await pasteClipboardItem({ ...item, contentLoaded: false })).toBe("failed");
