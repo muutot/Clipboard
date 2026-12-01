@@ -48,6 +48,7 @@
   let detScoreThreshold = $state(0.3);
   let detBoxThreshold = $state(0.6);
   let detUnclipRatio = $state(1.5);
+  let idleReleaseSecs = $state(600);
   let ocrConfigSaveTail: Promise<void> = Promise.resolve();
 
   function queueOcrConfigWrite<T>(write: () => Promise<T>): Promise<T> {
@@ -77,7 +78,21 @@
     detScoreThreshold: number;
     detBoxThreshold: number;
     detUnclipRatio: number;
+    idleReleaseSecs: number;
   }
+
+  /// Idle-release choices for the ppocr session. `0` releases as soon as the
+  /// task queue drains; `4294967295` (`u32::MAX`) never releases and follows
+  /// the app lifetime. The backend normalizes unknown values to 600.
+  const IDLE_RELEASE_OPTIONS: { value: number; label: string }[] = [
+    { value: 0, label: _t("storage.ocrIdleReleaseImmediately") },
+    { value: 30, label: _t("storage.ocrIdleRelease30s") },
+    { value: 60, label: _t("storage.ocrIdleRelease1m") },
+    { value: 180, label: _t("storage.ocrIdleRelease3m") },
+    { value: 300, label: _t("storage.ocrIdleRelease5m") },
+    { value: 600, label: _t("storage.ocrIdleRelease10m") },
+    { value: 4294967295, label: _t("storage.ocrIdleReleaseNever") },
+  ];
 
   function releaseOcrDownloadListener(): void {
     if (!ocrDownloadUnlisten) return;
@@ -159,6 +174,7 @@
         detScoreThreshold = cfg.detScoreThreshold;
         detBoxThreshold = cfg.detBoxThreshold;
         detUnclipRatio = cfg.detUnclipRatio;
+        idleReleaseSecs = cfg.idleReleaseSecs;
         if (cfg.ppocrModelVariant) {
           activeVariant = cfg.ppocrModelVariant;
           if (!modelVariantInitialized) {
@@ -312,6 +328,32 @@
       onfeedback(_t("storage.ocrDetectionSaveFailed", { error: String(error) }), false);
     }
   }
+
+  async function saveIdleRelease(secs: number) {
+    if (destroyed) return;
+    const previous = idleReleaseSecs;
+    idleReleaseSecs = secs;
+    try {
+      await queueOcrConfigWrite(async () => {
+        if (destroyed) return;
+        await invoke("set_ocr_config", {
+          settings: {
+            engine: ocrEngine,
+            idleReleaseSecs: secs,
+          },
+        });
+      });
+      if (destroyed) return;
+      onfeedback(_t("storage.ocrIdleReleaseSaved"), true);
+    } catch (error) {
+      if (destroyed) return;
+      idleReleaseSecs = previous;
+      console.error("Unable to save OCR idle release", error);
+      await loadOcrStatus();
+      if (destroyed) return;
+      onfeedback(_t("storage.ocrIdleReleaseSaveFailed", { error: String(error) }), false);
+    }
+  }
 </script>
 
 <div class="settings-scroll">
@@ -449,6 +491,20 @@
         </div>
       </div>
     </section>
+
+    <SelectEntry
+      searchId="ocr.idle-release"
+      config={{
+        type: "select",
+        variant: "row",
+        icon: "clock",
+        label: _t("storage.ocrIdleReleaseLabel"),
+        desc: _t("storage.ocrIdleReleaseDesc"),
+        options: IDLE_RELEASE_OPTIONS,
+        get: () => idleReleaseSecs,
+        set: (v) => void saveIdleRelease(v as number),
+      }}
+    />
 
     <section class="setting-card">
       <EntryHeading

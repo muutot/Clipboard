@@ -1038,6 +1038,13 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     ["检测参数", "unclip ratio"],
   ),
   entry(
+    "ocr.idle-release",
+    { section: "ocr" },
+    i18n("storage.ocrIdleReleaseLabel"),
+    i18n("storage.ocrIdleReleaseDesc"),
+    ["空闲卸载", "内存", "释放", "idle release"],
+  ),
+  entry(
     "ocr.task-status",
     { section: "ocr" },
     i18n("storage.ocrTaskStatus"),

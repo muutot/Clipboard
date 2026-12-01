@@ -26,6 +26,7 @@ const config = {
   detScoreThreshold: 0.3,
   detBoxThreshold: 0.6,
   detUnclipRatio: 1.5,
+  idleReleaseSecs: 600,
 };
 
 let target: HTMLDivElement;
@@ -290,6 +291,66 @@ it.each(["succeeded", "failed"] as const)(
     expect(feedback).not.toHaveBeenCalled();
   },
 );
+
+it("saves the idle release choice and rolls back the selector when the save fails", async () => {
+  // A promise settles once, so each save gets its own deferred; the mock
+  // always returns the currently armed one.
+  let currentRequest = deferred<unknown>();
+  vi.mocked(invoke).mockImplementation((command) => {
+    if (command === "get_ocr_status") return Promise.resolve({ ...status });
+    if (command === "get_ocr_config") return Promise.resolve({ ...config });
+    if (command === "set_ocr_config") return currentRequest.promise;
+    return Promise.resolve(undefined);
+  });
+  await render();
+
+  const idleRow = target.querySelector('[data-settings-search-id="ocr.idle-release"]')!;
+  const trigger = idleRow.querySelector<HTMLButtonElement>("button")!;
+  expect(trigger.textContent).toContain(t("storage.ocrIdleRelease10m"));
+
+  choose('[data-settings-search-id="ocr.idle-release"] button', t("storage.ocrIdleRelease30s"));
+  await vi.waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("set_ocr_config", {
+      settings: {
+        engine: "ppocr",
+        idleReleaseSecs: 30,
+      },
+    }),
+  );
+
+  currentRequest.resolve(undefined);
+  await settle();
+  expect(trigger.textContent).toContain(t("storage.ocrIdleRelease30s"));
+  expect(feedback).toHaveBeenCalledWith(t("storage.ocrIdleReleaseSaved"), true);
+
+  // A rejected save must revert the visible selection to the stored value.
+  // Arm a fresh deferred BEFORE choosing, or the second save would attach to
+  // the already-resolved first promise.
+  currentRequest = deferred<unknown>();
+  vi.mocked(invoke).mockImplementation((command) => {
+    if (command === "get_ocr_status") return Promise.resolve({ ...status });
+    if (command === "get_ocr_config") return Promise.resolve({ ...config });
+    if (command === "set_ocr_config") return currentRequest.promise;
+    return Promise.resolve(undefined);
+  });
+  choose('[data-settings-search-id="ocr.idle-release"] button', t("storage.ocrIdleReleaseNever"));
+  await vi.waitFor(() => {
+    const [command, args] = vi.mocked(invoke).mock.calls.at(-1)!;
+    expect(command).toBe("set_ocr_config");
+    expect((args as { settings: { idleReleaseSecs: number } }).settings.idleReleaseSecs).toBe(
+      4294967295,
+    );
+  });
+  currentRequest.reject(new Error("fixture idle failure"));
+  await settle();
+  expect(
+    idleRow.querySelector("button")!.textContent.includes(t("storage.ocrIdleReleaseNever")),
+  ).toBe(false);
+  expect(feedback).toHaveBeenCalledWith(
+    t("storage.ocrIdleReleaseSaveFailed", { error: "Error: fixture idle failure" }),
+    false,
+  );
+});
 
 it("keeps the latest full OCR refresh when saves overlap", async () => {
   const staleStatus = deferred<typeof status>();

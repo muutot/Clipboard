@@ -610,13 +610,17 @@ clock resets whenever a poll did work, and on work-free polls it calls
 `OcrEngine::release_idle_memory(elapsed_idle)` after the stop wait —
 never while an inference holds the engine, so implementations may drop
 their sessions there without racing `recognize`. `PpOcrEngine` releases
-its ONNX session once the idle duration reaches
-`ocr/ppocr.rs::ENGINE_IDLE_RELEASE_AFTER` (10 minutes) and rebuilds it
-on the next recognition; `should_release_session` is the pure,
-weight-free testable decision, mirroring `ocr_input_geometry`. Other
-engines keep the trait's no-op default. The release never persists
-anything and is invisible to the OCR row state; its only observable
-cost is the rebuild warm-up on the next recognition.
+its ONNX session once the idle duration reaches its configured
+`idle_release_secs` (`ocr.idleReleaseSecs`: `0` releases as soon as the
+queue drains, `OCR_IDLE_RELEASE_NEVER` = `u32::MAX` follows the app
+lifetime; the store getter normalizes unknown values to 600 and the
+threshold reaches the engine through the `set_ocr_config` restart
+path, so a settings change takes effect without a separate worker
+API). `should_release_session` is the pure, weight-free testable
+decision, mirroring `ocr_input_geometry`. Other engines keep the
+trait's no-op default. The release never persists anything and is
+invisible to the OCR row state; its only observable cost is the rebuild
+warm-up on the next recognition.
 
 `PpOcrEngine::recognize` decodes through
 `content::hash::decode_image_file`, not oar-ocr's `load_image`, so the

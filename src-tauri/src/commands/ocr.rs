@@ -8,7 +8,9 @@ use tauri::{Emitter, Manager};
 
 use crate::commands::lock::lock_state;
 use crate::config::ConfigStore;
-use crate::ocr::{self, OcrEngine, OcrWorkerManager, PpOcrEngine, TesseractOcrEngine};
+use crate::ocr::{
+    self, OCR_IDLE_RELEASE_NEVER, OcrEngine, OcrWorkerManager, PpOcrEngine, TesseractOcrEngine,
+};
 use crate::storage::{Database, OcrRepository, StoragePaths};
 
 pub fn configured_ppocr_model(config: &ConfigStore) -> &'static ocr::models::PpOcrModelSpec {
@@ -29,6 +31,7 @@ pub fn ocr_config_response(config: &ConfigStore) -> OcrConfigResponse {
         det_score_threshold: config.det_score_threshold(),
         det_box_threshold: config.det_box_threshold(),
         det_unclip_ratio: config.det_unclip_ratio(),
+        idle_release_secs: config.ocr_idle_release_secs(),
     }
 }
 
@@ -38,6 +41,7 @@ struct ResolvedOcrSettings {
     score_threshold: f32,
     box_threshold: f32,
     unclip_ratio: f32,
+    idle_release_secs: u64,
     tesseract_languages: String,
 }
 
@@ -89,6 +93,9 @@ fn apply_ocr_runtime_settings_with(
             unclip_ratio: update
                 .det_unclip_ratio
                 .unwrap_or_else(|| cfg.det_unclip_ratio()),
+            idle_release_secs: update
+                .idle_release_secs
+                .unwrap_or_else(|| cfg.ocr_idle_release_secs()),
             tesseract_languages: cfg.tesseract_languages().to_owned(),
         }
     };
@@ -104,6 +111,7 @@ fn apply_ocr_runtime_settings_with(
             resolved.score_threshold,
             resolved.box_threshold,
             resolved.unclip_ratio,
+            resolved.idle_release_secs,
         )
         .map_err(|e| e.to_string())?;
         ocr_config_response(&cfg)
@@ -125,6 +133,7 @@ fn prepare_runtime_engine(
                 resolved.score_threshold,
                 resolved.box_threshold,
                 resolved.unclip_ratio,
+                u32::try_from(resolved.idle_release_secs).unwrap_or(OCR_IDLE_RELEASE_NEVER),
             );
             if !ppocr.is_available() {
                 return Err(format!(
@@ -554,6 +563,7 @@ pub struct OcrConfigResponse {
     det_box_threshold: f32,
     det_unclip_ratio: f32,
     ppocr_model_variant: String,
+    idle_release_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -573,6 +583,7 @@ pub struct OcrConfigUpdate {
     det_score_threshold: Option<f32>,
     det_box_threshold: Option<f32>,
     det_unclip_ratio: Option<f32>,
+    idle_release_secs: Option<u64>,
 }
 
 #[cfg(test)]
@@ -810,6 +821,7 @@ mod tests {
             0.5,
             0.3,
             1.6,
+            600,
         )
         .unwrap();
         assert_eq!(
@@ -825,14 +837,22 @@ mod tests {
     fn ocr_config_response_reflects_saved_settings() {
         let fixture = fixture("response");
         let mut cfg = fixture.config.lock().unwrap();
-        cfg.set_ocr_settings("ppocr".to_owned(), "medium".to_owned(), 0.42, 0.31, 1.7)
-            .unwrap();
+        cfg.set_ocr_settings(
+            "ppocr".to_owned(),
+            "medium".to_owned(),
+            0.42,
+            0.31,
+            1.7,
+            600,
+        )
+        .unwrap();
         let response = ocr_config_response(&cfg);
         assert_eq!(response.engine, "ppocr");
         assert_eq!(response.ppocr_model_variant, "medium");
         assert_eq!(response.det_score_threshold, 0.42);
         assert_eq!(response.det_box_threshold, 0.31);
         assert_eq!(response.det_unclip_ratio, 1.7);
+        assert_eq!(response.idle_release_secs, 600);
         assert_eq!(response.tesseract_languages, cfg.tesseract_languages());
         drop(cfg);
         fixture.cleanup();

@@ -429,6 +429,18 @@ impl ConfigStore {
         &self.config.ocr.ppocr_model_variant
     }
 
+    /// Seconds of idle time before the ppocr session is released, normalized
+    /// to the supported set (0 / 30 / 60 / 180 / 300 / 600 / never). Unknown
+    /// values fall back to the 10-minute default so a hand-edited config
+    /// cannot disable the release or thrash the engine.
+    pub fn ocr_idle_release_secs(&self) -> u64 {
+        match self.config.ocr.idle_release_secs {
+            0 | 30 | 60 | 180 | 300 | 600 => self.config.ocr.idle_release_secs,
+            u64::MAX => u64::MAX,
+            _ => 600,
+        }
+    }
+
     pub fn set_ocr_settings(
         &mut self,
         engine: String,
@@ -436,6 +448,7 @@ impl ConfigStore {
         score_threshold: f32,
         box_threshold: f32,
         unclip_ratio: f32,
+        idle_release_secs: u64,
     ) -> Result<(), StorageError> {
         // OCR thresholds feed the ONNX engine directly; an out-of-range value
         // would silently disable detection or assert inside the runtime, so
@@ -449,6 +462,7 @@ impl ConfigStore {
         self.config.ocr.det_score_threshold = score_threshold;
         self.config.ocr.det_box_threshold = box_threshold;
         self.config.ocr.det_unclip_ratio = unclip_ratio;
+        self.config.ocr.idle_release_secs = idle_release_secs;
 
         if let Err(error) = self.save() {
             self.config.ocr = previous;

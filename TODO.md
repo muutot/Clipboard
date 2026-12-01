@@ -211,7 +211,7 @@
 
 ## 已授权追加：文件复制性能优化
 
-- [x] OCR 引擎空闲卸载：worker 空闲轮询调用 `release_idle_memory`，PP-OCR 会话闲置 10 分钟后释放、下次识别重建（2026-12-01 授权）。实现证据：`src-tauri/src/ocr/engine.rs`（trait 默认 no-op）、`src-tauri/src/ocr/ppocr.rs`（`ENGINE_IDLE_RELEASE_AFTER` + `should_release_session`）、`src-tauri/src/ocr/worker.rs`（空闲时钟接线）。`cargo test --lib ocr::` 50 项通过（含新增阈值纯函数测试与 worker 空闲释放接线测试）、workspace Clippy `-D warnings` 与 rustfmt 无漂移。
+- [x] OCR 引擎空闲卸载：worker 空闲轮询调用 `release_idle_memory`，PP-OCR 会话按 `ocr.idleReleaseSecs` 配置释放（立即/30s/1m/3m/5m/10m 默认/永不），下次识别重建（2026-12-01 授权）。实现证据：`src-tauri/src/ocr/engine.rs`（trait 默认 no-op）、`src-tauri/src/ocr/ppocr.rs`（`should_release_session` 纯函数 + `OCR_IDLE_RELEASE_NEVER` 哨兵）、`src-tauri/src/ocr/worker.rs`（空闲时钟接线）、`config/types.rs`/`store.rs`/`commands/ocr.rs`（设置契约 + getter 归一化）、`OcrSettingsPanel.svelte`（七档下拉 + i18n 三件套 + settings-search）。`cargo test --lib ocr::` 50 项、`config::` 106 项通过；面板生命周期测试 10 项通过（含保存往返与失败回滚）；workspace Clippy `-D warnings` 与 rustfmt 无漂移。
 - [x] 复用采集时的 SHA-256 判断原文件是否仍匹配快照，快速路径只读取原文件；缺失、无效或与托管文件名不符的哈希保留双文件字节比对。
 - [x] 将 `copy_clipboard_item` 与 `copy_clipboard_item_files` 的数据库读取、文件解析和剪贴板写入放到后台线程池，保持前端参数与结果契约。
 - [ ] 在隔离原生环境测量大文件复制时的界面响应与实际粘贴时序。

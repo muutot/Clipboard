@@ -311,6 +311,11 @@ pub struct OcrConfig {
     pub det_score_threshold: f32,
     pub det_box_threshold: f32,
     pub det_unclip_ratio: f32,
+    /// Seconds of OCR-worker idle time after which the ppocr session is
+    /// released. `0` releases as soon as the queue drains; `u64::MAX` never
+    /// releases (session follows the app lifetime). Values outside the
+    /// supported set are normalized to the default by the store getter.
+    pub idle_release_secs: u64,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -326,6 +331,7 @@ impl Default for OcrConfig {
             det_score_threshold: 0.3,
             det_box_threshold: 0.6,
             det_unclip_ratio: 1.5,
+            idle_release_secs: 600,
             extra: BTreeMap::new(),
         }
     }

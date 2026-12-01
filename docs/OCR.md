@@ -98,12 +98,16 @@ error_message
 
 PP-OCR 的 ONNX 会话（模型权重 + workspace，medium 档约几百 MB）建好后常驻进程。
 为避免剪贴板应用在识别一批截图后长期空挂这块内存，worker 在空闲轮询时调用
-`OcrEngine::release_idle_memory(空闲时长)`；PP-OCR 实现把会话在空闲超过
-`ENGINE_IDLE_RELEASE_AFTER`（10 分钟）后丢弃，下一次识别自动重建（多付一次
-1–2 秒预热）。释放发生在两次轮询之间、绝无推理并发持有引擎，因此无竞态；
-不持久化任何状态，OCR 行状态与界面完全不受影响。Tesseract/Noop 无常驻
-会话，保持 trait 默认 no-op。阈值判定抽成纯函数 `should_release_session`
-便于无权重测试。
+`OcrEngine::release_idle_memory(空闲时长)`；PP-OCR 实现在空闲超过配置的
+`ocr.idleReleaseSecs` 后丢弃会话，下一次识别自动重建（多付一次 1–2 秒预热）。
+
+阈值在设置页「OCR 引擎空闲卸载」中选择，支持：立即（队列清空后）/ 30 秒 /
+1 分钟 / 3 分钟 / 5 分钟 / 10 分钟（默认）/ 不卸载（跟随应用生命周期）。
+后端把未知值归一化为 600；`0` 表示首个空闲轮询即释放，`u32::MAX` 表示永不释放。
+设置保存走既有 `set_ocr_config` 重启路径，新阈值随新引擎生效。释放发生在两次
+轮询之间、绝无推理并发持有引擎，因此无竞态；不持久化任何状态，OCR 行状态与
+界面完全不受影响。Tesseract/Noop 无常驻会话，保持 trait 默认 no-op。阈值判定
+抽成纯函数 `should_release_session` 便于无权重测试。
 
 ## 初始性能目标
 

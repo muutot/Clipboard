@@ -412,6 +412,17 @@ export interface LocaleDefinition {
     ocrLarge: string;
     ocrTaskStatus: string;
     ocrTaskStatusDesc: string;
+    ocrIdleReleaseLabel: string;
+    ocrIdleReleaseDesc: string;
+    ocrIdleReleaseImmediately: string;
+    ocrIdleRelease30s: string;
+    ocrIdleRelease1m: string;
+    ocrIdleRelease3m: string;
+    ocrIdleRelease5m: string;
+    ocrIdleRelease10m: string;
+    ocrIdleReleaseNever: string;
+    ocrIdleReleaseSaved: string;
+    ocrIdleReleaseSaveFailed: string;
     statsLoading: string;
     statsUnavailable: string;
     statsNote: string;

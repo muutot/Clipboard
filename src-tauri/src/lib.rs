@@ -64,7 +64,10 @@ use commands::clipboard::SearchResultCache;
 use config::{ConfigStore, SearchIndexSyncMode};
 use content::{ThumbnailWorker, self_trigger};
 use keyboard::{GLOBAL_HOTKEY_ACTIONS, KeyboardConfig, KeyboardManager};
-use ocr::{NoopOcrEngine, OcrEngine, OcrWorkerManager, PpOcrEngine, TesseractOcrEngine};
+use ocr::{
+    NoopOcrEngine, OCR_IDLE_RELEASE_NEVER, OcrEngine, OcrWorkerManager, PpOcrEngine,
+    TesseractOcrEngine,
+};
 use performance::{PerformanceTracker, StartupMetrics, StartupTimer};
 use platform::hotkey_common::{
     shortcut_bindings_to_double_modifiers, shortcut_bindings_to_windows_hotkeys,
@@ -548,6 +551,7 @@ pub fn run() {
             let score_threshold = config.det_score_threshold();
             let box_threshold = config.det_box_threshold();
             let unclip_ratio = config.det_unclip_ratio();
+            let idle_release_secs = config.ocr_idle_release_secs();
 
             let ocr_engine: Arc<dyn OcrEngine> = if ocr_engine_name == "ppocr" && ppocr_ready {
                 Arc::new(PpOcrEngine::new(
@@ -556,6 +560,7 @@ pub fn run() {
                     score_threshold,
                     box_threshold,
                     unclip_ratio,
+                    u32::try_from(idle_release_secs).unwrap_or(OCR_IDLE_RELEASE_NEVER),
                 ))
             } else if ocr_engine_name == "tesseract" && TesseractOcrEngine::is_available() {
                 Arc::new(TesseractOcrEngine::with_languages(config.tesseract_languages().to_string()))

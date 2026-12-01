@@ -21,14 +21,22 @@ use crate::domain::OcrTextBlock;
 /// would have used is lost.
 const MAX_OCR_SIDE: u32 = 4000;
 
-/// How long the built ONNX session is kept while the OCR worker has no work.
-///
-/// Session memory (model weights plus workspace) is only a few hundred MB for
-/// the bundled medium model, so a clipboard app that recognizes a burst of
-/// screenshots and then sits idle should not hold it forever. After this much
-/// idle time the worker drops the session; the next recognition rebuilds it
-/// from disk and pays the usual one-to-two second warm-up.
-const ENGINE_IDLE_RELEASE_AFTER: Duration = Duration::from_secs(10 * 60);
+/// Default idle time before the built ONNX session is released, mirrored by
+/// `config/types.rs::OcrConfig::default` and the store getter's supported set.
+pub const OCR_IDLE_RELEASE_SECS_DEFAULT: u32 = 600;
+
+/// Sentinel for "never release": the session follows the app lifetime. Chosen
+/// as `u32::MAX` so the value survives the JS `Number` round-trip over IPC.
+pub const OCR_IDLE_RELEASE_NEVER: u32 = u32::MAX;
+
+/// Pure idle-release decision so the threshold is testable without ONNX
+/// weights, mirroring `ocr_input_geometry`. The never-release sentinel always
+/// refuses, and threshold `0` releases on the first idle poll after the queue
+/// drains.
+fn should_release_session(idle_for: Duration, idle_release_secs: u32) -> bool {
+    idle_release_secs != OCR_IDLE_RELEASE_NEVER
+        && idle_for >= Duration::from_secs(u64::from(idle_release_secs))
+}
 
 /// Target size for the OCR input plus the factor that maps the clamped image
 /// back to the original's pixel space.
@@ -53,12 +61,6 @@ fn ocr_input_geometry(width: u32, height: u32) -> (u32, u32, f64) {
     )
 }
 
-/// Pure idle-release decision so the threshold is testable without ONNX
-/// weights, mirroring `ocr_input_geometry`.
-fn should_release_session(idle_for: Duration) -> bool {
-    idle_for >= ENGINE_IDLE_RELEASE_AFTER
-}
-
 pub struct PpOcrEngine {
     ocr: Mutex<Option<oar_ocr::oarocr::OAROCR>>,
     models_dir: PathBuf,
@@ -66,6 +68,7 @@ pub struct PpOcrEngine {
     score_threshold: f32,
     box_threshold: f32,
     unclip_ratio: f32,
+    idle_release_secs: u32,
 }
 
 // NOTE: no manual unsafe impl Send/Sync here. `Mutex<Option<OAROCR>>` is
@@ -80,6 +83,7 @@ impl PpOcrEngine {
         score_threshold: f32,
         box_threshold: f32,
         unclip_ratio: f32,
+        idle_release_secs: u32,
     ) -> Self {
         Self {
             ocr: Mutex::new(None),
@@ -88,6 +92,7 @@ impl PpOcrEngine {
             score_threshold,
             box_threshold,
             unclip_ratio,
+            idle_release_secs,
         }
     }
 
@@ -133,6 +138,7 @@ impl Default for PpOcrEngine {
             0.3,
             0.6,
             1.5,
+            OCR_IDLE_RELEASE_SECS_DEFAULT,
         )
     }
 }
@@ -277,7 +283,7 @@ impl OcrEngine for PpOcrEngine {
     }
 
     fn release_idle_memory(&self, idle_for: Duration) {
-        if !should_release_session(idle_for) {
+        if !should_release_session(idle_for, self.idle_release_secs) {
             return;
         }
         // The worker only calls this between polls, so no recognition holds
@@ -300,8 +306,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ENGINE_IDLE_RELEASE_AFTER, MAX_OCR_SIDE, PpOcrEngine, ocr_input_geometry,
-        should_release_session,
+        MAX_OCR_SIDE, OCR_IDLE_RELEASE_NEVER, OCR_IDLE_RELEASE_SECS_DEFAULT, PpOcrEngine,
+        ocr_input_geometry, should_release_session,
     };
 
     fn assert_send<T: Send>() {}
@@ -356,16 +362,42 @@ mod tests {
         assert_eq!(height, MAX_OCR_SIDE);
     }
 
-    /// The idle release fires exactly at the threshold and stays quiet below
-    /// it, so a burst of images followed by a short pause never pays the
-    /// rebuild cost.
+    /// The idle release fires exactly at the configured threshold and stays
+    /// quiet below it, so a burst of images followed by a short pause never
+    /// pays the rebuild cost. The never sentinel refuses at any idle duration,
+    /// and threshold `0` releases on the first idle poll.
     #[test]
     fn idle_session_release_respects_the_threshold() {
-        assert!(!should_release_session(Duration::from_secs(0)));
+        let threshold = Duration::from_secs(u64::from(OCR_IDLE_RELEASE_SECS_DEFAULT));
         assert!(!should_release_session(
-            ENGINE_IDLE_RELEASE_AFTER - Duration::from_secs(1)
+            Duration::ZERO,
+            OCR_IDLE_RELEASE_SECS_DEFAULT
         ));
-        assert!(should_release_session(ENGINE_IDLE_RELEASE_AFTER));
-        assert!(should_release_session(ENGINE_IDLE_RELEASE_AFTER * 10));
+        assert!(!should_release_session(
+            threshold - Duration::from_secs(1),
+            OCR_IDLE_RELEASE_SECS_DEFAULT
+        ));
+        assert!(should_release_session(
+            threshold,
+            OCR_IDLE_RELEASE_SECS_DEFAULT
+        ));
+        assert!(should_release_session(
+            threshold * 10,
+            OCR_IDLE_RELEASE_SECS_DEFAULT
+        ));
+
+        // Immediate release once the queue drains.
+        assert!(should_release_session(Duration::ZERO, 0));
+        assert!(should_release_session(Duration::from_secs(1), 0));
+
+        // "Never" holds the session regardless of idle time.
+        assert!(!should_release_session(
+            Duration::ZERO,
+            OCR_IDLE_RELEASE_NEVER
+        ));
+        assert!(!should_release_session(
+            Duration::from_secs(86_400),
+            OCR_IDLE_RELEASE_NEVER
+        ));
     }
 }

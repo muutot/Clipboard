@@ -610,7 +610,7 @@ fn persists_ocr_runtime_settings_as_one_configuration_group() {
     let mut store = ConfigStore::load(&project).unwrap();
 
     store
-        .set_ocr_settings("ppocr".to_owned(), "medium".to_owned(), 0.4, 0.7, 2.0)
+        .set_ocr_settings("ppocr".to_owned(), "medium".to_owned(), 0.4, 0.7, 2.0, 600)
         .unwrap();
 
     let reloaded = ConfigStore::load(&project).unwrap();
@@ -619,6 +619,7 @@ fn persists_ocr_runtime_settings_as_one_configuration_group() {
     assert_eq!(reloaded.det_score_threshold(), 0.4);
     assert_eq!(reloaded.det_box_threshold(), 0.7);
     assert_eq!(reloaded.det_unclip_ratio(), 2.0);
+    assert_eq!(reloaded.ocr_idle_release_secs(), 600);
 
     let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
     assert_eq!(saved["ocr"]["engine"], "ppocr");
@@ -626,6 +627,54 @@ fn persists_ocr_runtime_settings_as_one_configuration_group() {
     assert_eq!(saved["ocr"]["detScoreThreshold"], json!(0.4_f32));
     assert_eq!(saved["ocr"]["detBoxThreshold"], json!(0.7_f32));
     assert_eq!(saved["ocr"]["detUnclipRatio"], json!(2.0_f32));
+    assert_eq!(saved["ocr"]["idleReleaseSecs"], json!(600_u64));
+
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn ocr_idle_release_secs_normalizes_unknown_values() {
+    let project = temporary_test_directory("ocr-idle-release");
+    let config_directory = project.join("conf");
+    fs::create_dir_all(&config_directory).unwrap();
+    let write_config = |value: u64| {
+        fs::write(
+            config_directory.join("conf.json"),
+            serde_json::to_vec_pretty(&json!({ "ocr": { "idleReleaseSecs": value } })).unwrap(),
+        )
+        .unwrap();
+    };
+
+    for supported in [0_u64, 30, 60, 180, 300, 600, u64::MAX] {
+        write_config(supported);
+        let store = ConfigStore::load(&project).unwrap();
+        assert_eq!(
+            store.ocr_idle_release_secs(),
+            supported,
+            "supported idle values must survive a load round-trip"
+        );
+    }
+
+    // Hand-edited or stale values must not disable the release or thrash the
+    // engine with arbitrary thresholds; they fall back to the 10-minute default.
+    for unsupported in [1_u64, 45, 61, 1000, u64::MAX - 1] {
+        write_config(unsupported);
+        let store = ConfigStore::load(&project).unwrap();
+        assert_eq!(
+            store.ocr_idle_release_secs(),
+            600,
+            "unsupported idle value {unsupported} must fall back to the default"
+        );
+    }
+
+    // Absent field (a pre-1.8.6 config) defaults to 600.
+    fs::write(
+        config_directory.join("conf.json"),
+        serde_json::to_vec_pretty(&json!({})).unwrap(),
+    )
+    .unwrap();
+    let store = ConfigStore::load(&project).unwrap();
+    assert_eq!(store.ocr_idle_release_secs(), 600);
 
     fs::remove_dir_all(project).unwrap();
 }
