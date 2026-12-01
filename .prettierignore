@@ -7,6 +7,8 @@ package-lock.json
 TODO.md
 .openidea/
 .trae/
+# Local research output produced for the user, not repository content
+dsh/
 # Vendored third-party skills: keep upstream markdown byte-for-byte
 .agents/skills/tdd
 .agents/skills/diagnosing-bugs
