@@ -309,6 +309,106 @@ fn favorite_ignores_soft_deleted_rows() {
 }
 
 #[test]
+fn merge_text_item_soft_deletes_source_and_refreshes_survivor_usage() {
+    let database = Database::open_in_memory().unwrap();
+    let mut edited = text_item("edited", "hash-edited", 100);
+    edited.last_used_at_ms = Some(150);
+    let mut survivor = text_item("survivor", "hash-survivor", 200);
+    survivor.last_used_at_ms = Some(250);
+    survivor.is_favorite = true;
+    database.save_item(&edited).unwrap();
+    database.save_item(&survivor).unwrap();
+
+    assert!(
+        database
+            .merge_text_item(&TextItemMerge {
+                survivor_id: "survivor".to_owned(),
+                merged_id: "edited".to_owned(),
+            })
+            .unwrap()
+    );
+
+    // The edited row moved to the recycle bin; the survivor kept every
+    // content field but received the fresh usage stamp.
+    let active = database
+        .list_recent(50, 0, &HistoryFilter::default())
+        .unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["survivor"]
+    );
+    let recycled = database.list_deleted(50, 0).unwrap();
+    assert_eq!(
+        recycled
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["edited"]
+    );
+    let kept = &active[0];
+    assert_eq!(kept.content_hash, "hash-survivor");
+    assert!(kept.is_favorite);
+    assert!(kept.last_used_at_ms.unwrap() > 250);
+
+    // Search index follows both transitions: a delete for the merged row and
+    // the survivor stays addressable (usage is not a search field, so no
+    // upsert is required for it).
+    let outbox = database.read_search_outbox(20).unwrap();
+    assert!(
+        outbox
+            .iter()
+            .any(|event| event.item_id == "edited" && event.operation == SearchOperation::Delete)
+    );
+}
+
+#[test]
+fn merge_text_item_refuses_favorites_and_identical_ids() {
+    let database = Database::open_in_memory().unwrap();
+    database
+        .save_item(&text_item("kept", "hash-kept", 100))
+        .unwrap();
+    let mut favorite = text_item("favorite", "hash-favorite", 200);
+    favorite.is_favorite = true;
+    database.save_item(&favorite).unwrap();
+
+    // A favorite edit that collides refuses like `soft_delete` does.
+    let result = database.merge_text_item(&TextItemMerge {
+        survivor_id: "kept".to_owned(),
+        merged_id: "favorite".to_owned(),
+    });
+    assert!(matches!(
+        result,
+        Err(StorageError::FavoriteMustBeRemoved(id)) if id == "favorite"
+    ));
+    assert_eq!(
+        database
+            .list_recent(50, 0, &HistoryFilter::default())
+            .unwrap()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["favorite", "kept"]
+    );
+
+    // Same id on both sides is a programming error, not a self-delete.
+    let self_merge = database.merge_text_item(&TextItemMerge {
+        survivor_id: "kept".to_owned(),
+        merged_id: "kept".to_owned(),
+    });
+    assert!(self_merge.is_err());
+    assert_eq!(
+        database
+            .list_recent(50, 0, &HistoryFilter::default())
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn batch_favorite_is_atomic_and_deduplicates_ids() {
     let database = Database::open_in_memory().unwrap();
     database

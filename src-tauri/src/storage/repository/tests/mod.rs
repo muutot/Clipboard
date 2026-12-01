@@ -10,7 +10,7 @@ use crate::storage::{Database, OcrRepository, SearchOperation, SearchRepository,
 
 use super::{
     ClipboardRepository, HistoryCursor, HistoryFilter, KindDeleteResult, KindDeleteScope,
-    KindStorageStats, TextItemUpdate, current_time_ms,
+    KindStorageStats, TextItemMerge, TextItemUpdate, current_time_ms,
 };
 
 mod content;

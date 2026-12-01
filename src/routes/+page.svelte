@@ -50,7 +50,7 @@
   import { getKeyboardConfig, type KeyboardConfig } from "#lib/services/keyboard.ts";
   import { defaultShortcutsFor } from "#lib/keyboard-defaults.ts";
   import type { ClipboardFilter, ClipboardItem } from "#lib/types/clipboard.ts";
-  import type { IconName } from "#lib/types/clipboard.ts";
+  import type { IconName, TextEditResult } from "#lib/types/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import {
     createVirtualList,
@@ -1719,12 +1719,47 @@
 
     if (isTauriRuntime()) {
       try {
-        const saved = await invoke<boolean>("update_clipboard_text", {
+        const saved = await invoke<boolean | TextEditResult>("update_clipboard_text", {
           id,
           newTitle,
           newTextContent,
         });
-        if (saved === false) throw new Error("record not found");
+        // Older backends answer a bare boolean; newer ones answer
+        // `{ saved, merged? }`. `true !== false`, so the legacy false branch
+        // keeps rejecting a missing record for both shapes.
+        if (
+          saved === false ||
+          (typeof saved === "object" && saved && saved.saved === false && !saved.merged)
+        )
+          throw new Error("record not found");
+        const merge = typeof saved === "object" && saved ? saved.merged : undefined;
+        if (merge && merge.survivorId && merge.mergedId) {
+          // The backend already committed the merge: the edited row is in the
+          // recycle bin and the survivor carries the identical content. Drop
+          // the edited row locally and promote the survivor, instead of
+          // waiting for the broadcast round-trip.
+          itemStore.current = removeItems(itemStore.current, new Set([merge.mergedId]));
+          const survivor = findLoadedItem(merge.survivorId);
+          if (survivor)
+            itemStore.current = applyItemPatches(
+              itemStore.current,
+              new Map([
+                [
+                  merge.survivorId,
+                  {
+                    textContent: newTextContent,
+                    preview: newPreview,
+                    sizeBytes: newSizeBytes,
+                    sizeLabel: newSizeLabel,
+                    lastUsedAtMs: Date.now(),
+                  },
+                ],
+              ]),
+            );
+          endEdit(editorRequest);
+          showToast(_t("toast.editMerged"), "success");
+          return true;
+        }
       } catch (error) {
         statusMessage = _t("toast.saveFailed");
         showToast(_t("toast.saveFailed"), "error");

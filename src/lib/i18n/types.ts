@@ -740,6 +740,7 @@ export interface LocaleDefinition {
     filePasteFailed: string;
     duplicateSuccess: string;
     saveFailed: string;
+    editMerged: string;
     saveExternalUnsupported: string;
     saveSourceMissing: string;
     restoreSuccess: string;

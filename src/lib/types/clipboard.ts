@@ -542,6 +542,16 @@ export interface PersistedClipboardItem {
   isFavorite: boolean;
 }
 
+/**
+ * Result of `update_clipboard_text`. Older backends answer a bare boolean;
+ * newer ones answer this object. `merged` is present only when the edit
+ * collided with an existing identical record and was folded into it.
+ */
+export interface TextEditResult {
+  saved: boolean;
+  merged?: { survivorId: string; mergedId: string };
+}
+
 export interface RuntimeInfo {
   appVersion: string;
   operatingSystem: string;

@@ -430,13 +430,23 @@ The CLI `paste` command and the local API `POST /paste` are manual text-ingestio
 
 `duplicate_clipboard_item(id)` creates a metadata-only second row that still shares the source's `resource_path`/`preview_path`. Both `id` and `content_hash` are namespaced with a random UUID suffix so `UNIQUE (kind, content_hash)` admits the copy and two rapid duplicates never collapse into one upsert.
 
-`update_clipboard_text` keeps its IPC arguments/result. The internal
+`update_clipboard_text` keeps its IPC arguments. The result is now
+`{ saved: boolean, merged?: { survivorId, mergedId } }` (older boolean callers
+are tolerated: `true !== false`, so the legacy "record not found" check still
+rejects missing records for both shapes). The internal
 `TextItemUpdate.custom_title: Option<bool>` owns only the `customTitle` metadata
 key; a single UPDATE merges it into current stored metadata while replacing the
 textual payload. Editing must retain later tag/code-language changes and removals,
-keeping metadata and `item_tags` consistent. Hash collisions reject the complete
-edit, including the flag. None preserves metadata; a supplied flag is a JSON
-boolean and normalizes malformed/non-object metadata to an object.
+keeping metadata and `item_tags` consistent. A hash collision with another
+record no longer rejects the edit: the command folds the edited row into the
+existing record — `Database::merge_text_item` soft-deletes the edited row and
+stamps the survivor's `last_used_at_ms` in one immediate transaction (favorite
+sources refuse with `FavoriteMustBeRemoved`, same as soft-delete), broadcasts
+`removedIds` for the edited row plus a content-changed read-back for the
+survivor, and returns `merged` so the frontend drops the edited card, promotes
+the survivor and shows the localized merge toast. None preserves metadata; a
+supplied flag is a JSON boolean and normalizes malformed/non-object metadata to
+an object.
 
 `rename_item` keeps its IPC contract and returns the actual committed current row.
 Rename persistence reads the active row in an immediate transaction, writes only

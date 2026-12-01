@@ -3,6 +3,29 @@
 
 use super::*;
 
+/// Result of `update_clipboard_text`. `saved` keeps the historical boolean
+/// contract for ordinary edits; `merged` is set instead when the edited record
+/// was folded into an existing duplicate.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextEditResult {
+    /// The edit persisted as a normal in-place update.
+    pub saved: bool,
+    /// Present only on a collision merge: where the content went.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged: Option<TextEditMergeInfo>,
+}
+
+/// Ids describing a collision merge, mirroring `TextItemMerge` for the wire.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextEditMergeInfo {
+    /// Record that kept the (identical) edited content.
+    pub survivor_id: String,
+    /// Edited record that was soft-deleted by the merge.
+    pub merged_id: String,
+}
+
 #[tauri::command]
 pub fn update_clipboard_text(
     app: AppHandle,
@@ -10,7 +33,7 @@ pub fn update_clipboard_text(
     id: String,
     new_title: String,
     new_text_content: String,
-) -> Result<bool, String> {
+) -> Result<TextEditResult, String> {
     crate::storage::validate_clipboard_text(&new_title, Some(&new_text_content), None, None)
         .map_err(|error| error.to_string())?;
     if new_text_content.trim().is_empty() {
@@ -38,6 +61,42 @@ pub fn update_clipboard_text(
     let content_hash = content::hash::compute_content_hash(kind_name, &new_text_content, None);
     let size_bytes = new_text_content.len() as u64;
 
+    use crate::storage::TextItemMerge;
+
+    // An edit that lands on another record's exact content cannot update this
+    // row: UNIQUE(kind, content_hash) owns the (kind, hash) pair. Fold the
+    // edited row into that existing record instead of failing — the same
+    // merge semantics a re-capture of identical content already follows.
+    if content_hash != item.content_hash
+        && database
+            .content_exists(item.kind, &content_hash)
+            .map_err(|e| e.to_string())?
+    {
+        // The collision target is unique by constraint; read it for the id.
+        let survivor_id = database
+            .find_id_by_content(item.kind, &content_hash)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "collision target vanished".to_owned())?;
+        let merge = TextItemMerge {
+            survivor_id: survivor_id.clone(),
+            merged_id: id.clone(),
+        };
+        database
+            .merge_text_item(&merge)
+            .map_err(|e| e.to_string())?;
+        // One event carries both transitions: the merged row is dropped from
+        // every view, the survivor re-renders with its fresh usage stamp.
+        broadcast_membership_changed(&app, &[], &[], std::slice::from_ref(&id));
+        broadcast_content_changed(&app, &database, std::slice::from_ref(&survivor_id));
+        return Ok(TextEditResult {
+            saved: false,
+            merged: Some(TextEditMergeInfo {
+                survivor_id,
+                merged_id: id,
+            }),
+        });
+    }
+
     let updated = database
         .update_text_item(&TextItemUpdate {
             id: &id,
@@ -53,7 +112,10 @@ pub fn update_clipboard_text(
         // The edited title and body are what the other windows render.
         broadcast_content_changed(&app, &database, std::slice::from_ref(&id));
     }
-    Ok(updated)
+    Ok(TextEditResult {
+        saved: updated,
+        merged: None,
+    })
 }
 
 pub fn cmp_by_field(

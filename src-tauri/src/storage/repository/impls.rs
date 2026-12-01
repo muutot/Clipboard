@@ -13,9 +13,9 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params, params_from_iter}
 use super::{
     ClipboardRepository, HistoryFilter, ITEM_COLUMNS, ITEM_LOOKUP_CHUNK_SIZE, KindDeleteResult,
     KindDeleteScope, KindStorageStats, StorageFileReferences, StoredClipboardItem, TagInfo,
-    TextItemUpdate, content_exists_on_connection, current_time_ms, delete_kind_records,
-    history_predicates, is_valid_tag_color, kind_to_storage, query_kind_storage_stats,
-    rewrite_item_tags, unique_ids,
+    TextItemMerge, TextItemUpdate, content_exists_on_connection, current_time_ms,
+    delete_kind_records, history_predicates, is_valid_tag_color, kind_to_storage,
+    query_kind_storage_stats, rewrite_item_tags, unique_ids,
 };
 use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::storage::{Database, StorageError};
@@ -46,6 +46,22 @@ impl ClipboardRepository for Database {
     ) -> Result<bool, StorageError> {
         self.with_connection(|connection| {
             content_exists_on_connection(connection, kind, content_hash)
+        })
+    }
+
+    fn find_id_by_content(
+        &self,
+        kind: ClipboardKind,
+        content_hash: &str,
+    ) -> Result<Option<String>, StorageError> {
+        self.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT id FROM clipboard_items WHERE kind = ?1 AND content_hash = ?2",
+                    params![kind_to_storage(kind), content_hash],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
         })
     }
 
@@ -91,6 +107,76 @@ impl ClipboardRepository for Database {
                 ],
             )?;
             Ok(changed == 1)
+        })
+    }
+
+    fn merge_text_item(&self, merge: &TextItemMerge) -> Result<bool, StorageError> {
+        if merge.survivor_id == merge.merged_id {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "text merge needs two different record ids",
+            )));
+        }
+
+        self.with_connection(|connection| {
+            // One immediate transaction for both steps: a concurrent capture
+            // must never observe the edited row deleted while the survivor's
+            // usage bump is still missing, and partial application on failure
+            // must not leave the history without either row.
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+            // The favorite check matches `soft_delete`: a favorite edit that
+            // collides must refuse instead of silently dropping the favorite.
+            let is_favorite: bool = transaction
+                .query_row(
+                    "SELECT is_favorite FROM clipboard_items
+                     WHERE id = ?1 AND deleted = 0",
+                    [&merge.merged_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "merged record is missing or already deleted",
+                    ))
+                })?;
+            if is_favorite {
+                return Err(StorageError::FavoriteMustBeRemoved(merge.merged_id.clone()));
+            }
+
+            let survivor_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE id = ?1 AND deleted = 0)",
+                [&merge.survivor_id],
+                |row| row.get(0),
+            )?;
+            if !survivor_exists {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "surviving record is missing or already deleted",
+                )));
+            }
+
+            let now = current_time_ms();
+            let merged = transaction.execute(
+                "UPDATE clipboard_items
+                 SET deleted = 1, deleted_at_ms = ?2
+                 WHERE id = ?1 AND deleted = 0",
+                params![&merge.merged_id, now],
+            )? > 0;
+            let refreshed = transaction.execute(
+                "UPDATE clipboard_items SET last_used_at_ms = ?2 WHERE id = ?1 AND deleted = 0",
+                params![&merge.survivor_id, now],
+            )? > 0;
+            if !merged || !refreshed {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "text merge applied no rows",
+                )));
+            }
+            transaction.commit()?;
+            Ok(true)
         })
     }
 

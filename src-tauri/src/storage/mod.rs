@@ -33,7 +33,7 @@ pub(crate) use repository::validate_clipboard_text;
 pub use repository::{
     AutoTagHistoryPreview, AutoTagPhase, AutoTagProgress, ClipboardRepository, HistoryCursor,
     HistoryFilter, KindDeleteResult, KindDeleteScope, KindStorageStats, StorageFileReferences,
-    TagInfo, TextItemUpdate, TransactionalSaveSummary,
+    TagInfo, TextItemMerge, TextItemUpdate, TransactionalSaveSummary,
 };
 pub use search_repository::{SearchDocument, SearchOperation, SearchOutboxEvent, SearchRepository};
 pub(crate) use sync_repository::cleanup_stale_sync_snapshots;

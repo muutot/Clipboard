@@ -104,6 +104,17 @@ pub struct TextItemUpdate<'a> {
     pub custom_title: Option<bool>,
 }
 
+/// Outcome of a text edit that would collide with another record carrying the
+/// same `(kind, content_hash)`: the edited row is removed and the existing
+/// record survives, refreshed as if the content had just been captured again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextItemMerge {
+    /// Id of the surviving record that received the usage bump.
+    pub survivor_id: String,
+    /// Id of the edited record that was soft-deleted by the merge.
+    pub merged_id: String,
+}
+
 pub trait ClipboardRepository {
     fn save_item(&self, item: &ClipboardItem) -> Result<String, StorageError>;
     /// Returns whether any record (including soft-deleted ones) already has the
@@ -112,6 +123,13 @@ pub trait ClipboardRepository {
     /// instead of re-importing them.
     fn content_exists(&self, kind: ClipboardKind, content_hash: &str)
     -> Result<bool, StorageError>;
+    /// Returns the id of the (unique, by constraint) record carrying the given
+    /// `(kind, content_hash)`, including soft-deleted rows.
+    fn find_id_by_content(
+        &self,
+        kind: ClipboardKind,
+        content_hash: &str,
+    ) -> Result<Option<String>, StorageError>;
     /// Atomically replaces the textual payload of an active text/link item.
     ///
     /// Keeping this operation in the repository ensures the content hash and
@@ -124,6 +142,17 @@ pub trait ClipboardRepository {
     /// An optional custom-title flag is merged into current object metadata
     /// in the same UPDATE; callers never replace a stale metadata snapshot.
     fn update_text_item(&self, update: &TextItemUpdate<'_>) -> Result<bool, StorageError>;
+    /// Merges an edited record into the active record that already stores the
+    /// edited `(kind, content_hash)`, in one transaction.
+    ///
+    /// The edited row is soft-deleted (its triggers fire: search delete,
+    /// sync tombstone, tag cascade), and the surviving row is refreshed the
+    /// same way a re-capture is: `last_used_at_ms` is stamped so the merged
+    /// content reappears at the top of the history. Titles, favorites, tags
+    /// and other metadata of the survivor are untouched — the edit's title is
+    /// discarded because the content is identical, so the survivor's existing
+    /// (possibly custom) title stays authoritative.
+    fn merge_text_item(&self, merge: &TextItemMerge) -> Result<bool, StorageError>;
     fn get_item(&self, id: &str) -> Result<Option<ClipboardItem>, StorageError>;
     fn get_items_by_ids(&self, ids: &[String]) -> Result<Vec<ClipboardItem>, StorageError>;
     fn list_recent(

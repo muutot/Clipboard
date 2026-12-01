@@ -488,6 +488,81 @@ describe("main window inline editing", () => {
       target.querySelector<HTMLTextAreaElement>('[data-id="new-editor"] textarea')?.value,
     ).toBe("UNSAVED NEWER DRAFT");
   });
+  it("merges a collision edit into the surviving duplicate record", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const target = document.createElement("div");
+    document.body.append(target);
+    const app = mount(MainPage, { target });
+    cleanups.push(async () => {
+      await unmount(app);
+      target.remove();
+    });
+    flushSync();
+    // Two records that would collide if the older one is edited to the
+    // newer one's exact content: the backend merges instead of failing.
+    const edited = {
+      id: "collision-edited",
+      kind: "text",
+      title: "older record",
+      textContent: "OLDER BODY",
+      contentHash: "older-hash",
+      sourceApp: "test",
+      sizeBytes: 10,
+      createdAtMs: 1,
+      lastUsedAtMs: 1,
+      isFavorite: false,
+    } as PersistedClipboardItem;
+    const survivor = {
+      ...edited,
+      id: "collision-survivor",
+      title: "newer record",
+      textContent: "MERGED BODY",
+      contentHash: "newer-hash",
+      sizeBytes: 11,
+    } as PersistedClipboardItem;
+    for (const record of [edited, survivor])
+      bridge.listeners.get("clipboard-item-added")?.({ payload: record });
+    flushSync();
+    target
+      .querySelector<HTMLElement>(`[data-id="${edited.id}"]`)!
+      .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 12, clientY: 12 }));
+    flushSync();
+    buttonByLabel(target, ".context-menu button", t("card.edit")).click();
+    await settle();
+    const draft = target.querySelector<HTMLTextAreaElement>(`[data-id="${edited.id}"] textarea`)!;
+    draft.value = "MERGED BODY";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+    bridge.invoke.mockImplementation((command: string) =>
+      command === "update_clipboard_text"
+        ? Promise.resolve({
+            saved: false,
+            merged: { survivorId: survivor.id, mergedId: edited.id },
+          })
+        : Promise.resolve(true),
+    );
+    target.querySelector<HTMLButtonElement>(`[data-id="${edited.id}"] .edit-save`)!.click();
+    await settle();
+    expect(bridge.invoke).toHaveBeenCalledWith(
+      "update_clipboard_text",
+      expect.objectContaining({ id: edited.id, newTextContent: "MERGED BODY" }),
+    );
+    // The edited card is gone; the survivor shows the merged content.
+    expect(target.querySelector(`[data-id="${edited.id}"]`)).toBeNull();
+    const kept = target.querySelector(`[data-id="${survivor.id}"]`)!;
+    expect(kept.textContent).toContain("MERGED BODY");
+    // The editor closed with a success toast instead of the failure one.
+    expect(target.querySelector(".toast-error")).toBeNull();
+    expect(target.querySelector(".toast-success")?.textContent).toContain(t("toast.editMerged"));
+  });
   it("keeps the draft when a filter change unmounts the edited card", async () => {
     vi.stubGlobal(
       "ResizeObserver",
