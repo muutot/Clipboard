@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use image::GenericImageView;
 use oar_ocr::domain::tasks::TextDetectionConfig;
@@ -19,6 +20,15 @@ use crate::domain::OcrTextBlock;
 /// library's own limit rather than a new tunable, so nothing the detector
 /// would have used is lost.
 const MAX_OCR_SIDE: u32 = 4000;
+
+/// How long the built ONNX session is kept while the OCR worker has no work.
+///
+/// Session memory (model weights plus workspace) is only a few hundred MB for
+/// the bundled medium model, so a clipboard app that recognizes a burst of
+/// screenshots and then sits idle should not hold it forever. After this much
+/// idle time the worker drops the session; the next recognition rebuilds it
+/// from disk and pays the usual one-to-two second warm-up.
+const ENGINE_IDLE_RELEASE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Target size for the OCR input plus the factor that maps the clamped image
 /// back to the original's pixel space.
@@ -41,6 +51,12 @@ fn ocr_input_geometry(width: u32, height: u32) -> (u32, u32, f64) {
         target_height,
         target_width as f64 / width as f64,
     )
+}
+
+/// Pure idle-release decision so the threshold is testable without ONNX
+/// weights, mirroring `ocr_input_geometry`.
+fn should_release_session(idle_for: Duration) -> bool {
+    idle_for >= ENGINE_IDLE_RELEASE_AFTER
 }
 
 pub struct PpOcrEngine {
@@ -259,11 +275,34 @@ impl OcrEngine for PpOcrEngine {
             blocks,
         })
     }
+
+    fn release_idle_memory(&self, idle_for: Duration) {
+        if !should_release_session(idle_for) {
+            return;
+        }
+        // The worker only calls this between polls, so no recognition holds
+        // the lock; a poisoned lock means a panicked recognize, in which case
+        // dropping the session on the next build attempt is still safe.
+        if let Ok(mut guard) = self.ocr.lock()
+            && guard.take().is_some()
+        {
+            crate::log_info!(
+                "[ocr] released ppocr {} session after {}s idle",
+                self.model.id,
+                idle_for.as_secs()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_OCR_SIDE, PpOcrEngine, ocr_input_geometry};
+    use std::time::Duration;
+
+    use super::{
+        ENGINE_IDLE_RELEASE_AFTER, MAX_OCR_SIDE, PpOcrEngine, ocr_input_geometry,
+        should_release_session,
+    };
 
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
@@ -315,5 +354,18 @@ mod tests {
         let (width, height, _) = ocr_input_geometry(1, 10_000);
         assert!(width >= 1);
         assert_eq!(height, MAX_OCR_SIDE);
+    }
+
+    /// The idle release fires exactly at the threshold and stays quiet below
+    /// it, so a burst of images followed by a short pause never pays the
+    /// rebuild cost.
+    #[test]
+    fn idle_session_release_respects_the_threshold() {
+        assert!(!should_release_session(Duration::from_secs(0)));
+        assert!(!should_release_session(
+            ENGINE_IDLE_RELEASE_AFTER - Duration::from_secs(1)
+        ));
+        assert!(should_release_session(ENGINE_IDLE_RELEASE_AFTER));
+        assert!(should_release_session(ENGINE_IDLE_RELEASE_AFTER * 10));
     }
 }

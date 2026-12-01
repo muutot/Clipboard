@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, path::PathBuf};
+use std::{error::Error, fmt, path::PathBuf, time::Duration};
 
 use crate::domain::OcrTextBlock;
 
@@ -43,4 +43,13 @@ pub trait OcrEngine: Send + Sync {
     fn name(&self) -> &'static str;
     fn model_version(&self) -> &str;
     fn recognize(&self, input: &OcrInput) -> Result<OcrOutput, OcrEngineError>;
+
+    /// Best-effort release of engine-held resources (model sessions, caches)
+    /// when the OCR worker has been idle for `idle_for`. Implementations that
+    /// hold nothing may keep the default no-op.
+    ///
+    /// The worker calls this between polls, outside any in-flight
+    /// recognition, so an implementation may drop its session here without
+    /// racing a concurrent `recognize`.
+    fn release_idle_memory(&self, _idle_for: Duration) {}
 }

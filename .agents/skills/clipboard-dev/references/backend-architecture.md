@@ -605,6 +605,19 @@ reason the final attempt failed. The attempt-count test exists to catch
 the budget being checked on one path only, which silently made the
 constant mean one more pass than it says.
 
+The worker also drives engine memory releases between polls: its idle
+clock resets whenever a poll did work, and on work-free polls it calls
+`OcrEngine::release_idle_memory(elapsed_idle)` after the stop wait —
+never while an inference holds the engine, so implementations may drop
+their sessions there without racing `recognize`. `PpOcrEngine` releases
+its ONNX session once the idle duration reaches
+`ocr/ppocr.rs::ENGINE_IDLE_RELEASE_AFTER` (10 minutes) and rebuilds it
+on the next recognition; `should_release_session` is the pure,
+weight-free testable decision, mirroring `ocr_input_geometry`. Other
+engines keep the trait's no-op default. The release never persists
+anything and is invisible to the OCR row state; its only observable
+cost is the rebuild warm-up on the next recognition.
+
 `PpOcrEngine::recognize` decodes through
 `content::hash::decode_image_file`, not oar-ocr's `load_image`, so the
 OCR path inherits the same `MAX_DECODE_DIMENSION` and allocation budget

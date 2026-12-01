@@ -94,6 +94,17 @@ error_message
 `OcrImageOverlay` 使用原图尺寸将坐标转换为显示区域百分比，校验并裁剪越界框。
 重新识别时清除旧区块；状态从终态回到 pending 会恢复详情轮询。
 
+## 引擎内存空闲释放（`ocr/ppocr.rs`）
+
+PP-OCR 的 ONNX 会话（模型权重 + workspace，medium 档约几百 MB）建好后常驻进程。
+为避免剪贴板应用在识别一批截图后长期空挂这块内存，worker 在空闲轮询时调用
+`OcrEngine::release_idle_memory(空闲时长)`；PP-OCR 实现把会话在空闲超过
+`ENGINE_IDLE_RELEASE_AFTER`（10 分钟）后丢弃，下一次识别自动重建（多付一次
+1–2 秒预热）。释放发生在两次轮询之间、绝无推理并发持有引擎，因此无竞态；
+不持久化任何状态，OCR 行状态与界面完全不受影响。Tesseract/Noop 无常驻
+会话，保持 trait 默认 no-op。阈值判定抽成纯函数 `should_release_session`
+便于无权重测试。
+
 ## 初始性能目标
 
 - 图片写入历史列表不等待 OCR 完成

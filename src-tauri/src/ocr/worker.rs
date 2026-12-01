@@ -213,6 +213,10 @@ impl OcrWorker {
         let mut consecutive_errors = 0u32;
         const MAX_CONSECUTIVE_ERRORS: u32 = 5;
         let mut retries: VecDeque<PendingRetry> = VecDeque::new();
+        // Idle clock for engine memory releases: reset whenever any work ran,
+        // read between polls when nothing did. Inference never overlaps this
+        // call, so engines may drop their sessions here without racing.
+        let mut last_work = Instant::now();
 
         while running.load(Ordering::SeqCst) {
             // Do not claim another item after a stop request raced with the
@@ -326,6 +330,11 @@ impl OcrWorker {
 
             if !worked && wait_for_stop(&stop_receiver, poll_interval) {
                 break;
+            }
+            if worked {
+                last_work = Instant::now();
+            } else {
+                engine.release_idle_memory(last_work.elapsed());
             }
         }
 
@@ -467,6 +476,7 @@ impl Drop for OcrWorker {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
@@ -754,6 +764,80 @@ mod tests {
             calls.load(Ordering::SeqCst) as u32,
             MAX_RECOGNITION_ATTEMPTS,
             "a permanently failing image must stop after the bounded attempt count"
+        );
+    }
+
+    /// Records the idle durations the worker reports between polls, so the
+    /// release wiring is observable without real ONNX weights.
+    struct IdleProbeEngine {
+        calls: Arc<AtomicUsize>,
+        released_idle_for: Mutex<Vec<Duration>>,
+    }
+
+    impl OcrEngine for IdleProbeEngine {
+        fn name(&self) -> &'static str {
+            "idle-probe"
+        }
+        fn model_version(&self) -> &str {
+            "probe-1"
+        }
+        fn recognize(&self, _input: &OcrInput) -> Result<OcrOutput, OcrEngineError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(OcrOutput {
+                language: None,
+                full_text: "probe".into(),
+                blocks: Vec::new(),
+            })
+        }
+        fn release_idle_memory(&self, idle_for: Duration) {
+            self.released_idle_for.lock().unwrap().push(idle_for);
+        }
+    }
+
+    /// The worker must keep calling `release_idle_memory` while idle with a
+    /// growing duration, and reset the clock after each recognition.
+    #[test]
+    fn idle_worker_releases_engine_memory_and_resets_after_work() {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(IdleProbeEngine {
+            calls: Arc::clone(&calls),
+            released_idle_for: Mutex::new(Vec::new()),
+        });
+        let dyn_engine: Arc<dyn OcrEngine> = Arc::clone(&engine) as _;
+        let worker = OcrWorker::start(Arc::clone(&dyn_engine), Arc::clone(&database)).unwrap();
+
+        // Polls run every 500 ms, so several idle polls comfortably fit here.
+        std::thread::sleep(Duration::from_millis(2600));
+        let pre_work = engine.released_idle_for.lock().unwrap().clone();
+        assert!(
+            pre_work.len() >= 2,
+            "an idle worker must keep probing engine memory releases, got {pre_work:?}"
+        );
+        assert!(
+            pre_work.windows(2).all(|pair| pair[1] > pair[0]),
+            "idle durations must grow between work-free polls: {pre_work:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Recognition resets the clock: after the work, the growing sequence
+        // must be interrupted by at least one descent (a short post-reset
+        // sample). Release calls land at the end of a poll iteration, so one
+        // pre-work release may still arrive after the snapshot above.
+        database.save_item(&image_item("idle-reset")).unwrap();
+        database.enqueue_ocr("idle-reset").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "recognition never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(2600));
+        worker.stop();
+
+        let all = engine.released_idle_for.lock().unwrap().clone();
+        assert!(
+            all.windows(2).any(|pair| pair[1] < pair[0]),
+            "a recognition must reset the idle clock, producing a descent in {all:?}"
         );
     }
 
