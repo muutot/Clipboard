@@ -65,6 +65,22 @@ impl ClipboardRepository for Database {
         })
     }
 
+    fn content_is_deleted(
+        &self,
+        kind: ClipboardKind,
+        content_hash: &str,
+    ) -> Result<Option<bool>, StorageError> {
+        self.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT deleted FROM clipboard_items WHERE kind = ?1 AND content_hash = ?2",
+                    params![kind_to_storage(kind), content_hash],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?)
+        })
+    }
+
     fn update_text_item(&self, update: &TextItemUpdate<'_>) -> Result<bool, StorageError> {
         super::validate_clipboard_text(update.title, Some(update.text_content), None, None)?;
         let size_bytes =
@@ -126,48 +142,64 @@ impl ClipboardRepository for Database {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-            // The favorite check matches `soft_delete`: a favorite edit that
-            // collides must refuse instead of silently dropping the favorite.
-            let is_favorite: bool = transaction
+            // The edited row must be active to merge. Its favorite flag (if
+            // any) transfers to the survivor below — merging must not strand
+            // favorite protection on the recycled row or drop it silently.
+            let merged_state: Option<bool> = transaction
                 .query_row(
                     "SELECT is_favorite FROM clipboard_items
                      WHERE id = ?1 AND deleted = 0",
                     [&merge.merged_id],
                     |row| row.get(0),
                 )
-                .optional()?
-                .ok_or_else(|| {
-                    StorageError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "merged record is missing or already deleted",
-                    ))
-                })?;
-            if is_favorite {
-                return Err(StorageError::FavoriteMustBeRemoved(merge.merged_id.clone()));
-            }
+                .optional()?;
+            let Some(edited_is_favorite) = merged_state else {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "merged record is missing or already deleted",
+                )));
+            };
 
+            // The unique key covers soft-deleted rows, so the collision
+            // target may sit in the recycle bin; merging restores it first,
+            // matching the capture-dedup resurrection rule.
             let survivor_exists: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE id = ?1 AND deleted = 0)",
+                "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE id = ?1)",
                 [&merge.survivor_id],
                 |row| row.get(0),
             )?;
             if !survivor_exists {
                 return Err(StorageError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "surviving record is missing or already deleted",
+                    "surviving record is missing",
                 )));
             }
 
             let now = current_time_ms();
+            // Restore first so the recycle-bin view never shows a stale row
+            // while its content has already merged elsewhere. The
+            // `deleted = 1` guard makes this a no-op for an active survivor.
+            transaction.execute(
+                "UPDATE clipboard_items
+                 SET deleted = 0, deleted_at_ms = NULL
+                 WHERE id = ?1 AND deleted = 1",
+                [&merge.survivor_id],
+            )?;
+            // Favorite transfer mirrors the capture upsert's
+            // `is_favorite = MAX(old, new)`: the edited record disappears,
+            // but its favorite protection moves onto the surviving content.
+            let refreshed = transaction.execute(
+                "UPDATE clipboard_items
+                 SET last_used_at_ms = ?2,
+                     is_favorite = CASE WHEN ?3 THEN 1 ELSE is_favorite END
+                 WHERE id = ?1",
+                params![&merge.survivor_id, now, edited_is_favorite],
+            )? > 0;
             let merged = transaction.execute(
                 "UPDATE clipboard_items
                  SET deleted = 1, deleted_at_ms = ?2
                  WHERE id = ?1 AND deleted = 0",
                 params![&merge.merged_id, now],
-            )? > 0;
-            let refreshed = transaction.execute(
-                "UPDATE clipboard_items SET last_used_at_ms = ?2 WHERE id = ?1 AND deleted = 0",
-                params![&merge.survivor_id, now],
             )? > 0;
             if !merged || !refreshed {
                 return Err(StorageError::Io(std::io::Error::new(

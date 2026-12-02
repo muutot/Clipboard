@@ -440,13 +440,16 @@ textual payload. Editing must retain later tag/code-language changes and removal
 keeping metadata and `item_tags` consistent. A hash collision with another
 record no longer rejects the edit: the command folds the edited row into the
 existing record — `Database::merge_text_item` soft-deletes the edited row and
-stamps the survivor's `last_used_at_ms` in one immediate transaction (favorite
-sources refuse with `FavoriteMustBeRemoved`, same as soft-delete), broadcasts
-`removedIds` for the edited row plus a content-changed read-back for the
-survivor, and returns `merged` so the frontend drops the edited card, promotes
-the survivor and shows the localized merge toast. None preserves metadata; a
-supplied flag is a JSON boolean and normalizes malformed/non-object metadata to
-an object.
+stamps the survivor's `last_used_at_ms` in one immediate transaction. The
+favorite flag transfers to the survivor (`MAX(old, new)`, mirroring the capture
+upsert), so merging never strands favorite protection on the recycled row; the
+survivor may sit in the recycle bin (the unique key covers soft-deleted rows)
+and is then restored, matching the capture-dedup resurrection rule. The command
+broadcasts `removedIds` for the edited row plus `restoredIds` when the survivor
+was recycled, then a content-changed read-back for the survivor, and returns
+`merged` so the frontend drops the edited card, promotes the survivor and shows
+the localized merge toast. None preserves metadata; a supplied flag is a JSON
+boolean and normalizes malformed/non-object metadata to an object.
 
 `rename_item` keeps its IPC contract and returns the actual committed current row.
 Rename persistence reads the active row in an immediate transaction, writes only

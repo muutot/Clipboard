@@ -130,6 +130,14 @@ pub trait ClipboardRepository {
         kind: ClipboardKind,
         content_hash: &str,
     ) -> Result<Option<String>, StorageError>;
+    /// Returns whether the (unique, by constraint) record carrying the given
+    /// `(kind, content_hash)` is currently soft-deleted. Absent content
+    /// returns `None` so callers can distinguish "recycled" from "missing".
+    fn content_is_deleted(
+        &self,
+        kind: ClipboardKind,
+        content_hash: &str,
+    ) -> Result<Option<bool>, StorageError>;
     /// Atomically replaces the textual payload of an active text/link item.
     ///
     /// Keeping this operation in the repository ensures the content hash and
@@ -142,16 +150,21 @@ pub trait ClipboardRepository {
     /// An optional custom-title flag is merged into current object metadata
     /// in the same UPDATE; callers never replace a stale metadata snapshot.
     fn update_text_item(&self, update: &TextItemUpdate<'_>) -> Result<bool, StorageError>;
-    /// Merges an edited record into the active record that already stores the
-    /// edited `(kind, content_hash)`, in one transaction.
+    /// Merges an edited record into the record that already stores the edited
+    /// `(kind, content_hash)`, in one transaction.
     ///
     /// The edited row is soft-deleted (its triggers fire: search delete,
     /// sync tombstone, tag cascade), and the surviving row is refreshed the
     /// same way a re-capture is: `last_used_at_ms` is stamped so the merged
-    /// content reappears at the top of the history. Titles, favorites, tags
-    /// and other metadata of the survivor are untouched — the edit's title is
-    /// discarded because the content is identical, so the survivor's existing
-    /// (possibly custom) title stays authoritative.
+    /// content reappears at the top of the history. The survivor may sit in
+    /// the recycle bin (the unique key covers soft-deleted rows): it is then
+    /// restored first, matching the capture-dedup resurrection rule. A
+    /// favorite flag transfers to the survivor (`MAX(old, new)`, mirroring the
+    /// capture upsert), so merging never strands a favorite on the recycled
+    /// row or drops favorite protection silently. Titles and other metadata of
+    /// the survivor are untouched — the edit's title is discarded because the
+    /// content is identical, so the survivor's existing (possibly custom)
+    /// title stays authoritative.
     fn merge_text_item(&self, merge: &TextItemMerge) -> Result<bool, StorageError>;
     fn get_item(&self, id: &str) -> Result<Option<ClipboardItem>, StorageError>;
     fn get_items_by_ids(&self, ids: &[String]) -> Result<Vec<ClipboardItem>, StorageError>;

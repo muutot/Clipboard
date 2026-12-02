@@ -365,7 +365,7 @@ fn merge_text_item_soft_deletes_source_and_refreshes_survivor_usage() {
 }
 
 #[test]
-fn merge_text_item_refuses_favorites_and_identical_ids() {
+fn merge_text_item_transfers_favorite_and_refuses_identical_ids() {
     let database = Database::open_in_memory().unwrap();
     database
         .save_item(&text_item("kept", "hash-kept", 100))
@@ -374,23 +374,35 @@ fn merge_text_item_refuses_favorites_and_identical_ids() {
     favorite.is_favorite = true;
     database.save_item(&favorite).unwrap();
 
-    // A favorite edit that collides refuses like `soft_delete` does.
-    let result = database.merge_text_item(&TextItemMerge {
-        survivor_id: "kept".to_owned(),
-        merged_id: "favorite".to_owned(),
-    });
-    assert!(matches!(
-        result,
-        Err(StorageError::FavoriteMustBeRemoved(id)) if id == "favorite"
-    ));
-    assert_eq!(
+    // A favorite edit that collides merges instead of refusing: the content
+    // survives, so the favorite protection must survive with it (mirroring
+    // the capture upsert's `MAX(old, new)`).
+    assert!(
         database
-            .list_recent(50, 0, &HistoryFilter::default())
+            .merge_text_item(&TextItemMerge {
+                survivor_id: "kept".to_owned(),
+                merged_id: "favorite".to_owned(),
+            })
             .unwrap()
+    );
+    let active = database
+        .list_recent(50, 0, &HistoryFilter::default())
+        .unwrap();
+    assert_eq!(
+        active
             .iter()
             .map(|item| item.id.as_str())
             .collect::<Vec<_>>(),
-        ["favorite", "kept"]
+        ["kept"]
+    );
+    assert!(active[0].is_favorite);
+    let recycled = database.list_deleted(50, 0).unwrap();
+    assert_eq!(
+        recycled
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["favorite"]
     );
 
     // Same id on both sides is a programming error, not a self-delete.
@@ -404,7 +416,50 @@ fn merge_text_item_refuses_favorites_and_identical_ids() {
             .list_recent(50, 0, &HistoryFilter::default())
             .unwrap()
             .len(),
-        2
+        1
+    );
+}
+
+#[test]
+fn merge_text_item_restores_a_recycled_survivor() {
+    let database = Database::open_in_memory().unwrap();
+    database
+        .save_item(&text_item("edited", "hash-edited", 100))
+        .unwrap();
+    database
+        .save_item(&text_item("recycled", "hash-survivor", 200))
+        .unwrap();
+    assert!(database.soft_delete("recycled").unwrap());
+
+    // The unique key covers soft-deleted rows, so an edit can collide with a
+    // recycled record; merging resurrects it, matching capture dedup.
+    assert!(
+        database
+            .merge_text_item(&TextItemMerge {
+                survivor_id: "recycled".to_owned(),
+                merged_id: "edited".to_owned(),
+            })
+            .unwrap()
+    );
+    let active = database
+        .list_recent(50, 0, &HistoryFilter::default())
+        .unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["recycled"]
+    );
+    // The survivor left the recycle bin; the merged row is its only tenant.
+    assert_eq!(
+        database
+            .list_deleted(50, 0)
+            .unwrap()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["edited"]
     );
 }
 

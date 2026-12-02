@@ -77,6 +77,13 @@ pub fn update_clipboard_text(
             .find_id_by_content(item.kind, &content_hash)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "collision target vanished".to_owned())?;
+        // The unique key covers soft-deleted rows, so the survivor may sit in
+        // the recycle bin; the merge restores it and the receivers must flip
+        // their own deleted flag (content events never carry query membership).
+        let survivor_restored = database
+            .content_is_deleted(item.kind, &content_hash)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "collision target vanished".to_owned())?;
         let merge = TextItemMerge {
             survivor_id: survivor_id.clone(),
             merged_id: id.clone(),
@@ -84,9 +91,19 @@ pub fn update_clipboard_text(
         database
             .merge_text_item(&merge)
             .map_err(|e| e.to_string())?;
-        // One event carries both transitions: the merged row is dropped from
-        // every view, the survivor re-renders with its fresh usage stamp.
-        broadcast_membership_changed(&app, &[], &[], std::slice::from_ref(&id));
+        // One round of events carries every transition: the merged row is
+        // dropped from every view, a recycled survivor comes back, and the
+        // survivor re-renders with its fresh usage stamp.
+        broadcast_membership_changed(
+            &app,
+            &[],
+            if survivor_restored {
+                std::slice::from_ref(&survivor_id)
+            } else {
+                &[]
+            },
+            std::slice::from_ref(&id),
+        );
         broadcast_content_changed(&app, &database, std::slice::from_ref(&survivor_id));
         return Ok(TextEditResult {
             saved: false,
