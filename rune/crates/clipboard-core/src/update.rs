@@ -261,6 +261,57 @@ pub fn is_newer(current: &str, latest: &str) -> Result<bool, UpdateError> {
     Ok(latest > current)
 }
 
+/// The pure decision produced from a fetched manifest: whether an update applies and, if so,
+/// which asset the client should download and which mirror the manifest came from. Network I/O and
+/// installation stay in the app layer; this type only resolves already-fetched facts so the
+/// client never re-implements version/target/source precedence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePlan {
+    pub available: bool,
+    pub version: String,
+    pub source: ReleaseSource,
+    pub manifest_url: String,
+    pub asset: Option<Asset>,
+}
+
+impl UpdatePlan {
+    pub fn resolve(
+        current_version: &str,
+        source: ReleaseSource,
+        manifest: &Manifest,
+    ) -> Result<Self, UpdateError> {
+        manifest.validate()?;
+        let available = is_newer(current_version, &manifest.version)?;
+        let manifest_url = manifest_urls(&manifest.version)
+            .remove(&source)
+            .ok_or_else(|| UpdateError::Io(format!("no manifest URL for {}", source.as_str())))?;
+        // Never fall back to another platform's installer: offering a Windows exe to macOS would
+        // be worse than reporting that no asset is published for this target.
+        let asset = if available {
+            crate::platform::current_release_target()
+                .and_then(|target| manifest.asset_for(target).cloned())
+        } else {
+            None
+        };
+        Ok(Self {
+            available,
+            version: manifest.version.clone(),
+            source,
+            manifest_url,
+            asset,
+        })
+    }
+
+    /// The download URL for the selected asset, if an update applies to this platform.
+    pub fn download_url(&self) -> Option<&str> {
+        if self.available {
+            self.asset.as_ref().map(|asset| asset.url.as_str())
+        } else {
+            None
+        }
+    }
+}
+
 /// The three mirror locations that must carry byte-identical `latest.json` files (ADR-13).
 pub fn manifest_urls(version: &str) -> BTreeMap<ReleaseSource, String> {
     let mut map = BTreeMap::new();
@@ -299,6 +350,72 @@ mod tests {
         assert!(!is_newer("2.0.0", "1.8.5").expect("compare"));
         assert!(!is_newer("2.0.0", "2.0.0").expect("compare"));
         assert!(is_newer("2.0.0-rune.0", "2.0.0").expect("stable beats preview"));
+    }
+
+    #[test]
+    fn preview_user_is_offered_the_stable_release() {
+        // Product decision: preview (2.0.0-rune.1) -> stable (2.0.0) is an intentional upgrade.
+        // Semver orders a stable release above a prerelease with the same core version.
+        let manifest = Manifest {
+            version: "2.0.0".into(),
+            prerelease: false,
+            notes: "first stable".into(),
+            assets: vec![asset("windows-x86_64")],
+        };
+        let plan =
+            UpdatePlan::resolve("2.0.0-rune.1", ReleaseSource::Github, &manifest).expect("plan");
+        assert!(
+            plan.available,
+            "stable release must be offered to a preview user"
+        );
+    }
+
+    #[test]
+    fn update_plan_resolves_source_and_only_the_current_target() {
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![asset("windows-x86_64"), asset("macos-aarch64")],
+        };
+        let plan = UpdatePlan::resolve("1.8.6", ReleaseSource::Github, &manifest).expect("plan");
+        assert!(plan.available);
+        assert_eq!(plan.source, ReleaseSource::Github);
+        assert!(plan.manifest_url.contains("github.com/muutot/Clipboard"));
+        assert_eq!(
+            plan.asset.as_ref().map(|asset| asset.target.as_str()),
+            crate::platform::current_release_target()
+        );
+        assert_eq!(
+            plan.download_url().map(|url| url.starts_with("https://")),
+            Some(true)
+        );
+
+        // A current/newer version yields no download even when the manifest is valid.
+        let current =
+            UpdatePlan::resolve("2.0.0-rune.1", ReleaseSource::Cdn, &manifest).expect("plan");
+        assert!(!current.available);
+        assert!(current.download_url().is_none());
+    }
+
+    #[test]
+    fn update_plan_never_offers_another_platforms_asset() {
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![asset("windows-x86_64")],
+        };
+        if crate::platform::current_release_target() != Some("windows-x86_64") {
+            let plan =
+                UpdatePlan::resolve("1.8.6", ReleaseSource::Gitcode, &manifest).expect("plan");
+            assert!(plan.available, "an update exists");
+            assert!(
+                plan.asset.is_none(),
+                "no cross-platform installer is offered"
+            );
+            assert!(plan.download_url().is_none());
+        }
     }
 
     #[test]

@@ -51,24 +51,32 @@ impl WindowRect {
         let mut rect = self;
         rect.width = rect.width.clamp(MIN_WIDTH, u32::MAX);
         rect.height = rect.height.clamp(MIN_HEIGHT, u32::MAX);
-        for area in areas {
-            if area.width == 0 || area.height == 0 {
-                continue;
-            }
-            if visible_fraction(rect, *area) >= MIN_VISIBLE_FRACTION {
-                return rect;
-            }
-            // Clamp the top-left into the area, leaving enough room for the window when the
-            // monitor can hold it.
-            let max_x = area.x + area.width as i32 - MIN_WIDTH as i32;
-            let max_y = area.y + area.height as i32 - MIN_HEIGHT as i32;
-            rect.x = rect
-                .x
-                .clamp(area.x, if max_x > area.x { max_x } else { area.x });
-            rect.y = rect
-                .y
-                .clamp(area.y, if max_y > area.y { max_y } else { area.y });
+        // First pass: if the window is mostly visible on ANY monitor, leave it where the user put
+        // it. Checking area-by-area and clamping on the first miss would drag a window that lives
+        // on the second monitor back to the first — the classic multi-monitor restore bug.
+        if areas.iter().any(|area| {
+            area.width > 0
+                && area.height > 0
+                && visible_fraction(rect, *area) >= MIN_VISIBLE_FRACTION
+        }) {
             return rect;
+        }
+        // Second pass: no usable monitor, so clamp into the one with the greatest overlap (the
+        // monitor the user most likely meant) rather than blindly the first in the OS list.
+        let best = areas
+            .iter()
+            .filter(|area| area.width > 0 && area.height > 0)
+            .max_by_key(|area| visible_fraction(rect, **area));
+        if let Some(area) = best {
+            // Bounds-safe restore: keep the *whole* window inside the target monitor. The upper
+            // bound uses the actual saved size, not MIN_WIDTH/MIN_HEIGHT — a 800x600 window on a
+            // 1920x1080 area must not end up at y=580 where its bottom edge is off-screen.
+            // i64 intermediates avoid overflow when an OS reports extreme coordinates; a screen
+            // too small for the window falls back to the area origin.
+            let max_x = area.x as i64 + (area.width as i64 - rect.width as i64).max(0);
+            let max_y = area.y as i64 + (area.height as i64 - rect.height as i64).max(0);
+            rect.x = (rect.x as i64).clamp(area.x as i64, max_x) as i32;
+            rect.y = (rect.y as i64).clamp(area.y as i64, max_y) as i32;
         }
         rect
     }
@@ -76,14 +84,14 @@ impl WindowRect {
 
 /// Percentage (0–100) of `rect` that intersects `area`.
 fn visible_fraction(rect: WindowRect, area: WorkArea) -> i64 {
-    let left = rect.x.max(area.x);
-    let top = rect.y.max(area.y);
-    let right = (rect.x + rect.width as i32).min(area.x + area.width as i32);
-    let bottom = (rect.y + rect.height as i32).min(area.y + area.height as i32);
+    let left = (rect.x as i64).max(area.x as i64);
+    let top = (rect.y as i64).max(area.y as i64);
+    let right = (rect.x as i64 + rect.width as i64).min(area.x as i64 + area.width as i64);
+    let bottom = (rect.y as i64 + rect.height as i64).min(area.y as i64 + area.height as i64);
     if right <= left || bottom <= top {
         return 0;
     }
-    let visible = (right as i64 - left as i64) * (bottom as i64 - top as i64);
+    let visible = (right - left) * (bottom - top);
     let total = rect.width as i64 * rect.height as i64;
     if total <= 0 {
         return 0;
@@ -118,6 +126,66 @@ mod tests {
         let rect = WindowRect::from_config(Some(10), Some(10), Some(400), Some(200)).expect("rect");
         assert_eq!(rect.width, MIN_WIDTH);
         assert_eq!(rect.height, MIN_HEIGHT);
+    }
+
+    #[test]
+    fn a_window_mostly_on_a_second_monitor_stays_there() {
+        // Primary is 1920x1080 at origin; secondary is 1920x1080 to its right. A window at x=2100
+        // is entirely on the second monitor. The old first-miss clamp dragged it to x=1190.
+        let primary = WorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let secondary = WorkArea {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let rect = WindowRect {
+            x: 2100,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            rect.clamped_to(&[primary, secondary]),
+            rect,
+            "the first area being a miss must not decide the result"
+        );
+        // Order must not matter: the same rect stays put if the OS reports the secondary first.
+        assert_eq!(rect.clamped_to(&[secondary, primary]), rect);
+    }
+
+    #[test]
+    fn an_offscreen_window_clamps_into_the_closest_monitor() {
+        let primary = WorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let secondary = WorkArea {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Mostly on the second monitor but slightly below it: clamp into the second, not the first.
+        let rect = WindowRect {
+            x: 2500,
+            y: 900,
+            width: 800,
+            height: 600,
+        };
+        let clamped = rect.clamped_to(&[primary, secondary]);
+        assert!(
+            clamped.x >= secondary.x,
+            "clamped into the closer monitor: {clamped:?}"
+        );
+        assert!(clamped.y + clamped.height as i32 <= secondary.y + secondary.height as i32);
     }
 
     #[test]

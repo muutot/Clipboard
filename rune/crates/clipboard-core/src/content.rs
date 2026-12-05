@@ -106,9 +106,11 @@ impl ContentType {
 
 fn is_color(text: &str) -> bool {
     let value = text.trim();
-    (value.starts_with('#') && (value.len() == 7 || value.len() == 9))
-        || value.starts_with("rgb(")
-        || value.starts_with("hsl(")
+    let hex = value
+        .strip_prefix('#')
+        .filter(|rest| matches!(rest.len(), 3 | 4 | 6 | 8))
+        .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    hex || value.starts_with("rgb(") || value.starts_with("hsl(")
 }
 
 fn is_single_url(text: &str) -> bool {
@@ -214,6 +216,21 @@ mod tests {
         assert_eq!(
             ContentType::detect("text", "rgb(30, 40, 50)"),
             ContentType::Color
+        );
+        assert_eq!(
+            ContentType::detect("text", "#fff"),
+            ContentType::Color,
+            "short hex"
+        );
+        assert_eq!(
+            ContentType::detect("text", "#abcd"),
+            ContentType::Color,
+            "short hex + alpha"
+        );
+        assert_ne!(
+            ContentType::detect("text", "#zzzzzz"),
+            ContentType::Color,
+            "invalid hex"
         );
         assert_eq!(
             ContentType::detect("text", "https://example.com/path"),

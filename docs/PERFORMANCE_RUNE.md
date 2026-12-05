@@ -37,7 +37,12 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **Round-8 final verification (agent-27, current tree)**: all five gates green — `fmt` 0,
+- **Round-9 final verification (agents 28–32, current tree)**: `cargo test --workspace`
+  **115 tests pass (27 app + 88 core)**, zero failures; `fmt` 0. Headless gates were previously
+  verified on the round-8 tree (109 tests); round 9 added pure-logic tests (update decisions,
+  multi-monitor geometry, colour detection, signals de-duplication) plus an app test, with no UI
+  or window-visibility changes after that headless run.
+- **Round-8 final verification (agent-27)**: all five gates green — `fmt` 0,
   `clippy -D warnings` 0, `cargo test --workspace` **109 tests pass (26 app + 83 core)**, both
   release variants build. Headless run with a 10-row fixture logged `history rows=10 error=None`;
   the 730×700 tree had zero overflow nodes, all ten fixture labels, no settings/float contamination
@@ -153,13 +158,17 @@ covers it.
   (`ten_thousand_rows_stay_within_a_frame_budget`), confirming `virtual_rows` does not build the
   whole list. This is a frame-budget check, not a GPU-specific benchmark.
 - Content classification entry: `clipboard_core::content::ContentType` classifies the ten released
-  UI types (text/link/markdown/code/color plus storage image/file → resource); 4 unit tests.
+  UI types (text/link/markdown/code/color plus storage image/file → resource) from stored signals,
+  with unit tests. Colour detection accepts 3/4/6/8-digit hex plus `rgb(`/`hsl(` and rejects invalid
+  hex; `FileSetKind` distinguishes single/multi-file/folder from parsed `metadata_json`.
 - Virtual-row overflow fix: a user-observed overlap when selecting a multi-line row was caused by
   fixed 54 pt rows with `.wrap()` text (45–81 pt) painting over neighbours — not by `virtual_rows`
   reuse. Rune's `.truncate()` does not stop embedded `\n` from laying out multiple lines, so row
   text is now flattened to one line before truncating (the `label` keeps full text for a11y) and
   rows clip. A regression UT plus headless `--script` tree evidence (`rune/target/ui-agent-verify/`)
-  show every selected row's text inside its own bounds, with zero overflow nodes.
+  show every selected row's text inside its own bounds, with zero overflow nodes. Detail-pane
+  `content_signals()` reuses `FileSetKind::classify` for the folder flag instead of a second
+  hand-written heuristic.
 
 **Unverified.** IME composition in the search field: Rune's `TextEdit` has native IMM32 composition
 support in the pinned revision, but a sandboxed session cannot type into a window; the M1 kill
@@ -344,6 +353,10 @@ version comparison, and a cross-language generator↔validator check.
   confirmed identical zip SHA-256 across two runs, matching size/digest, tamper fail-closed, relative
   archive paths, and an `example.invalid` HTTPS placeholder that passes `Manifest::validate()`.
   The placeholder URL must be rewritten to the real release URL by CI before publishing.
+- `UpdatePlan::resolve(current_version, source, manifest)` is the pure update decision: validate
+  the manifest, compare versions, resolve the selected mirror's manifest URL and pick **only the
+  running platform's** asset — it never offers another platform's installer. `download_url()` is
+  `None` when no update applies, so the client cannot leak a stale download link.
 - Packaging CI is a reviewed **draft only** in `dsh/rune-m6-ci-draft.yml` + `rune-m6-ci-notes.md`
   (PyYAML static check passed; no `v*` trigger; action pins reused from existing workflows).
 
@@ -367,6 +380,11 @@ preview binary self-reports which platform gates it can possibly cover.
   `(27,27,27,242)` and centre `(30,30,30)` match `app.css` `--bg-app: #1b1b1b`; light top-left
   `(249,249,250,242)` and centre `(255,255,255)` match `#f8f8f9` / card white; alpha 242 ≈ 95%
   comes from `window_transparency`. Both trees contain all ten fixture rows.
+- Multi-monitor geometry: `WindowRect::clamped_to` now makes two passes — leave the window where
+  the user placed it if it is mostly visible on **any** work area, otherwise clamp into the area
+  with the greatest overlap. The old first-miss clamp dragged a window living on a second monitor
+  back to the first; two regression tests cover second-monitor placement (order-independent) and
+  offscreen recovery into the closest monitor.
 - Self-report is honest by construction: a compile-time capability is explicitly **not** runtime
   proof. Only Windows was compiled and smoke-tested locally.
 
