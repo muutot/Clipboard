@@ -21,9 +21,8 @@ test result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. It reflects two independent
-runs: the **agent-14 independent re-verification** on the pre-refactor tree, and the **post-refactor
-re-verification after the settings-model / `SettingsState` refactor** (commit `8ff20efd`).
+per-commit "tests ok / clippy clean" line in the former dated log. The latest run is the
+**agent-27 final verification** on the full round-8 tree, after all concurrent edits landed.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -38,13 +37,17 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **Post-refactor re-verification**: all five gates green — `fmt` 0, `clippy -D warnings` 0,
-  `cargo test --workspace` **97 tests pass (24 app + 73 core)**, both release variants build.
-  The drop from 99 to 97 is intentional: the refactor removed the duplicate hand-written
-  `SettingDef` model and its two validation tests; no coverage was lost (the generated inventory
-  is now the single schema). The headless long-path run on the refactored tree logged
-  `history rows=10 error=None`, contained **zero overflow nodes** and all ten fixture labels.
-  Evidence: `rune/target/verify-agent14-20261205/` (snap.png / tree.json / fixture.sqlite3).
+- **Round-8 final verification (agent-27, current tree)**: all five gates green — `fmt` 0,
+  `clippy -D warnings` 0, `cargo test --workspace` **109 tests pass (26 app + 83 core)**, both
+  release variants build. Headless run with a 10-row fixture logged `history rows=10 error=None`;
+  the 730×700 tree had zero overflow nodes, all ten fixture labels, no settings/float contamination
+  of the main-window snap, and `--window settings --tree` found `nav-storage_paths` (the headless
+  visibility fix works). Evidence: `rune/target/final-verify/evidence-20261205/`.
+  The test count rose from 97 as round 8 added streaming-asset-verification, file-set classification,
+  text-editor reuse and virtual-row regression tests.
+- **Post-refactor re-verification (historical)**: all five gates green with 97 tests; the drop from
+  99 to 97 was intentional (the duplicate hand-written `SettingDef` model was removed). Evidence:
+  `rune/target/verify-agent14-20261205/`.
 - **agent-14 independent re-verification (pre-refactor baseline)**: all five gates green with
   **99 tests pass**, plus a headless long-path fixture run with **zero overflow nodes** and all ten
   content types present. Evidence: `rune/target/verify-agent-20261205/out/`. This run also
@@ -151,6 +154,12 @@ covers it.
   whole list. This is a frame-budget check, not a GPU-specific benchmark.
 - Content classification entry: `clipboard_core::content::ContentType` classifies the ten released
   UI types (text/link/markdown/code/color plus storage image/file → resource); 4 unit tests.
+- Virtual-row overflow fix: a user-observed overlap when selecting a multi-line row was caused by
+  fixed 54 pt rows with `.wrap()` text (45–81 pt) painting over neighbours — not by `virtual_rows`
+  reuse. Rune's `.truncate()` does not stop embedded `\n` from laying out multiple lines, so row
+  text is now flattened to one line before truncating (the `label` keeps full text for a11y) and
+  rows clip. A regression UT plus headless `--script` tree evidence (`rune/target/ui-agent-verify/`)
+  show every selected row's text inside its own bounds, with zero overflow nodes.
 
 **Unverified.** IME composition in the search field: Rune's `TextEdit` has native IMM32 composition
 support in the pinned revision, but a sandboxed session cannot type into a window; the M1 kill
@@ -191,17 +200,20 @@ import/export and live token application. No CSS engine, no selector support (AD
   embedded JSON is invalid.
 - Registry + navigation: `clipboard_core::settings_registry` is a pure 29-route table (28 navigable
   - search-only `capture_source`) split into the three design batches (9/9/11), each with stable
-    route id and typed `Panel`; 4 tests cover uniqueness, batch inventory, search-only section, and
-    route/panel identity. Settings window renders a clickable 29-route nav tree with active highlight
+    route id (field schema lives only in the generated inventory); tests cover uniqueness, batch
+    inventory, search-only section, and inventory coverage. Settings window renders a clickable 29-route nav tree with active highlight
     and a detail pane; title-bar search filters by section id or label (case-insensitive), clearing
-    restores all routes (first slice of the 135-entry index; full cross-setting search still pending).
-- Editors: type-appropriate controls derived from `SettingDef` — toggles, cycling selects, bounded
+    restores all routes; the embedded inventory supplies 163 search entries including Chinese
+    keywords from the released search templates.
+- Editors: type-appropriate controls derived from the generated `FieldDef` — toggles, cycling selects, bounded
   numeric controls (per-key step/min/max, parsed from released panel source; 33 numeric fields now
   have real bounds instead of a guessed `0..1000`), 8-colour preset cycling with swatch. `FieldDef`
   (generated `settings_inventory.rs`, min/max/step + `validate()`) now gates **every** settings
-  write; the old camelCase key→range maps never matched the 163 kebab-case generated fields. Text/
-  path fields stay read-only: editing a path without a native file dialog would risk user data, so
-  it is deferred rather than faked.
+  write; the old camelCase key→range maps never matched the 163 kebab-case generated fields.
+  Path fields use Rune's native folder picker (`tx.open_folder`); text fields use one shared
+  `TextEdit` with Edit/Save/Cancel (IME-safe, no per-field widget), both routed through the same
+  validate→set→save path. Under headless gates both secondary windows are visible so their controls
+  can be addressed by `--script`; normal launches still start with only the main window.
 - Persistence: `SettingsStore` + stable dotted keys; `PreviewConfig::save_atomic` writes the
   preview's own `conf/conf.json` via temp-file + rename (ADR-06 separation — never the released
   directory), with missing/invalid override files falling back to schema defaults without blocking.
@@ -319,14 +331,26 @@ version comparison, and a cross-language generator↔validator check.
   `clipboard_core::update::Manifest` (https URL, 64-hex SHA-256, unique targets, `2.0.0-rune.N`).
   A real sample generated from a fixture asset is checked in as `rune/assets/sample-latest.json`;
   a Rust test parses and validates those Python-generated bytes — a real cross-language contract
-  check, not just a matching schema claim.
+  check, not just a matching schema claim. `--self-check` re-verifies digests/sizes against source
+  assets after generation.
+- `Manifest::verify_asset` / `verify_current_asset` reject a download before any installer starts:
+  size mismatch, digest mismatch, unknown/missing asset and unsupported OS/arch all fail closed;
+  uppercase SHA-256 is accepted consistently. `AssetVerifier` is the streaming counterpart for
+  large installers (`stream_verifier`/`push`/`finish`, poisoned on any rejected chunk); a verifier
+  is never reusable after failure. `current_release_target()` maps only supported OS/arch pairs
+  to one of the three `RELEASE_TARGETS`.
+- **Local packaging chain closed**: `rune/scripts/package_preview.py` stages a built binary into a
+  byte-reproducible zip (fixed ZIP timestamps) and a checked `latest.json`. Independent verification
+  confirmed identical zip SHA-256 across two runs, matching size/digest, tamper fail-closed, relative
+  archive paths, and an `example.invalid` HTTPS placeholder that passes `Manifest::validate()`.
+  The placeholder URL must be rewritten to the real release URL by CI before publishing.
 - Packaging CI is a reviewed **draft only** in `dsh/rune-m6-ci-draft.yml` + `rune-m6-ci-notes.md`
   (PyYAML static check passed; no `v*` trigger; action pins reused from existing workflows).
 
 **Unverified.** The packaged release itself and everything requiring real runners/credentials is
 **not done and not claimed**: **NSIS installer, dmg bundle, deb, rpm, AppImage, GitCode sync and
-CDN publish**; HTTP fetch, SHA-256 streamed download, and the remote release CI. Until M7 lands
-those gates, the released Tauri workflow remains the shipping path.
+CDN publish**; HTTP fetch itself, silent install, and the remote release CI. Until M7 lands those
+gates, the released Tauri workflow remains the shipping path.
 
 ## M7 — platform capability matrix, DPI/theme and packaging
 

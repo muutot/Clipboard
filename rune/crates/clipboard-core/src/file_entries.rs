@@ -43,6 +43,41 @@ pub struct FileEntry {
     pub copied: bool,
 }
 
+/// How a file capture should be presented. The released UI distinguishes a single file from a
+/// multi-file selection and from a folder; deriving it here keeps the ten-type classifier and the
+/// detail pane in agreement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSetKind {
+    Empty,
+    SingleFile,
+    MultiFile,
+    Folder,
+}
+
+impl FileSetKind {
+    pub fn classify(entries: &[FileEntry], title: &str) -> Self {
+        match entries.len() {
+            0 => Self::Empty,
+            1 if entries[0].extension.is_empty()
+                && (title.ends_with('/') || title.ends_with('\\')) =>
+            {
+                Self::Folder
+            }
+            1 => Self::SingleFile,
+            _ => Self::MultiFile,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::SingleFile => "single-file",
+            Self::MultiFile => "multi-file",
+            Self::Folder => "folder",
+        }
+    }
+}
+
 /// Parses `metadata_json`; returns an empty list for NULL, malformed JSON or no `files` key.
 pub fn parse_file_entries(metadata_json: Option<&str>) -> Vec<FileEntry> {
     let Some(raw) = metadata_json else {
@@ -140,6 +175,34 @@ mod tests {
         assert!(parse_file_entries(Some("not json")).is_empty());
         assert!(parse_file_entries(Some("{}")).is_empty());
         assert!(parse_file_entries(Some(r#"{"files":null}"#)).is_empty());
+    }
+
+    #[test]
+    fn file_set_kind_matches_the_released_presentation_groups() {
+        assert_eq!(FileSetKind::classify(&[], "anything"), FileSetKind::Empty);
+        let json = r#"{"files":[{"name":"a.txt","extension":"txt"}]}"#;
+        let entries = parse_file_entries(Some(json));
+        assert_eq!(
+            FileSetKind::classify(&entries, "a.txt"),
+            FileSetKind::SingleFile
+        );
+
+        let json = r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#;
+        let entries = parse_file_entries(Some(json));
+        assert_eq!(
+            FileSetKind::classify(&entries, "My Folder/"),
+            FileSetKind::Folder
+        );
+
+        let json = r#"{"files":[
+            {"name":"a.txt","extension":"txt"},{"name":"b.pdf","extension":"pdf"}
+        ]}"#;
+        let entries = parse_file_entries(Some(json));
+        assert_eq!(
+            FileSetKind::classify(&entries, "two files"),
+            FileSetKind::MultiFile
+        );
+        assert_eq!(FileSetKind::MultiFile.as_str(), "multi-file");
     }
 
     #[test]

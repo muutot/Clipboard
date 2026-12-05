@@ -61,6 +61,8 @@ pub enum UpdateError {
     InvalidSha256(String),
     DuplicateTarget(String),
     InsecureUrl(String),
+    UnsupportedPlatform(String),
+    AssetNotFound(String),
     Io(String),
 }
 
@@ -71,6 +73,10 @@ impl std::fmt::Display for UpdateError {
             Self::InvalidSha256(value) => write!(f, "invalid sha256 for {value}"),
             Self::DuplicateTarget(target) => write!(f, "duplicate asset target: {target}"),
             Self::InsecureUrl(url) => write!(f, "asset URL must be https: {url}"),
+            Self::UnsupportedPlatform(reason) => {
+                write!(f, "unsupported update platform: {reason}")
+            }
+            Self::AssetNotFound(target) => write!(f, "no published asset for {target}"),
             Self::Io(reason) => write!(f, "manifest I/O failed: {reason}"),
         }
     }
@@ -111,6 +117,55 @@ impl Manifest {
         Ok(())
     }
 
+    /// Convenience entry for the running platform: resolves the target from `platform.rs` so the
+    /// update client never duplicates target strings.
+    pub fn verify_current_asset(&self, bytes: &[u8]) -> Result<(), UpdateError> {
+        let target = crate::platform::current_release_target().ok_or_else(|| {
+            UpdateError::UnsupportedPlatform("no published update target for this platform".into())
+        })?;
+        self.verify_asset(target, bytes)
+    }
+
+    /// Verifies downloaded bytes against the manifest entry before an installer is ever started.
+    /// Both the digest and the size are checked: a truncated download can find a matching hash by
+    /// chance only in theory, but a size mismatch is a cheap, deterministic early rejection.
+    pub fn verify_asset(&self, target: &str, bytes: &[u8]) -> Result<(), UpdateError> {
+        let asset = self
+            .asset_for(target)
+            .ok_or_else(|| UpdateError::AssetNotFound(target.into()))?;
+        if bytes.len() as u64 != asset.size_bytes {
+            return Err(UpdateError::Io(format!(
+                "{} size mismatch: {} bytes, expected {}",
+                target,
+                bytes.len(),
+                asset.size_bytes
+            )));
+        }
+        use sha2::{Digest, Sha256};
+        let digest = hex_encode(Sha256::digest(bytes));
+        if !asset.sha256.eq_ignore_ascii_case(&digest) {
+            return Err(UpdateError::InvalidSha256(format!(
+                "{} digest {digest} != {}",
+                target, asset.sha256
+            )));
+        }
+        Ok(())
+    }
+
+    /// Starts a streaming verification for one asset. A release installer can be hundreds of MiB,
+    /// so the downloader feeds chunks instead of holding the whole file in memory. The returned
+    /// verifier enforces the same size and digest contract as [`Self::verify_asset`].
+    pub fn stream_verifier(&self, target: &str) -> Result<AssetVerifier, UpdateError> {
+        let asset = self
+            .asset_for(target)
+            .ok_or_else(|| UpdateError::AssetNotFound(target.into()))?;
+        Ok(AssetVerifier::new(
+            target.to_owned(),
+            asset.sha256.clone(),
+            asset.size_bytes,
+        ))
+    }
+
     /// Serializes a validated manifest. Release CI publishes the same bytes to all three
     /// channels (ADR-13), so generation must reject a bad manifest before it can be mirrored.
     pub fn to_json_pretty(&self) -> Result<Vec<u8>, UpdateError> {
@@ -122,6 +177,78 @@ impl Manifest {
     pub fn asset_for(&self, target: &str) -> Option<&Asset> {
         self.assets.iter().find(|asset| asset.target == target)
     }
+}
+
+/// Streaming counterpart to [`Manifest::verify_asset`] for large installers. Feed bytes as they
+/// arrive from the network; `finish` fails closed if the size or digest does not match the manifest.
+pub struct AssetVerifier {
+    target: String,
+    expected_sha256: String,
+    expected_size: u64,
+    hasher: sha2::Sha256,
+    seen: u64,
+    /// Set by any rejected `push`, so a caller that swallows the `Err` can never finish cleanly.
+    failed: bool,
+}
+
+impl AssetVerifier {
+    fn new(target: String, expected_sha256: String, expected_size: u64) -> Self {
+        Self {
+            target,
+            expected_sha256,
+            expected_size,
+            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+            seen: 0,
+            failed: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), UpdateError> {
+        let Some(next) = self.seen.checked_add(chunk.len() as u64) else {
+            self.failed = true;
+            return Err(UpdateError::Io(format!("{} size overflow", self.target)));
+        };
+        if next > self.expected_size {
+            self.failed = true;
+            return Err(UpdateError::Io(format!(
+                "{} exceeded expected size {} bytes",
+                self.target, self.expected_size
+            )));
+        }
+        sha2::Digest::update(&mut self.hasher, chunk);
+        self.seen = next;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), UpdateError> {
+        if self.failed {
+            return Err(UpdateError::Io("verifier already failed".into()));
+        }
+        if self.seen != self.expected_size {
+            return Err(UpdateError::Io(format!(
+                "{} size mismatch: {} bytes, expected {}",
+                self.target, self.seen, self.expected_size
+            )));
+        }
+        let digest = hex_encode(sha2::Digest::finalize(self.hasher));
+        if !self.expected_sha256.eq_ignore_ascii_case(&digest) {
+            return Err(UpdateError::InvalidSha256(format!(
+                "{} digest {digest} != {}",
+                self.target, self.expected_sha256
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.as_ref().len() * 2);
+    for byte in bytes.as_ref() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// True when `latest` is strictly newer than `current`. Preview versions (`2.0.0-rune.N`) sort
@@ -250,6 +377,216 @@ mod tests {
         let asset = manifest.asset_for("windows-x86_64").expect("asset");
         assert!(asset.url.starts_with("https://"));
         assert_eq!(asset.sha256.len(), 64);
+    }
+
+    #[test]
+    fn asset_verification_accepts_exact_bytes_and_rejects_tampering() {
+        use sha2::{Digest, Sha256};
+        let bytes = b"rune preview installer payload";
+        let digest = hex_encode(Sha256::digest(bytes));
+        let mut manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![Asset {
+                target: "windows-x86_64".into(),
+                url: "https://example.com/a.zip".into(),
+                sha256: digest,
+                size_bytes: bytes.len() as u64,
+            }],
+        };
+        assert!(manifest.verify_asset("windows-x86_64", bytes).is_ok());
+        assert!(
+            manifest.verify_asset("linux-x86_64", bytes).is_err(),
+            "unknown target"
+        );
+        assert!(
+            manifest
+                .verify_asset("windows-x86_64", b"truncated")
+                .is_err(),
+            "size mismatch is rejected before hashing"
+        );
+
+        manifest.assets[0].size_bytes = bytes.len() as u64;
+        manifest.assets[0].sha256 = "0".repeat(64);
+        assert!(
+            manifest.verify_asset("windows-x86_64", bytes).is_err(),
+            "digest mismatch blocks the installer"
+        );
+    }
+
+    #[test]
+    fn uppercase_sha256_passes_validation_and_verification() {
+        use sha2::{Digest, Sha256};
+        let bytes = b"rune preview installer payload";
+        let digest = hex_encode(Sha256::digest(bytes));
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![Asset {
+                target: "windows-x86_64".into(),
+                url: "https://example.com/a.zip".into(),
+                sha256: digest.to_ascii_uppercase(),
+                size_bytes: bytes.len() as u64,
+            }],
+        };
+        // validate() deliberately accepts any ASCII hex (upper or lower case) ...
+        manifest.validate().expect("uppercase hex is valid");
+        // ... and verify_asset must not reject a digest that differs only in case.
+        assert!(
+            manifest.verify_asset("windows-x86_64", bytes).is_ok(),
+            "uppercase sha256 digest must still verify"
+        );
+    }
+
+    #[test]
+    fn verify_current_asset_accepts_exact_bytes_and_rejects_tampering() {
+        use sha2::{Digest, Sha256};
+        let Some(target) = crate::platform::current_release_target() else {
+            // Unsupported (OS, arch) combination: current_release_target() returns None and
+            // verify_current_asset() has nothing to verify. This host cannot exercise that path.
+            return;
+        };
+        let bytes = b"current platform installer payload";
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![Asset {
+                target: target.into(),
+                url: format!("https://example.com/{target}.zip"),
+                sha256: hex_encode(Sha256::digest(bytes)),
+                size_bytes: bytes.len() as u64,
+            }],
+        };
+        assert!(manifest.verify_current_asset(bytes).is_ok());
+        let mut tampered = bytes.to_vec();
+        tampered[0] ^= 0x01;
+        assert_eq!(
+            tampered.len(),
+            bytes.len(),
+            "keep size fixed to isolate digest"
+        );
+        assert!(
+            manifest.verify_current_asset(&tampered).is_err(),
+            "tampered bytes must fail digest verification"
+        );
+    }
+
+    #[test]
+    fn streaming_verifier_matches_whole_buffer_verification() {
+        use sha2::{Digest, Sha256};
+        let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+        let digest = hex_encode(Sha256::digest(&payload));
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![Asset {
+                target: "windows-x86_64".into(),
+                url: "https://example.com/a.zip".into(),
+                sha256: digest,
+                size_bytes: payload.len() as u64,
+            }],
+        };
+
+        // Feed in uneven chunks, as a network download would.
+        let mut verifier = manifest
+            .stream_verifier("windows-x86_64")
+            .expect("verifier");
+        for chunk in payload.chunks(713) {
+            verifier.push(chunk).expect("chunk");
+        }
+        assert!(verifier.finish().is_ok(), "streamed digest and size match");
+
+        // Truncation fails on size even if the digest prefix would be identical.
+        let mut short = manifest
+            .stream_verifier("windows-x86_64")
+            .expect("verifier");
+        short.push(&payload[..100]).expect("chunk");
+        assert!(short.finish().is_err(), "short download is rejected");
+
+        // Overshoot fails as soon as the byte count exceeds the declared size.
+        let mut long = manifest
+            .stream_verifier("windows-x86_64")
+            .expect("verifier");
+        long.push(&payload).expect("chunk");
+        assert!(
+            long.push(b"extra").is_err(),
+            "oversized download is rejected early"
+        );
+    }
+
+    #[test]
+    fn a_rejected_push_poisons_the_verifier() {
+        use sha2::{Digest, Sha256};
+        let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![Asset {
+                target: "windows-x86_64".into(),
+                url: "https://example.com/a.zip".into(),
+                sha256: hex_encode(Sha256::digest(&payload)),
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        let mut verifier = manifest
+            .stream_verifier("windows-x86_64")
+            .expect("verifier");
+
+        // The caller first feeds one byte too many, swallows the Err, then removes the extra byte
+        // from the next chunk so seen and the hasher would otherwise end up exactly right. Without
+        // poisoning, finish() would pass; the verifier must stay failed closed.
+        let mut oversized = payload.clone();
+        oversized.push(0xff);
+        assert!(
+            verifier.push(&oversized).is_err(),
+            "one byte over the declared size is rejected"
+        );
+        for chunk in payload.chunks(713) {
+            verifier.push(chunk).expect("chunk");
+        }
+        assert!(
+            verifier.finish().is_err(),
+            "a verifier that rejected a chunk can never finish cleanly"
+        );
+    }
+
+    #[test]
+    fn streaming_verifier_accepts_uppercase_sha256() {
+        use sha2::{Digest, Sha256};
+        let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+        let digest = hex_encode(Sha256::digest(&payload));
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![Asset {
+                target: "windows-x86_64".into(),
+                url: "https://example.com/a.zip".into(),
+                sha256: digest.to_ascii_uppercase(),
+                size_bytes: payload.len() as u64,
+            }],
+        };
+        manifest.validate().expect("uppercase hex is valid");
+        let mut verifier = manifest
+            .stream_verifier("windows-x86_64")
+            .expect("verifier");
+        for chunk in payload.chunks(713) {
+            verifier.push(chunk).expect("chunk");
+        }
+        assert!(
+            verifier.finish().is_ok(),
+            "uppercase sha256 digest must pass streaming verification"
+        );
+    }
+
+    #[test]
+    fn hex_encoder_is_lowercase_and_padded() {
+        assert_eq!(hex_encode([0x00, 0x0f, 0xff]), "000fff");
     }
 
     #[test]

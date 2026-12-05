@@ -80,6 +80,33 @@ impl Capabilities {
 /// The three release targets the preview must eventually cover (ADR-11).
 pub const RELEASE_TARGETS: [&str; 3] = ["windows-x86_64", "macos-aarch64", "linux-x86_64"];
 
+/// The manifest target for the platform this binary was built for. Keeping the mapping here means
+/// the update client never hand-writes a target string that can drift from `RELEASE_TARGETS`.
+pub fn current_release_target() -> Option<&'static str> {
+    // Only the three published (OS, arch) pairs are mapped. Other combinations (e.g. Windows
+    // ARM64, Intel macOS, BSD) must not silently claim an x86_64/aarch64 asset.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some("windows-x86_64")
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("macos-aarch64")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some("linux-x86_64")
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+    )))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +125,35 @@ mod tests {
             RELEASE_TARGETS,
             ["windows-x86_64", "macos-aarch64", "linux-x86_64"]
         );
+    }
+
+    #[test]
+    fn current_target_is_one_of_the_published_targets() {
+        if let Some(target) = current_release_target() {
+            assert!(
+                RELEASE_TARGETS.contains(&target),
+                "unpublished target: {target}"
+            );
+        }
+        // On an unsupported OS the function returns None rather than guessing a target.
+    }
+
+    #[test]
+    fn current_target_matches_the_supported_os_arch_pair() {
+        // Only three (OS, arch) pairs are published. Unsupported combinations (Windows ARM64,
+        // Intel macOS, BSD, ...) cannot be triggered on this host and are compiled out by
+        // #[cfg]; they are covered by the `None` fallback arm in current_release_target().
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(current_release_target(), Some("windows-x86_64"));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(current_release_target(), Some("macos-aarch64"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(current_release_target(), Some("linux-x86_64"));
+        #[cfg(not(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64"),
+        )))]
+        assert_eq!(current_release_target(), None);
     }
 }

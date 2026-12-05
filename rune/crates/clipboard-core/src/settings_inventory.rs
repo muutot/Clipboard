@@ -46,9 +46,9 @@ impl FieldDef {
     }
 
     /// Validates a candidate value against this field's control, allowed options and numeric
-    /// bounds. Mirrors `settings::SettingDef::validate`: the normalized value is returned on
-    /// success (sliders/numbers clamped to `min`/`max` when the panel declared them), an error
-    /// describing the rejection otherwise. `info`/`custom` are read-only.
+    /// bounds. This is the single validation contract for the preview: the normalized value is
+    /// returned on success (sliders/numbers clamped to `min`/`max` when the panel declared them),
+    /// an error describing the rejection otherwise. `info`/`custom` are read-only.
     pub fn validate(&self, value: &serde_json::Value) -> Result<serde_json::Value, String> {
         match self.control.as_str() {
             "toggle" => match value {
