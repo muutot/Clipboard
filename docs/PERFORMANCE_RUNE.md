@@ -412,8 +412,10 @@ version comparison, and a cross-language generator↔validator check.
 
 **Unverified.** The packaged release itself and everything requiring real runners/credentials is
 **not done and not claimed**: **NSIS installer, dmg bundle, deb, rpm, AppImage, GitCode sync and
-CDN publish**; HTTP fetch itself, silent install, and the remote release CI. Until M7 lands those
-gates, the released Tauri workflow remains the shipping path.
+CDN publish**; HTTP fetch itself, silent install, and the remote release CI. `verify_hashes.py`'s
+https-URL mode is implemented but was only smoke-tested against unreachable URLs (fail-closed), not
+a real three-channel download. Until M7 lands those gates, the released Tauri workflow remains the
+shipping path.
 
 ## M7 — platform capability matrix, DPI/theme and packaging
 
