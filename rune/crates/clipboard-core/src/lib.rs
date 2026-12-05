@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod content;
+pub mod file_entries;
 pub mod geometry;
 pub mod history;
 pub mod history_write;

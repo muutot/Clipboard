@@ -121,6 +121,7 @@ impl HistoryReader {
     pub fn detail(&self, id: &str) -> Result<Option<HistoryDetail>, HistoryError> {
         let has_html_column = self.has_column("html_content");
         let has_rtf_column = self.has_column("rtf_content");
+        let has_metadata_column = self.has_column("metadata_json");
         let html_expr = if has_html_column {
             "CASE WHEN html_content IS NULL THEN 0 ELSE 1 END"
         } else {
@@ -131,11 +132,16 @@ impl HistoryReader {
         } else {
             "0"
         };
+        let metadata_expr = if has_metadata_column {
+            "metadata_json"
+        } else {
+            "NULL"
+        };
         let sql = format!(
             "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
                     COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0),
                     COALESCE(kind, 'text'), COALESCE(resource_path, ''),
-                    {html_expr}, {rtf_expr}
+                    {html_expr}, {rtf_expr}, {metadata_expr}
              FROM clipboard_items WHERE id = ?1 AND deleted = 0"
         );
         self.connection
@@ -150,6 +156,7 @@ impl HistoryReader {
                     resource_path: row.get(6)?,
                     has_html: row.get::<_, i32>(7)? != 0,
                     has_rtf: row.get::<_, i32>(8)? != 0,
+                    metadata_json: row.get::<_, Option<String>>(9)?,
                 })
             })
             .optional()
@@ -187,6 +194,8 @@ pub struct HistoryDetail {
     /// Rich formats available on this row. False on legacy profiles without those columns.
     pub has_html: bool,
     pub has_rtf: bool,
+    /// Raw metadata blob; parsed into file entries by `crate::file_entries`.
+    pub metadata_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

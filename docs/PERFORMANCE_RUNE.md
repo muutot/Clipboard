@@ -78,6 +78,14 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M5 file-list payload parsing
+
+- Added `clipboard_core::file_entries`: parses the released `metadata_json.files[]` camelCase
+  payload, accepts the legacy `path` key, applies the frontend's name/extension fallbacks, and
+  returns an empty list for NULL/malformed metadata (never an error). 4 unit tests.
+- `HistoryDetail.metadata_json` is now exposed via the same `PRAGMA table_info` guard as html/rtf,
+  so legacy profiles keep working. 83 tests pass; clippy/fmt clean.
+
 ## 2026-12-05 — M5 rich rendering helpers (rune-kit)
 
 - Added `rune-kit` (same pinned rev, `default-features = false`, `markdown` feature enabled) to
