@@ -393,6 +393,9 @@ version comparison, and a cross-language generator↔validator check.
   the manifest, compare versions, resolve the selected mirror's manifest URL and pick **only the
   running platform's** asset — it never offers another platform's installer. `download_url()` is
   `None` when no update applies, so the client cannot leak a stale download link.
+- `rune/scripts/verify_hashes.py` is the local ADR-13 gate: given two or more `latest.json` copies
+  (local files or https URLs) it checks byte identity, preview-version/schema rules and, with
+  `--assets-dir`, every asset's SHA-256 and size — fail-closed with a precise diff report.
 - Packaging CI is a reviewed **draft only** in `dsh/rune-m6-ci-draft.yml` + `rune-m6-ci-notes.md`
   (PyYAML static check passed; no `v*` trigger; action pins reused from existing workflows).
 
