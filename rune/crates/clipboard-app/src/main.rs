@@ -57,6 +57,42 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 const DEFAULT_MAX_ITEM_COUNT: u32 = 10_000;
 
+/// One in-progress text draft: the `TextEdit` bound by a view plus the row/field id it belongs to.
+/// Each owner gets its own instance, so the detail body, the title rename and the settings text
+/// field never share typed text or cancel state (the old six loose fields made that easy to mix up).
+#[derive(Default)]
+struct DraftEdit {
+    editor: TextEdit,
+    target_id: Option<String>,
+}
+
+impl DraftEdit {
+    /// Starts (or re-enters) a draft on `id`. With `preserve_if_same_id` the current editor is
+    /// kept when the same field is re-entered, so in-progress typing survives (settings semantics);
+    /// otherwise a re-entry resets the editor to `text` (detail/title semantics). A different id
+    /// always starts a fresh editor, regardless of the flag.
+    fn begin(&mut self, id: &str, text: &str, preserve_if_same_id: bool) {
+        if preserve_if_same_id && self.target_id.as_deref() == Some(id) {
+            return;
+        }
+        self.target_id = Some(id.to_owned());
+        self.editor = TextEdit::new(text);
+    }
+
+    fn cancel(&mut self) {
+        self.target_id = None;
+        self.editor.clear();
+    }
+
+    fn active_id(&self) -> Option<&str> {
+        self.target_id.as_deref()
+    }
+
+    fn editor_mut(&mut self) -> &mut TextEdit {
+        &mut self.editor
+    }
+}
+
 /// M3 settings-window state: registry route, search filter, edited values and theme pack.
 /// Kept separate from `State` so the settings subsystem owns its own fields and methods instead
 /// of scattering nine loosely related fields through the shared window state.
@@ -74,10 +110,9 @@ pub struct SettingsState {
     index: SearchIndex,
     /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
     inventory: SettingsInventory,
-    /// One reusable editor for text settings; `text_field_id` says which field it currently holds.
+    /// One reusable editor for text settings; `text_draft` also carries the active field id.
     /// A single editor avoids one `TextEdit` per field while still using Rune's native IME binding.
-    text_editor: TextEdit,
-    text_field_id: Option<String>,
+    text_draft: DraftEdit,
 }
 
 /// Shared state of the Rune preview: M0–M5 capabilities live in one `App` because Rune's
@@ -136,13 +171,11 @@ struct State {
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
     /// F28 detail editor: Rune's `text_input` needs a State-owned `TextEdit` to bind `on_edit`.
-    /// Kept separate from settings' editor so the two windows never share draft text.
-    pub detail_edit: TextEdit,
-    pub detail_edit_id: Option<String>,
+    /// This draft is private to the detail body; settings and the title rename have their own.
+    pub detail_draft: DraftEdit,
     /// Title rename (Tauri `DetailPanel.svelte:515-565`): a dedicated draft so renaming never
     /// shares the body editor's `TextEdit` (agent-115's per-window binding lesson).
-    pub title_edit: TextEdit,
-    pub title_edit_id: Option<String>,
+    pub title_draft: DraftEdit,
 }
 
 /// Selection-derived media state: the image decoder handle, its waker, and the parsed file list.
@@ -251,10 +284,8 @@ impl State {
             shortcut_status: None,
             settings_window: None,
             float_window: None,
-            detail_edit: TextEdit::new(""),
-            detail_edit_id: None,
-            title_edit: TextEdit::new(""),
-            title_edit_id: None,
+            detail_draft: DraftEdit::default(),
+            title_draft: DraftEdit::default(),
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),
@@ -267,8 +298,7 @@ impl State {
                 // 135 search templates). Embedded at compile time: no runtime file dependency.
                 index: SearchIndex::new(search_entries),
                 inventory,
-                text_editor: TextEdit::new(""),
-                text_field_id: None,
+                text_draft: DraftEdit::default(),
             },
             media: MediaState {
                 image_cache: None,
@@ -294,12 +324,7 @@ impl State {
         match HistoryReader::open_file(path) {
             Err(error) => {
                 self.rows.clear();
-                self.detail = None;
-                self.detail_open = false;
-                self.media.files.clear();
-                self.clear_image_preview();
-                self.selected = None;
-                self.selected_ids.clear();
+                self.clear_selection_cascade();
                 self.history_error = Some(error.to_string());
             }
             Ok(reader) => {
@@ -324,21 +349,13 @@ impl State {
                         if let Some(index) = self.selected
                             && self.rows.get(index).is_none()
                         {
-                            self.selected = None;
-                            self.detail = None;
-                            self.detail_open = false;
-                            self.media.files.clear();
-                            self.clear_image_preview();
+                            self.clear_selection_cascade();
                         }
                     }
                     Err(error) => {
                         self.history_error = Some(error.to_string());
                         self.rows.clear();
-                        self.selected_ids.clear();
-                        self.detail = None;
-                        self.detail_open = false;
-                        self.media.files.clear();
-                        self.clear_image_preview();
+                        self.clear_selection_cascade();
                     }
                 }
             }
@@ -502,12 +519,7 @@ impl State {
             return Err("preview store unavailable".into());
         }
         self.use_preview = !self.use_preview;
-        self.selected = None;
-        self.selected_ids.clear();
-        self.detail = None;
-        self.detail_open = false;
-        self.media.files.clear();
-        self.clear_image_preview();
+        self.clear_selection_cascade();
         self.last_action = Some(if self.use_preview {
             "preview database (writable)".into()
         } else {
@@ -611,23 +623,21 @@ impl State {
             .unwrap_or_default();
         // Fail early on a read-only profile so the UI never offers an editor that cannot save.
         self.ensure_writable()?;
-        self.detail_edit_id = Some(id);
-        self.detail_edit = TextEdit::new(text);
+        self.detail_draft.begin(&id, &text, false);
         Ok(())
     }
 
     pub fn cancel_detail_edit(&mut self) {
-        self.detail_edit_id = None;
-        self.detail_edit.clear();
+        self.detail_draft.cancel();
     }
 
     /// Persists the draft through the same write funnel as the other actions, then refreshes the
     /// list/detail so the new title and body are visible immediately.
     pub fn save_detail_edit(&mut self) -> Result<(), String> {
-        let Some(id) = self.detail_edit_id.clone() else {
+        let Some(id) = self.detail_draft.active_id().map(str::to_owned) else {
             return Err("no detail being edited".into());
         };
-        let text = self.detail_edit.text.clone();
+        let text = self.detail_draft.editor.text.clone();
         let result = self
             .ensure_writable()?
             .edit_text(&id, &text)
@@ -648,23 +658,21 @@ impl State {
             .map(|detail| detail.title.clone())
             .unwrap_or_default();
         self.ensure_writable()?;
-        self.title_edit_id = Some(id);
-        self.title_edit = TextEdit::new(title);
+        self.title_draft.begin(&id, &title, false);
         Ok(())
     }
 
     pub fn cancel_title_edit(&mut self) {
-        self.title_edit_id = None;
-        self.title_edit.clear();
+        self.title_draft.cancel();
     }
 
     /// Persists the renamed title through `WriteStore::rename_title`, which flags the title as
     /// custom so a later re-capture keeps it, then refreshes the list/detail like the body editor.
     pub fn save_title_edit(&mut self) -> Result<(), String> {
-        let Some(id) = self.title_edit_id.clone() else {
+        let Some(id) = self.title_draft.active_id().map(str::to_owned) else {
             return Err("no title being edited".into());
         };
-        let title = self.title_edit.text.clone();
+        let title = self.title_draft.editor.text.clone();
         let result = self
             .ensure_writable()?
             .rename_title(&id, &title)
@@ -746,11 +754,7 @@ impl State {
         let store = self.ensure_writable()?;
         store.soft_delete(&id).map_err(|error| error.to_string())?;
         self.last_action = Some(format!("moved {id} to recycle bin"));
-        self.selected = None;
-        self.detail = None;
-        self.detail_open = false;
-        self.media.files.clear();
-        self.clear_image_preview();
+        self.clear_selection_cascade();
         self.refresh();
         Ok(())
     }
@@ -792,12 +796,7 @@ impl State {
                 Err(_) => failed += 1,
             }
         }
-        self.selected_ids.clear();
-        self.selected = None;
-        self.detail = None;
-        self.detail_open = false;
-        self.media.files.clear();
-        self.clear_image_preview();
+        self.clear_selection_cascade();
         self.refresh();
         self.last_action = Some(format!(
             "{label}: {ok} ok, {failed} failed ({} selected)",
@@ -918,6 +917,20 @@ impl State {
         self.media.image_cache = None;
     }
 
+    /// Clears the whole selection cascade in one place: the single-row index, the batch id set,
+    /// the loaded detail and its overlay flag, the parsed file entries, and the image preview.
+    /// Every path that drops the current selection must use this so no branch can forget one of
+    /// the fields (the query-failure and single-row delete paths used to leave `selected` and
+    /// `selected_ids` populated respectively).
+    fn clear_selection_cascade(&mut self) {
+        self.selected = None;
+        self.selected_ids.clear();
+        self.detail = None;
+        self.detail_open = false;
+        self.media.files.clear();
+        self.clear_image_preview();
+    }
+
     /// Classification signals for the selected row, for the detail pane's ten-type rendering.
     pub fn content_signals(&self) -> clipboard_core::content::ContentSignals {
         use clipboard_core::content::ContentSignals;
@@ -946,12 +959,7 @@ impl State {
             return;
         }
         self.active_filter = filter;
-        self.selected = None;
-        self.selected_ids.clear();
-        self.detail = None;
-        self.detail_open = false;
-        self.media.files.clear();
-        self.clear_image_preview();
+        self.clear_selection_cascade();
         self.refresh();
     }
 
@@ -992,16 +1000,11 @@ impl SettingsState {
     /// field has never been overridden; the editor is bound to `TextEdit` in the view, so IME
     /// composition works without a per-field input widget.
     pub fn begin_text_edit(&mut self, id: &str, current: &str) {
-        if self.text_field_id.as_deref() == Some(id) {
-            return;
-        }
-        self.text_field_id = Some(id.to_owned());
-        self.text_editor = TextEdit::new(current.to_owned());
+        self.text_draft.begin(id, current, true);
     }
 
     pub fn cancel_text_edit(&mut self) {
-        self.text_field_id = None;
-        self.text_editor.clear();
+        self.text_draft.cancel();
     }
 
     /// Loads the preview's own settings overrides. A missing file is normal and yields defaults.
@@ -1568,34 +1571,86 @@ mod tests {
             PathBuf::new(),
             &Paths::resolve(None, None),
         );
-        assert!(state.settings.text_field_id.is_none());
+        assert!(state.settings.text_draft.active_id().is_none());
 
         state
             .settings
             .begin_text_edit("capture.sensitive-patterns", "first");
         assert_eq!(
-            state.settings.text_field_id.as_deref(),
+            state.settings.text_draft.active_id(),
             Some("capture.sensitive-patterns")
         );
-        assert_eq!(state.settings.text_editor.text, "first");
+        assert_eq!(state.settings.text_draft.editor.text, "first");
 
         // Re-entering the same field must not discard in-progress typing.
-        state.settings.text_editor = TextEdit::new("typing in progress");
+        state.settings.text_draft.editor = TextEdit::new("typing in progress");
         state
             .settings
             .begin_text_edit("capture.sensitive-patterns", "first");
-        assert_eq!(state.settings.text_editor.text, "typing in progress");
+        assert_eq!(state.settings.text_draft.editor.text, "typing in progress");
 
         state.settings.begin_text_edit("another.field", "second");
-        assert_eq!(
-            state.settings.text_field_id.as_deref(),
-            Some("another.field")
-        );
-        assert_eq!(state.settings.text_editor.text, "second");
+        assert_eq!(state.settings.text_draft.active_id(), Some("another.field"));
+        assert_eq!(state.settings.text_draft.editor.text, "second");
 
         state.settings.cancel_text_edit();
-        assert!(state.settings.text_field_id.is_none());
-        assert!(state.settings.text_editor.text.is_empty());
+        assert!(state.settings.text_draft.active_id().is_none());
+        assert!(state.settings.text_draft.editor.text.is_empty());
+    }
+
+    #[test]
+    fn detail_title_and_settings_drafts_are_independent() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.detail_draft.begin("row-a", "body", false);
+        state.title_draft.begin("row-b", "title", false);
+        state.settings.text_draft.begin("field-c", "setting", true);
+
+        // editor_mut borrows one instance; the other two keep their own text and ids.
+        *state.detail_draft.editor_mut() = TextEdit::new("body typed");
+        assert_eq!(state.detail_draft.active_id(), Some("row-a"));
+        assert_eq!(state.detail_draft.editor.text, "body typed");
+        assert_eq!(state.title_draft.active_id(), Some("row-b"));
+        assert_eq!(state.title_draft.editor.text, "title");
+        assert_eq!(state.settings.text_draft.active_id(), Some("field-c"));
+        assert_eq!(state.settings.text_draft.editor.text, "setting");
+
+        // Cancelling one owner never cancels the others.
+        state.detail_draft.cancel();
+        assert!(state.detail_draft.active_id().is_none());
+        assert!(state.detail_draft.editor.text.is_empty());
+        assert_eq!(state.title_draft.active_id(), Some("row-b"));
+        assert_eq!(state.settings.text_draft.active_id(), Some("field-c"));
+    }
+
+    #[test]
+    fn draft_reentry_policy_resets_detail_but_preserves_settings() {
+        // Detail/title pass preserve=false: re-entering the same id resets to loaded text.
+        let mut detail = DraftEdit::default();
+        detail.begin("id", "initial", false);
+        detail.editor = TextEdit::new("typed");
+        detail.begin("id", "fresh", false);
+        assert_eq!(detail.editor.text, "fresh");
+        assert_eq!(detail.active_id(), Some("id"));
+
+        // A different id always starts fresh, regardless of the flag.
+        detail.begin("other", "other text", false);
+        assert_eq!(detail.active_id(), Some("other"));
+        assert_eq!(detail.editor.text, "other text");
+
+        // Settings pass preserve=true: same id keeps in-progress typing.
+        let mut settings = DraftEdit::default();
+        settings.begin("id", "initial", true);
+        settings.editor = TextEdit::new("typed");
+        settings.begin("id", "fresh", true);
+        assert_eq!(settings.editor.text, "typed");
+        settings.begin("other", "other text", true);
+        assert_eq!(settings.active_id(), Some("other"));
+        assert_eq!(settings.editor.text, "other text");
     }
 
     #[test]
@@ -2036,6 +2091,57 @@ mod tests {
                 .is_some_and(|s| s.contains("no rows selected")),
             "empty batch: {:?}",
             state.last_action
+        );
+    }
+
+    /// The selection cascade must leave neither `selected` nor `selected_ids` populated after a
+    /// failed query or a single-row delete. Both branches used to forget one field: the query
+    /// failure left `selected` set, and `delete_selected` left `selected_ids` populated.
+    #[test]
+    fn failed_query_and_delete_clear_both_selection_fields() {
+        let scratch = test_support::scratch("cascade-clear");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Seed a real row through the preview store, then select it and check a second id so both
+        // selection fields are non-empty before the delete.
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        assert!(!state.rows.is_empty(), "capture produced a row");
+        state.select(0);
+        state.toggle_selected_id("extra-checked-id");
+        assert!(state.selected.is_some());
+        assert!(!state.selected_ids.is_empty());
+
+        // Single-row delete goes through the cascade and clears both fields.
+        state
+            .delete_selected()
+            .expect("soft-delete the selected row");
+        assert!(state.selected.is_none(), "delete clears the index");
+        assert!(
+            state.selected_ids.is_empty(),
+            "delete clears the batch id set"
+        );
+
+        // Now force the query-failure branch: a zero-byte file is a valid read-only SQLite
+        // database, so `open_file` succeeds but `list_filtered` fails with "no such table".
+        // Repopulate both fields, point the released-DB path at that file, and switch back.
+        state.selected = Some(0);
+        state.toggle_selected_id("extra-checked-id");
+        state.use_preview = false;
+        let broken = test_support::scratch("cascade-clear-broken-db").join("clipboard.sqlite3");
+        std::fs::create_dir_all(broken.parent().expect("file has a parent"))
+            .expect("create broken-db directory");
+        std::fs::write(&broken, b"").expect("create empty sqlite file");
+        state.database_path = broken;
+        state.refresh();
+        assert!(state.history_error.is_some(), "query failure is reported");
+        assert!(state.selected.is_none(), "query failure clears the index");
+        assert!(
+            state.selected_ids.is_empty(),
+            "query failure clears the batch id set"
         );
     }
 

@@ -134,7 +134,7 @@ fn title_row(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
         .font(type_::TITLE)
         .color(palette.text_primary)
         .wrap();
-    if state.title_edit_id.is_some() || !state.use_preview {
+    if state.title_draft.active_id().is_some() || !state.use_preview {
         return heading;
     }
     row()
@@ -155,10 +155,10 @@ fn title_row(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
         ))
 }
 
-/// Inline title editor bound to the State-owned `title_edit` draft. It never reuses `detail_edit`
+/// Inline title editor bound to the State-owned `title_draft`. It never reuses `detail_draft`
 /// (agent-115: Rune's `text_input.on_edit` borrows a specific `TextEdit` from `State`).
 fn title_editor(state: &State, palette: Palette) -> El {
-    if state.title_edit_id.is_none() {
+    if state.title_draft.active_id().is_none() {
         return el().key("m5-title-editor-hidden");
     }
     col()
@@ -166,11 +166,13 @@ fn title_editor(state: &State, palette: Palette) -> El {
         .w_full()
         .gap(6.0)
         .child(
-            text_input(&state.title_edit, type_::BODY)
+            text_input(&state.title_draft.editor, type_::BODY)
                 .key("m5-title-editor-input")
                 .label("Rename clipboard title")
                 .w_full()
-                .on_edit(edit_access(|state: &mut State| &mut state.title_edit)),
+                .on_edit(edit_access(|state: &mut State| {
+                    state.title_draft.editor_mut()
+                })),
         )
         .child(
             row()
@@ -197,21 +199,23 @@ fn title_editor(state: &State, palette: Palette) -> El {
 }
 
 /// F28: inline detail editor. The `TextEdit` lives on `State` because Rune's `text_input` binds
-/// through `on_edit(|state| &mut state.detail_edit)`. Only the preview (writable) store offers
-/// Edit; the released DB stays read-only per ADR-06.
+/// through `on_edit(|state| state.detail_draft.editor_mut())`. Only the preview (writable) store
+/// offers Edit; the released DB stays read-only per ADR-06.
 fn detail_editor(state: &State, palette: Palette) -> El {
-    if state.detail_edit_id.is_some() {
+    if state.detail_draft.active_id().is_some() {
         col()
             .key("m5-detail-editor")
             .w_full()
             .gap(6.0)
             .child(
-                text_input(&state.detail_edit, type_::BODY)
+                text_input(&state.detail_draft.editor, type_::BODY)
                     .key("m5-detail-editor-input")
                     .label("Edit clipboard text")
                     .w_full()
                     .h(96.0)
-                    .on_edit(edit_access(|state: &mut State| &mut state.detail_edit)),
+                    .on_edit(edit_access(|state: &mut State| {
+                        state.detail_draft.editor_mut()
+                    })),
             )
             .child(
                 row()

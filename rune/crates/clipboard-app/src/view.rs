@@ -28,6 +28,17 @@ use crate::palette::Palette;
 
 const ROW_HEIGHT: f32 = 60.0;
 
+/// The six Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
+/// labels come from `HistoryFilterKind::as_str` so the literals live in one place.
+const FILTERS: [HistoryFilterKind; 6] = [
+    HistoryFilterKind::All,
+    HistoryFilterKind::Text,
+    HistoryFilterKind::Links,
+    HistoryFilterKind::Images,
+    HistoryFilterKind::Files,
+    HistoryFilterKind::Recycle,
+];
+
 // View-local dismissal memory for the search suggestion panel. Rune keeps no UI state outside
 // `State`, and `main.rs` is not owned by this module, so a thread-local is the smallest way to
 // make "click a suggestion / press Esc closes the panel" work without adding a State field.
@@ -307,6 +318,7 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
 /// filter row; the active group is highlighted with the selection colour.
 fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
     let count = state.rows.len();
+    let has_selection = !state.selected_ids().is_empty();
     let source = if state.use_preview {
         "preview"
     } else {
@@ -334,42 +346,14 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
                 // role/label and its text truncates, so all six remain reachable.
                 .min_w(0.0)
                 .shrink()
-                .child(filter_tab(
-                    "All",
-                    state.active_filter == HistoryFilterKind::All,
-                    palette,
-                    |state: &mut State| state.set_filter(HistoryFilterKind::All),
-                ))
-                .child(filter_tab(
-                    "Text",
-                    state.active_filter == HistoryFilterKind::Text,
-                    palette,
-                    |state: &mut State| state.set_filter(HistoryFilterKind::Text),
-                ))
-                .child(filter_tab(
-                    "Links",
-                    state.active_filter == HistoryFilterKind::Links,
-                    palette,
-                    |state: &mut State| state.set_filter(HistoryFilterKind::Links),
-                ))
-                .child(filter_tab(
-                    "Images",
-                    state.active_filter == HistoryFilterKind::Images,
-                    palette,
-                    |state: &mut State| state.set_filter(HistoryFilterKind::Images),
-                ))
-                .child(filter_tab(
-                    "Files",
-                    state.active_filter == HistoryFilterKind::Files,
-                    palette,
-                    |state: &mut State| state.set_filter(HistoryFilterKind::Files),
-                ))
-                .child(filter_tab(
-                    "Recycle",
-                    state.active_filter == HistoryFilterKind::Recycle,
-                    palette,
-                    |state: &mut State| state.set_filter(HistoryFilterKind::Recycle),
-                )),
+                .children(FILTERS.iter().copied().map(|kind| {
+                    filter_tab(
+                        kind.as_str(),
+                        state.active_filter == kind,
+                        palette,
+                        move |s| s.set_filter(kind),
+                    )
+                })),
         )
         .child(el().key("m1-toolbar-spacer").grow(1.0))
         .child(
@@ -383,7 +367,7 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
         // only painted while rows are checked, like the released bar, so the idle 520px toolbar
         // keeps its fixed-width Hide/Quit controls. The count comes from the State-owned
         // `selected_ids` set, the same set the batch Delete/Favorite/Restore buttons act on.
-        .child(if !state.selected_ids().is_empty() {
+        .child(if has_selection {
             text(format!("{} selected", state.selected_ids().len()))
                 .key("m1-toolbar-selected")
                 .font(type_::LABEL)
@@ -427,7 +411,12 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
         )
 }
 
-fn filter_tab(label: &'static str, active: bool, palette: Palette, on_press: fn(&mut State)) -> El {
+fn filter_tab(
+    label: &'static str,
+    active: bool,
+    palette: Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
     row()
         .key(format!("m1-filter-{label}"))
         .role("tab")
@@ -817,6 +806,7 @@ fn action_bar(state: &State, palette: Palette) -> El {
         "Released DB (read-only)"
     };
     let action = state.last_action.as_deref().unwrap_or("");
+    let has_selection = !state.selected_ids().is_empty();
     row()
         .key("m2-actions")
         .w_full()
@@ -846,22 +836,27 @@ fn action_bar(state: &State, palette: Palette) -> El {
                 state.report(result);
             },
         ))
-        .child(action_button("m2-copy", "Copy", palette, |state, tx| {
-            if state.selected_ids().is_empty() {
-                // Single-row path matches Enter / Ctrl+Shift+C: copy the open detail's text.
-                if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
-                    tx.copy_then(text, |_: &mut State, _, _| {});
+        .child(action_button(
+            "m2-copy",
+            "Copy",
+            palette,
+            move |state, tx| {
+                if !has_selection {
+                    // Single-row path matches Enter / Ctrl+Shift+C: copy the open detail's text.
+                    if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
+                        tx.copy_then(text, |_: &mut State, _, _| {});
+                    }
+                } else {
+                    state.copy_selected_ids(tx);
                 }
-            } else {
-                state.copy_selected_ids(tx);
-            }
-        }))
+            },
+        ))
         .child(action_button(
             "m2-favorite",
             "Favorite",
             palette,
-            |state, _| {
-                if state.selected_ids().is_empty() {
+            move |state, _| {
+                if !has_selection {
                     let result = state.toggle_favorite_selected();
                     state.report(result);
                 } else {
@@ -869,20 +864,25 @@ fn action_bar(state: &State, palette: Palette) -> El {
                 }
             },
         ))
-        .child(action_button("m2-delete", "Delete", palette, |state, _| {
-            if state.selected_ids().is_empty() {
-                let result = state.delete_selected();
-                state.report(result);
-            } else {
-                state.delete_selected_ids();
-            }
-        }))
+        .child(action_button(
+            "m2-delete",
+            "Delete",
+            palette,
+            move |state, _| {
+                if !has_selection {
+                    let result = state.delete_selected();
+                    state.report(result);
+                } else {
+                    state.delete_selected_ids();
+                }
+            },
+        ))
         .child(action_button(
             "m2-restore",
             "Restore",
             palette,
-            |state, _| {
-                if state.selected_ids().is_empty() {
+            move |state, _| {
+                if !has_selection {
                     let result = state.restore_selected();
                     state.report(result);
                 } else {
@@ -993,7 +993,7 @@ fn action_button(
     key: &'static str,
     label: &str,
     palette: Palette,
-    action: fn(&mut State, &mut Tx),
+    action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     row()
         .key(key)

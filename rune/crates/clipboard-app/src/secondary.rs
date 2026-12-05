@@ -24,6 +24,20 @@ const NAV_WIDTH: f32 = 168.0;
 const NAV_ROW_HEIGHT: f32 = 26.0;
 const NAV_GROUP_HEIGHT: f32 = 22.0;
 
+/// Factory for an extra settings card mounted by `detail_pane`.
+type CardFactory = fn(&State, Palette) -> El;
+
+/// Extra cards mounted by `detail_pane` for the few sections that need more than the generated
+/// inventory fields (theme pack editor, autostart/retention/integrity actions, ignored-app demo).
+/// One lookup replaces the per-id if-else chain; adding a section card is one table row here.
+const EXTRA_CARDS: &[(&str, CardFactory)] = &[
+    ("custom_css", theme_pack_card),
+    ("general_general", autostart_info_card),
+    ("storage_limits", retention_action_card),
+    ("storage_tools", integrity_check_card),
+    ("capture", ignored_apps_card),
+];
+
 /// Settings window view: the 29-section registry on the left, the selected panel's typed
 /// controls on the right. Sections with no typed settings yet still have a route; their panel
 /// says so honestly.
@@ -393,90 +407,20 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
                             .collect::<Vec<El>>()
                     },
                 )
-                .child(if !search_empty && entry.id == "custom_css" {
-                    setting_card_with(
-                        "theme-pack-editor",
-                        col()
-                            .key("theme-pack-body")
-                            .w_full()
-                            .gap(8.0)
-                            .child(
-                                text("Theme pack (JSON) — no CSS selectors, only token names")
-                                    .font(type_::LABEL)
-                                    .color(palette.text_muted),
-                            )
-                            .child(
-                                text_input(&state.settings.theme_json, type_::BODY)
-                                    .key("theme-json")
-                                    .label("Theme pack JSON")
-                                    .w_full()
-                                    .h(120.0)
-                                    .px(10.0)
-                                    .radius(5.0)
-                                    .fill(palette.input_bg)
-                                    .color(palette.text_primary)
-                                    .on_edit(edit_access(|state: &mut crate::State| {
-                                        &mut state.settings.theme_json
-                                    })),
-                            )
-                            .child(
-                                row()
-                                    .key("theme-actions")
-                                    .w_full()
-                                    .gap(8.0)
-                                    .child(small_button(
-                                        "theme-apply",
-                                        "Apply",
-                                        palette,
-                                        |state: &mut crate::State| {
-                                            state.settings.apply_theme_json()
-                                        },
-                                        true,
-                                    ))
-                                    .child(small_button_tx(
-                                        "theme-export",
-                                        "Export",
-                                        palette,
-                                        |state: &mut crate::State, tx: &mut Tx| {
-                                            state.settings.export_theme_json(tx)
-                                        },
-                                        false,
-                                    )),
-                            )
-                            .child(
-                                text(state.settings.theme_status.as_deref().unwrap_or(""))
-                                    .key("theme-status")
-                                    .font(type_::LABEL)
-                                    .color(palette.text_muted)
-                                    .wrap(),
-                            ),
-                        palette,
-                    )
-                } else {
-                    el().key("theme-editor-hidden")
-                })
-                .child(if !search_empty && entry.id == "general_general" {
-                    autostart_info_card(state, palette)
-                } else {
-                    el().key("autostart-card-hidden")
-                })
-                .child(if !search_empty && entry.id == "storage_limits" {
-                    retention_action_card(state, palette)
-                } else {
-                    el().key("retention-card-hidden")
-                })
-                .child(if !search_empty && entry.id == "storage_tools" {
-                    integrity_check_card(state, palette)
-                } else {
-                    el().key("integrity-check-card-hidden")
-                })
-                .child(if !search_empty && entry.id == "capture" {
-                    // F44 preview card lives in the `capture` section, next to the
-                    // `capture.ignored-applications` placeholder it demonstrates.
-                    ignored_apps_card(state, palette)
-                } else {
-                    el().key("ignored-apps-card-hidden")
-                })
+                // One table lookup replaces six id-specific if branches and their hidden
+                // placeholders; search-empty keeps all extra cards unmounted as before.
+                .children(
+                    if search_empty {
+                        Vec::new()
+                    } else {
+                        EXTRA_CARDS
+                            .iter()
+                            .find(|(id, _)| *id == entry.id)
+                            .map(|(_, card)| card(state, palette))
+                            .into_iter()
+                            .collect::<Vec<El>>()
+                    },
+                )
                 .child(if search_empty {
                     el().key("settings-note-hidden")
                 } else {
@@ -1120,7 +1064,7 @@ fn field_row(
                 )
         }
         "text" => {
-            if state.settings.text_field_id.as_deref() == Some(id.as_str()) {
+            if state.settings.text_draft.active_id() == Some(id.as_str()) {
                 let schema = schema.clone();
                 // Two rows: the input fills the editor column, and Save/Cancel sit on their own
                 // right-aligned row. The editor column grows into the space left by the label
@@ -1134,12 +1078,14 @@ fn field_row(
                     .min_w(0.0)
                     .gap(6.0)
                     .child(
-                        text_input(&state.settings.text_editor, type_::BODY)
+                        text_input(&state.settings.text_draft.editor, type_::BODY)
                             .key(format!("{id}-text-input"))
                             .label(&label)
                             .w_full()
                             .h(28.0)
-                            .on_edit(|state: &mut crate::State| &mut state.settings.text_editor),
+                            .on_edit(|state: &mut crate::State| {
+                                state.settings.text_draft.editor_mut()
+                            }),
                     )
                     .child(
                         row()
@@ -1153,7 +1099,7 @@ fn field_row(
                                     "Save",
                                     palette,
                                     move |state: &mut State, _| {
-                                        let typed = state.settings.text_editor.text.clone();
+                                        let typed = state.settings.text_draft.editor.text.clone();
                                         commit_value(
                                             state,
                                             &schema,
@@ -1254,6 +1200,67 @@ fn field_row(
     )
 }
 
+/// Theme pack editor for `custom_css`: a JSON token editor with Apply / Export actions, extracted
+/// from the old inline `detail_pane` branch so every extra card has the same helper shape.
+fn theme_pack_card(state: &State, palette: Palette) -> El {
+    setting_card_with(
+        "theme-pack-editor",
+        col()
+            .key("theme-pack-body")
+            .w_full()
+            .gap(8.0)
+            .child(
+                text("Theme pack (JSON) — no CSS selectors, only token names")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted),
+            )
+            .child(
+                text_input(&state.settings.theme_json, type_::BODY)
+                    .key("theme-json")
+                    .label("Theme pack JSON")
+                    .w_full()
+                    .h(120.0)
+                    .px(10.0)
+                    .radius(5.0)
+                    .fill(palette.input_bg)
+                    .color(palette.text_primary)
+                    .on_edit(edit_access(|state: &mut crate::State| {
+                        &mut state.settings.theme_json
+                    })),
+            )
+            .child(
+                row()
+                    .key("theme-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .child(small_button(
+                        "theme-apply",
+                        "Apply",
+                        palette,
+                        |state: &mut crate::State| state.settings.apply_theme_json(),
+                        true,
+                    ))
+                    .child(small_button_tx(
+                        "theme-export",
+                        "Export",
+                        palette,
+                        |state: &mut crate::State, tx: &mut Tx| {
+                            state.settings.export_theme_json(tx)
+                        },
+                        false,
+                    )),
+            )
+            .child(
+                text(state.settings.theme_status.as_deref().unwrap_or(""))
+                    .key("theme-status")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
 /// Read-only explanation card for the `capture.sourceMapping` inventory placeholder. The released
 /// build resolves browser card/detail names through ordered user rules (`source-mapping.svelte.ts:
 /// 39-58`) edited in Capture → Web source settings; the preview has no rule editor or rule set, so
@@ -1262,26 +1269,53 @@ fn source_mapping_info_card(
     field: &clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
 ) -> El {
-    setting_card_with(
+    info_card(
         &format!("field-{}", field.id),
-        col()
-            .key("source-mapping-info-body")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(
-                text(&field.label)
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .truncate(),
-            )
-            .child(
-                text("Source mapping rules are configured in the released app; preview shows raw source names.")
-                    .font(type_::LABEL)
-                    .color(palette.text_muted)
-                    .min_w(0.0)
-                    .wrap(),
-            ),
+        "source-mapping-info-body",
+        &field.label,
+        "Source mapping rules are configured in the released app; preview shows raw source names.",
+        4.0,
+        palette,
+    )
+}
+
+/// Shared title/description column for the info-style cards. Callers that add buttons or status
+/// lines keep their own `col()` and append those children after this content.
+fn info_card_parts(title: &str, description: &str, palette: Palette) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text(title)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .truncate(),
+        )
+        .child(
+            text(description)
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+/// A read-only info card: `setting_card_with` around the shared title/description column.
+/// `gap` preserves the original spacing of each caller (4 for source mapping, 2 for autostart).
+fn info_card(
+    key: &str,
+    body_key: &str,
+    title: &str,
+    description: &str,
+    gap: f32,
+    palette: Palette,
+) -> El {
+    setting_card_with(
+        key,
+        info_card_parts(title, description, palette)
+            .key(body_key)
+            .gap(gap),
         palette,
     )
 }
@@ -1314,26 +1348,12 @@ fn autostart_info_card(state: &State, palette: Palette) -> El {
         plan.command_hint, plan.location_description
     );
 
-    setting_card_with(
+    info_card(
         "autostart-info",
-        col()
-            .key("autostart-info-body")
-            .w_full()
-            .min_w(0.0)
-            .gap(2.0)
-            .child(
-                text("Autostart registration")
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .truncate(),
-            )
-            .child(
-                text(description)
-                    .font(type_::LABEL)
-                    .color(palette.text_muted)
-                    .min_w(0.0)
-                    .wrap(),
-            ),
+        "autostart-info-body",
+        "Autostart registration",
+        &description,
+        2.0,
         palette,
     )
 }
@@ -1344,26 +1364,12 @@ fn autostart_info_card(state: &State, palette: Palette) -> El {
 /// thread in Rune, so nothing is intercepted at the platform layer.
 fn ignored_apps_card(state: &State, palette: Palette) -> El {
     let apps = state.ignored_apps().join(", ");
+    let description = format!("Currently ignored: {apps}");
     setting_card_with(
         "ignored-apps-preview",
-        col()
+        info_card_parts("Ignored applications (preview gate)", &description, palette)
             .key("ignored-apps-body")
-            .w_full()
-            .min_w(0.0)
             .gap(6.0)
-            .child(
-                text("Ignored applications (preview gate)")
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .truncate(),
-            )
-            .child(
-                text(format!("Currently ignored: {apps}"))
-                    .font(type_::LABEL)
-                    .color(palette.text_muted)
-                    .min_w(0.0)
-                    .wrap(),
-            )
             .child(
                 text(
                     "Preview gate only; OS-level app-name interception requires the platform layer.",
@@ -1417,47 +1423,34 @@ fn ignored_apps_card(state: &State, palette: Palette) -> El {
 fn retention_action_card(state: &State, palette: Palette) -> El {
     setting_card_with(
         "retention-apply",
-        col()
-            .key("retention-apply-body")
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .child(
-                text("Apply retention now")
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .truncate(),
-            )
-            .child(
-                text(
-                    "Permanently deletes old, non-favorite rows from the preview database only. \\
-                     Favorites and the recycle bin are exempt. The released database is read-only \\
-                     under ADR-06 and is never touched. Run manually so changing a limit with the \\
-                     steppers does not silently delete history.",
-                )
+        info_card_parts(
+            "Apply retention now",
+            "Permanently deletes old, non-favorite rows from the preview database only. \\
+             Favorites and the recycle bin are exempt. The released database is read-only \\
+             under ADR-06 and is never touched. Run manually so changing a limit with the \\
+             steppers does not silently delete history.",
+            palette,
+        )
+        .key("retention-apply-body")
+        .gap(6.0)
+        .child(small_button(
+            "retention-apply-button",
+            "Apply retention now",
+            palette,
+            |state: &mut crate::State| {
+                // Errors are reported through `last_action` by `apply_retention` itself.
+                let _ = state.apply_retention();
+            },
+            false,
+        ))
+        .child(
+            text(state.last_action.as_deref().unwrap_or(""))
+                .key("retention-apply-status")
                 .font(type_::LABEL)
                 .color(palette.text_muted)
                 .min_w(0.0)
                 .wrap(),
-            )
-            .child(small_button(
-                "retention-apply-button",
-                "Apply retention now",
-                palette,
-                |state: &mut crate::State| {
-                    // Errors are reported through `last_action` by `apply_retention` itself.
-                    let _ = state.apply_retention();
-                },
-                false,
-            ))
-            .child(
-                text(state.last_action.as_deref().unwrap_or(""))
-                    .key("retention-apply-status")
-                    .font(type_::LABEL)
-                    .color(palette.text_muted)
-                    .min_w(0.0)
-                    .wrap(),
-            ),
+        ),
         palette,
     )
 }
@@ -1470,47 +1463,34 @@ fn retention_action_card(state: &State, palette: Palette) -> El {
 fn integrity_check_card(state: &State, palette: Palette) -> El {
     setting_card_with(
         "integrity-check",
-        col()
-            .key("integrity-check-body")
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .child(
-                text("Check preview database integrity")
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .truncate(),
-            )
-            .child(
-                text(
-                    "Read-only check of the preview database only — no repair, no VACUUM, no \\
-                     index rebuild. The released database is read-only under ADR-06; write-side \\
-                     repair belongs to the released app's platform layer and is not available \\
-                     here.",
-                )
+        info_card_parts(
+            "Check preview database integrity",
+            "Read-only check of the preview database only — no repair, no VACUUM, no \\
+             index rebuild. The released database is read-only under ADR-06; write-side \\
+             repair belongs to the released app's platform layer and is not available \\
+             here.",
+            palette,
+        )
+        .key("integrity-check-body")
+        .gap(6.0)
+        .child(small_button(
+            "integrity-check-button",
+            "Check preview database integrity",
+            palette,
+            |state: &mut crate::State| {
+                // Errors and ok/problem text are both reported through `last_action`.
+                let _ = state.run_integrity_check();
+            },
+            false,
+        ))
+        .child(
+            text(state.last_action.as_deref().unwrap_or(""))
+                .key("integrity-check-status")
                 .font(type_::LABEL)
                 .color(palette.text_muted)
                 .min_w(0.0)
                 .wrap(),
-            )
-            .child(small_button(
-                "integrity-check-button",
-                "Check preview database integrity",
-                palette,
-                |state: &mut crate::State| {
-                    // Errors and ok/problem text are both reported through `last_action`.
-                    let _ = state.run_integrity_check();
-                },
-                false,
-            ))
-            .child(
-                text(state.last_action.as_deref().unwrap_or(""))
-                    .key("integrity-check-status")
-                    .font(type_::LABEL)
-                    .color(palette.text_muted)
-                    .min_w(0.0)
-                    .wrap(),
-            ),
+        ),
         palette,
     )
 }
