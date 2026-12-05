@@ -80,6 +80,10 @@ struct State {
     rows: Vec<HistoryRow>,
     selected: Option<usize>,
     detail: Option<HistoryDetail>,
+    /// Tauri parity: the default `detailDisplayMode` is not split, so selecting a row opens an
+    /// overlay `DetailPanel` with an `onclose` button. This flag tracks that open/closed state;
+    /// `detail` may stay loaded underneath after closing without painting the panel.
+    detail_open: bool,
     history_error: Option<String>,
     /// Last query applied to the database. `poll` compares it with `search.text` so edits made
     /// through IME composition are picked up without a UI-thread cursor dance.
@@ -199,6 +203,7 @@ impl State {
             rows: Vec::new(),
             selected: None,
             detail: None,
+            detail_open: false,
             history_error: None,
             applied_query: String::new(),
             preview_database_path,
@@ -251,6 +256,7 @@ impl State {
             Err(error) => {
                 self.rows.clear();
                 self.detail = None;
+                self.detail_open = false;
                 self.media.files.clear();
                 self.clear_image_preview();
                 self.selected = None;
@@ -274,6 +280,7 @@ impl State {
                         {
                             self.selected = None;
                             self.detail = None;
+                            self.detail_open = false;
                             self.media.files.clear();
                             self.clear_image_preview();
                         }
@@ -282,6 +289,7 @@ impl State {
                         self.history_error = Some(error.to_string());
                         self.rows.clear();
                         self.detail = None;
+                        self.detail_open = false;
                         self.media.files.clear();
                         self.clear_image_preview();
                     }
@@ -327,6 +335,8 @@ impl State {
         self.selected = Some(index);
         let id = self.rows[index].id.clone();
         self.load_detail(&id);
+        // Tauri parity: selecting a row opens the overlay detail panel (default non-split mode).
+        self.detail_open = true;
         self.refresh_image_preview();
     }
 
@@ -338,7 +348,17 @@ impl State {
         };
         self.selected = Some(index);
         self.load_detail(id);
+        // Tauri parity: selecting a row opens the overlay detail panel (default non-split mode).
+        self.detail_open = true;
         self.refresh_image_preview();
+    }
+
+    /// Closes the overlay detail panel without dropping the loaded detail: Tauri's `onclose`
+    /// only hides the panel (`detailDisplayMode` stays non-split), it does not clear `detailItem`.
+    /// Keeping the data lets the editor and quick actions retain their last state, and a fresh
+    /// selection reopens the panel with new content.
+    pub fn close_detail(&mut self) {
+        self.detail_open = false;
     }
 
     /// Starts a scaled image preview for the selected row when it is an image resource.
@@ -395,6 +415,7 @@ impl State {
         self.use_preview = !self.use_preview;
         self.selected = None;
         self.detail = None;
+        self.detail_open = false;
         self.media.files.clear();
         self.clear_image_preview();
         self.last_action = Some(if self.use_preview {
@@ -494,6 +515,7 @@ impl State {
         self.last_action = Some(format!("moved {id} to recycle bin"));
         self.selected = None;
         self.detail = None;
+        self.detail_open = false;
         self.media.files.clear();
         self.clear_image_preview();
         self.refresh();
@@ -589,6 +611,7 @@ impl State {
         self.active_filter = filter;
         self.selected = None;
         self.detail = None;
+        self.detail_open = false;
         self.media.files.clear();
         self.clear_image_preview();
         self.refresh();
@@ -1040,8 +1063,14 @@ fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
     match event.key {
+        // Tauri `onclose` semantics: Escape first dismisses the open detail panel; only when no
+        // panel is open does it fall through to the window's hide/close action.
         Key::Escape => {
-            tx.close_window();
+            if state.detail_open {
+                state.close_detail();
+            } else {
+                tx.close_window();
+            }
             true
         }
         Key::Command('q') => {

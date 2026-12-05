@@ -20,7 +20,6 @@ use crate::State;
 use crate::palette::Palette;
 
 const ROW_HEIGHT: f32 = 60.0;
-const DETAIL_WIDTH: f32 = 268.0;
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
@@ -42,11 +41,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .gap(10.0)
                 .px(11.0)
                 .py(6.0)
-                .child(history_list(state, palette))
-                .child(detail_pane(state, palette, cx)),
+                // Tauri default (non-split): the list owns the full width; the detail panel is
+                // an overlay popup, not a permanent split column.
+                .child(history_list(state, palette)),
         )
         .child(action_bar(state, palette))
         .child(status_bar(state, palette))
+        // Tauri `DetailPanel` (non-split) is an absolutely positioned right-side popup over the
+        // list: 75% width, left border, shadow, z-index 52, with an `onclose` control. Render it
+        // last on the root so it paints above the normal flow; Rune's out-of-flow `pin` children
+        // draw in tree order, so this layer sits over the full-window content. The list stays
+        // visible under the remaining 25% on the left.
+        .child(if state.detail_open && state.detail.is_some() {
+            detail_overlay(state, palette, cx)
+        } else {
+            el().key("m1-detail-overlay-hidden")
+        })
 }
 
 /// Top drag band: one large, borderless search input plus the window brand, matching
@@ -438,14 +448,52 @@ fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
     Cow::Owned(flattened)
 }
 
+/// Tauri parity overlay for the default (non-split) detail display mode.
+///
+/// `DetailPanel.svelte` paints a fixed, right-anchored 75%-width panel at `z-index: 52` with a
+/// left border, `settingsBg` fill and a soft left shadow, over a dimmed backdrop. Rune has no
+/// CSS z-index: out-of-flow `pin` children draw in tree order on top of the normal flow, and
+/// this layer is the root's last child, so it stacks above the list. A `modal` scope keeps the
+/// list inert while open (matching the popup), and `on_escape` mirrors the panel's `onclose`.
+fn detail_overlay(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
+    let (window_w, _) = cx.window_size();
+    let panel_w = window_w * 0.75;
+    el()
+        .key("m1-detail-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        // Tauri `detail backdrop` sits at z-index 51, beneath the 52 panel. A light scrim keeps
+        // the left 25% of the list readable while signalling the modal surface.
+        .fill(palette.bg_app.alpha(0.35))
+        .modal(true, |state: &mut State| state.close_detail())
+        .hit()
+        .child(
+            col()
+                .key("m1-detail-overlay-panel")
+                // Right-anchored, full height, 75% of the window width.
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .w(panel_w)
+                .min_h(0.0)
+                .fill(palette.bg_settings)
+                // CSS `border-left: 1px solid --border-color`; border_sides is [T,R,B,L].
+                .border_sides([0.0, 0.0, 0.0, 1.0], palette.border_color)
+                // `box-shadow: -8px 0 32px rgba(0,0,0,.5)` — blur is CSS radius (2σ).
+                .shadow(0.0, 32.0, palette.bg_app.alpha(0.5))
+                .on_escape(|state: &mut State, _tx: &mut Tx| state.close_detail())
+                .child(detail_pane(state, palette, cx)),
+        )
+}
+
 fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
     col()
         .key("m1-detail")
-        .w(DETAIL_WIDTH)
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
         .gap(9.0)
-        // Tauri inline DetailPanel: flat --bg-settings surface, no card border/shadow/radius;
-        // only the header keeps a bottom 1px --border-subtle divider (the `rule` below).
+        // Tauri DetailPanel: flat --bg-settings surface, no card border/shadow/radius; the
+        // header keeps a bottom 1px --border-subtle divider (the `rule` below).
         .px(16.0)
         .py(14.0)
         .fill(palette.bg_settings)
@@ -461,6 +509,27 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
                         .color(palette.text_primary),
                 )
                 .child(el().key("m1-detail-header-spacer").grow(1.0))
+                .child(
+                    row()
+                        .key("m1-detail-close")
+                        .role("button")
+                        .label("Close detail")
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(palette.hover_bg)
+                        .border(1.0, palette.border_color)
+                        .hover_fill(palette.border_color)
+                        .press_fill(palette.border_color)
+                        .on_press(|state: &mut State| state.close_detail())
+                        .focusable(true)
+                        .child(
+                            text("×")
+                                .font(type_::TITLE)
+                                .color(palette.text_secondary),
+                        ),
+                )
                 .child(
                     el().key("m1-detail-accent")
                         .size(6.0, 6.0)
