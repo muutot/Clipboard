@@ -35,7 +35,60 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(history_list(state, palette))
                 .child(detail_pane(state, palette)),
         )
+        .child(action_bar(state, palette))
         .child(status_bar(state, palette))
+}
+
+fn action_bar(state: &State, palette: Palette) -> El {
+    let db_label = if state.use_preview {
+        "DB: preview (writable)"
+    } else {
+        "DB: released (read-only)"
+    };
+    let action = state.last_action.as_deref().unwrap_or("");
+    row()
+        .key("m2-actions")
+        .w_full()
+        .h(32.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .fill(palette.surface_bg)
+        .border(1.0, palette.border_subtle)
+        .child(
+            text(db_label)
+                .key("m2-db")
+                .font(type_::LABEL)
+                .color(palette.accent),
+        )
+        .child(button("m2-switch", "Switch", palette, |state, _| {
+            let result = state.toggle_preview();
+            state.report(result);
+        }))
+        .child(button("m2-capture", "Capture", palette, |state, _| {
+            let result = state.capture_test();
+            state.report(result);
+        }))
+        .child(button("m2-favorite", "Favorite", palette, |state, _| {
+            let result = state.toggle_favorite_selected();
+            state.report(result);
+        }))
+        .child(button("m2-delete", "Delete", palette, |state, _| {
+            let result = state.delete_selected();
+            state.report(result);
+        }))
+        .child(button("m2-restore", "Restore", palette, |state, _| {
+            let result = state.restore_selected();
+            state.report(result);
+        }))
+        .child(el().key("m2-spacer").grow(1.0))
+        .child(
+            text(action)
+                .key("m2-action")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .wrap(),
+        )
 }
 
 fn title_bar(palette: Palette) -> El {

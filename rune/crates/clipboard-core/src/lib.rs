@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod history;
+pub mod history_write;
 pub mod logging;
 pub mod paths;
 #[cfg(test)]

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clipboard_core::history::{HistoryDetail, HistoryReader, HistoryRow};
+use clipboard_core::history_write::WriteStore;
 use clipboard_core::logging::{Level, Logger};
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
@@ -49,6 +50,11 @@ struct State {
     /// Last query applied to the database. `poll` compares it with `search.text` so edits made
     /// through IME composition are picked up without a UI-thread cursor dance.
     applied_query: String,
+    // M2: preview-owned writable store (ADR-06). Never points at the released database.
+    preview_database_path: PathBuf,
+    store: Option<WriteStore>,
+    use_preview: bool,
+    last_action: Option<String>,
 }
 
 impl State {
@@ -61,6 +67,8 @@ impl State {
         let database_path = paths
             .existing_data_root()
             .join("storage/database/clipboard.sqlite3");
+        let preview_database_path = paths.data_root().join("storage/database/clipboard.sqlite3");
+        let store = WriteStore::open(paths.data_root()).ok();
         let mut state = Self {
             config,
             config_source,
@@ -72,6 +80,10 @@ impl State {
             detail: None,
             history_error: None,
             applied_query: String::new(),
+            preview_database_path,
+            store,
+            use_preview: false,
+            last_action: None,
         };
         state.refresh();
         state
@@ -80,7 +92,12 @@ impl State {
     /// Re-reads the list from the released database. Cheap at M1: one short-lived read-only
     /// connection and at most 500 rows. Full bodies are loaded only on selection.
     fn refresh(&mut self) {
-        match HistoryReader::open_file(&self.database_path) {
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        match HistoryReader::open_file(path) {
             Err(error) => {
                 self.rows.clear();
                 self.detail = None;
@@ -133,7 +150,12 @@ impl State {
     }
 
     fn load_detail(&mut self, id: &str) {
-        self.detail = match HistoryReader::open_file(&self.database_path) {
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        self.detail = match HistoryReader::open_file(path) {
             Ok(reader) => match reader.detail(id) {
                 Ok(detail) => detail,
                 Err(error) => {
@@ -146,6 +168,102 @@ impl State {
                 None
             }
         };
+    }
+
+    /// Switches between the released read-only view (M1) and the preview's own writable store
+    /// (M2). ADR-06 forbids writing the released database, so writes are only possible here.
+    fn toggle_preview(&mut self) -> Result<(), String> {
+        if self.store.is_none() {
+            return Err("preview store unavailable".into());
+        }
+        self.use_preview = !self.use_preview;
+        self.selected = None;
+        self.detail = None;
+        self.last_action = Some(if self.use_preview {
+            "preview database (writable)".into()
+        } else {
+            "released database (read-only)".into()
+        });
+        self.refresh();
+        Ok(())
+    }
+
+    fn ensure_writable(&self) -> Result<&WriteStore, String> {
+        if !self.use_preview {
+            return Err("switch to the preview database before writing".into());
+        }
+        self.store
+            .as_ref()
+            .ok_or_else(|| "preview store unavailable".into())
+    }
+
+    fn capture_test(&mut self) -> Result<(), String> {
+        let store = self.ensure_writable()?;
+        let text = format!("Rune preview capture {}", now_ms());
+        let outcome = store
+            .capture(&text, "rune-preview", false)
+            .map_err(|error| error.to_string())?;
+        self.last_action = Some(format!(
+            "{} {}",
+            if outcome.inserted {
+                "captured"
+            } else {
+                "reused"
+            },
+            outcome.id
+        ));
+        self.refresh();
+        Ok(())
+    }
+
+    fn toggle_favorite_selected(&mut self) -> Result<(), String> {
+        let id = self.selected_id()?;
+        let favorite = self
+            .rows
+            .get(self.selected.expect("selected_id checked"))
+            .is_some_and(|row| row.is_favorite);
+        let store = self.ensure_writable()?;
+        store
+            .set_favorite(&id, !favorite)
+            .map_err(|error| error.to_string())?;
+        self.last_action = Some(format!("favorite {} = {}", id, !favorite));
+        self.refresh();
+        Ok(())
+    }
+
+    fn delete_selected(&mut self) -> Result<(), String> {
+        let id = self.selected_id()?;
+        let store = self.ensure_writable()?;
+        store.soft_delete(&id).map_err(|error| error.to_string())?;
+        self.last_action = Some(format!("moved {id} to recycle bin"));
+        self.selected = None;
+        self.detail = None;
+        self.refresh();
+        Ok(())
+    }
+
+    fn restore_selected(&mut self) -> Result<(), String> {
+        let id = self.selected_id()?;
+        let store = self.ensure_writable()?;
+        store.restore(&id).map_err(|error| error.to_string())?;
+        self.last_action = Some(format!("restored {id}"));
+        self.refresh();
+        Ok(())
+    }
+
+    fn selected_id(&self) -> Result<String, String> {
+        let index = self.selected.ok_or_else(|| "no row selected".to_owned())?;
+        self.rows
+            .get(index)
+            .map(|row| row.id.clone())
+            .ok_or_else(|| "selected row is gone".to_owned())
+    }
+
+    fn report(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {}
+            Err(error) => self.last_action = Some(format!("error: {error}")),
+        }
     }
 
     /// Moves the selection by `delta`, clamped to the loaded page.
@@ -260,6 +378,13 @@ impl State {
             &Paths::resolve(None, None),
         )
     }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
 }
 
 fn window_size(config: &PreviewConfig) -> (f32, f32) {

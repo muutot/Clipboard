@@ -5,6 +5,25 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M2 write path
+
+- Added a **preview-owned** writable SQLite store (`clipboard_core::history_write`), separate
+  from the released database (ADR-06). The released file is never opened for writing; the UI
+  switches between the read-only released view (M1) and the writable preview view (M2).
+- Semantics covered by 8 unit tests against the released repository's write funnel: dedup on
+  `(kind, content_hash)` reuses a row and records reuse as `last_used_at_ms`; a re-capture revives
+  a soft-deleted row; a user-authored `customTitle` survives re-capture; favorites are monotonic
+  on dedup but can be cleared explicitly; soft delete/restore; text edit; tags add/remove; invalid
+  input and missing/deleted rows are errors.
+- UI actions: Switch DB, Capture, Favorite, Delete, Restore. Capture inserts a timestamped text
+  row into the preview store; all writes refresh the list and report the outcome in the action bar.
+- `cargo test --workspace`: 37 tests pass; `cargo clippy --workspace --all-targets -- -D warnings`
+  and rustfmt are clean. Release build succeeds.
+- Out of scope here: real clipboard listening/self-trigger suppression (platform capture thread),
+  HTML/RTF/image/file payloads, cross-version behavior comparison against the running Tauri app.
+  M2's behavioral comparison is against the released repository source and its unit-test
+  semantics, not an end-to-end A/B run.
+
 ## 2026-12-05 — M1 read-only main path
 
 Same machine/toolchain as the M0 entry above.
