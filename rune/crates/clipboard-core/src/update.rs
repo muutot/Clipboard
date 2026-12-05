@@ -399,6 +399,31 @@ mod tests {
     }
 
     #[test]
+    fn update_plan_resolves_every_selected_mirror() {
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: String::new(),
+            assets: vec![asset("windows-x86_64")],
+        };
+        let expected = [
+            (ReleaseSource::Github, "github.com/muutot/Clipboard"),
+            (ReleaseSource::Gitcode, "gitcode.com/m2u/Clipboard"),
+            (ReleaseSource::Cdn, "cdn.clipboard.example.com"),
+        ];
+        for (source, host) in expected {
+            let plan = UpdatePlan::resolve("1.8.6", source, &manifest).expect("plan");
+            assert_eq!(plan.source, source);
+            assert!(
+                plan.manifest_url.contains(host),
+                "{host} missing from {}",
+                plan.manifest_url
+            );
+            assert!(plan.manifest_url.contains("v2.0.0-rune.1/latest.json"));
+        }
+    }
+
+    #[test]
     fn update_plan_never_offers_another_platforms_asset() {
         let manifest = Manifest {
             version: "2.0.0-rune.1".into(),
