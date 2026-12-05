@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn fallback_index_comes_from_the_section_registry() {
         let sections = crate::settings_registry::sections();
-        let index = SearchIndex::from_sections(&sections);
+        let index = SearchIndex::from_sections(sections);
         assert!(
             index
                 .entries

@@ -228,7 +228,10 @@ import/export and live token application. No CSS engine, no selector support (AD
   `TextEdit` with Edit/Save/Cancel (IME-safe, no per-field widget), both routed through the same
   validate→set→save path. Loading a hand-edited `settings.json` runs every known value through
   `FieldDef::validate`; invalid values are dropped and counted in the status bar, while unknown keys
-  are preserved for forward compatibility. Selects with no declared options (backend-owned enums)
+  are preserved for forward compatibility. The 29-route table is built once behind a `OnceLock` and
+  shared per frame instead of being reallocated on every settings search keystroke. The embedded
+  inventory JSON is parsed once at startup and shared by the search index and the field schema
+  instead of being deserialized twice. Selects with no declared options (backend-owned enums)
   accept any non-empty string so a future value is not silently reset. Under headless gates both secondary
   windows are visible so their controls can be addressed by `--script`; normal launches still start
   with only the main window.

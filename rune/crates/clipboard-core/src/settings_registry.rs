@@ -33,8 +33,14 @@ pub struct SectionEntry {
 }
 
 /// All 29 sections in the order used by the Svelte settings navigation: 28 navigable plus the
-/// search-only `capture_source`.
-pub fn sections() -> Vec<SectionEntry> {
+/// search-only `capture_source`. Built once and shared: the settings window rebuilds on every
+/// search keystroke, so re-allocating 29 route entries per render was pure overhead.
+pub fn sections() -> &'static [SectionEntry] {
+    static SECTIONS: std::sync::OnceLock<Vec<SectionEntry>> = std::sync::OnceLock::new();
+    SECTIONS.get_or_init(build_sections)
+}
+
+fn build_sections() -> Vec<SectionEntry> {
     let mut entries = Vec::new();
     let mut add = |id, section, label, batch| {
         entries.push(SectionEntry {
@@ -235,7 +241,7 @@ mod tests {
     #[test]
     fn capture_source_is_the_search_only_section() {
         let entry = sections()
-            .into_iter()
+            .iter()
             .find(|entry| entry.id == "capture_source")
             .expect("search-only section");
         assert_eq!(entry.section, Section::Capture);

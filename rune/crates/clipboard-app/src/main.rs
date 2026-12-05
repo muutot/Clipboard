@@ -157,6 +157,17 @@ impl State {
         };
         let preview_database_path = paths.data_root().join("storage/database/clipboard.sqlite3");
         let store = WriteStore::open(paths.data_root()).ok();
+        // Parse the embedded inventory once; both the search index and the field schema need it,
+        // and serde_json over 79 KB is not free even at startup.
+        let inventory = SettingsInventory::from_json(
+            include_str!("../../../assets/settings-inventory.json").as_bytes(),
+        )
+        .unwrap_or_default();
+        let search_entries = if inventory.sections.is_empty() {
+            SearchIndex::from_sections(clipboard_core::settings_registry::sections()).entries
+        } else {
+            inventory.search_entries()
+        };
         let mut state = Self {
             config,
             config_source,
@@ -184,20 +195,8 @@ impl State {
                 theme_status: None,
                 // 163 entries extracted from the released Svelte settings system (29 sections,
                 // 135 search templates). Embedded at compile time: no runtime file dependency.
-                index: SearchIndex::new(
-                    SettingsInventory::from_json(
-                        include_str!("../../../assets/settings-inventory.json").as_bytes(),
-                    )
-                    .map(|inventory| inventory.search_entries())
-                    .unwrap_or_else(|_| {
-                        SearchIndex::from_sections(&clipboard_core::settings_registry::sections())
-                            .entries
-                    }),
-                ),
-                inventory: SettingsInventory::from_json(
-                    include_str!("../../../assets/settings-inventory.json").as_bytes(),
-                )
-                .unwrap_or_default(),
+                index: SearchIndex::new(search_entries),
+                inventory,
                 text_editor: TextEdit::new(""),
                 text_field_id: None,
             },

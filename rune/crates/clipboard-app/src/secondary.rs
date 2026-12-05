@@ -45,7 +45,7 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(0.0)
-                .child(nav_pane(state, &entries, selected, palette))
+                .child(nav_pane(state, entries, selected, palette))
                 .child(detail_pane(state, current, palette)),
         )
         .child(settings_status_bar(state, palette))
