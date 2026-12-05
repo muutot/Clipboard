@@ -178,6 +178,20 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
                 .shrink_by(0.0),
         )
         .child(
+            secondary_button("m1-open-settings", "Settings", palette, |state, _| {
+                if let Some(handle) = &state.settings_window {
+                    handle.open();
+                }
+            }),
+        )
+        .child(
+            secondary_button("m1-open-float", "Quick", palette, |state, _| {
+                if let Some(handle) = &state.float_window {
+                    handle.open();
+                }
+            }),
+        )
+        .child(
             button("m1-hide", "Hide", palette, |_, tx| tx.close_window())
                 .h(24.0)
                 .px(8.0)
@@ -638,6 +652,41 @@ fn button(key: &'static str, label: &str, palette: Palette, action: fn(&mut Stat
         .on_press_tx(action)
         .focusable(true)
         .child(text(label).font(type_::LABEL).color(palette.text_primary))
+}
+
+/// Toolbar entry that reopens a secondary shared window through its retained `WindowHandle`.
+/// Styled like the main window's new filters: transparent at rest, 7pt corners, accent border on
+/// hover, text truncates and the button never forces the 520px toolbar to overflow (Hide/Quit
+/// stay put). Rune exposes no hover-text-colour modifier, so the accent cue is the border.
+fn secondary_button(
+    key: &'static str,
+    label: &str,
+    palette: Palette,
+    action: fn(&mut State, &mut Tx),
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(7.0)
+        .fill(palette.card_bg)
+        .border(1.0, palette.card_bg)
+        .hover_fill(palette.hover_bg)
+        .hover_border(palette.accent)
+        .press_fill(palette.hover_bg)
+        .on_press_tx(action)
+        .focusable(true)
+        .shrink_by(0.0)
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(palette.text_secondary)
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 #[cfg(test)]

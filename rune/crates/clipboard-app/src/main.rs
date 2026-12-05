@@ -92,6 +92,10 @@ struct State {
     // M4: AppHandle is stored so a global shortcut (a plain fn handler) can show/focus the window.
     handle: Option<AppHandle<State>>,
     shortcut_status: Option<String>,
+    // M4: retained handles of the two secondary windows. Tray shortcuts open them today; the
+    // main-window toolbar (view.rs) calls `handle.open()` so they are reachable without a tray.
+    settings_window: Option<rune::WindowHandle>,
+    float_window: Option<rune::WindowHandle>,
     // M3 settings window: route, search, values, theme pack and inventory.
     settings: SettingsState,
     // M5 media preview state, grouped so the God State does not scatter image/file concerns.
@@ -199,6 +203,8 @@ impl State {
             last_action: None,
             handle: None,
             shortcut_status: None,
+            settings_window: None,
+            float_window: None,
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),
@@ -643,8 +649,8 @@ impl SettingsState {
 /// process with a non-zero status so a failed export is never mistaken for a successful one.
 ///
 /// `data_root` is passed in so the same logic can be exercised with a temp `Paths` in a unit test;
-/// `main` supplies `Paths::resolve(None, None).data_root()` (the documented production root, which
-/// also honours `CLIPBOARD_RUNE_DATA_DIR` for disposable profiles).
+/// `main` supplies `Paths::for_current_executable().data_root()`, the same root a normal launch
+/// uses, so the export honours `CLIPBOARD_RUNE_DATA_DIR` for disposable profiles.
 fn run_export(data_root: &std::path::Path, out_path: &std::path::Path) -> Result<(), String> {
     let store = WriteStore::open(data_root).map_err(|error| error.to_string())?;
     let export = store.export_all().map_err(|error| error.to_string())?;
@@ -687,7 +693,10 @@ fn main() {
     // config/logger, no window, no tray and no global shortcut. This makes the capability usable
     // from a script and verifiable on this machine without opening a window.
     if let Some(out_path) = std::env::var_os("CLIPBOARD_RUNE_EXPORT") {
-        let data_root = Paths::resolve(None, None).data_root().to_path_buf();
+        // `for_current_executable()` is the sole resolver that reads CLIPBOARD_RUNE_DATA_DIR
+        // (paths.rs:39-45); `resolve(None, None)` would export from the real APPDATA instead of
+        // the isolated preview root, so use the same root a normal launch uses.
+        let data_root = Paths::for_current_executable().data_root().to_path_buf();
         if let Err(error) = run_export(&data_root, std::path::Path::new(&out_path)) {
             eprintln!("clipboard-rune export failed: {error}");
             std::process::exit(1);
@@ -847,9 +856,16 @@ fn main() {
         state.history_error
     ));
     let init_handle = handle.clone();
+    // `State::new` runs before the secondary handles exist (it needs only the data root), so seed
+    // the retained handles here, inside `init`, where the state actually enters the app. The
+    // originals are cloned because the tray below also needs them.
+    let init_settings_window = settings_window.clone();
+    let init_float_window = float_window.clone();
     let app = app.init(move || {
         let mut state = state;
         state.handle = Some(init_handle.clone());
+        state.settings_window = Some(init_settings_window.clone());
+        state.float_window = Some(init_float_window.clone());
         state
     });
 
