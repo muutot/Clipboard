@@ -274,9 +274,12 @@ import/export and live token application. No CSS engine, no selector support (AD
   `rich.rs`'s stale `allow(dead_code)` removed; status-bar data-path overflow fixed (see baseline).
 
 **Unverified.** Cross-window broadcast of settings/theme changes to other open windows needs a
-normal desktop session (headless `--tree` dumps one window at a time); runtime verification of the
-path/text editors is limited by the harness (no native folder dialog, no IME input). Human-visual
-review of theme application: only numeric palette sampling exists (see M7).
+normal desktop session (headless `--tree` dumps one window at a time); the OS-level native folder
+dialog and IME typing are intercepted by headless tooling. Runtime _reachability_ of the editors
+was verified: agent-54 tapped `nav-storage_paths` and a path Browse button (file-dialog event
+intercepted, written value checked in `settings.json`), and a text Edit/Save/Cancel flow (write-back
+and cancel verified). Human-visual review of theme application: only numeric palette sampling exists
+(see M7).
 
 ## M4 — multi-window and shortcuts
 

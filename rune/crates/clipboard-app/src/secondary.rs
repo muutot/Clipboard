@@ -827,44 +827,61 @@ fn field_row(
         "text" => {
             if state.settings.text_field_id.as_deref() == Some(id.as_str()) {
                 let schema = schema.clone();
-                row()
+                // Two rows: the input fills the editor column, and Save/Cancel sit on their own
+                // right-aligned row. The editor column grows into the space left by the label
+                // instead of taking 100% of the card width: a fixed-width input plus inline
+                // buttons overflowed the detail pane at 720x560 (and worse at 520x400), pushing
+                // the buttons outside the scroll viewport. `.min_w(0.0)` lets the column shrink
+                // below its content width at narrow window sizes.
+                col()
                     .key(format!("{id}-text-edit"))
-                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .gap(6.0)
-                    .center_y()
                     .child(
                         text_input(&state.settings.text_editor, type_::BODY)
                             .key(format!("{id}-text-input"))
                             .label(&label)
-                            .w(320.0)
+                            .w_full()
                             .h(28.0)
                             .on_edit(|state: &mut crate::State| &mut state.settings.text_editor),
                     )
                     .child(
-                        small_button_tx(
-                            format!("{id}-text-save"),
-                            "Save",
-                            palette,
-                            move |state: &mut State, _| {
-                                let typed = state.settings.text_editor.text.clone();
-                                commit_value(state, &schema, serde_json::Value::String(typed));
-                                state.settings.cancel_text_edit();
-                            },
-                            true,
-                        )
-                        .h(26.0)
-                        .px(8.0),
-                    )
-                    .child(
-                        small_button(
-                            format!("{id}-text-cancel"),
-                            "Cancel",
-                            palette,
-                            |state: &mut State| state.settings.cancel_text_edit(),
-                            false,
-                        )
-                        .h(26.0)
-                        .px(8.0),
+                        row()
+                            .key(format!("{id}-text-actions"))
+                            .w_full()
+                            .gap(6.0)
+                            .justify_end()
+                            .child(
+                                small_button_tx(
+                                    format!("{id}-text-save"),
+                                    "Save",
+                                    palette,
+                                    move |state: &mut State, _| {
+                                        let typed = state.settings.text_editor.text.clone();
+                                        commit_value(
+                                            state,
+                                            &schema,
+                                            serde_json::Value::String(typed),
+                                        );
+                                        state.settings.cancel_text_edit();
+                                    },
+                                    true,
+                                )
+                                .h(26.0)
+                                .px(8.0),
+                            )
+                            .child(
+                                small_button(
+                                    format!("{id}-text-cancel"),
+                                    "Cancel",
+                                    palette,
+                                    |state: &mut State| state.settings.cancel_text_edit(),
+                                    false,
+                                )
+                                .h(26.0)
+                                .px(8.0),
+                            ),
                     )
             } else {
                 let id = id.clone();
