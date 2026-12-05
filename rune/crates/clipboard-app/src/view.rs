@@ -352,9 +352,35 @@ fn row_text(content: &str, style: rune::tok::TextStyle, color: rune::Color) -> E
 }
 
 /// Flattens embedded newlines/tabs to single spaces so a fixed-height virtual row paints on one
-/// line. Extracted for a unit test: the overlap bug was invisible to type checks.
-fn row_text_line(content: &str) -> String {
-    content.split_whitespace().collect::<Vec<_>>().join(" ")
+/// line. Hot path: the common case has no whitespace to collapse, so borrow instead of allocating.
+/// When flattening is needed, write into one `String` rather than collecting a `Vec<&str>` first —
+/// this runs for every visible virtual row on every frame.
+fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let mut chars = content.chars();
+    let needs_flatten = chars.any(|ch| ch.is_whitespace() && ch != ' ')
+        || content.starts_with(' ')
+        || content.ends_with(' ')
+        || content.contains("  ");
+    if !needs_flatten {
+        return Cow::Borrowed(content);
+    }
+
+    let mut flattened = String::with_capacity(content.len());
+    let mut pending_space = false;
+    for ch in content.chars() {
+        if ch.is_whitespace() {
+            pending_space = !flattened.is_empty();
+        } else {
+            if pending_space {
+                flattened.push(' ');
+                pending_space = false;
+            }
+            flattened.push(ch);
+        }
+    }
+    Cow::Owned(flattened)
 }
 
 fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
@@ -586,6 +612,13 @@ mod tests {
         );
         assert_eq!(row_text_line("# Heading\n\n- item"), "# Heading - item");
         assert_eq!(row_text_line("plain title"), "plain title");
+        // The hot path must borrow when there is nothing to collapse (no allocation per frame).
+        assert!(matches!(
+            row_text_line("plain title"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(row_text_line("a\nb"), std::borrow::Cow::Owned(_)));
+        assert_eq!(row_text_line("a  b"), "a b", "double spaces collapse too");
     }
 
     #[test]

@@ -169,7 +169,9 @@ covers it.
   rows clip. A regression UT plus headless `--script` tree evidence (`rune/target/ui-agent-verify/`)
   show every selected row's text inside its own bounds, with zero overflow nodes. Detail-pane
   `content_signals()` reuses `FileSetKind::classify` for the folder flag instead of a second
-  hand-written heuristic.
+  hand-written heuristic. Row text flattening (the overflow fix) now returns `Cow<str>`: the common
+  single-line case borrows with zero allocation, and the flatten path writes one `String` instead of
+  collecting a `Vec<&str>` first — this runs for every visible virtual row on every frame.
 
 **Unverified.** IME composition in the search field: Rune's `TextEdit` has native IMM32 composition
 support in the pinned revision, but a sandboxed session cannot type into a window; the M1 kill
