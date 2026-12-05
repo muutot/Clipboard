@@ -9,6 +9,7 @@
 //! section tabs, description) over a scrolling card list, and a status bar. All M3 typed editors
 //! and handlers are preserved.
 
+use clipboard_core::config::{AutostartPlan, AutostartStatus};
 use clipboard_core::settings_registry::SectionEntry;
 use rune::tok::type_;
 use rune::{
@@ -375,6 +376,11 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                     )
                 } else {
                     el().key("theme-editor-hidden")
+                })
+                .child(if entry.id == "general_general" {
+                    autostart_info_card(state, palette)
+                } else {
+                    el().key("autostart-card-hidden")
                 })
                 .child(
                     text(if field_count == 0 {
@@ -1100,6 +1106,58 @@ fn field_row(
                     ),
             )
             .child(editor.w(0.0).grow(1.0).min_w(0.0)),
+        palette,
+    )
+}
+
+/// Read-only explanation of the F77 autostart decision (§12.1). The persisted
+/// `general.launch-at-startup` preference is the only input; `AutostartStatus::Unknown`
+/// is used on purpose because core never queries the OS (that belongs to the platform
+/// layer), so we describe the mechanism and the intended action without claiming the
+/// real registration state. This is text only — it never writes any system setting.
+fn autostart_info_card(state: &State, palette: Palette) -> El {
+    let enabled = state
+        .settings
+        .values
+        .get("general.launch-at-startup", &serde_json::json!(false))
+        .as_bool()
+        .unwrap_or(false);
+    let plan = AutostartPlan::describe(enabled, AutostartStatus::Unknown, std::env::consts::OS);
+    let preference = if enabled { "On" } else { "Off" };
+    // `Unknown` makes `needs_change` false by design (config.rs:303-306): an undeterminable
+    // OS state conservatively plans no immediate write. The plan's `command_hint` still states
+    // the intended registration action from the preference, which is the useful part here.
+    // Be explicit that the preview never queries the OS and never writes a system setting.
+    let change = if plan.needs_change {
+        "A registration change is needed."
+    } else {
+        "No registration change is decided here (OS state is not queried in the preview)."
+    };
+    let description = format!(
+        "Preference: {preference}. {change} Intended action: {}. Mechanism: {}.",
+        plan.command_hint, plan.location_description
+    );
+
+    setting_card_with(
+        "autostart-info",
+        col()
+            .key("autostart-info-body")
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text("Autostart registration")
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .truncate(),
+            )
+            .child(
+                text(description)
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
         palette,
     )
 }
