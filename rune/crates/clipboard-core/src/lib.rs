@@ -11,6 +11,7 @@ pub mod history;
 pub mod history_write;
 pub mod logging;
 pub mod paths;
+pub mod platform;
 pub mod settings;
 #[cfg(test)]
 mod test_support;

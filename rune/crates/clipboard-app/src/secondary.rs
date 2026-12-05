@@ -78,6 +78,12 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
                         .as_deref()
                         .unwrap_or("Ctrl+Alt+Shift+C (registered)"),
                     palette,
+                ))
+                .child(fact(
+                    "platform",
+                    "Platform",
+                    &clipboard_core::platform::Capabilities::current().describe(),
+                    palette,
                 )),
         )
 }

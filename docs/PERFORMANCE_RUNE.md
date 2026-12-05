@@ -5,6 +5,17 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M7 platform capability matrix
+
+- Added `clipboard_core::platform::Capabilities`: compile-time capability reporting for Windows,
+  macOS and Linux, plus the three release targets from ADR-11. The settings window shows the
+  current matrix so a preview binary self-reports which platform gates it can possibly cover.
+- **Platform-gate honesty**: only Windows was compiled and smoke-tested in this session. macOS
+  (Apple Silicon) and Linux (X11 + Wayland) tray/shortcut/transparent-window behavior is not
+  verified here; per `docs/PITFALLS.md`, the matching CI job is the only gate for those halves.
+  A compile-time capability is explicitly not runtime proof.
+- `cargo test --workspace` / clippy / rustfmt clean; Windows release build succeeds.
+
 ## 2026-12-05 — M6 update metadata foundation
 
 - Added `clipboard_core::update`: `latest.json` manifest parsing/validation (ADR-10), semver
