@@ -41,7 +41,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .min_h(0.0)
                 .gap(10.0)
                 .px(11.0)
-                .py(4.0)
+                .py(6.0)
                 .child(history_list(state, palette))
                 .child(detail_pane(state, palette, cx)),
         )
@@ -77,15 +77,17 @@ fn search_header(state: &State, palette: Palette) -> El {
                 .center()
                 .radius(11.0)
                 .fill(palette.hover_bg)
+                .hover_fill(palette.border_color)
                 .on_press(|state: &mut State| state.search.clear())
                 .child(text("×").font(type_::TITLE).color(palette.text_muted)),
         );
     }
     children.push(
         el().key("m1-brand")
-            .size(22.0, 22.0)
-            .radius(6.0)
-            .fill(palette.accent),
+            .size(26.0, 26.0)
+            .radius(8.0)
+            .fill(palette.accent)
+            .shadow(1.0, 4.0, palette.accent.alpha(0.35)),
     );
     row()
         .key("m1-search-header")
@@ -179,15 +181,19 @@ fn filter_tab(label: &'static str, active: bool, palette: Palette, on_press: fn(
         .role("tab")
         .label(label)
         .checked(active)
-        .h(24.0)
-        .px(10.0)
+        .h(26.0)
+        .px(11.0)
         .center()
         .radius(7.0)
+        // Tauri Toolbar.svelte: filters rest transparent and paint --hover-bg on hover; the
+        // active tab keeps a quiet neutral fill, with accent reserved for the "All" tab text.
         .fill(if active {
-            palette.accent.alpha(0.16)
+            palette.hover_bg
         } else {
             palette.card_bg
         })
+        .hover_fill(palette.hover_bg)
+        .press_fill(palette.hover_bg)
         .on_press(on_press)
         .focusable(true)
         .child(text(label).font(type_::LABEL).color(if active {
@@ -226,7 +232,8 @@ fn history_list(state: &State, palette: Palette) -> El {
                     })
                     .key("m1-list-count")
                     .font(type_::LABEL)
-                    .color(palette.text_faint),
+                    .color(palette.text_faint)
+                    .truncate(),
                 ),
         )
         .child(if count == 0 {
@@ -238,21 +245,22 @@ fn history_list(state: &State, palette: Palette) -> El {
                 .gap(8.0)
                 .child(
                     el().key("m1-empty-icon")
-                        .size(24.0, 24.0)
-                        .radius(6.0)
-                        .fill(palette.hover_bg),
+                        .size(32.0, 32.0)
+                        .radius(9.0)
+                        .fill(palette.hover_bg)
+                        .border(1.0, palette.border_subtle),
                 )
                 .child(
                     text("No clipboard history yet")
                         .key("m1-empty-title")
-                        .font(type_::BODY)
-                        .color(palette.text_secondary),
+                        .font(type_::TITLE)
+                        .color(palette.text_primary),
                 )
                 .child(
                     text("Copy something, or switch to the preview database to capture.")
                         .key("m1-empty-hint")
                         .font(type_::LABEL)
-                        .color(palette.text_faint)
+                        .color(palette.text_muted)
                         .wrap(),
                 )
         } else {
@@ -296,24 +304,30 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         .role("button")
         .label(format!("{}, {}", row.title, row.preview))
         .w_full()
-        .h(ROW_HEIGHT - 4.0)
+        .h(ROW_HEIGHT - 6.0)
         .px(11.0)
         .py(7.0)
-        .gap(2.0)
+        .gap(1.0)
         .radius(8.0)
+        // Tauri ClipboardCard: transparent at rest, --hover-bg on hover, selection colour mixed
+        // into the selected surface. Never a permanently elevated card.
         .fill(if selected {
-            palette.accent.alpha(0.12)
+            palette.accent.alpha(0.14)
         } else {
             palette.card_bg
         })
+        .hover_fill(palette.hover_bg)
+        .press_fill(palette.hover_bg)
         .border(
             1.0,
             if selected {
-                palette.accent.alpha(0.7)
+                palette.accent.alpha(0.70)
             } else {
                 palette.border_subtle
             },
         )
+        .hover_border(palette.border_color)
+        .clip_rounded(8.0)
         .on_press_tx(move |state: &mut State, _tx: &mut Tx| state.select_by_id(&id))
         .child(row_text(&row.title, type_::LABEL, palette.text_primary))
         .child(row_text(&row.preview, type_::BODY, palette.text_secondary))
@@ -324,8 +338,23 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         ))
 }
 
+/// One-line, ellipsised row text. Row height is fixed (virtualised), so wrapping here lets a
+/// multi-line title/preview paint outside its row and overlap its neighbour — the exact overlap
+/// seen when selecting the markdown fixture next to the code fixture. Rune's `.truncate()` still
+/// lays out embedded newlines as separate lines, so flatten them to single spaces before display
+/// (the Svelte card clamps title/preview to one line too). The `label` above keeps the full text
+/// for screen readers.
 fn row_text(content: &str, style: rune::tok::TextStyle, color: rune::Color) -> El {
-    text(content).font(style).color(color).wrap()
+    text(row_text_line(content))
+        .font(style)
+        .color(color)
+        .truncate()
+}
+
+/// Flattens embedded newlines/tabs to single spaces so a fixed-height virtual row paints on one
+/// line. Extracted for a unit test: the overlap bug was invisible to type checks.
+fn row_text_line(content: &str) -> String {
+    content.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
@@ -333,12 +362,13 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
         .key("m1-detail")
         .w(DETAIL_WIDTH)
         .min_h(0.0)
-        .gap(8.0)
-        .px(13.0)
-        .py(12.0)
+        .gap(9.0)
+        .px(14.0)
+        .py(14.0)
         .radius(10.0)
         .fill(palette.card_bg)
         .border(1.0, palette.border_subtle)
+        .shadow(2.0, 10.0, palette.border_color.alpha(0.35))
         .child(
             row()
                 .key("m1-detail-header")
@@ -347,7 +377,7 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
                 .child(
                     text("Details")
                         .key("m1-detail-title")
-                        .font(type_::SECTION)
+                        .font(type_::TITLE)
                         .color(palette.text_primary),
                 )
                 .child(el().key("m1-detail-header-spacer").grow(1.0))
@@ -498,7 +528,8 @@ fn status_bar(state: &State, palette: Palette) -> El {
             el().key("m1-status-dot")
                 .size(6.0, 6.0)
                 .radius(3.0)
-                .fill(palette.success),
+                .fill(palette.success)
+                .shadow(0.0, 4.0, palette.success.alpha(0.4)),
         )
         .child(
             text("Rune preview · core connected")
@@ -533,6 +564,9 @@ fn button(key: &'static str, label: &str, palette: Palette, action: fn(&mut Stat
         .radius(6.0)
         .fill(palette.surface_bg)
         .border(1.0, palette.border_color)
+        .hover_fill(palette.hover_bg)
+        .hover_border(palette.text_faint)
+        .press_fill(palette.hover_bg)
         .on_press_tx(action)
         .focusable(true)
         .child(text(label).font(type_::LABEL).color(palette.text_primary))
@@ -540,7 +574,19 @@ fn button(key: &'static str, label: &str, palette: Palette, action: fn(&mut Stat
 
 #[cfg(test)]
 mod tests {
-    use super::short_data_root;
+    use super::{row_text_line, short_data_root};
+
+    #[test]
+    fn row_text_is_single_line_even_with_embedded_newlines() {
+        // The virtual row is a fixed height: a multi-line label would overflow into the
+        // neighbouring row (the markdown/code overlap bug). Flatten before painting.
+        assert_eq!(
+            row_text_line("fn main() {\n    let x = 1;\n}"),
+            "fn main() { let x = 1; }"
+        );
+        assert_eq!(row_text_line("# Heading\n\n- item"), "# Heading - item");
+        assert_eq!(row_text_line("plain title"), "plain title");
+    }
 
     #[test]
     fn data_root_label_stays_short_for_long_windows_paths() {

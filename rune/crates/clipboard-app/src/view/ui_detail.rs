@@ -26,9 +26,16 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
             .gap(8.0)
             .child(
                 el().key("m1-detail-empty-icon")
-                    .size(28.0, 28.0)
-                    .radius(8.0)
-                    .fill(palette.hover_bg),
+                    .size(36.0, 36.0)
+                    .radius(10.0)
+                    .fill(palette.hover_bg)
+                    .border(1.0, palette.border_subtle),
+            )
+            .child(
+                text("Nothing selected")
+                    .key("m1-detail-empty-title")
+                    .font(type_::TITLE)
+                    .color(palette.text_primary),
             )
             .child(
                 text("Select a row to preview its full text.")
@@ -60,15 +67,32 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         )
         .child(presentation(state, detail, kind, palette, dark))
         .child(
-            text(format!(
-                "{} · {} · Enter copies",
-                kind.as_str(),
-                detail.source_app
-            ))
-            .key("m1-detail-meta")
-            .font(type_::LABEL)
-            .color(palette.text_muted)
-            .wrap(),
+            row()
+                .key("m1-detail-meta-row")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(kind.as_str())
+                        .key("m1-detail-kind")
+                        .font(type_::LABEL)
+                        .color(palette.accent),
+                )
+                .child(text("·").font(type_::LABEL).color(palette.text_faint))
+                .child(
+                    text(&detail.source_app)
+                        .key("m1-detail-source-app")
+                        .font(type_::LABEL)
+                        .color(palette.text_muted)
+                        .truncate(),
+                )
+                .child(el().key("m1-detail-meta-spacer").grow(1.0))
+                .child(
+                    text("Enter copies")
+                        .key("m1-detail-hint")
+                        .font(type_::LABEL)
+                        .color(palette.text_faint),
+                ),
         )
         .child(if detail.kind == "image" {
             image_preview(state, palette)
@@ -218,9 +242,11 @@ fn file_list(detail: &HistoryDetail, palette: Palette) -> El {
                 .px(8.0)
                 .gap(6.0)
                 .center_y()
-                .radius(5.0)
+                .radius(6.0)
                 .fill(palette.surface_bg)
                 .border(1.0, palette.border_subtle)
+                .hover_fill(palette.hover_bg)
+                .hover_border(palette.border_color)
                 .child(
                     text(truncate(&entry.name, 32))
                         .font(type_::LABEL)
