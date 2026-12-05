@@ -2,11 +2,11 @@
 
 - 分支：`rune`（自 `v1.8.6` 切出）
 - 基线版本：1.8.6
-- 文档状态：草案 v0.1 —— 用于对齐范围、顺序与验收口径，不代表已承诺实施
+- 文档状态：草案 v0.2 —— 用于对齐范围、顺序与验收口径；范围决策已按 2026-12 评审结论写入第 18 章
 - 上游：`anomalyco/rune`，实测 rev `10feeb1f400a778e59e28cee93051bdd126b814b`，许可证 **MIT**（与项目 AGPL-3.0-only 兼容）
 - 依据：本文件收敛了「能否用 Rune 替代 Svelte/Tauri 前端」的实测评测，所有数字均为同机实测，方法见第 10 章
 
-> 阅读方式：第 1–3 章决定「做不做」，第 4–10 章决定「怎么做」，第 11–16 章决定「怎么排期与验证」，第 17–18 章是停止条件与未决问题。
+> 阅读方式：第 1–3 章决定「做不做」，第 4–10 章决定「怎么做」，第 11–16 章决定「怎么排期与验证」，第 17–18 章是停止条件与决策记录。
 
 ---
 
@@ -26,10 +26,10 @@
 ### 1.3 关键代价
 
 - 前端 86 个 Svelte（23,217 行）+ 191 个 TS（32,637 行，其中测试 16,653 行）全部用 Rust 重写，测试同时重写
-- **自定义 CSS 功能无法等价迁移**（无 CSS 引擎），必须做产品级取舍
-- 无内置 updater / 打包 / 签名链路，需自建
+- **自定义 CSS 降级为 token 覆盖**（无 CSS 引擎，ADR-01），用户不能再写任意选择器
+- 无内置打包 / 签名链路，需自建；更新检查逻辑可复用（ADR-03）
 - Rune 为 pre-release，只能 pin git rev，且需在 workspace 根维护整套 `[patch.crates-io]`
-- Windows 不是 Rune 的首要目标平台，成熟度需自证
+- 三平台一等公民（ADR-02），Windows 尤其需要自证成熟度
 
 ### 1.4 是否值得做的判据
 
@@ -50,6 +50,8 @@
 | 前端依赖   | `@tauri-apps/api`、`@tauri-apps/plugin-dialog`、`highlight.js`                                      |
 | Rust       | edition 2024，本地 dev/release 均为 opt-level 0（极速构建档）                                       |
 | 插件       | `tauri-plugin-dialog`、`tauri-plugin-autostart`                                                     |
+| 平台范围   | Windows / macOS / Linux 三平台（ADR-02）；51 个文件含 macOS `cfg`、73 个含 Linux `cfg`              |
+| 更新检查   | 纯 Rust：`reqwest` 直连 GitHub/GitCode release API + `semver` 比较，无 Tauri updater（ADR-03）      |
 | 主窗口     | `main` 730×700（min 730×500），`decorations:false`、`transparent:true`、`visible:false`，运行时创建 |
 | 其它窗口   | `settings`、`float` 由运行时 `WebviewWindowBuilder` 创建                                            |
 | CSP        | 允许 `style-src 'unsafe-inline'`；`assetProtocol` 已启用（空 scope）                                |
@@ -170,7 +172,7 @@ rune-app/            (bin)  窗口、事件循环、托盘、快捷键、路由
 - `clipboard-search`：Tantivy、查询解析、分页
 - `clipboard-ocr`：OCR 抽象与实现
 - `clipboard-sync`：同步/备份/加密/outbox
-- `clipboard-platform-win`：托盘、全局快捷键、剪贴板监听、窗口特效（`#[cfg(windows)]`）
+- `clipboard-platform-win` / `clipboard-platform-mac` / `clipboard-platform-linux`：托盘、全局快捷键、剪贴板监听、窗口特效（按 `#[cfg]` 分平台，共享 trait 放在 `clipboard-platform`）
 - `clipboard-ui`：组件与主题（依赖 `rune`、`rune-kit`）
 - `clipboard-app`：`main.rs` + `AppSpec` + 路由 + 生命周期
 
@@ -252,8 +254,9 @@ rune/
 ### 6.2 目标
 
 - `Theme` 结构体：颜色 token、间距刻度、圆角、字号、阴影、动效曲线
-- 语义 token 命名与现有 CSS 变量一一对应（迁移可核对）
+- 语义 token 命名与现有 CSS 变量一一对应（迁移可核对，共 41 个已存在的 `--*` 变量，见 6.8）
 - 主题切换 = 换 `Theme` 实例 + 重绘，无 CSSOM
+- 用户可覆盖的子集由 ADR-01 定义；内部 token 不暴露
 
 ### 6.3 布局映射
 
@@ -286,17 +289,23 @@ rune/
 
 阴影、边框、渐变、透明度、模糊（backdrop）、圆角、选中态、hover 态、禁用态、焦点环、滚动条外观。
 
-### 6.8 自定义 CSS（**最大缺口**）
+### 6.8 自定义 CSS → token 覆盖（**已决策：方案 B**）
 
 现状（`docs/CUSTOM_CSS.md`）：用户可写选择器/嵌套/`@media`/动画，普通声明自动提升 `!important`，上限 65,536 UTF-16。
 
-| 选项                 | 描述                                                 | 代价                 |
-| -------------------- | ---------------------------------------------------- | -------------------- |
-| A. 砍掉              | 只保留内置主题预设 + 少量可调参数                    | 功能倒退，需产品决策 |
-| B. 受限 DSL          | 把用户配置降级为「颜色/圆角/字号/密度」等 token 覆盖 | 中等，可解释         |
-| C. 自研 CSS 子集引擎 | 解析选择器并映射到 Rune 元素树                       | 高，不建议           |
+**ADR-01：改为 token 覆盖，不实现 CSS 引擎。**（用户已确认；ADR-08 接受主题包 JSON）
 
-**这是 M0 之前必须拍板的决策**，直接决定 6.2 的 token 设计是否需要暴露给用户。
+- 用户改的是**枚举过的 token 集合**，不是选择器；保存后立即作用于全部窗口
+- token 名与现有 CSS 变量 **1:1 对齐**，迁移与回归可逐项核对：
+  - 颜色：`--accent`、`--bg-app`、`--bg-settings`、`--surface-bg`、`--card-bg`、`--input-bg`、`--statusbar-bg`、`--hover-bg`、`--selection-color`、`--border-color`、`--border-subtle`、`--text-primary` / `--text-secondary` / `--text-muted` / `--text-faint`、`--placeholder-color`、`--danger-color` / `--success-color` / `--warning-color`、`--favorite-color`、`--scrollbar-color`、`--modal-scrim`、`--shadow-float`
+  - 字号：`--font-size-base`、`--font-size-cardTitle`、`--font-size-cardPreview`、`--font-size-secondary`、`--font-size-small`、`--font-size-tiny`
+  - 代码配色：`--code-bg`、`--code-fg`、`--code-gutter-bg`、`--code-comment`、`--code-keyword`、`--code-string`、`--code-number`、`--code-function`、`--code-type`、`--code-variable`、`--code-attr`、`--code-tag`、`--code-heading`、`--code-meta`、`--code-line-number`
+- 新增非颜色 token（原 CSS 无对应）：`radius-card`、`radius-panel`、`radius-control`、`density`（行高/间距倍率）、`animation-scale`
+- 编辑体验：颜色选择器 + 数值输入 + 实时预览；**不提供**任意 CSS 文本输入
+- 持久化：`general.themeOverrides`（JSON）+ `general.themePack`；校验失败保留旧值
+- 兼容：旧 `general.customCss` 不清空、不再应用；首次进入给出一次性提示
+- 明确不做：`@import`、任意选择器、动画关键帧、字体面
+- 主题包（ADR-08）：token 预设的导入/导出 JSON，可整体切换；内置若干预设
 
 ### 6.9 迁移校验
 
@@ -339,13 +348,16 @@ rune/
 
 - 托盘图标 + 菜单（显示/隐藏、暂停监听、设置、退出）
 - 菜单项动态状态（暂停勾选）
-- 保留现有 `SystemTray` 行为语义；Rune 有 `tray` 模块
+- **ADR-04：优先用 Rune 内置 `tray`**，统一菜单模型与事件循环；`tray-icon` 仅作回退
+- 保留现有 `SystemTray` 行为语义（含「关闭=隐藏」）
 
 ### 7.5 快捷键
 
 - 全局快捷键（呼出/粘贴上一条等）注册与冲突处理
 - 窗口内快捷键表（`src/lib/utils/keyboard/` + 后端 `keyboard/`）
 - 用户自定义键位持久化与展示
+- **ADR-04：优先用 Rune 内置 `hot`**；现有 `global-hotkey` 0.10 依赖仅作回退
+- 回退条件：任一平台缺冲突检测、按下/抬起语义不一致，或多键组合不可用
 
 ### 7.6 多窗口
 
@@ -364,11 +376,11 @@ rune/
 - Toast、确认对话框、输入对话框、进度（后台操作）
 - 统一到 `rune::message_dialog` + 自建 toast 队列
 
-### 7.9 更新（缺口）
+### 7.9 更新
 
-- 现状：Tauri updater 语义（检查/下载/静默安装）
-- Rune：无内置；方案 = 自建「检查版本 → 下载 → 调用 NSIS 安装包」
-- 需保留签名校验与回滚策略
+- 现状（已核实）：`commands/update.rs` 用 `reqwest` 直连 GitHub / GitCode 的 release API，`semver` 比较版本，返回 `UpdateInfo`；**只有检查，没有下载/静默安装**，UI 打开 release 页面
+- **ADR-03：复用现有 Rust 侧逻辑**，只去掉 `#[tauri::command]` 包装；不引入 Tauri updater
+- 应用内下载安装（NSIS/dmg/AppImage）不在本次范围，单独立项（见 Q10）
 
 ### 7.10 CLI / HTTP API
 
@@ -396,7 +408,10 @@ rune/
 
 ### 8.1 自定义 CSS
 
-见 6.8；补充：若选 B，需要定义 token 白名单、校验、持久化与跨窗口应用。
+已决：token 覆盖（ADR-01），白名单与命名见 6.8。
+
+- 额外设计：token 校验（颜色格式/数值范围）、跨窗口广播、旧 `customCss` 迁移提示
+- 校验用例：非法颜色回退、超范围字号钳制、导入主题包缺字段、旧配置存在但未启用
 
 ### 8.2 Markdown 渲染
 
@@ -580,22 +595,22 @@ rune/
 - 图片/文件预览、富文本、Markdown、代码高亮、OCR 入口
 - **验收**：10 类内容类型逐项对照（文本/链接/HTML/RTF/图片/多文件/文件夹/颜色/代码/Markdown）
 
-### M6 打包与更新（10–20 人日）
+### M6 打包与更新（12–22 人日）
 
-- NSIS 安装包、签名、便携版、卸载清理
-- 自建更新检查/下载/安装
-- CI：Windows 构建 + 产物上传
-- **验收**：全新机器安装→运行→升级→卸载 全链路
+- Windows NSIS、macOS dmg + 公证、Linux deb/AppImage；签名、便携版、卸载清理
+- 复用现有更新检查（ADR-03），只做 UI 与版本号展示
+- CI：三平台矩阵构建 + 产物上传
+- **验收**：三平台各自「全新安装→运行→卸载」全链路
 
-### M7 平台与候选发布（10–20 人日）
+### M7 平台与候选发布（25–40 人日）
 
-- macOS/Linux 适配或明确只支持 Windows
-- 无障碍、DPI、多显示器、长时稳定性（24h）
+- Windows / macOS / Linux 三平台适配（ADR-02）：托盘、快捷键、剪贴板监听、窗口特效、文件对话框
+- 无障碍、DPI、多显示器、Wayland/X11、长时稳定性（24h）
 - **验收**：发布候选清单全绿
 
 ### 汇总
 
-- 合计 **约 76–127 人日**，加 30% 缓冲 ≈ **100–165 人日**（4.5–7.5 个月单人）
+- 合计 **约 103–164 人日**，加 30% 缓冲 ≈ **134–213 人日**（6–9.5 个月单人）
 
 ---
 
@@ -617,7 +632,8 @@ rune/
 
 ### 12.4 平台
 
-- Windows 10/11 必测；macOS/Linux 视第 18 章决策
+- Windows 10/11、macOS（Intel + Apple Silicon）、Linux（X11 + Wayland）均为一等公民（ADR-02）
+- 每个平台的托盘/快捷键/剪贴板/窗口特效必须在该平台 CI 或真机上验收，编译通过不算完成
 
 ### 12.5 数据安全
 
@@ -665,19 +681,20 @@ rune/
 
 ## 14. 风险登记册
 
-| ID  | 风险                                | 概率 | 影响 | 缓解                               | 触发条件                    |
-| --- | ----------------------------------- | ---- | ---- | ---------------------------------- | --------------------------- |
-| R01 | Rune pre-release 频繁破坏性变更     | 高   | 高   | pin rev + 季度升级窗口 + 隔离 fork | 一个月内 3 次无法构建       |
-| R02 | Windows 成熟度不足（IME/托盘/材质） | 中   | 高   | M1/M4 前置闸门                     | M1 闸门失败                 |
-| R03 | 无 CSS 引擎，自定义 CSS 无法迁移    | 确定 | 高   | M0 前做产品决策（6.8）             | 决策为「必须等价」          |
-| R04 | 无 updater/打包                     | 确定 | 中   | M6 自建 + 复用现有 NSIS 脚本       | 签名/增量更新不可行         |
-| R05 | `[patch.crates-io]` 维护成本        | 高   | 中   | 记录 vendor 脚本与升级步骤         | 每次上游 bump 需改 5+ crate |
-| R06 | 中文 IME 边缘场景                   | 中   | 高   | M1 专项验收                        | 候选窗错位/组合期丢字       |
-| R07 | 无障碍退化                          | 中   | 中   | AccessKit + Narrator 测试          | 主路径不可键盘完成          |
-| R08 | 迁移期双前端维护                    | 高   | 中   | 限时分支 + 冻结新功能              | 分支超过 3 个月             |
-| R09 | 数据兼容破坏                        | 低   | 高   | 只加字段不改语义 + 回退测试        | schema 变更未兼容           |
-| R10 | 团队不熟悉 Rune，迭代变慢           | 高   | 中   | 先 spike + 组件库化                | M3 超期 50%                 |
-| R11 | 构建时间/CI 成本上升                | 中   | 低   | sccache + 精简 workspace           | 单次构建 > 10min            |
+| ID  | 风险                                        | 概率 | 影响 | 缓解                               | 触发条件                    |
+| --- | ------------------------------------------- | ---- | ---- | ---------------------------------- | --------------------------- |
+| R01 | Rune pre-release 频繁破坏性变更             | 高   | 高   | pin rev + 季度升级窗口 + 隔离 fork | 一个月内 3 次无法构建       |
+| R02 | Rune 在 Windows 成熟度不足（IME/托盘/材质） | 中   | 高   | M1/M4 前置闸门                     | M1 闸门失败                 |
+| R03 | token 覆盖无法满足 CSS 用户                 | 中   | 中   | 主题包 + 迁移提示（ADR-01/08）     | 用户强烈要求选择器能力      |
+| R04 | 三平台打包/签名/公证链路                    | 确定 | 中   | M6 逐平台补齐                      | 公证或签名不可行            |
+| R05 | `[patch.crates-io]` 维护成本                | 高   | 中   | 记录 vendor 脚本与升级步骤         | 每次上游 bump 需改 5+ crate |
+| R06 | 中文 IME 边缘场景                           | 中   | 高   | M1 专项验收                        | 候选窗错位/组合期丢字       |
+| R07 | 无障碍退化                                  | 中   | 中   | AccessKit + Narrator 测试          | 主路径不可键盘完成          |
+| R08 | 迁移期双前端维护                            | 高   | 中   | 限时分支 + 冻结新功能              | 分支超过 3 个月             |
+| R09 | 数据兼容破坏                                | 低   | 高   | 只加字段不改语义 + 回退测试        | schema 变更未兼容           |
+| R10 | 团队不熟悉 Rune，迭代变慢                   | 高   | 中   | 先 spike + 组件库化                | M3 超期 50%                 |
+| R11 | 构建时间/CI 成本上升                        | 中   | 低   | sccache + 精简 workspace           | 单次构建 > 10min            |
+| R12 | 三平台维护成本（矩阵翻三倍）                | 高   | 中   | 平台 crate 隔离 + CI 矩阵          | 单平台回归频繁              |
 
 ---
 
@@ -685,7 +702,9 @@ rune/
 
 ### 15.1 分支定位
 
-- `rune`：长期实验分支，**不合并回 `v1.8.x`**，除非 M7 通过
+- `rune`：实验分支。**ADR-05：先按限时 spike 执行，M2 结束时评估**是否长期并存
+- 不合并回 `v1.8.x`，除非 M7 通过
+- **ADR-06：预览构建独立**——独立 identifier `com.clipboard.desktop.rune`、独立数据目录、独立单实例锁，可与正式版同时运行
 - 期间 `v1.8.x` 继续修复 bug；`rune` 定期 rebase 或 cherry-pick 关键修复
 
 ### 15.2 目录策略
@@ -725,8 +744,8 @@ rune/
 | 列表 + 搜索 + 详情  | 20–30 |
 | 设置 28 面板        | 20–30 |
 | 编辑器 + 富内容     | 15–25 |
-| 打包/更新/CI        | 10–20 |
-| 平台/无障碍/打磨    | 10–20 |
+| 打包/更新/CI        | 12–22 |
+| 平台/无障碍/打磨    | 25–40 |
 
 ### 16.2 并行边界
 
@@ -746,23 +765,56 @@ rune/
 满足任一即停止投入并归档分支：
 
 1. M1 闸门失败：中文 IME 在搜索框不可用，或主窗口工作集 > 200 MiB
-2. 自定义 CSS 被判定为必须等价保留（无技术路径）
-3. Rune 连续两个月无法在 Windows 稳定构建/运行
+2. token 覆盖 + 主题包（ADR-01/08）被判定无法满足用户核心诉求
+3. Rune 连续两个月无法在任一目标平台稳定构建/运行
 4. 累计投入超过 40 人日仍未通过 M2 行为对照
-5. 上游停止维护或改为不兼容许可
+5. 三平台维护成本导致里程碑连续两个阶段超期 50% 以上
+6. 上游停止维护或改为不兼容许可
 
 ---
 
-## 18. 待定问题（Open Questions）
+## 18. 决策记录（ADR）与遗留问题
 
-- Q1 自定义 CSS：A 砍掉 / B token 化 / C 自研子集？
-- Q2 平台范围：只做 Windows，还是保留 macOS/Linux？
-- Q3 更新机制：自建，还是复用现有 updater 的 Rust 侧逻辑？
-- Q4 是否保留 Tauri 的 tray/global-shortcut 独立 crate（它们不依赖 WebView）？
-- Q5 `rune` 分支是限时 spike（3 个月）还是长期并存？
-- Q6 是否需要「双前端共存」的预览构建给用户试用？
-- Q7 数据库是否需要为 UI 增加只读视图/查询接口？
-- Q8 是否接受把「自定义 CSS」迁移为「主题包（预设 JSON）」？
+### 18.1 已决事项
+
+| ID     | 议题            | 结论                                                  | 依据                                                              |
+| ------ | --------------- | ----------------------------------------------------- | ----------------------------------------------------------------- |
+| ADR-01 | 自定义 CSS      | **token 覆盖（方案 B）**，不做 CSS 引擎               | 无 CSS 引擎；按 6.8 的白名单保留可调性                            |
+| ADR-02 | 平台范围        | **Windows / macOS / Linux 三平台一等公民**            | 现有 51 个文件含 macOS `cfg`、73 个含 Linux `cfg`，不宜收缩       |
+| ADR-03 | 更新机制        | **复用现有 Rust 检查逻辑**，不引入 Tauri updater      | `commands/update.rs` 已用 `reqwest` + `semver` 直连 release API   |
+| ADR-04 | 托盘/全局快捷键 | **优先 Rune 内置 `tray`/`hot`**，外部 crate 仅回退    | 单一事件循环、统一菜单模型；`global-hotkey` 0.10 已在依赖中作后备 |
+| ADR-05 | 分支生命周期    | **先按限时 spike 执行，M2 结束时评估**                | 投入与风险尚未量化                                                |
+| ADR-06 | 预览构建        | **本分支独立构建**，独立 identifier/数据目录/单实例锁 | 避免两个前端同写 SQLite/WAL                                       |
+| ADR-07 | UI 只读查询接口 | **不新增**，UI 直接调用现有仓储层                     | 少一层维护；Q7 已确认                                             |
+| ADR-08 | 主题包          | **接受 JSON 主题包**（token 预设导入/导出）           | 与 ADR-01 同一机制                                                |
+
+### 18.2 决策细节与回退条件
+
+**ADR-03 更新机制**
+
+- 现状已核实：`check_for_update` / `get_release` 用 `reqwest` 请求 GitHub / GitCode release API，`semver` 比较版本，返回 `UpdateInfo`；**没有下载/静默安装**，UI 只是打开 release 页面
+- 迁移动作：删除 `#[tauri::command]` 包装，逻辑整体保留
+- 未来若做应用内下载安装，单独立项（Windows NSIS / macOS dmg / Linux AppImage），不阻塞本次迁移
+
+**ADR-04 托盘与快捷键**
+
+- Rune 的 `tray`/`hot` 与自身事件循环、菜单模型一体，能直接反映 UI 状态
+- 外部 `tray-icon` + `global-hotkey` 需与 Rune 消息泵共存，多一套生命周期与 DPI 处理
+- 回退触发：M4 时任一平台缺动态菜单、图标模板态、快捷键冲突检测或多键组合
+
+**ADR-05 / ADR-06 分支与预览构建**
+
+- 预览版 identifier：`com.clipboard.desktop.rune`
+- 数据目录独立；首次启动提供「从现有安装复制数据」入口（只读源库，复制后源库关闭）
+- 独立单实例锁，允许与正式版同时运行
+- 预览版数据可丢弃，不承诺与正式版双向同步
+
+### 18.3 遗留问题
+
+- Q9 主题包是否提供导入/导出 UI，还是只做内置预设？
+- Q10 应用内下载安装是否进入 2.0 范围？
+- Q11 macOS 签名/公证与 Linux 分发格式（deb/AppImage/Flatpak）由谁维护？
+- Q12 预览构建是否需要一个独立的「复制数据」命令行入口（便于自动化测试）？
 
 ---
 
