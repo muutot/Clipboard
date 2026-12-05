@@ -83,6 +83,20 @@ const FILTERS: [HistoryFilterKind; 7] = [
     HistoryFilterKind::Recycle,
 ];
 
+/// Dictionary key for one filter chip. Kept separate from `HistoryFilterKind::as_str` so the
+/// headless El key (`m1-filter-{as_str}`) stays byte-stable while only the caption localizes.
+fn filter_label_key(kind: HistoryFilterKind) -> &'static str {
+    match kind {
+        HistoryFilterKind::All => "filter.all",
+        HistoryFilterKind::Text => "filter.text",
+        HistoryFilterKind::Links => "filter.link",
+        HistoryFilterKind::Images => "filter.image",
+        HistoryFilterKind::Files => "filter.file",
+        HistoryFilterKind::Favorite => "filter.favorite",
+        HistoryFilterKind::Recycle => "filter.deleted",
+    }
+}
+
 // View-local dismissal memory for the search suggestion panel. Rune keeps no UI state outside
 // `State`, and `main.rs` is not owned by this module, so a thread-local is the smallest way to
 // make "click a suggestion / press Esc closes the panel" work without adding a State field.
@@ -101,29 +115,21 @@ thread_local! {
     static ONBOARDING_DISMISSED: Cell<bool> = const { Cell::new(false) };
 }
 
-// View-local source mapping rule set. The released app loads ordered user rules from the
-// `sourceMapping` config group (edited in Capture → Web source settings) and renames browser
-// captures via `resolveName` (`source-mapping.svelte.ts:39-58`). Rune's `State` has no rule field
-// and `main.rs` is not owned here, so the preview keeps the set empty: `resolve_source` then
-// returns the raw name verbatim and display is unchanged. This mirrors the suggestions thread-local
-// above; a future rule entry point can turn it into a `RefCell<Vec<…>>` without touching `State`.
-thread_local! {
-    static SOURCE_RULES: Vec<clipboard_core::source_map::SourceRule> = const { Vec::new() };
-}
-
 /// Apply the released app's ordered source-mapping rules to a raw source name. The rule slice is
-/// passed explicitly so the same path is unit-testable with real rules even though the preview's
-/// view-local set is empty. Domain rules match exact / `.` subdomain suffix, keyword rules use
-/// case-insensitive substring containment, and the first hit wins (`source_map.rs:68-90`).
+/// passed explicitly so the same path is unit-testable with real rules independent of `State`.
+/// Domain rules match exact / `.` subdomain suffix, keyword rules use case-insensitive substring
+/// containment, and the first hit wins (`source_map.rs:68-90`).
 fn resolve_display_source(raw: &str, rules: &[clipboard_core::source_map::SourceRule]) -> String {
     clipboard_core::source_map::resolve_source(raw, rules)
 }
 
-/// Preview display path: empty rule set means the raw `source_app` renders unchanged. Kept
-/// non-`pub` but reachable from the `ui_detail` child module via `super::display_source`, so the
-/// detail meta can route through the same resolver when its owner picks it up.
-fn display_source(raw: &str) -> String {
-    SOURCE_RULES.with(|rules| resolve_display_source(raw, rules))
+/// Display path for every `source_app` in the UI (list rows and detail meta). F05: the rules now
+/// live in `State` (`main.rs`), loaded from the settings store and editable through
+/// `State::add_source_rule` / `remove_source_rule`. With no rules the core resolver returns the
+/// raw name verbatim, so an untouched profile renders byte-for-byte as before. Kept non-`pub` but
+/// reachable from the `ui_detail` child module via `super::display_source`.
+fn display_source(raw: &str, state: &State) -> String {
+    resolve_display_source(raw, state.source_rules())
 }
 
 fn dismiss_suggestions(state: &State) {
@@ -192,9 +198,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// Source applications already present in the loaded history rows. The released app's
-/// suggestion model also blends recent search terms and item tags; the Rune `State` has no field
-/// for either, so this wrapper deliberately passes an empty history/tag slice instead of
-/// inventing data. Wiring those pools needs a State field and belongs to `main.rs`'s owner.
+/// suggestion model also blends recent search terms and item tags: recent terms now come from
+/// `State::search_history()` (main.rs), while tags are still unavailable — `HistoryRow` carries no
+/// tag field, so this wrapper returns an empty tag slice rather than inventing data. Wiring the
+/// tag pool needs a schema/column change outside this task's two-file scope.
 fn suggestion_pools(rows: &[HistoryRow]) -> (Vec<String>, Vec<String>) {
     let mut apps = Vec::new();
     for row in rows {
@@ -287,9 +294,15 @@ fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
         return el().key("m1-search-suggestions-hidden");
     }
     let (apps, tags) = suggestion_pools(&state.rows);
-    // History/tag pools stay empty: State exposes no search-history or tag slice. See
-    // `suggestion_pools` and the handoff report.
-    let suggestions = suggest(query, &[], &apps, &tags, DEFAULT_SUGGESTION_LIMIT);
+    // F14: feed the real recent-query pool from State so "recent" suggestions appear. Tags stay
+    // empty: `HistoryRow` has no tag field, so there is no honest source for that pool yet.
+    let suggestions = suggest(
+        query,
+        state.search_history(),
+        &apps,
+        &tags,
+        DEFAULT_SUGGESTION_LIMIT,
+    );
     let visible = suggestions_visible(state, &suggestions);
     if !visible {
         return el().key("m1-search-suggestions-hidden");
@@ -332,7 +345,7 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
             .px(4.0)
             .color(palette.text_primary)
             .label(if searching {
-                "Search clipboard history"
+                state.t("app.searchPlaceholder")
             } else {
                 "Search"
             })
@@ -343,7 +356,7 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
             row()
                 .key("m1-search-clear")
                 .role("button")
-                .label("Clear search")
+                .label(state.t("app.clearSearch"))
                 .size(22.0, 22.0)
                 .center()
                 .radius(11.0)
@@ -416,6 +429,7 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
                 .children(FILTERS.iter().copied().map(|kind| {
                     filter_tab(
                         kind.as_str(),
+                        state.t(filter_label_key(kind)),
                         state.active_filter == kind,
                         palette,
                         move |s| s.set_filter(kind),
@@ -445,7 +459,7 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
         })
         .child(secondary_button(
             "m1-open-settings",
-            "Settings",
+            state.t("toolbar.settings"),
             palette,
             |state, _| {
                 if let Some(handle) = &state.settings_window {
@@ -479,13 +493,14 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
 }
 
 fn filter_tab(
+    key_label: &'static str,
     label: &'static str,
     active: bool,
     palette: Palette,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
     row()
-        .key(format!("m1-filter-{label}"))
+        .key(format!("m1-filter-{key_label}"))
         .role("tab")
         .label(label)
         .checked(active)
@@ -572,13 +587,13 @@ fn history_list(state: &State, palette: Palette) -> El {
                         .border(1.0, palette.border_subtle),
                 )
                 .child(
-                    text("No clipboard history yet")
+                    text(state.t("app.noRecords"))
                         .key("m1-empty-title")
                         .font(type_::TITLE)
                         .color(palette.text_primary),
                 )
                 .child(
-                    text("Copy something, or switch to the preview database to capture.")
+                    text(state.t("app.noRecordsHint"))
                         .key("m1-empty-hint")
                         .font(type_::LABEL)
                         .color(palette.text_muted)
@@ -739,12 +754,12 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         ))
         // Released cards resolve the web source display name through ordered mapping rules
         // (`source-mapping.svelte.ts:39-58`); route the meta line through the same resolver.
-        // The preview rule set is empty, so this renders the raw `source_app` unchanged.
+        // Rules come from `State`, so any persisted/added rule renames every row's source.
         .child(row_text(
             &format!(
                 "{} · {}",
                 history_row_ref.kind,
-                display_source(&history_row_ref.source_app)
+                display_source(&history_row_ref.source_app, state)
             ),
             meta_font,
             palette.text_faint,
@@ -1071,7 +1086,7 @@ fn action_bar(state: &State, palette: Palette) -> El {
         ))
         .child(action_button(
             "m2-copy",
-            "Copy",
+            state.t("card.copy"),
             palette,
             move |state, tx| {
                 if !has_selection {
@@ -1086,7 +1101,7 @@ fn action_bar(state: &State, palette: Palette) -> El {
         ))
         .child(action_button(
             "m2-favorite",
-            "Favorite",
+            state.t("card.favorite"),
             palette,
             move |state, _| {
                 if !has_selection {
@@ -1099,7 +1114,7 @@ fn action_bar(state: &State, palette: Palette) -> El {
         ))
         .child(action_button(
             "m2-delete",
-            "Delete",
+            state.t("card.delete"),
             palette,
             move |state, _| {
                 if !has_selection {
@@ -1112,7 +1127,7 @@ fn action_bar(state: &State, palette: Palette) -> El {
         ))
         .child(action_button(
             "m2-restore",
-            "Restore",
+            state.t("card.restore"),
             palette,
             move |state, _| {
                 if !has_selection {
@@ -1218,11 +1233,15 @@ fn status_bar(state: &State, palette: Palette) -> El {
                 .truncate(),
         )
         .child(
-            text(format!("{} rows", state.rows.len()))
-                .key("m1-status-count")
-                .font(type_::LABEL)
-                .color(palette.text_faint)
-                .shrink_by(0.0),
+            text(
+                state
+                    .t("status.recordCount")
+                    .replace("{count}", &state.rows.len().to_string()),
+            )
+            .key("m1-status-count")
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .shrink_by(0.0),
         )
 }
 
@@ -1360,13 +1379,46 @@ fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_source, resolve_display_source, row_line_height, row_text_line,
+        display_source, filter_label_key, resolve_display_source, row_line_height, row_text_line,
         row_type_badge_color, search_input_width, short_data_root, sized, suggestion_pools,
         theme_is_dark, theme_label, virtual_row_height,
     };
+    use crate::HistoryFilterKind;
     use crate::tokens::NumberTokens;
     use clipboard_core::source_map::SourceRule;
     use rune::tok::type_;
+
+    #[test]
+    fn filter_labels_use_dictionary_keys_without_changing_el_keys() {
+        // Every filter chip resolves to a real dictionary key, and its `as_str()` (the headless
+        // El key suffix) keeps its exact historical value — only the visible caption localizes.
+        // The strings.rs UTs cover EN/ZH values for every key; here we pin the wiring itself.
+        let cases = [
+            (HistoryFilterKind::All, "filter.all", "All", "全部"),
+            (HistoryFilterKind::Text, "filter.text", "Text", "文本"),
+            (HistoryFilterKind::Links, "filter.link", "Links", "链接"),
+            (HistoryFilterKind::Images, "filter.image", "Images", "图片"),
+            (HistoryFilterKind::Files, "filter.file", "Files", "文件"),
+            (
+                HistoryFilterKind::Favorite,
+                "filter.favorite",
+                "Favorite",
+                "收藏",
+            ),
+            (
+                HistoryFilterKind::Recycle,
+                "filter.deleted",
+                "Recycle",
+                "回收站",
+            ),
+        ];
+        for (kind, key, as_str, zh) in cases {
+            assert_eq!(filter_label_key(kind), key);
+            assert_eq!(kind.as_str(), as_str, "El key must not change");
+            assert_ne!(crate::strings::get("en", key), key, "EN arm missing");
+            assert_eq!(crate::strings::get("zh-CN", key), zh, "ZH arm drifted");
+        }
+    }
 
     #[test]
     fn row_type_badge_matches_released_icon_colours() {
@@ -1528,13 +1580,37 @@ mod tests {
         assert_eq!(search_input_width(50.0, true), 0.0);
     }
 
+    /// Builds a headless State carrying real rules, so the display path is tested with the same
+    /// State the view renders (not a fabricated view-local set).
+    fn state_with_source_rules(rules: Vec<SourceRule>) -> crate::State {
+        let mut state = crate::State::placeholder_init();
+        state.source_rules = rules;
+        state
+    }
+
     #[test]
     fn preview_display_source_is_raw_with_empty_rules() {
-        // No UI entry point edits the preview rule set yet, so the display path must be a
-        // byte-for-byte pass-through of the row's `source_app` (no fabricated rules).
-        assert_eq!(display_source("VS Code"), "VS Code");
-        assert_eq!(display_source("docs.example.com"), "docs.example.com");
-        assert_eq!(display_source(""), "");
+        // A profile with no persisted rules is a byte-for-byte pass-through of `source_app`.
+        let state = state_with_source_rules(Vec::new());
+        assert_eq!(display_source("VS Code", &state), "VS Code");
+        assert_eq!(
+            display_source("docs.example.com", &state),
+            "docs.example.com"
+        );
+        assert_eq!(display_source("", &state), "");
+    }
+
+    #[test]
+    fn display_source_applies_rules_loaded_from_state() {
+        // F05: the list/detail display path reads State's ordered rules, first hit wins.
+        let state = state_with_source_rules(vec![
+            SourceRule::domain("example.com", "Example"),
+            SourceRule::keyword("pull request", "GH PRs"),
+        ]);
+        assert_eq!(display_source("docs.example.com", &state), "Example");
+        assert_eq!(display_source("notexample.com", &state), "notexample.com");
+        assert_eq!(display_source("Fix a PULL REQUEST", &state), "GH PRs");
+        assert_eq!(display_source("mozilla.org", &state), "mozilla.org");
     }
 
     #[test]

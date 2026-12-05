@@ -13,6 +13,7 @@ mod cli;
 mod palette;
 mod rich;
 mod secondary;
+mod strings;
 #[cfg(test)]
 mod test_support;
 mod tokens;
@@ -33,6 +34,7 @@ use clipboard_core::repair::check_integrity_file;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_inventory::SettingsInventory;
 use clipboard_core::settings_search::SearchIndex;
+use clipboard_core::source_map::{SourceRule, SourceRuleKind};
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
     App, AppHandle, AppSpec, CloseResponse, Image, ImageCache, Key, KeyEvent, SharedWindowSpec,
@@ -61,6 +63,17 @@ const DEFAULT_MAX_ITEM_COUNT: u32 = 10_000;
 /// `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` (minutes east of UTC, e.g. 480 for Asia/Shanghai). When
 /// absent or malformed it defaults to 0, which keeps the historical UTC-frame semantics.
 const TZ_OFFSET_ENV: &str = "CLIPBOARD_RUNE_TZ_OFFSET_MINUTES";
+/// F14: number of recent *applied* search queries retained for the suggestion pool. The released
+/// app keeps 8 (`src/lib/utils/search/search-history.ts:7`), but this preview deliberately keeps
+/// 20 so short sessions do not evict older terms; `suggest` still caps display at
+/// `DEFAULT_SUGGESTION_LIMIT` (8). In-memory only (see `State::search_history`), so a restart
+/// starts with an empty pool.
+const SEARCH_HISTORY_LIMIT: usize = 20;
+/// F05: settings-store key for the ordered web-source mapping rules. Deliberately NOT
+/// `capture.sourceMapping`: that id is an inventory `custom` (read-only) field, and
+/// `SettingsInventory::validate_store` drops any stored value for it on load. A separate key
+/// survives validation while the `capture.sourceMapping` UI placeholder stays untouched.
+const SOURCE_RULES_KEY: &str = "capture.sourceMappingRules";
 
 /// Parses the injected local UTC offset once per refresh. Pure over its input so it can be unit
 /// tested without touching the process environment (whose mutation is racy under parallel tests).
@@ -136,6 +149,10 @@ struct State {
     config: PreviewConfig,
     config_source: String,
     data_root: String,
+    /// F56: interface language tag from `config.general.language` (`system`, `zh-CN`, `en`, ...).
+    /// `strings::get` normalizes this to a dictionary language; `system` and unknown tags fall
+    /// back to English until a later pass wires OS-locale detection.
+    language: String,
     // M1 main path.
     search: TextEdit,
     database_path: PathBuf,
@@ -161,6 +178,12 @@ struct State {
     /// When the latest pending text was first seen. Drives the 300 ms quiet period; `Instant`
     /// rather than Rune's frame clock so tests need no window/timer plumbing.
     query_changed_at: Option<Instant>,
+    /// F14: recent *applied* queries, newest first, for the suggestion panel's "recent" pool.
+    /// In-memory only: the released app persists its history in localStorage, but this preview has
+    /// no equivalent State-backed store to write without touching files outside this task's scope,
+    /// so it intentionally resets on restart. `push_search_history` dedups case-insensitively and
+    /// caps the list at `SEARCH_HISTORY_LIMIT` (20).
+    search_history: Vec<String>,
     // M2: preview-owned writable store (ADR-06). Never points at the released database.
     preview_database_path: PathBuf,
     store: Option<WriteStore>,
@@ -189,6 +212,15 @@ struct State {
     /// Title rename (Tauri `DetailPanel.svelte:515-565`): a dedicated draft so renaming never
     /// shares the body editor's `TextEdit` (agent-115's per-window binding lesson).
     pub title_draft: DraftEdit,
+    /// F13 detail-pane find: a bare `TextEdit` (no `DraftEdit` — there is no save/cancel cycle).
+    /// Owned here so Rune's `text_input.on_edit` can bind it and the Span highlighter can read the
+    /// query straight from `state` instead of a view-local thread-local. Cleared on `close_detail`.
+    pub detail_find: TextEdit,
+    /// F05: ordered web-source mapping rules. The single source of truth for every `source_app`
+    /// display name (list rows and detail pane); loaded from the settings store at startup and
+    /// persisted on every mutation. Core's `SourceRule` has no serde derives, so the JSON codec
+    /// lives here in the app rather than in `clipboard-core` (which is not owned by this task).
+    pub source_rules: Vec<SourceRule>,
 }
 
 /// Selection-derived media state: the image decoder handle, its waker, and the parsed file list.
@@ -247,6 +279,13 @@ impl HistoryFilterKind {
 }
 
 impl State {
+    /// F56: translate `key` into the active interface language. Thin wrapper over the pure
+    /// dictionary so view code can call `state.t("filter.all")` without importing `strings`.
+    /// Returns a `&'static str`, so callers can pass it straight to Rune's text widgets.
+    pub fn t(&self, key: &str) -> &'static str {
+        strings::get(&self.language, key)
+    }
+
     fn new(
         config: PreviewConfig,
         config_source: String,
@@ -278,10 +317,14 @@ impl State {
         } else {
             inventory.search_entries()
         };
+        // F56: capture the persisted language before `config` moves into `Self`; `strings::get`
+        // treats `system`/unknown tags as English until OS-locale detection is wired in a later pass.
+        let language = config.general.language.clone();
         let mut state = Self {
             config,
             config_source,
             data_root: data_root.display().to_string(),
+            language,
             search: TextEdit::new(""),
             database_path,
             rows: Vec::new(),
@@ -293,6 +336,7 @@ impl State {
             applied_query: String::new(),
             pending_query: None,
             query_changed_at: None,
+            search_history: Vec::new(),
             preview_database_path,
             store,
             use_preview: false,
@@ -304,6 +348,8 @@ impl State {
             float_window: None,
             detail_draft: DraftEdit::default(),
             title_draft: DraftEdit::default(),
+            detail_find: TextEdit::new(""),
+            source_rules: Vec::new(),
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),
@@ -402,7 +448,14 @@ impl State {
         }
         // Store the same trimmed value the query used, not the raw text: leading/trailing-space
         // edits then compare equal in `query_changed` and never schedule a redundant refresh.
-        self.applied_query = self.search.text.trim().to_owned();
+        let applied = self.search.text.trim().to_owned();
+        // F14: record the query only when it actually changes, so a refresh triggered by a filter
+        // toggle or a write action does not reshuffle the recent pool. An empty query is not a
+        // search term and is never recorded. `push_search_history` owns dedup and the cap.
+        if applied != self.applied_query {
+            self.push_search_history(&applied);
+        }
+        self.applied_query = applied;
         self.pending_query = None;
         self.query_changed_at = None;
     }
@@ -485,6 +538,109 @@ impl State {
         &self.ignored_apps
     }
 
+    // ---- F05: ordered web-source mapping rules --------------------------------------------
+    //
+    // `clipboard_core::source_map::SourceRule` deliberately has no serde derives (core is not
+    // owned by this task). The settings store persists `serde_json::Value`, so the codec below
+    // encodes each rule as `{"matchPattern","replacement","kind"}` with the kind as the lowercase
+    // string `"domain"`/`"keyword"`, and `load_source_rules` reverses it defensively. This keeps
+    // the JSON shape identical to the released build's `SourceMappingRule` and needs no core edit.
+
+    /// Read-only view of the ordered rules, used by `view::display_source`.
+    pub fn source_rules(&self) -> &[SourceRule] {
+        &self.source_rules
+    }
+
+    /// Appends a domain rule (first hit wins, so order is insertion order). Blank patterns and
+    /// replacements are inert in `resolve_source`, but are rejected here so the persisted list
+    /// never grows useless entries. Returns whether a rule was actually added.
+    pub fn add_source_rule(&mut self, domain_pattern: &str, replacement: &str) -> bool {
+        let pattern = domain_pattern.trim();
+        let name = replacement.trim();
+        if pattern.is_empty() || name.is_empty() {
+            return false;
+        }
+        self.source_rules.push(SourceRule::domain(pattern, name));
+        true
+    }
+
+    /// Appends a keyword rule (case-insensitive substring match). See `add_source_rule` for the
+    /// blank guard and ordering semantics.
+    pub fn add_source_keyword_rule(&mut self, keyword: &str, replacement: &str) -> bool {
+        let pattern = keyword.trim();
+        let name = replacement.trim();
+        if pattern.is_empty() || name.is_empty() {
+            return false;
+        }
+        self.source_rules.push(SourceRule::keyword(pattern, name));
+        true
+    }
+
+    /// Removes the rule at `index`. Returns `false` (no mutation) when the index is out of range.
+    pub fn remove_source_rule(&mut self, index: usize) -> bool {
+        if index >= self.source_rules.len() {
+            return false;
+        }
+        self.source_rules.remove(index);
+        true
+    }
+
+    /// Serializes the current rules into the settings store under `SOURCE_RULES_KEY` and writes
+    /// that store to disk via `SettingsState::save`. The store uses an atomic temp-file rename so
+    /// a crash mid-write cannot truncate other settings.
+    pub fn persist_source_rules(&mut self) -> Result<(), String> {
+        let rules = self
+            .source_rules
+            .iter()
+            .map(|rule| {
+                serde_json::json!({
+                    "matchPattern": rule.match_pattern,
+                    "replacement": rule.replacement,
+                    "kind": match rule.kind {
+                        SourceRuleKind::Domain => "domain",
+                        SourceRuleKind::Keyword => "keyword",
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        self.settings
+            .values
+            .set(SOURCE_RULES_KEY, serde_json::Value::Array(rules));
+        self.settings.save()
+    }
+
+    /// Rebuilds `source_rules` from the persisted JSON array. Called once after
+    /// `SettingsState::load`; malformed entries are skipped rather than aborting startup, so a
+    /// hand-edited settings file cannot break the app. A missing/invalid key leaves the list empty.
+    fn load_source_rules(&mut self) {
+        let Some(value) = self.settings.values.values.get(SOURCE_RULES_KEY) else {
+            return;
+        };
+        let Some(entries) = value.as_array() else {
+            return;
+        };
+        self.source_rules = entries
+            .iter()
+            .filter_map(|entry| {
+                let pattern = entry.get("matchPattern")?.as_str()?;
+                let replacement = entry.get("replacement")?.as_str()?;
+                let kind = match entry.get("kind")?.as_str()? {
+                    "domain" => SourceRuleKind::Domain,
+                    "keyword" => SourceRuleKind::Keyword,
+                    _ => return None,
+                };
+                if pattern.trim().is_empty() || replacement.trim().is_empty() {
+                    return None;
+                }
+                Some(SourceRule {
+                    match_pattern: pattern.to_owned(),
+                    replacement: replacement.to_owned(),
+                    kind,
+                })
+            })
+            .collect();
+    }
+
     /// Ctrl/Cmd+A: check every currently loaded row (search/filter results included).
     pub fn select_all_ids(&mut self) {
         self.selected_ids = self
@@ -505,6 +661,8 @@ impl State {
     /// selection reopens the panel with new content.
     pub fn close_detail(&mut self) {
         self.detail_open = false;
+        // The find query belongs to the open panel; a fresh open starts with an empty filter.
+        self.detail_find.clear();
     }
 
     /// Starts a scaled image preview for the selected row when it is an image resource.
@@ -717,6 +875,47 @@ impl State {
         self.cancel_detail_edit();
         self.refresh();
         Ok(())
+    }
+
+    /// F28: save the current detail as a brand-new row. `WriteStore::save_as_new` skips capture
+    /// dedup with a UUID-style unique id suffix, so saving an unchanged body creates a second
+    /// entry instead of merging onto the source row. The source is the current selection's full
+    /// detail (title + text), not the bounded list preview. `ensure_writable` is the ADR-06 hard
+    /// gate: the released read-only database is never written. Reports through `last_action`,
+    /// refreshes the list and closes the overlay detail panel.
+    pub fn save_detail_as_new(&mut self) -> Result<(), String> {
+        // Gate first: even with no selection, the read-only view must refuse before selection
+        // logic can mask the reason (same ordering as `delete_permanently_selected`).
+        if let Err(error) = self.ensure_writable() {
+            self.report(Err(error.clone()));
+            return Err(error);
+        }
+        let id = match self.selected_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.report(Err(error.clone()));
+                return Err(error);
+            }
+        };
+        let (title, text) = self
+            .detail
+            .as_ref()
+            .map(|detail| (detail.title.clone(), detail.text.clone()))
+            .unwrap_or_default();
+        let result = {
+            let store = self.ensure_writable()?;
+            store
+                .save_as_new(&id, &title, &text)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        match &result {
+            Ok(()) => self.last_action = Some("saved detail as new item".into()),
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        self.close_detail();
+        result
     }
 
     /// Starts a title rename on the selected row using the dedicated draft editor. The current
@@ -1124,6 +1323,30 @@ impl State {
             .expect("pending query has a timestamp");
         now.duration_since(changed_at) >= SEARCH_DEBOUNCE
     }
+
+    /// F14: prepend a newly applied query to the recent-search pool. Dedup is case-insensitive
+    /// (matching `search-history.ts:57-61`), so re-running "Rust" after "rust" moves the single
+    /// entry to the front rather than duplicating it; blank terms are ignored. The list is capped
+    /// at `SEARCH_HISTORY_LIMIT` (20), newest first. Pure over `self.search_history`, so the rule
+    /// is unit-tested directly without touching the database or the UI.
+    fn push_search_history(&mut self, term: &str) {
+        let term = term.trim();
+        if term.is_empty() {
+            return;
+        }
+        let key = term.to_lowercase();
+        self.search_history
+            .retain(|entry| entry.to_lowercase() != key);
+        self.search_history.insert(0, term.to_owned());
+        self.search_history.truncate(SEARCH_HISTORY_LIMIT);
+    }
+
+    /// F14: read-only view of recent applied queries for `suggestion_panel`'s history pool. The
+    /// released app persists this list in localStorage; this preview intentionally keeps it in
+    /// memory only (no file writes outside the preview settings store), so it resets on restart.
+    pub fn search_history(&self) -> &[String] {
+        &self.search_history
+    }
 }
 
 impl SettingsState {
@@ -1404,6 +1627,10 @@ fn main() {
         &paths,
     );
     state.settings.load();
+    // F05: hydrate the source-mapping rules from the settings store after validation has cleaned
+    // it. Uses a separate key from `capture.sourceMapping` so the inventory's read-only validation
+    // cannot drop the persisted rules.
+    state.load_source_rules();
     // Evidence that M1's read-only path actually reached the released database; a missing
     // database is recorded as an error on the status bar, not silently rendered as "no rows".
     logger.info(&format!(
@@ -1610,6 +1837,13 @@ fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
     match event.key {
+        // F13: Ctrl/Cmd+F focuses the detail-pane find input. Guarded by `detail_open` so a closed
+        // panel leaves the chord to Rune's own handlers; checked before Escape so the find key is
+        // claimed even while the overlay's focus trap is active.
+        _ if event.is_command('f') && state.detail_open => {
+            tx.focus_when_shown("m5-detail-find-input", true);
+            true
+        }
         // F31: Escape peels one layer at a time — detail overlay, then multi-selection, then
         // the active list filter, and only on a completely pristine main view closes the window.
         // The detail overlay's own `on_escape` (view.rs detail_overlay) also calls close_detail,
@@ -1908,6 +2142,48 @@ mod tests {
             state.query_changed(),
             "changed text still needs a query (now after the debounce quiet period)"
         );
+    }
+
+    /// F14: recent queries dedup case-insensitively, newest first, and blank terms are ignored.
+    #[test]
+    fn search_history_dedups_case_insensitively_and_skips_blank() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert!(state.search_history().is_empty(), "default pool is empty");
+
+        state.push_search_history("Rust");
+        state.push_search_history("go");
+        state.push_search_history(" rust "); // trims + dedups the earlier "Rust"
+        state.push_search_history(""); // blank is ignored
+        state.push_search_history("   "); // whitespace-only is ignored
+
+        assert_eq!(
+            state.search_history(),
+            &["rust".to_owned(), "go".to_owned()],
+            "case-insensitive re-entry moves the single term to the front"
+        );
+    }
+
+    /// F14: the recent-query pool is capped at `SEARCH_HISTORY_LIMIT` (20), keeping the newest.
+    #[test]
+    fn search_history_is_capped_at_twenty() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        for i in 0..(SEARCH_HISTORY_LIMIT + 5) {
+            state.push_search_history(&format!("term-{i}"));
+        }
+        let history = state.search_history();
+        assert_eq!(history.len(), SEARCH_HISTORY_LIMIT);
+        assert_eq!(history.first().unwrap(), "term-24");
+        assert_eq!(history.last().unwrap(), "term-5");
     }
 
     /// The core 300 ms guarantee: a single keystroke must NOT query on the next frame, and must
@@ -2271,6 +2547,36 @@ mod tests {
 
         // Unknown chords remain unclaimed so Rune's own handlers can use them.
         assert!(!on_key(&mut state, &command_key('z', false), &mut tx));
+    }
+
+    #[test]
+    fn on_key_ctrl_f_routes_to_detail_find_only_while_open() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let mut tx = rune::Tx::default();
+
+        // A closed panel leaves Ctrl+F to Rune's own handlers.
+        assert!(!on_key(&mut state, &command_key('f', false), &mut tx));
+
+        // With the overlay open, the chord is claimed before Escape's peel layer, so detail stays
+        // open. `Tx::focus_when_shown` schedules focus of the find input on the next commit.
+        state.detail_open = true;
+        assert!(on_key(&mut state, &command_key('f', false), &mut tx));
+        assert!(
+            state.detail_open,
+            "Ctrl+F must not close the detail overlay"
+        );
+        // `Key::Command` carries a lowercase letter by contract (rune-edit/keys.rs:290-299);
+        // `is_command` lowercases only its query argument, and `mods.shift` does not affect the
+        // match. A shifted lowercase F still routes to the find input.
+        assert!(
+            on_key(&mut state, &command_key('f', true), &mut tx),
+            "mods.shift does not affect is_command matching"
+        );
     }
 
     #[test]
@@ -2925,5 +3231,179 @@ mod tests {
             .expect("stats");
         assert_eq!(stats.total_items, 1);
         assert_eq!(stats.deleted_items, 0);
+    }
+
+    /// F28: the ADR-06 gate refuses "save as new" while the released (read-only) database is
+    /// selected. No row can be written because `ensure_writable` rejects before any selection
+    /// logic or store call.
+    #[test]
+    fn save_detail_as_new_refuses_the_read_only_released_database() {
+        let scratch = test_support::scratch("save-as-new-read-only");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+
+        let error = state
+            .save_detail_as_new()
+            .expect_err("must refuse to write in read-only view");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "the error is reported through last_action: {:?}",
+            state.last_action
+        );
+    }
+
+    /// F28: in the preview store "save as new" creates a second live row with the source title
+    /// and text (bypassing capture dedup), refreshes the list, reports through `last_action` and
+    /// closes the overlay detail panel.
+    #[test]
+    fn save_detail_as_new_creates_a_second_row_in_preview() {
+        let scratch = test_support::scratch("save-as-new-preview");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture the source row into preview");
+        assert_eq!(state.rows.len(), 1);
+        let source_id = state.rows[0].id.clone();
+        state.select(0);
+        assert!(state.detail.is_some(), "detail loaded for the source row");
+        assert!(state.detail_open, "selection opens the overlay detail");
+        let source = state.detail.as_ref().expect("source detail");
+        let source_title = source.title.clone();
+        let source_text = source.text.clone();
+
+        state
+            .save_detail_as_new()
+            .expect("save source detail as a new row");
+
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("saved detail as new")),
+            "reported: {:?}",
+            state.last_action
+        );
+        assert!(!state.detail_open, "overlay detail panel is closed");
+        assert_eq!(state.rows.len(), 2, "a second live row was created");
+        let new_id = state
+            .rows
+            .iter()
+            .find(|row| row.id != source_id)
+            .map(|row| row.id.clone())
+            .expect("new row has a distinct id");
+        assert_ne!(new_id, source_id, "save-as-new bypasses dedup");
+        let detail = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .stats()
+            .expect("stats");
+        assert_eq!(detail.total_items, 2);
+        // The new row carries the source title and text verbatim.
+        state.select_by_id(&new_id);
+        let new_detail = state.detail.as_ref().expect("new row detail");
+        assert_eq!(new_detail.title, source_title);
+        assert_eq!(new_detail.text, source_text);
+    }
+
+    /// F05: CRUD keeps insertion order, rejects blank input and out-of-range removal, and the
+    /// resolver sees the very same ordered slice the view renders.
+    #[test]
+    fn source_rule_crud_respects_order_and_rejects_blank_input() {
+        let mut state = State::placeholder_init();
+        assert!(state.source_rules().is_empty());
+
+        assert!(state.add_source_rule(" example.com ", " Example "));
+        assert!(state.add_source_keyword_rule("pull request", "GH PRs"));
+        assert!(!state.add_source_rule("  ", "blank pattern"));
+        assert!(!state.add_source_rule("valid.com", "  "));
+        assert_eq!(state.source_rules().len(), 2, "blank rules never persisted");
+        assert_eq!(state.source_rules()[0].match_pattern, "example.com");
+        assert_eq!(state.source_rules()[0].replacement, "Example");
+        assert_eq!(state.source_rules()[0].kind, SourceRuleKind::Domain);
+        assert_eq!(state.source_rules()[1].kind, SourceRuleKind::Keyword);
+
+        // First hit wins over the later rule, matching the released resolver.
+        assert_eq!(
+            clipboard_core::source_map::resolve_source("docs.example.com", state.source_rules()),
+            "Example"
+        );
+
+        assert!(
+            !state.remove_source_rule(9),
+            "out-of-range index is a no-op"
+        );
+        assert_eq!(state.source_rules().len(), 2);
+        assert!(state.remove_source_rule(0));
+        assert_eq!(state.source_rules().len(), 1);
+        assert_eq!(state.source_rules()[0].replacement, "GH PRs");
+        assert!(state.remove_source_rule(0));
+        assert!(state.source_rules().is_empty());
+    }
+
+    /// F05: rules survive a persist/reload round-trip through the settings store, including the
+    /// `kind` discriminator and insertion order. Uses a scratch data root so no real profile is
+    /// touched; the key is deliberately separate from the read-only `capture.sourceMapping` field.
+    #[test]
+    fn source_rules_persist_and_reload_in_order() {
+        let scratch = test_support::scratch("source-rules");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        assert!(state.add_source_rule("example.com", "Example"));
+        assert!(state.add_source_keyword_rule("pull request", "GH PRs"));
+        state.persist_source_rules().expect("persist rules");
+
+        // A fresh state over the same data root loads the same rules from disk.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        reloaded.load_source_rules();
+        assert_eq!(reloaded.source_rules().len(), 2);
+        assert_eq!(reloaded.source_rules()[0].match_pattern, "example.com");
+        assert_eq!(reloaded.source_rules()[0].kind, SourceRuleKind::Domain);
+        assert_eq!(reloaded.source_rules()[1].match_pattern, "pull request");
+        assert_eq!(reloaded.source_rules()[1].kind, SourceRuleKind::Keyword);
+        assert_eq!(
+            clipboard_core::source_map::resolve_source(
+                "Fix a PULL REQUEST",
+                reloaded.source_rules()
+            ),
+            "GH PRs"
+        );
+    }
+
+    /// F05: a malformed or hand-edited persisted value never breaks startup; bad entries are
+    /// skipped and valid ones are kept in order.
+    #[test]
+    fn malformed_persisted_source_rules_are_skipped() {
+        let mut state = State::placeholder_init();
+        state.settings.values.set(
+            SOURCE_RULES_KEY,
+            serde_json::json!([
+                { "matchPattern": "example.com", "replacement": "Example", "kind": "domain" },
+                { "matchPattern": "broken", "replacement": "Missing kind" },
+                { "matchPattern": "x", "replacement": "y", "kind": "unknown-kind" },
+                { "matchPattern": "  ", "replacement": "Blank", "kind": "domain" },
+                "not-an-object"
+            ]),
+        );
+        state.load_source_rules();
+        assert_eq!(state.source_rules().len(), 1);
+        assert_eq!(state.source_rules()[0].replacement, "Example");
     }
 }

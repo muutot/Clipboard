@@ -5,37 +5,18 @@
 //! two types are shown as plain text with an explicit downgrade note. Absolute `originalPath`
 //! values are deliberately never rendered.
 
-use std::cell::RefCell;
-
 use clipboard_core::content::{
     ContactKind, ContentSignals, ContentType, ValueKind, detect_contact_kind,
     detect_date_or_currency,
 };
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
-use rune::{El, Key, ScrollSpec, Span, Tx, col, edit_access, el, row, text, text_input};
+use rune::{El, ScrollSpec, Span, Tx, col, edit_access, el, row, text, text_input};
 
 use super::display_source;
 use crate::State;
 use crate::palette::Palette;
 use crate::rich::{code_el, language_hint, markdown_el};
-
-// A-class F13 (detail-pane find). Rune's `text_input.on_edit` must borrow a `TextEdit` that lives on
-// `State` (`for<'a> Fn(&'a mut State) -> &'a mut TextEdit`); `State` has no `detail_find` field and
-// `main.rs` is owned by other agents this round, so a real editable field cannot be bound here.
-// Following the existing view-local pattern in `view.rs` (`SUGGESTIONS_DISMISSED_FOR`, `SOURCE_RULES`),
-// the query string is kept in a view-local `RefCell` and driven by a focusable row's `on_key_any`.
-// This is deliberately a UI-only skeleton: no State field, no `on_key` Ctrl+F binding, no data
-// change. The full State-owned field + on_key binding is specified in the handoff report.
-thread_local! {
-    static DETAIL_FIND_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-/// View-local query read by the highlighter. Kept as a plain function so tests can pin the
-/// thread-local lifecycle without needing a rendered `State`.
-fn detail_find_query() -> String {
-    DETAIL_FIND_QUERY.with(|query| query.borrow().clone())
-}
 
 /// Builds the scrollable detail body for the selected row (or an honest empty state).
 pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
@@ -83,7 +64,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         .child(title_row(state, detail, palette))
         .child(title_editor(state, palette))
         .child(detail_editor(state, palette))
-        .child(detail_find_row(detail, palette))
+        .child(detail_find_row(state, detail, palette))
         .child(detail_actions(state, detail, palette))
         .child(presentation(state, detail, kind, palette, dark))
         .child(
@@ -106,7 +87,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                 )
                 .child(text("·").font(type_::LABEL).color(palette.text_faint))
                 .child(
-                    text(display_source(&detail.source_app))
+                    text(display_source(&detail.source_app, state))
                         .key("m1-detail-source-app")
                         .font(type_::LABEL)
                         .color(palette.text_muted)
@@ -204,7 +185,7 @@ fn title_editor(state: &State, palette: Palette) -> El {
                 .gap(6.0)
                 .child(action_button(
                     "m5-title-editor-save",
-                    "Save",
+                    "Save", // no dictionary key for "Save"
                     palette,
                     |state: &mut State, _tx| {
                         if let Err(error) = state.save_title_edit() {
@@ -214,7 +195,7 @@ fn title_editor(state: &State, palette: Palette) -> El {
                 ))
                 .child(action_button(
                     "m5-title-editor-cancel",
-                    "Cancel",
+                    state.t("confirm.cancel"),
                     palette,
                     |state: &mut State, _tx| state.cancel_title_edit(),
                 )),
@@ -257,7 +238,7 @@ fn detail_editor(state: &State, palette: Palette) -> El {
                     ))
                     .child(action_button(
                         "m5-detail-editor-cancel",
-                        "Cancel",
+                        state.t("confirm.cancel"),
                         palette,
                         |state: &mut State, _tx| state.cancel_detail_edit(),
                     )),
@@ -282,18 +263,14 @@ fn detail_editor(state: &State, palette: Palette) -> El {
     }
 }
 
-/// A-class F13: the detail-pane "find in this entry" bar. Rune's editable `text_input` cannot be
-/// used here because its `on_edit` borrow must come from `State` and `State` has no find field, so
-/// this is a focusable row that captures plain text keys into the view-local query (see
-/// `DETAIL_FIND_QUERY`). It renders the query like an input, counts matches in `detail.text`, and
-/// offers a Clear button. Typing a command chord (Ctrl/Cmd/Alt) is deliberately ignored so global
-/// shortcuts keep working; Escape clears the query. This is an honest skeleton, not a fake
-/// text field: paste, IME composition and cursor editing need a State-owned `TextEdit` (see the
-/// handoff spec). `on_key_any` is used instead of `on_key` so no `State` edit is required in this
-/// file — the closure only touches the thread-local.
-fn detail_find_row(detail: &HistoryDetail, palette: Palette) -> El {
-    let query = detail_find_query();
-    let match_count = count_matches(&detail.text, &query);
+/// A-class F13: the detail-pane "find in this entry" bar. A real, State-owned `TextEdit` bound via
+/// `on_edit`, so paste, IME composition and cursor editing all work, and Ctrl+F (`on_key` in
+/// main.rs) can focus the `m5-detail-find-input` field. The query lives for the lifetime of the
+/// `State` draft; `close_detail()` clears it. Match count and Span highlighting read the same
+/// `state.detail_find.text` on every render.
+fn detail_find_row(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
+    let query = &state.detail_find.text;
+    let match_count = count_matches(&detail.text, query);
     let status = if query.is_empty() {
         "Find in this entry"
     } else if match_count == 0 {
@@ -314,60 +291,18 @@ fn detail_find_row(detail: &HistoryDetail, palette: Palette) -> El {
         .radius(6.0)
         .fill(palette.input_bg)
         .border(1.0, palette.border_subtle)
-        .focusable(true)
-        .on_key_any(move |event: &rune::KeyEvent, tx: &mut Tx| {
-            if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
-                return false;
-            }
-            let mut changed = false;
-            DETAIL_FIND_QUERY.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                match &event.key {
-                    Key::Text(typed) => {
-                        slot.push_str(typed);
-                        changed = true;
-                    }
-                    // Ignore IME composition: a thread-local String cannot model preedit. Paste,
-                    // IME and cursor editing all need the State-owned TextEdit in the handoff spec.
-                    Key::Backspace => {
-                        if !slot.is_empty() {
-                            // Byte-level pop: the find query is a plain filter string, not an editor.
-                            while !slot.is_empty() && !slot.is_char_boundary(slot.len() - 1) {
-                                slot.pop();
-                            }
-                            slot.pop();
-                            changed = true;
-                        }
-                    }
-                    Key::Escape => {
-                        slot.clear();
-                        changed = true;
-                    }
-                    _ => {}
-                }
-            });
-            if changed {
-                // The view reads the thread-local query, so the normal next frame picks it up.
-                tx.request_urgent_frame();
-            }
-            matches!(event.key, Key::Text(_) | Key::Backspace | Key::Escape)
-        })
         .child(
-            text(if query.is_empty() {
-                status.to_owned()
-            } else {
-                query.clone()
-            })
-            .key("m5-detail-find-query")
-            .font(type_::LABEL)
-            .color(if query.is_empty() {
-                palette.text_faint
-            } else {
-                palette.text_primary
-            })
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
+            text_input(&state.detail_find, type_::LABEL)
+                .key("m5-detail-find-input")
+                .label("Find in this entry")
+                .color(if query.is_empty() {
+                    palette.text_faint
+                } else {
+                    palette.text_primary
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(edit_access(|state: &mut State| &mut state.detail_find)),
         )
         .child(
             text(if query.is_empty() {
@@ -387,9 +322,7 @@ fn detail_find_row(detail: &HistoryDetail, palette: Palette) -> El {
             "m5-detail-find-clear",
             "Clear",
             palette,
-            |_state: &mut State, _tx| {
-                DETAIL_FIND_QUERY.with(|slot| slot.borrow_mut().clear());
-            },
+            |state: &mut State, _tx| state.detail_find.clear(),
         ))
 }
 
@@ -455,7 +388,11 @@ fn find_match_ranges(haystack: &str, needle: &str) -> impl Iterator<Item = std::
 /// fake buttons. The whole row is omitted when there is neither text nor a path, keeping the pane
 /// honest. Both buttons share the `.action_button` language and sit in one right-to-left-safe row;
 /// `.min_w(0.0)` lets the row shrink inside the 268 pt detail pane at 520 px windows.
-fn detail_actions(_state: &State, detail: &HistoryDetail, palette: Palette) -> El {
+///
+/// "Save as new" (F28) is offered on the preview (writable) store only — the released DB stays
+/// read-only per ADR-06 and `State::save_detail_as_new` refuses there. It reuses the same
+/// `action_button` language and shrinks with the row at 520 px.
+fn detail_actions(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
     let text = detail.text.clone();
     let has_path =
         (detail.kind == "image" || detail.kind == "file") && !detail.resource_path.is_empty();
@@ -501,6 +438,19 @@ fn detail_actions(_state: &State, detail: &HistoryDetail, palette: Palette) -> E
                         state.last_action = Some("copied path".into());
                     }
                 });
+            },
+        ));
+    }
+
+    if state.use_preview {
+        actions = actions.child(action_button(
+            "m5-detail-save-as-new",
+            "Save as new",
+            palette,
+            |state: &mut State, _tx| {
+                if let Err(error) = state.save_detail_as_new() {
+                    state.last_action = Some(format!("error: {error}"));
+                }
             },
         ));
     }
@@ -579,6 +529,7 @@ fn presentation(
     palette: Palette,
     dark: bool,
 ) -> El {
+    let query = &state.detail_find.text;
     match kind {
         ContentType::Markdown => markdown_el(&detail.text, dark).key("m5-markdown"),
         ContentType::Code => {
@@ -588,13 +539,13 @@ fn presentation(
             .key("m5-html-plain")
             .w_full()
             .gap(6.0)
-            .child(plain_text(&detail.text, palette, "m1-detail-text"))
+            .child(plain_text(&detail.text, query, palette, "m1-detail-text"))
             .child(degradation_note("HTML", palette)),
         ContentType::Rtf => col()
             .key("m5-rtf-plain")
             .w_full()
             .gap(6.0)
-            .child(plain_text(&detail.text, palette, "m1-detail-text"))
+            .child(plain_text(&detail.text, query, palette, "m1-detail-text"))
             .child(degradation_note("RTF", palette)),
         ContentType::Image => col()
             .key("m5-image-body")
@@ -615,8 +566,8 @@ fn presentation(
             )
             .child(ocr_unavailable_note(palette)),
         ContentType::MultiFile | ContentType::Folder => file_list(&state.media.files, palette),
-        ContentType::Color => color_value(&detail.text, palette),
-        ContentType::Link => link_value(&detail.text, palette),
+        ContentType::Color => color_value(&detail.text, query, palette),
+        ContentType::Link => link_value(&detail.text, query, palette),
         ContentType::PlainText => {
             if detail.kind == "file" {
                 // A single captured file classifies as plain text (content.rs), but the row still
@@ -627,12 +578,12 @@ fn presentation(
                 // Layer a quick-action underneath it without touching ContentType itself, the same
                 // way the released app layers detectQuickActions over its plain text detail.
                 match detect_contact_kind(&detail.text) {
-                    Some(kind) => contact_value(kind, &detail.text, palette),
+                    Some(kind) => contact_value(kind, &detail.text, query, palette),
                     // Contact quick-actions keep priority; only when there is no contact match do
                     // we layer a date/currency copy action, mirroring the contact pattern.
                     None => match detect_date_or_currency(&detail.text) {
-                        Some(kind) => dated_value(kind, &detail.text, palette),
-                        None => plain_text(&detail.text, palette, "m1-detail-text"),
+                        Some(kind) => dated_value(kind, &detail.text, query, palette),
+                        None => plain_text(&detail.text, query, palette, "m1-detail-text"),
                     },
                 }
             }
@@ -644,9 +595,8 @@ fn presentation(
 /// non-overlapping match in the accent colour over a faint accent background — a pure-view
 /// highlight that never mutates `detail.text` or the data model. When there is no query, the
 /// existing rendering is byte-for-byte unchanged (zero regressions for all detail branches).
-fn plain_text(body: &str, palette: Palette, key: &'static str) -> El {
-    let query = detail_find_query();
-    let spans: Vec<Span> = match_ranges(body, &query)
+fn plain_text(body: &str, query: &str, palette: Palette, key: &'static str) -> El {
+    let spans: Vec<Span> = match_ranges(body, query)
         .into_iter()
         .map(|range| {
             Span::new(range.start, range.end)
@@ -688,7 +638,7 @@ fn ocr_unavailable_note(palette: Palette) -> El {
         .wrap()
 }
 
-fn color_value(body: &str, palette: Palette) -> El {
+fn color_value(body: &str, query: &str, palette: Palette) -> El {
     let value = rune::color::hex(body.trim());
     let copy_value = body.trim().to_owned();
     let mut line = row()
@@ -696,7 +646,7 @@ fn color_value(body: &str, palette: Palette) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(plain_text(body, palette, "m1-detail-text"));
+        .child(plain_text(body, query, palette, "m1-detail-text"));
     if let Some(color) = value {
         line = line.child(
             el().key("m5-color-swatch")
@@ -725,14 +675,14 @@ fn color_value(body: &str, palette: Palette) -> El {
 
 /// F21: link detail with a real "Open" action through `Tx::open_url_then` plus the existing
 /// copy-then path, mirroring `DetailDetailsTab.svelte`'s URL row (anchor + copy button).
-fn link_value(url: &str, palette: Palette) -> El {
+fn link_value(url: &str, query: &str, palette: Palette) -> El {
     let open_url = url.trim().to_owned();
     let copy_url = open_url.clone();
     col()
         .key("m5-link")
         .w_full()
         .gap(6.0)
-        .child(plain_text(url, palette, "m1-detail-text"))
+        .child(plain_text(url, query, palette, "m1-detail-text"))
         .child(
             row()
                 .key("m5-link-actions")
@@ -779,7 +729,7 @@ fn link_value(url: &str, palette: Palette) -> El {
 /// "Copy email" and "Open mail" (mailto: is one of Rune's allowed schemes); phone/IPv4/IPv6 get a
 /// single copy action. `tel:` is deliberately not offered: Rune rejects it with
 /// `OpenUrlError::UnsupportedScheme` (pinned `open_url.rs:174-189`).
-fn contact_value(kind: ContactKind, body: &str, palette: Palette) -> El {
+fn contact_value(kind: ContactKind, body: &str, query: &str, palette: Palette) -> El {
     let value = body.trim().to_owned();
     let copy_value = value.clone();
     let label = copy_label(kind);
@@ -829,14 +779,14 @@ fn contact_value(kind: ContactKind, body: &str, palette: Palette) -> El {
         .key("m5-contact")
         .w_full()
         .gap(6.0)
-        .child(plain_text(body, palette, "m1-detail-text"))
+        .child(plain_text(body, query, palette, "m1-detail-text"))
         .child(actions)
 }
 
 /// Quick-action row for a standalone date or currency value detected inside a plain-text detail.
 /// A date gets "Copy date", currency gets "Copy amount"; both copy the trimmed text and reuse the
 /// `action_button` + `copy_then` + `last_action` path so the visuals and feedback match contacts.
-fn dated_value(kind: ValueKind, body: &str, palette: Palette) -> El {
+fn dated_value(kind: ValueKind, body: &str, query: &str, palette: Palette) -> El {
     let value = body.trim().to_owned();
     let copy_value = value.clone();
     let label = value_copy_label(kind);
@@ -865,7 +815,7 @@ fn dated_value(kind: ValueKind, body: &str, palette: Palette) -> El {
         .key("m5-value")
         .w_full()
         .gap(6.0)
-        .child(plain_text(body, palette, "m1-detail-text"))
+        .child(plain_text(body, query, palette, "m1-detail-text"))
         .child(actions)
 }
 
@@ -1269,18 +1219,33 @@ mod tests {
     }
 
     #[test]
-    fn detail_find_thread_local_starts_empty_and_round_trips() {
-        // Pins the view-local lifecycle without a rendered State: the query is per-thread and
-        // starts empty, so zero-query renders stay byte-identical to the pre-find detail body.
-        assert_eq!(detail_find_query(), "");
-        DETAIL_FIND_QUERY.with(|slot| *slot.borrow_mut() = "needle".into());
-        assert_eq!(detail_find_query(), "needle");
+    fn detail_find_query_lives_on_state_and_clears_on_close() {
+        // The query is now a State-owned `TextEdit` draft (no view-local thread_local): it starts
+        // empty, survives edits for the lifetime of the State, and is cleared by `close_detail`.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            std::path::PathBuf::new(),
+            &clipboard_core::Paths::resolve(None, None),
+        );
+        assert!(
+            state.detail_find.text.is_empty(),
+            "fresh State has no query"
+        );
+
+        // A plain `TextEdit` edit is enough; no DraftEdit begin/save cycle is involved.
+        state.detail_find = rune::TextEdit::new("needle");
         assert_eq!(
-            count_matches("a needle in a haystack", &detail_find_query()),
+            count_matches("a needle in a haystack", &state.detail_find.text),
             1
         );
-        DETAIL_FIND_QUERY.with(|slot| slot.borrow_mut().clear());
-        assert_eq!(detail_find_query(), "");
+
+        // Closing the detail panel resets the query so a fresh open starts unfiltered.
+        state.close_detail();
+        assert!(
+            state.detail_find.text.is_empty(),
+            "close_detail clears query"
+        );
     }
 
     fn detail_with_metadata(metadata: Option<&str>) -> HistoryDetail {

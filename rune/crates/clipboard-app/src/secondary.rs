@@ -37,6 +37,7 @@ const EXTRA_CARDS: &[(&str, CardFactory)] = &[
     ("storage_tools", integrity_check_card),
     ("storage_tools", export_info_card),
     ("capture", ignored_apps_card),
+    ("tags_rules", auto_tag_rules_info_card),
 ];
 
 /// Settings window view: the 29-section registry on the left, the selected panel's typed
@@ -129,7 +130,7 @@ fn top_bar(state: &State, palette: Palette) -> El {
                         .color(palette.text_primary),
                 )
                 .child(
-                    text("Settings")
+                    text(state.t("toolbar.settings"))
                         .key("settings-subheading")
                         .font(type_::LABEL)
                         .color(palette.text_faint),
@@ -898,6 +899,7 @@ fn statistics_info_card(
 fn text_edit_row(
     id: &str,
     label: &str,
+    cancel_label: &'static str,
     draft: &rune::TextEdit,
     schema: clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
@@ -930,7 +932,7 @@ fn text_edit_row(
                 .child(
                     small_button_tx(
                         format!("{id}-text-save"),
-                        "Save",
+                        "Save", // no dictionary key for "Save"
                         palette,
                         move |state: &mut State, _| {
                             let typed = state.settings.text_draft.editor.text.clone();
@@ -945,7 +947,7 @@ fn text_edit_row(
                 .child(
                     small_button(
                         format!("{id}-text-cancel"),
-                        "Cancel",
+                        cancel_label,
                         palette,
                         |state: &mut State| state.settings.cancel_text_edit(),
                         false,
@@ -1233,6 +1235,7 @@ fn field_editor(
                 text_edit_row(
                     &id,
                     &label,
+                    state.t("confirm.cancel"),
                     &state.settings.text_draft.editor,
                     schema,
                     palette,
@@ -1323,10 +1326,11 @@ fn field_row(
     field: &clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
 ) -> El {
-    // `capture.sourceMapping` is a read-only placeholder replaced by an honest explanation card
-    // (see `source_mapping_info_card`), not hidden — keep that distinction from `hidden_placeholder`.
+    // `capture.sourceMapping` is an inventory-only placeholder: it is replaced by a card that
+    // lists the rules actually loaded in `State` plus an honest editing-limit note (see
+    // `source_mapping_info_card`), not hidden — keep that distinction from `hidden_placeholder`.
     if field.id == "capture.sourceMapping" {
-        return source_mapping_info_card(field, palette);
+        return source_mapping_info_card(state, field, palette);
     }
     if let Some(hidden) = hidden_placeholder(&field.id) {
         return hidden;
@@ -1522,20 +1526,146 @@ fn theme_pack_card(state: &State, palette: Palette) -> El {
     )
 }
 
-/// Read-only explanation card for the `capture.sourceMapping` inventory placeholder. The released
-/// build resolves browser card/detail names through ordered user rules (`source-mapping.svelte.ts:
-/// 39-58`) edited in Capture → Web source settings; the preview has no rule editor or rule set, so
-/// cards keep raw source names. Stating that limit here is more honest than a fake "custom" badge.
+/// F25: read-only explanation card for the released app's auto-tag rule feature. The released build
+/// tags captures by matching an ordered list of user rules (regex `pattern` + source/kind
+/// conditions), edited in Tags → Auto-tag rules. The Rune preview ships the pure rule engine in
+/// `clipboard-core::auto_tag` (`TagRule` / `MatchKind` / `apply_rules`, case-insensitive Contains /
+/// Prefix), but `State` carries no rule set and there is no rule editor or SettingsStore wiring, so
+/// no rule count is claimed. This card states that limit honestly instead of faking a rule list.
+fn auto_tag_rules_info_card(_state: &State, palette: Palette) -> El {
+    info_card(
+        "auto-tag-rules-info",
+        "auto-tag-rules-info-body",
+        "Auto-tag rules",
+        "Release supports automatic tagging by regex / keyword rules. The Rune preview's rule engine is available in core; no rule editor in this preview.",
+        4.0,
+        palette,
+    )
+}
+
+/// `capture.sourceMapping` card: a minimal rule manager over the rules already loaded in `State`.
+///
+/// The released build edits web-source rename rules (domain / title keyword / name) in Capture →
+/// Web source settings. This preview owns the same ordered rule model (`State::source_rules`,
+/// `add_source_rule`, `add_source_keyword_rule`, `remove_source_rule`, `persist_source_rules`), so
+/// the card lists the real rules currently in effect instead of claiming none exist. There are no
+/// text-entry draft fields here (the detail editor has no free-form TextEdit in this build), so
+/// this is a *preset* manager, not a full editor: two fixed demo buttons add well-known rules and
+/// each row has a remove button. Arbitrary pattern/replacement text is still edited by the released
+/// app — that limit is stated in the card body.
 fn source_mapping_info_card(
+    state: &State,
     field: &clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
 ) -> El {
-    info_card(
+    use clipboard_core::source_map::SourceRuleKind;
+
+    let rules = state.source_rules();
+    let description = format!(
+        "{} rule{} in effect (first match wins). Full text editing lives in the released app's \
+         Capture → Web source settings; the demo buttons below add fixed presets here.",
+        rules.len(),
+        if rules.len() == 1 { "" } else { "s" }
+    );
+    let rows = if rules.is_empty() {
+        col()
+            .key("source-mapping-rules-empty")
+            .w_full()
+            .min_w(0.0)
+            .child(
+                text("No rules loaded — source names are shown raw.")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+    } else {
+        col()
+            .key("source-mapping-rules-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .children(rules.iter().enumerate().map(|(index, rule)| {
+                let kind = match rule.kind {
+                    SourceRuleKind::Domain => "domain",
+                    SourceRuleKind::Keyword => "keyword",
+                };
+                row()
+                    .key(format!("source-mapping-rule-{index}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "{kind}: {} → {}",
+                            rule.match_pattern, rule.replacement
+                        ))
+                        .key(format!("source-mapping-rule-{index}-label"))
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                    )
+                    .child(small_button(
+                        format!("source-mapping-rule-{index}-remove"),
+                        "Remove",
+                        palette,
+                        move |state: &mut crate::State| {
+                            if state.remove_source_rule(index) {
+                                let _ = state.persist_source_rules();
+                                state.last_action = Some("source mapping rule removed".into());
+                            }
+                        },
+                        false,
+                    ))
+            }))
+    };
+    setting_card_with(
         &format!("field-{}", field.id),
-        "source-mapping-info-body",
-        &field.label,
-        "Source mapping rules are configured in the released app; preview shows raw source names.",
-        4.0,
+        info_card_parts(&field.label, &description, palette)
+            .key("source-mapping-info-body")
+            .gap(4.0)
+            .child(rows)
+            .child(
+                row()
+                    .key("source-mapping-demo-buttons")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(small_button(
+                        "source-mapping-demo-domain",
+                        "Add demo domain rule",
+                        palette,
+                        |state: &mut crate::State| {
+                            if state.add_source_rule("docs.example.com", "Docs") {
+                                let _ = state.persist_source_rules();
+                                state.last_action = Some("demo domain rule added".into());
+                            }
+                        },
+                        false,
+                    ))
+                    .child(small_button(
+                        "source-mapping-demo-keyword",
+                        "Add demo keyword rule",
+                        palette,
+                        |state: &mut crate::State| {
+                            if state.add_source_keyword_rule("pull request", "GH PRs") {
+                                let _ = state.persist_source_rules();
+                                state.last_action = Some("demo keyword rule added".into());
+                            }
+                        },
+                        false,
+                    )),
+            )
+            .child(
+                text(state.last_action.as_deref().unwrap_or(""))
+                    .key("source-mapping-demo-status")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
         palette,
     )
 }
