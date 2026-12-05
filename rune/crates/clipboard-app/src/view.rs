@@ -330,16 +330,17 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         .label(format!("{}, {}", row.title, row.preview))
         .w_full()
         .h(ROW_HEIGHT - 6.0)
-        .px(11.0)
-        .py(7.0)
-        .gap(1.0)
-        .radius(8.0)
+        .px(8.0)
+        .pt(6.0)
+        .pb(4.0)
+        .gap(2.0)
+        .radius(7.0)
         // Tauri ClipboardCard: transparent at rest, --hover-bg on hover, selection colour mixed
         // into the selected surface. Never a permanently elevated card.
         .fill(if selected {
             palette.accent.alpha(0.14)
         } else {
-            palette.card_bg
+            rune::Color::TRANSPARENT
         })
         .hover_fill(palette.hover_bg)
         .press_fill(palette.hover_bg)
@@ -348,17 +349,26 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
             if selected {
                 palette.accent.alpha(0.70)
             } else {
-                palette.border_subtle
+                rune::Color::TRANSPARENT
             },
         )
         .hover_border(palette.border_color)
-        .clip_rounded(8.0)
+        .clip_rounded(7.0)
         .on_press_tx(move |state: &mut State, _tx: &mut Tx| state.select_by_id(&id))
-        .child(row_text(&row.title, type_::LABEL, palette.text_primary))
-        .child(row_text(&row.preview, type_::BODY, palette.text_secondary))
+        // Tauri card hierarchy: title 13px (--font-size-cardTitle, inherited normal weight),
+        // preview 11px (--font-size-cardPreview), meta 11px (--font-size-secondary).
+        // Rune's coarsest type tokens are BODY 13/400, LABEL 12/500, SECTION 11.5/600,
+        // TITLE 13/600; BODY matches the title exactly, SECTION is the nearest 11px token
+        // (11.5/600, no exact 11/400 exists) for preview and meta.
+        .child(row_text(&row.title, type_::BODY, palette.text_primary))
+        .child(row_text(
+            &row.preview,
+            type_::SECTION,
+            palette.text_secondary,
+        ))
         .child(row_text(
             &format!("{} · {}", row.kind, row.source_app),
-            type_::LABEL,
+            type_::SECTION,
             palette.text_faint,
         ))
 }
@@ -414,12 +424,11 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
         .w(DETAIL_WIDTH)
         .min_h(0.0)
         .gap(9.0)
-        .px(14.0)
+        // Tauri inline DetailPanel: flat --bg-settings surface, no card border/shadow/radius;
+        // only the header keeps a bottom 1px --border-subtle divider (the `rule` below).
+        .px(16.0)
         .py(14.0)
-        .radius(10.0)
-        .fill(palette.card_bg)
-        .border(1.0, palette.border_subtle)
-        .shadow(2.0, 10.0, palette.border_color.alpha(0.35))
+        .fill(palette.bg_settings)
         .child(
             row()
                 .key("m1-detail-header")
@@ -439,6 +448,7 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
                         .fill(palette.accent),
                 ),
         )
+        .child(rule(palette))
         .child(
             text(format!(
                 "DB {} · config {}",
@@ -458,7 +468,6 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
             .color(palette.text_faint)
             .wrap(),
         )
-        .child(rule(palette))
         .child(ui_detail::detail_body(state, palette, cx.system_dark()))
 }
 
