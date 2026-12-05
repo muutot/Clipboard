@@ -444,10 +444,10 @@ fn rule(palette: Palette) -> El {
         .fill(palette.border_subtle)
 }
 
-/// The action bar has a fixed 730 px window and no clipping on its label, so show a bounded tail
-/// of the data root. The full absolute path stays in the log; a long path here would push the
-/// label's intrinsic width past the window and overflow the layout. The cap is deliberately tight
-/// because labels to the left already occupy ~525 px.
+/// The action bar shares one flex row with the DB badge, five buttons and the data-root label, so
+/// show a bounded tail of the data root. The full absolute path stays in the log; the label itself
+/// is `truncate()`d so the row can shrink it further at narrow widths. The cap is deliberately
+/// tight because the left-hand controls already occupy ~525 px at 730.
 fn short_data_root(data_root: &str) -> String {
     const MAX_LABEL_CHARS: usize = 20;
     let trimmed = data_root.trim_end_matches(['/', '\\']);
@@ -490,7 +490,8 @@ fn action_bar(state: &State, palette: Palette) -> El {
             text(db_label)
                 .key("m2-db")
                 .font(type_::LABEL)
-                .color(palette.accent),
+                .color(palette.accent)
+                .truncate(),
         )
         .child(button("m2-switch", "Switch", palette, |state, _| {
             let result = state.toggle_preview();
@@ -522,7 +523,8 @@ fn action_bar(state: &State, palette: Palette) -> El {
             .key("m2-action")
             .font(type_::LABEL)
             .color(palette.text_muted)
-            .wrap(),
+            .min_w(0.0)
+            .truncate(),
         )
 }
 
@@ -561,7 +563,10 @@ fn status_bar(state: &State, palette: Palette) -> El {
             text("Rune preview · core connected")
                 .key("m1-status-runtime")
                 .font(type_::LABEL)
-                .color(palette.text_faint),
+                .color(palette.text_faint)
+                .shrink_by(0.6)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(
             text(message)
@@ -569,13 +574,16 @@ fn status_bar(state: &State, palette: Palette) -> El {
                 .font(type_::LABEL)
                 .color(message_color)
                 .grow(1.0)
-                .min_w(0.0),
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         .child(
             text(format!("{} rows", state.rows.len()))
                 .key("m1-status-count")
                 .font(type_::LABEL)
-                .color(palette.text_faint),
+                .color(palette.text_faint)
+                .shrink_by(0.0),
         )
 }
 
