@@ -1,0 +1,195 @@
+# Rune preview workspace
+
+`rune/` is an independent Cargo workspace: a migration **spike** for the Rune UI path, deliberately
+separate from the shipped Tauri build in `src-tauri/`. It does not touch, replace, or affect the
+released app, and it is not wired into `npm run verify` or the release workflow (`rune/Cargo.toml:1-5`).
+Build it from this directory (`cd rune`). The toolchain is pinned to Rust **1.99.1** with `clippy`
+and `rustfmt` (`rune/rust-toolchain.toml`); upstream `anomalyco/rune` is pinned to git revision
+`10feeb1f400a778e59e28cee93051bdd126b814b` (`rune/Cargo.toml:23`).
+
+> Scope of this document: only commands that are present in the current source and already verified
+> locally. Headless PNG/tree output is **structural** evidence; it is not human visual sign-off.
+> `rune/target/` is gitignored — all evidence paths below are reproducible temporary artifacts.
+
+## 1. Build commands
+
+Run all commands from `rune/`.
+
+| Purpose                  | Command                                                              | Notes                                                                                                                                                                                                                                                     |
+| ------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dev build                | `cargo build -p clipboard-app`                                       | Debug profile automatically enables Rune's `--snap`/`--tree` tooling via `debug_assertions`. Output: `target/debug/clipboard-rune.exe`.                                                                                                                   |
+| Release build            | `cargo build --release -p clipboard-app`                             | Normal shipping-shaped build; **does not** parse headless flags by design. Local `[profile.release]` uses `codegen-units = 16`, `incremental = true` — the extreme LTO/opt-level-3 profile is GitHub-Actions-only (`rune/Cargo.toml:45-51`, `AGENTS.md`). |
+| Headless-capable release | `cargo build --release -p clipboard-app --features headless-tooling` | Enables `rune/tooling` through the `headless-tooling` feature declared in `crates/clipboard-app/Cargo.toml:13-20`. Needed only for `--snap`/`--tree` on a release binary; normal release keeps unchanged size/behaviour.                                  |
+
+Debug builds need `debug = false` in `[profile.dev]`: `stacker` compiles a C helper whose `-Z7`
+flag makes MSVC `cl.exe` fail with D8050 (`rune/Cargo.toml:53-59`).
+
+The canonical five gates used by verification (same commands, no per-feature rebuild):
+
+```powershell
+cd B:\Program\Project\Open\Clipboard\rune
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p clipboard-app
+cargo build --release -p clipboard-app --features headless-tooling
+```
+
+## 2. Headless verification — one target, one batch
+
+**Rule (user directive):** all agents share a single `CARGO_TARGET_DIR`; build **once** and reuse
+the same executable for a whole batch of combinations — never one build per feature/combination
+(`dsh/rune-parallel-round.md:9-10`, `dsh/rune-style-gaps.md:20-23`). Prior runs used
+`CARGO_TARGET_DIR=rune/target/unified-style-check` with a single tooling release build and a batch of
+main-window 730/1280/520 × dark/light plus settings 520/720 `snap`/`tree` combinations, writing
+evidence under `rune/target/unified-style-check/out/`. Do not create per-combination build scripts.
+
+Recipe (build once, then drive one exe over many combinations):
+
+```powershell
+cd B:\Program\Project\Open\Clipboard\rune
+$env:CARGO_TARGET_DIR = 'B:\Program\Project\Open\Clipboard\rune\target\unified-style-check'
+$env:CLIPBOARD_RUNE_DATA_DIR = 'B:\Program\Project\Open\Clipboard\rune\target\headless-fixture'
+
+# Single build of the headless-capable binary.
+cargo build --release -p clipboard-app --features headless-tooling
+$exe = 'target\unified-style-check\release\clipboard-rune.exe'
+
+# Fixture: one deterministic DB covering all ten content types.
+python scripts\make_fixture_db.py 'target\headless-fixture\fixture.sqlite3'
+$env:CLIPBOARD_RUNE_HEADLESS = '1'
+$env:CLIPBOARD_RUNE_FIXTURE_DB = 'B:\Program\Project\Open\Clipboard\rune\target\headless-fixture\fixture.sqlite3'
+
+# Reuse $exe for a batch of combinations (example matrix).
+foreach ($theme in @('dark','light')) {
+  foreach ($size in @('730x700','520x400','1280x900')) {
+    $tag = "$theme-$size"
+    & $exe --snap "target\unified-style-check\out\main-$tag.png" `
+           --tree "target\unified-style-check\out\main-$tag.tree.json" `
+           --size $size --theme $theme --scale 1 --settle
+    if ($LASTEXITCODE -ne 0) { throw "snap failed: $tag (exit $LASTEXITCODE)" }
+  }
+}
+# Settings window: add the script that opens/navigates settings, e.g.
+#   --script 'assets\snap\open-settings.json' --size '720x560'
+Remove-Item Env:CLIPBOARD_RUNE_DATA_DIR, Env:CLIPBOARD_RUNE_HEADLESS, Env:CLIPBOARD_RUNE_FIXTURE_DB, Env:CARGO_TARGET_DIR
+```
+
+Notes, all backed by source/docs:
+
+- `CLIPBOARD_RUNE_HEADLESS=1` skips the single-instance lock (`crates/clipboard-app/src/main.rs:702-705`)
+  and makes both secondary windows visible so Rune's `--script` can address their keys
+  (`main.rs:748-755`, `main.rs:766-769`). A normal launch starts with only the main window.
+- `CLIPBOARD_RUNE_FIXTURE_DB` is honoured **only** alongside `CLIPBOARD_RUNE_HEADLESS`, so a normal
+  launch can never be redirected to a different history file (`main.rs:160-171`).
+- Rune tooling flags supported by the pinned revision include `--snap <png>`, `--tree <json>`,
+  `--size WxH`, `--scale N`, `--theme light|dark`, `--settle`, `--script <file>`,
+  `--until-idle T`, `--tree-at`, `--crop` (`dsh/rune-m5-verification.md:104`, upstream `tooling/args.rs`).
+  No `--window` flag was found in this workspace; the settings/float windows are addressed via
+  `--script` plus the headless-visibility switch above.
+- `--size` is logical points; a `--scale 2` capture of `730x700` produces a 1460×1400 physical PNG
+  (`docs/PERFORMANCE_RUNE.md` M7). Headless does **not** enforce `min_size`: a `520x400` request
+  yields a 520×400 viewport despite `MIN_WIDTH=730` (`docs/PERFORMANCE_RUNE.md` M7).
+- A plain `--release` binary silently ignores `--snap`/`--tree` (flags are compiled in only under
+  `debug_assertions` or `rune/tooling`); use the debug build or `--features headless-tooling`
+  (`crates/clipboard-app/Cargo.toml:14-19`, `docs/PERFORMANCE_RUNE.md` "Headless in release").
+
+## 3. Fixture / manifest / packaging scripts
+
+All four scripts live in `rune/scripts/`. Run them from `rune/` with `python scripts/<name>.py`.
+
+### `make_fixture_db.py` — deterministic history fixture
+
+```
+python scripts/make_fixture_db.py <path.sqlite3>
+```
+
+Creates (replacing any existing file) a small SQLite DB with exactly **10 rows** covering the ten
+presentation types: plain text, URL, HTML, RTF, Markdown, code, color, image, three files, folder
+(`scripts/make_fixture_db.py:26-37`). Image rows point at a sibling `fixture.png`; the file-set rows
+carry `metadata_json`. Pair with `CLIPBOARD_RUNE_HEADLESS=1 CLIPBOARD_RUNE_FIXTURE_DB=<abs path>`
+to make preview read it instead of the user's history. Verified gate result: `history rows=10
+error=None` with all ten labels present (`docs/PERFORMANCE_RUNE.md` M5).
+
+### `make_manifest.py` — `latest.json` generator
+
+```
+python scripts/make_manifest.py [--self-check] <version> <out.json> <asset> [<asset> ...]
+```
+
+Each asset is `target|https-url|file-path`. It enforces the `clipboard_core::update::Manifest`
+contract locally: version `2.0.0-rune.N`, `https://` URLs, unique targets, lowercase 64-hex
+SHA-256 and matching `size_bytes` (`scripts/make_manifest.py:20-45`). `--self-check` re-reads the
+source assets and verifies digest + size after generation (mirrors `Manifest::verify_asset`,
+`:48-61`). A checked-in sample (`rune/assets/sample-latest.json`) is parsed by a Rust test — a real
+cross-language generator↔validator check (`docs/PERFORMANCE_RUNE.md` M6).
+
+### `package_preview.py` — stage one platform's preview bundle
+
+```
+python scripts/package_preview.py <version> <target> <binary> <out-dir> [--base-url https://...]
+```
+
+Supported targets: `windows-x86_64`, `macos-aarch64`, `linux-x86_64` (`scripts/package_preview.py:25-29`).
+Copies the already-built binary, builds a byte-reproducible zip (fixed 1980 timestamps, `README.txt`
+inside), then generates and verifies a `latest.json` in `<out-dir>` via `make_manifest`'s functions
+(`:32-75`). Default `--base-url` is the non-resolvable `https://example.invalid` placeholder; CI must
+rewrite the URL to the real release base before publishing — bytes and SHA-256 are final either way
+(`:62-66`, `docs/PERFORMANCE_RUNE.md` M6). This is **local, verifiable packaging only** — no installer,
+no signing, no mirror upload; NSIS/dmg/deb/rpm/AppImage and the three-mirror upload remain CI-only
+and unverified.
+
+Example:
+
+```
+python scripts/package_preview.py 2.0.0-rune.1 windows-x86_64 \
+    target/release/clipboard-rune.exe target/package
+```
+
+### `verify_hashes.py` — local ADR-13 three-mirror gate
+
+```
+python scripts/verify_hashes.py [--assets-dir <dir>] <manifest> [<manifest> ...]
+```
+
+Each manifest is a local file or an `https://` URL (read-only, response capped at 8 MiB). It checks
+byte identity across all manifests, preview version/schema rules, and — with `--assets-dir` — every
+asset's SHA-256 and size against the local files. Exit 0 on all pass, 1 otherwise; never modifies
+any file (`scripts/verify_hashes.py:1-12,117-154`). A local three-copy run returned PASS with identical
+`latest.json` (SHA `702fb241…`) and zips (SHA `3ad95a27…`, 15,726,793 B) (`docs/PERFORMANCE_RUNE.md` M6).
+The https-URL mode was only smoke-tested against unreachable URLs (fail-closed); a real three-channel
+download is **not** claimed.
+
+## 4. Environment variables
+
+| Variable                    | Source                                      | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| --------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CLIPBOARD_RUNE_DATA_DIR`   | `clipboard-core/src/paths.rs:27-29,43-44`   | Overrides the preview's own data root (`data_root`) only; the read-only released-data root is unchanged. Empty values are ignored. For disposable profiles / gates; normal runs do not need it.                                                                                                                                                                                                                                                    |
+| `CLIPBOARD_RUNE_HEADLESS`   | `clipboard-app/src/main.rs:702-705,163-164` | Presence (any value, e.g. `1`) skips the single-instance lock, makes secondary windows visible for `--script`, and is required before `CLIPBOARD_RUNE_FIXTURE_DB` is honoured. Normal launches keep the one-instance rule.                                                                                                                                                                                                                         |
+| `CLIPBOARD_RUNE_FIXTURE_DB` | `clipboard-app/src/main.rs:163-171`         | Path to a fixture SQLite DB used as the history source. **Only honoured when `CLIPBOARD_RUNE_HEADLESS` is also set.**                                                                                                                                                                                                                                                                                                                              |
+| `CLIPBOARD_RUNE_SHORTCUT`   | `clipboard-app/src/main.rs:740-747`         | Global show shortcut accelerator. Default `Ctrl+Alt+Shift+C` (avoids the released app's `Alt+C`, which caused a fatal registration conflict).                                                                                                                                                                                                                                                                                                      |
+| `CLIPBOARD_RUNE_EXPORT`     | `clipboard-app/src/main.rs:638-696`         | `CLIPBOARD_RUNE_EXPORT=<path>` exports the preview's own writable store (`WriteStore::export_all()`) as pretty JSON to `<path>` plus `WriteStore::stats()` to the sibling `<stem>.stats.json`, with no GUI, window, tray, shortcut or single-instance lock. Runs before all GUI setup; errors go to stderr and exit non-zero. Honours `CLIPBOARD_RUNE_DATA_DIR` for the source store. Note the name is `CLIPBOARD_RUNE_EXPORT`, not bare `EXPORT`. |
+
+## 5. Suggested cleanups (recorded, **not** applied)
+
+These are observations only — merging scripts would change already-verified behaviour, so no code
+was changed. Do not act without a deliberate decision and re-verification.
+
+1. **SHA-256 computed in three places.** `make_manifest.py:34,60` computes digests and sizes;
+   `package_preview.py:22-23,67-68` imports `make_manifest.manifest_for`/`verify_generated` and builds
+   the manifest; `verify_hashes.py:103-114` independently recomputes SHA-256/size from `--assets-dir`.
+   The three scripts also each keep their own `HEX64` regex (`make_manifest.py:20`,
+   `verify_hashes.py:24`). A shared helper could centralise the digest/size check, but each script
+   currently has a distinct verified role (generate / stage / cross-mirror verify) — keep them
+   separate.
+2. **`package_preview.py` hardcodes `notes = "Rune preview build"`** in its `manifest_for(...)` call
+   (`package_preview.py:67`), while `make_manifest.py` derives notes from a fixed literal too
+   (`:81`); neither exposes notes as a parameter. If release notes ever vary, both call sites must
+   change.
+3. **`verify_hashes.py` https URL mode is documented but not truly exercised** against real mirrors
+   (`docs/PERFORMANCE_RUNE.md` M6); keep the "unverified" label in any future doc that mentions it.
+4. **Headless command templates in `dsh/rune-m3-verification.md` / `dsh/rune-m5-verification.md`
+   predate the product fixes** (they still describe `single_instance` blocking headless and a
+   tooling feature that must be added). Those gaps are already fixed in current source
+   (`main.rs:702-705`, `crates/clipboard-app/Cargo.toml:20`). Let the "dsh" notes serve as historical
+   research; this README is the current-source command surface.

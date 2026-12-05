@@ -38,6 +38,12 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
+- **Round-28 unified verification (agent-105, HEAD `2393166e`)**: all five gates green — `fmt` 0,
+  `clippy -D warnings` 0, `cargo test --workspace` **128 passed (30 app + 98 core)**, both release
+  variants build. One tooling release exe reused across a seven-combination batch (main 730×700
+  dark/light, 1280×900 dark, 520×400 dark, selected-row detail, settings 520×400 / 720×560): all
+  exit 0, exact viewport, `warnings=[]`, zero horizontal overflow, ten content types, six filter
+  tabs, 29 settings nav keys, detail meta nodes. Evidence: `rune/target/unified-style-check/out/FINAL_REPORT.md`.
 - **Round-21 final verification (agent-70, HEAD `d32abc9d`)**: all five gates green — `fmt` 0,
   `clippy -D warnings` 0, `cargo test --workspace` **118 passed (27 app + 91 core)**, both release
   variants build. Headless with a 10-row fixture and 198-character data root: `history rows=10
