@@ -1,0 +1,317 @@
+//! M5 rich detail presentation for the main window.
+//!
+//! Classification comes from `clipboard_core::content` (fed by `State::content_signals`) and the
+//! file list comes from `clipboard_core::file_entries`. Rune has no HTML/RTF renderer, so those
+//! two types are shown as plain text with an explicit downgrade note. Absolute `originalPath`
+//! values are deliberately never rendered.
+
+use clipboard_core::content::{ContentSignals, ContentType};
+use clipboard_core::file_entries::parse_file_entries;
+use clipboard_core::history::HistoryDetail;
+use rune::tok::type_;
+use rune::{El, ScrollSpec, col, el, row, text};
+
+use crate::State;
+use crate::palette::Palette;
+use crate::rich::{code_el, language_hint, markdown_el};
+
+/// Builds the scrollable detail body for the selected row (or an honest empty state).
+pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
+    let Some(detail) = state.detail.as_ref() else {
+        return col()
+            .key("m1-detail-empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(8.0)
+            .child(
+                el().key("m1-detail-empty-icon")
+                    .size(28.0, 28.0)
+                    .radius(8.0)
+                    .fill(palette.hover_bg),
+            )
+            .child(
+                text("Select a row to preview its full text.")
+                    .key("m1-detail-empty-text")
+                    .font(type_::BODY)
+                    .color(palette.text_muted)
+                    .wrap(),
+            );
+    };
+
+    let signals = state.content_signals();
+    let kind = classify(signals, detail);
+
+    col()
+        .key("m1-detail-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(&detail.title)
+                .key("m1-detail-heading")
+                .font(type_::TITLE)
+                .color(palette.text_primary)
+                .wrap(),
+        )
+        .child(presentation(state, detail, kind, palette, dark))
+        .child(
+            text(format!(
+                "{} · {} · Enter copies",
+                kind.as_str(),
+                detail.source_app
+            ))
+            .key("m1-detail-meta")
+            .font(type_::LABEL)
+            .color(palette.text_muted)
+            .wrap(),
+        )
+        .child(if detail.kind == "image" {
+            image_preview(state, palette)
+        } else {
+            el().key("m5-image-empty")
+        })
+}
+
+/// `State::content_signals` already parsed the file list; classification stays pure and testable.
+fn classify(signals: ContentSignals, detail: &HistoryDetail) -> ContentType {
+    ContentType::from_signals(signals, &detail.text)
+}
+
+fn presentation(
+    state: &State,
+    detail: &HistoryDetail,
+    kind: ContentType,
+    palette: Palette,
+    dark: bool,
+) -> El {
+    match kind {
+        ContentType::Markdown => markdown_el(&detail.text, dark).key("m5-markdown"),
+        ContentType::Code => {
+            code_el(&detail.text, language_hint(&detail.text), dark).key("m5-code")
+        }
+        ContentType::Html => col()
+            .key("m5-html-plain")
+            .w_full()
+            .gap(6.0)
+            .child(plain_text(&detail.text, palette, "m1-detail-text"))
+            .child(degradation_note("HTML", palette)),
+        ContentType::Rtf => col()
+            .key("m5-rtf-plain")
+            .w_full()
+            .gap(6.0)
+            .child(plain_text(&detail.text, palette, "m1-detail-text"))
+            .child(degradation_note("RTF", palette)),
+        ContentType::Image => col()
+            .key("m5-image-body")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text("Image preview")
+                    .key("m5-image-caption")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted),
+            )
+            .child(
+                text(state.image_status.as_deref().unwrap_or(""))
+                    .key("m5-image-status")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .wrap(),
+            ),
+        ContentType::MultiFile | ContentType::Folder => file_list(detail, palette),
+        ContentType::Color => color_value(&detail.text, palette),
+        ContentType::Link => col()
+            .key("m5-link")
+            .w_full()
+            .gap(6.0)
+            .child(plain_text(&detail.text, palette, "m1-detail-text"))
+            .child(
+                text("Open the URL in your browser to visit it.")
+                    .key("m5-link-hint")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .wrap(),
+            ),
+        ContentType::PlainText => {
+            if detail.kind == "file" {
+                // A single captured file classifies as plain text (content.rs), but the row still
+                // carries file metadata: render the name/size instead of a meaningless body.
+                file_list(detail, palette)
+            } else {
+                plain_text(&detail.text, palette, "m1-detail-text")
+            }
+        }
+    }
+}
+
+fn plain_text(body: &str, palette: Palette, key: &'static str) -> El {
+    text(body)
+        .key(key)
+        .font(type_::BODY)
+        .color(palette.text_primary)
+        .wrap()
+        .selectable(true)
+}
+
+fn degradation_note(which: &str, palette: Palette) -> El {
+    text(format!(
+        "{which} shown as plain text — Rune has no {which} renderer"
+    ))
+    .key("m5-plain-fallback")
+    .font(type_::LABEL)
+    .color(palette.warning)
+    .wrap()
+}
+
+fn color_value(body: &str, palette: Palette) -> El {
+    let value = rune::color::hex(body.trim());
+    let mut line = row()
+        .key("m5-color")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(plain_text(body, palette, "m1-detail-text"));
+    if let Some(color) = value {
+        line = line.child(
+            el().key("m5-color-swatch")
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .fill(color)
+                .border(1.0, palette.border_color),
+        );
+    }
+    line
+}
+
+fn file_list(detail: &HistoryDetail, palette: Palette) -> El {
+    let entries = parse_file_entries(detail.metadata_json.as_deref());
+    if entries.is_empty() {
+        return text("No file metadata available")
+            .key("m5-files-empty")
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .wrap();
+    }
+
+    const MAX_FILES: usize = 24;
+    let mut children = Vec::with_capacity(entries.len().min(MAX_FILES) + 1);
+    for (index, entry) in entries.iter().take(MAX_FILES).enumerate() {
+        let size = format_size(entry.size_bytes);
+        let trailing = if entry.extension.is_empty() {
+            size
+        } else {
+            format!("{} · {}", entry.extension, size)
+        };
+        children.push(
+            row()
+                .key(format!("m5-file-{index}"))
+                .role("listitem")
+                .label(format!("{}, {}", entry.name, trailing))
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(5.0)
+                .fill(palette.surface_bg)
+                .border(1.0, palette.border_subtle)
+                .child(
+                    text(truncate(&entry.name, 32))
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(text(trailing).font(type_::LABEL).color(palette.text_muted)),
+        );
+    }
+    if entries.len() > MAX_FILES {
+        children.push(
+            text(format!("+{} more", entries.len() - MAX_FILES))
+                .key("m5-files-more")
+                .font(type_::LABEL)
+                .color(palette.text_faint),
+        );
+    }
+    col()
+        .key("m5-file-list")
+        .role("list")
+        .label("Captured files")
+        .w_full()
+        .gap(5.0)
+        .children(children)
+}
+
+fn image_preview(state: &State, palette: Palette) -> El {
+    let image = match &state.preview_image {
+        Some(image) => image,
+        None => return el().key("m5-image-empty"),
+    };
+    el().key("m5-image-preview")
+        .w_full()
+        .h(180.0)
+        .radius(6.0)
+        .role("img")
+        .label("Image preview")
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
+        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Keeps a long file name inside the 268 pt detail pane without relying on mid-word clipping.
+fn truncate(name: &str, limit: usize) -> String {
+    if name.chars().count() <= limit {
+        return name.to_owned();
+    }
+    let head: String = name.chars().take(limit.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_sizes_are_human_readable() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(2048), "2.0 KiB");
+    }
+
+    #[test]
+    fn long_names_are_truncated_to_the_detail_pane() {
+        assert_eq!(truncate("short.txt", 32), "short.txt");
+        let long = "a".repeat(40);
+        let clipped = truncate(&long, 32);
+        assert_eq!(clipped.chars().count(), 32);
+        assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn color_swatch_uses_the_palette_agnostic_hex_parser() {
+        // `rune::color::hex` is the parser the swatch uses; invalid values simply omit the swatch.
+        assert!(rune::color::hex("#2576f8").is_some());
+        assert!(rune::color::hex("rgb(1, 2, 3)").is_none());
+    }
+}

@@ -85,6 +85,39 @@ struct State {
     image_status: Option<String>,
     /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
     inventory: SettingsInventory,
+    /// M5/Tauri Toolbar parity: the active history group filter.
+    pub active_filter: HistoryFilterKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFilterKind {
+    All,
+    Text,
+    Links,
+    Images,
+    Files,
+}
+
+impl HistoryFilterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Text => "Text",
+            Self::Links => "Links",
+            Self::Images => "Images",
+            Self::Files => "Files",
+        }
+    }
+
+    pub fn storage_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Text => Some("text"),
+            Self::Links => Some("link"),
+            Self::Images => Some("image"),
+            Self::Files => Some("file"),
+            Self::All => None,
+        }
+    }
 }
 
 impl State {
@@ -142,6 +175,7 @@ impl State {
                 include_str!("../../../assets/settings-inventory.json").as_bytes(),
             )
             .unwrap_or_default(),
+            active_filter: HistoryFilterKind::All,
         };
         state.refresh();
         state
@@ -165,7 +199,12 @@ impl State {
             Ok(reader) => {
                 let query = self.search.text.trim();
                 let query = if query.is_empty() { None } else { Some(query) };
-                match reader.list(query, false, PAGE_SIZE) {
+                match reader.list_filtered(
+                    query,
+                    false,
+                    self.active_filter.storage_kind(),
+                    PAGE_SIZE,
+                ) {
                     Ok(rows) => {
                         self.history_error = None;
                         self.rows = rows;
@@ -666,6 +705,41 @@ impl State {
         palette
     }
 
+    /// Classification signals for the selected row, for the detail pane's ten-type rendering.
+    pub fn content_signals(&self) -> clipboard_core::content::ContentSignals {
+        use clipboard_core::content::ContentSignals;
+        let Some(detail) = &self.detail else {
+            return ContentSignals::default();
+        };
+        let files =
+            clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref());
+        ContentSignals {
+            storage_kind: match detail.kind.as_str() {
+                "link" => "link",
+                "image" => "image",
+                "file" => "file",
+                _ => "text",
+            },
+            has_html: detail.has_html,
+            has_rtf: detail.has_rtf,
+            file_count: files.len(),
+            is_folder: files.len() == 1
+                && files[0].extension.is_empty()
+                && (detail.title.ends_with('/') || detail.title.ends_with('\\')),
+        }
+    }
+
+    /// Changes the Toolbar group filter and refreshes the list. No-op when unchanged.
+    pub fn set_filter(&mut self, filter: HistoryFilterKind) {
+        if self.active_filter == filter {
+            return;
+        }
+        self.active_filter = filter;
+        self.selected = None;
+        self.detail = None;
+        self.refresh();
+    }
+
     fn query_changed(&self) -> bool {
         self.applied_query != self.search.text
     }
@@ -796,6 +870,32 @@ mod tests {
             state.query_changed(),
             "changed text triggers a query on the next poll"
         );
+    }
+
+    #[test]
+    fn toolbar_filter_maps_to_storage_kinds() {
+        assert_eq!(HistoryFilterKind::All.storage_kind(), None);
+        assert_eq!(HistoryFilterKind::Text.storage_kind(), Some("text"));
+        assert_eq!(HistoryFilterKind::Links.storage_kind(), Some("link"));
+        assert_eq!(HistoryFilterKind::Images.storage_kind(), Some("image"));
+        assert_eq!(HistoryFilterKind::Files.storage_kind(), Some("file"));
+    }
+
+    #[test]
+    fn changing_the_filter_resets_selection_and_refreshes() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert_eq!(state.active_filter, HistoryFilterKind::All);
+        state.set_filter(HistoryFilterKind::Images);
+        assert_eq!(state.active_filter, HistoryFilterKind::Images);
+        assert!(state.selected.is_none());
+        // Setting the same filter again is a no-op.
+        state.set_filter(HistoryFilterKind::Images);
+        assert_eq!(state.active_filter, HistoryFilterKind::Images);
     }
 
     #[test]

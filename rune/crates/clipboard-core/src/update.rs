@@ -81,8 +81,13 @@ impl std::error::Error for UpdateError {}
 impl Manifest {
     pub fn load(path: &std::path::Path) -> Result<Self, UpdateError> {
         let bytes = std::fs::read(path).map_err(|error| UpdateError::Io(error.to_string()))?;
+        Self::load_from_bytes(&bytes)
+    }
+
+    /// Parses and validates manifest bytes, including bytes served by a mirror.
+    pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, UpdateError> {
         let manifest: Self =
-            serde_json::from_slice(&bytes).map_err(|error| UpdateError::Io(error.to_string()))?;
+            serde_json::from_slice(bytes).map_err(|error| UpdateError::Io(error.to_string()))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -104,6 +109,13 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Serializes a validated manifest. Release CI publishes the same bytes to all three
+    /// channels (ADR-13), so generation must reject a bad manifest before it can be mirrored.
+    pub fn to_json_pretty(&self) -> Result<Vec<u8>, UpdateError> {
+        self.validate()?;
+        serde_json::to_vec_pretty(self).map_err(|error| UpdateError::Io(error.to_string()))
     }
 
     /// The asset for the current target, if published.
@@ -224,6 +236,20 @@ mod tests {
             manifest.validate(),
             Err(UpdateError::DuplicateTarget(_))
         ));
+    }
+
+    #[test]
+    fn generated_manifest_bytes_round_trip_and_validate() {
+        let manifest = Manifest {
+            version: "2.0.0-rune.1".into(),
+            prerelease: true,
+            notes: "preview build".into(),
+            assets: vec![asset("windows-x86_64")],
+        };
+        let bytes = manifest.to_json_pretty().expect("valid manifest");
+        let loaded = Manifest::load_from_bytes(&bytes).expect("round trip");
+        assert_eq!(loaded, manifest);
+        assert!(loaded.prerelease);
     }
 
     #[test]

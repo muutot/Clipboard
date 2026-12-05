@@ -8,11 +8,14 @@
 //! read-only. Nothing here is editable in the released DB: capture and mutation are M2 and use
 //! the preview-owned store only.
 
+mod ui_detail;
+
 use std::borrow::Cow;
 
 use rune::tok::type_;
 use rune::{Cx, El, GrowthSpec, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
 
+use crate::HistoryFilterKind;
 use crate::State;
 use crate::palette::Palette;
 
@@ -37,10 +40,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(10.0)
-                .px(10.0)
-                .py(6.0)
+                .px(11.0)
+                .py(4.0)
                 .child(history_list(state, palette))
-                .child(detail_pane(state, palette)),
+                .child(detail_pane(state, palette, cx)),
         )
         .child(action_bar(state, palette))
         .child(status_bar(state, palette))
@@ -88,7 +91,7 @@ fn search_header(state: &State, palette: Palette) -> El {
         .key("m1-search-header")
         .window_drag()
         .w_full()
-        .h(52.0)
+        .h(48.0)
         .px(14.0)
         .gap(10.0)
         .center_y()
@@ -109,8 +112,8 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
         .key("m1-toolbar")
         .window_drag()
         .w_full()
-        .h(38.0)
-        .px(12.0)
+        .h(34.0)
+        .px(10.0)
         .gap(10.0)
         .center_y()
         .child(
@@ -118,13 +121,38 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
                 .key("m1-filters")
                 .role("tablist")
                 .label("History groups")
-                .gap(4.0)
+                .gap(3.0)
                 .center_y()
-                .child(filter_tab("All", true, palette))
-                .child(filter_tab("Text", false, palette))
-                .child(filter_tab("Links", false, palette))
-                .child(filter_tab("Images", false, palette))
-                .child(filter_tab("Files", false, palette)),
+                .child(filter_tab(
+                    "All",
+                    state.active_filter == HistoryFilterKind::All,
+                    palette,
+                    |state: &mut State| state.set_filter(HistoryFilterKind::All),
+                ))
+                .child(filter_tab(
+                    "Text",
+                    state.active_filter == HistoryFilterKind::Text,
+                    palette,
+                    |state: &mut State| state.set_filter(HistoryFilterKind::Text),
+                ))
+                .child(filter_tab(
+                    "Links",
+                    state.active_filter == HistoryFilterKind::Links,
+                    palette,
+                    |state: &mut State| state.set_filter(HistoryFilterKind::Links),
+                ))
+                .child(filter_tab(
+                    "Images",
+                    state.active_filter == HistoryFilterKind::Images,
+                    palette,
+                    |state: &mut State| state.set_filter(HistoryFilterKind::Images),
+                ))
+                .child(filter_tab(
+                    "Files",
+                    state.active_filter == HistoryFilterKind::Files,
+                    palette,
+                    |state: &mut State| state.set_filter(HistoryFilterKind::Files),
+                )),
         )
         .child(el().key("m1-toolbar-spacer").grow(1.0))
         .child(
@@ -145,21 +173,23 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
         )
 }
 
-fn filter_tab(label: &'static str, active: bool, palette: Palette) -> El {
+fn filter_tab(label: &'static str, active: bool, palette: Palette, on_press: fn(&mut State)) -> El {
     row()
         .key(format!("m1-filter-{label}"))
         .role("tab")
         .label(label)
         .checked(active)
-        .h(26.0)
+        .h(24.0)
         .px(10.0)
         .center()
-        .radius(6.0)
+        .radius(7.0)
         .fill(if active {
-            palette.hover_bg
+            palette.accent.alpha(0.16)
         } else {
             palette.card_bg
         })
+        .on_press(on_press)
+        .focusable(true)
         .child(text(label).font(type_::LABEL).color(if active {
             palette.accent
         } else {
@@ -174,12 +204,12 @@ fn history_list(state: &State, palette: Palette) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .gap(6.0)
+        .gap(4.0)
         .child(
             row()
                 .key("m1-list-heading")
                 .w_full()
-                .h(20.0)
+                .h(18.0)
                 .center_y()
                 .child(
                     text("History")
@@ -266,20 +296,20 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         .role("button")
         .label(format!("{}, {}", row.title, row.preview))
         .w_full()
-        .h(ROW_HEIGHT - 6.0)
-        .px(12.0)
-        .py(6.0)
+        .h(ROW_HEIGHT - 4.0)
+        .px(11.0)
+        .py(7.0)
         .gap(2.0)
         .radius(8.0)
         .fill(if selected {
-            palette.hover_bg
+            palette.accent.alpha(0.12)
         } else {
             palette.card_bg
         })
         .border(
             1.0,
             if selected {
-                palette.accent
+                palette.accent.alpha(0.7)
             } else {
                 palette.border_subtle
             },
@@ -298,16 +328,15 @@ fn row_text(content: &str, style: rune::tok::TextStyle, color: rune::Color) -> E
     text(content).font(style).color(color).wrap()
 }
 
-fn detail_pane(state: &State, palette: Palette) -> El {
-    let detail = state.detail.as_ref();
+fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
     col()
         .key("m1-detail")
         .w(DETAIL_WIDTH)
         .min_h(0.0)
-        .gap(10.0)
-        .px(14.0)
+        .gap(8.0)
+        .px(13.0)
         .py(12.0)
-        .radius(9.0)
+        .radius(10.0)
         .fill(palette.card_bg)
         .border(1.0, palette.border_subtle)
         .child(
@@ -349,91 +378,7 @@ fn detail_pane(state: &State, palette: Palette) -> El {
             .wrap(),
         )
         .child(rule(palette))
-        .child(match detail {
-            Some(detail) => col()
-                .key("m1-detail-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(8.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    text(&detail.title)
-                        .key("m1-detail-heading")
-                        .font(type_::TITLE)
-                        .color(palette.text_primary)
-                        .wrap(),
-                )
-                .child(
-                    text(&detail.text)
-                        .key("m1-detail-text")
-                        .font(type_::BODY)
-                        .color(palette.text_primary)
-                        .wrap()
-                        .selectable(true),
-                )
-                .child(
-                    text(format!(
-                        "{} · {} · Enter copies",
-                        content_type_label(detail),
-                        detail.source_app
-                    ))
-                    .key("m1-detail-meta")
-                    .font(type_::LABEL)
-                    .color(palette.text_muted)
-                    .wrap(),
-                )
-                .child(if let Some(image) = &state.preview_image {
-                    el().key("m5-image-preview")
-                        .w_full()
-                        .h(180.0)
-                        .radius(6.0)
-                        .role("img")
-                        .label("Image preview")
-                        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
-                } else {
-                    el().key("m5-image-empty")
-                })
-                .child(
-                    text(state.image_status.as_deref().unwrap_or(""))
-                        .key("m5-image-status")
-                        .font(type_::LABEL)
-                        .color(palette.text_faint)
-                        .wrap(),
-                )
-                .child(
-                    text(if detail.resource_path.is_empty() {
-                        String::new()
-                    } else {
-                        format!("Resource: {}", detail.resource_path)
-                    })
-                    .key("m5-resource")
-                    .font(type_::LABEL)
-                    .color(palette.text_faint)
-                    .wrap(),
-                ),
-            None => col()
-                .key("m1-detail-empty")
-                .w_full()
-                .grow(1.0)
-                .center()
-                .gap(8.0)
-                .child(
-                    el().key("m1-detail-empty-icon")
-                        .size(28.0, 28.0)
-                        .radius(8.0)
-                        .fill(palette.hover_bg),
-                )
-                .child(
-                    text("Select a row to preview its full text.")
-                        .key("m1-detail-empty-text")
-                        .font(type_::BODY)
-                        .color(palette.text_muted)
-                        .wrap(),
-                ),
-        })
+        .child(ui_detail::detail_body(state, palette, cx.system_dark()))
 }
 
 fn rule(palette: Palette) -> El {
@@ -441,12 +386,6 @@ fn rule(palette: Palette) -> El {
         .w_full()
         .h(1.0)
         .fill(palette.border_subtle)
-}
-
-/// M5: text payloads are classified into one of the ten content types the released app shows.
-/// Image/file resources are previewed by M5's later phases; this badge is the honest entry point.
-fn content_type_label(detail: &clipboard_core::history::HistoryDetail) -> &'static str {
-    clipboard_core::content::ContentType::detect(&detail.kind, &detail.text).as_str()
 }
 
 /// Write-action bar, mirroring the released app's BulkBar: it sits directly above the status bar

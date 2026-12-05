@@ -71,6 +71,17 @@ impl HistoryReader {
         favorite_only: bool,
         limit: u32,
     ) -> Result<Vec<HistoryRow>, HistoryError> {
+        self.list_filtered(query, favorite_only, None, limit)
+    }
+
+    /// Like [`Self::list`] with an optional storage-kind filter (Tauri Toolbar parity).
+    pub fn list_filtered(
+        &self,
+        query: Option<&str>,
+        favorite_only: bool,
+        kind: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
         let limit = limit.clamp(1, 500);
         let like = query
             .map(str::trim)
@@ -85,6 +96,7 @@ impl HistoryReader {
              WHERE deleted = 0
                AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\')
                AND (?2 = 0 OR is_favorite = 1)
+               AND (?4 IS NULL OR kind = ?4)
              ORDER BY last_used_at_ms DESC, id DESC
              LIMIT ?3";
         let mut statement = self
@@ -93,7 +105,7 @@ impl HistoryReader {
             .map_err(|error| HistoryError::Query(error.to_string()))?;
         let rows = statement
             .query_map(
-                rusqlite::params![like, i32::from(favorite_only), i64::from(limit)],
+                rusqlite::params![like, i32::from(favorite_only), i64::from(limit), kind],
                 |row| {
                     Ok(HistoryRow {
                         id: row.get(0)?,
@@ -333,6 +345,48 @@ mod tests {
                 .expect("deleted search")
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn storage_kind_filter_matches_the_toolbar_groups() {
+        let (root, connection) = fixture("kinds", &[("a", "Alpha", "text", 100, false)]);
+        connection
+            .execute(
+                "INSERT INTO clipboard_items (id, kind, title, text_content, source_app, size_bytes, created_at_ms, last_used_at_ms)
+                 VALUES ('b', 'link', 'Beta', 'url', 'fixture', 1, 200, 200)",
+                [],
+            )
+            .expect("insert link row");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+
+        assert_eq!(
+            reader
+                .list_filtered(None, false, Some("text"), 100)
+                .expect("text")
+                .len(),
+            1
+        );
+        assert_eq!(
+            reader
+                .list_filtered(None, false, Some("link"), 100)
+                .expect("link")
+                .len(),
+            1
+        );
+        assert_eq!(
+            reader
+                .list_filtered(None, false, Some("image"), 100)
+                .expect("image")
+                .len(),
+            0
+        );
+        assert_eq!(
+            reader
+                .list_filtered(None, false, None, 100)
+                .expect("all")
+                .len(),
+            2
         );
     }
 

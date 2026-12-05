@@ -78,6 +78,29 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — Ten-type detail rendering wired in
+
+- UI agent wired the real Toolbar filter tabs (`State::set_filter`) and the detail pane by
+  `ContentType`: Markdown via `rune-kit`, code via `syntax` highlight + language hint, file lists
+  via `parse_file_entries` showing only name/extension/size (never `original_path`), color swatch,
+  image preview retained. HTML/RTF remain plain text with an explicit degradation note — Rune has
+  no renderer, so this is an ADR trade-off, not a claim of rich-text parity.
+- `content_signals()` drives classification from stored signals; `set_filter` dead-code warning is
+  gone. 90 tests pass; clippy/fmt clean; release build succeeds.
+
+## 2026-12-05 — Toolbar filter backend and manifest generation
+
+- `HistoryReader::list_filtered(query, favorite_only, kind, limit)` adds storage-kind filtering
+  matching the Tauri Toolbar groups (All/Text/Links/Images/Files). `State::active_filter` +
+  `set_filter` drive it and reset selection on change; 2 app tests cover the mapping/reset.
+- `State::content_signals()` converts the selected `HistoryDetail` (kind, html/rtf presence,
+  parsed file count, folder flag) into `ContentSignals` for the ten-type classifier, so the UI no
+  longer needs to guess from text alone.
+- `Manifest::to_json_pretty()` validates before serializing and `load_from_bytes()` validates bytes
+  from any mirror, closing the ADR-13 "same bytes everywhere" loop at the data layer.
+- UI agent is wiring the filter tabs and rich helpers; until then clippy flags `set_filter` unused
+  in the binary target — that gate is expected to go green when the UI lands.
+
 ## 2026-12-05 — Tauri-like UI layout and headless gate
 
 - Dedicated UI agent restructured the main window into Tauri-equivalent bands: 52px search header,
