@@ -226,6 +226,7 @@ impl State {
                 self.rows.clear();
                 self.detail = None;
                 self.selected_files.clear();
+                self.clear_image_preview();
                 self.selected = None;
                 self.history_error = Some(error.to_string());
             }
@@ -248,6 +249,7 @@ impl State {
                             self.selected = None;
                             self.detail = None;
                             self.selected_files.clear();
+                            self.clear_image_preview();
                         }
                     }
                     Err(error) => {
@@ -255,6 +257,7 @@ impl State {
                         self.rows.clear();
                         self.detail = None;
                         self.selected_files.clear();
+                        self.clear_image_preview();
                     }
                 }
             }
@@ -315,15 +318,17 @@ impl State {
     /// Starts a scaled image preview for the selected row when it is an image resource.
     fn refresh_image_preview(&mut self) {
         let Some(detail) = &self.detail else {
-            self.preview_image = None;
+            self.clear_image_preview();
             return;
         };
         if detail.kind == "image" {
             let path = detail.resource_path.clone();
             self.load_image_preview(&path, 1.0);
         } else {
-            self.preview_image = None;
-            self.image_status = None;
+            // The decoder worker pool reserves ~17 MiB (4 threads × large stacks). Dropping the
+            // cache on a non-image row lets idle workers be reclaimed; the next image selection
+            // recreates it lazily from the stored waker.
+            self.clear_image_preview();
         }
     }
 
@@ -365,6 +370,7 @@ impl State {
         self.selected = None;
         self.detail = None;
         self.selected_files.clear();
+        self.clear_image_preview();
         self.last_action = Some(if self.use_preview {
             "preview database (writable)".into()
         } else {
@@ -425,6 +431,7 @@ impl State {
         self.selected = None;
         self.detail = None;
         self.selected_files.clear();
+        self.clear_image_preview();
         self.refresh();
         Ok(())
     }
@@ -480,6 +487,14 @@ impl State {
         palette
     }
 
+    /// Drops the image preview and its worker pool. Called whenever the selection is cleared by a
+    /// path that does not go through `refresh_image_preview` (filter change, delete, DB toggle).
+    fn clear_image_preview(&mut self) {
+        self.preview_image = None;
+        self.image_status = None;
+        self.image_cache = None;
+    }
+
     /// Classification signals for the selected row, for the detail pane's ten-type rendering.
     pub fn content_signals(&self) -> clipboard_core::content::ContentSignals {
         use clipboard_core::content::ContentSignals;
@@ -511,6 +526,7 @@ impl State {
         self.selected = None;
         self.detail = None;
         self.selected_files.clear();
+        self.clear_image_preview();
         self.refresh();
     }
 
