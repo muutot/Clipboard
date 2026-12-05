@@ -37,7 +37,14 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **Round-9 final verification (agents 28–32, current tree)**: `cargo test --workspace`
+- **Round-12 memory measurement (agent-42, read-only)**: on the same machine/toolchain, a 10-row
+  fixture snap with a long isolated data dir reached a steady **~60 MiB private working set**
+  (two runs: 60.5 / 59.7 MiB, commit ~87 MiB) versus the M1 baseline 43 MiB private / 72.6 MiB
+  commit. GPU init improved (88–97 ms) and steady first frame returned to ~17.4–17.7 ms. The
+  +17 MiB is **not yet attributed** — most likely framework residency from three shared windows,
+  ImageCache and the rune-kit lexer tables. ImageCache is now lazy; the remaining growth needs
+  tool-based attribution before claiming any further reduction. This is an honest gap, not a pass.
+- **Round-9 final verification (agents 28–32)**: `cargo test --workspace`
   **115 tests pass (27 app + 88 core)**, zero failures; `fmt` 0 and `clippy -D warnings` 0.
   Headless gates were previously
   verified on the round-8 tree (109 tests); round 9 added pure-logic tests (update decisions,
