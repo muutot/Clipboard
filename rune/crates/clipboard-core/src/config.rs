@@ -246,6 +246,95 @@ impl std::fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
+// ---------------------------------------------------------------------------
+// Autostart (§12.1 F77) — platform-independent decision + description only.
+//
+// The released app persists `launch_at_startup` in `conf/conf.json`, then asks
+// `tauri_plugin_autostart` to reconcile that preference with the real system
+// registration (`src-tauri/src/platform/autostart.rs`: `decide_autostart_action`).
+// The Rune core layer owns no Tauri `AppHandle` and must never write a registry
+// key / LaunchAgent / XDG entry: that is the main.rs/platform layer's job. What it
+// CAN own is the pure part of the same contract — given a desired preference and
+// the OS registration state, say what a future main.rs should do, and describe
+// where that registration lives. No I/O, no side effects.
+// ---------------------------------------------------------------------------
+
+/// What the OS currently has registered for autostart, as observed by the
+/// platform layer. Core never queries this itself; callers inject it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartStatus {
+    /// No login-item / registry entry exists for this app.
+    NotRegistered,
+    /// A login-item / registry entry exists for this app.
+    Registered,
+    /// The platform could not determine the registration state.
+    Unknown,
+}
+
+/// A read-only description of the login registration on a target platform.
+/// No path is written and no OS API is called; this is text for diagnostics /
+/// a future main.rs that owns the actual write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartPlan {
+    /// The persisted preference this plan was built from.
+    pub launch_at_startup: bool,
+    /// Whether a registration write is needed (`false` also when undeterminable).
+    pub needs_change: bool,
+    /// Human-readable OS mechanism, e.g. "Windows Registry Run key".
+    pub location_description: &'static str,
+    /// Human-readable intended registration state.
+    pub command_hint: &'static str,
+    /// The OS this description targets (from `std::env::consts::OS` or injected).
+    pub target_os: String,
+}
+
+impl AutostartPlan {
+    /// Describe the desired autostart state for `target_os` given the persisted
+    /// `launch_at_startup` preference and the OS registration state.
+    ///
+    /// `needs_change` uses the same desired/actual truth table as the released
+    /// `decide_autostart_action`: a mismatch requires a write; a match requires
+    /// none; an undeterminable actual state conservatively requires no write.
+    pub fn describe(
+        launch_at_startup: bool,
+        status: AutostartStatus,
+        target_os: &str,
+    ) -> Self {
+        let needs_change = match (launch_at_startup, status) {
+            (true, AutostartStatus::NotRegistered) | (false, AutostartStatus::Registered) => true,
+            _ => false,
+        };
+        let command_hint = match launch_at_startup {
+            true => "register the application to run at login",
+            false => "remove the application's login registration",
+        };
+        Self {
+            launch_at_startup,
+            needs_change,
+            location_description: autostart_location_description(target_os),
+            command_hint,
+            target_os: target_os.to_owned(),
+        }
+    }
+
+    /// Convenience: describe the plan for the OS this binary was built for.
+    pub fn for_current_platform(launch_at_startup: bool, status: AutostartStatus) -> Self {
+        Self::describe(launch_at_startup, status, std::env::consts::OS)
+    }
+}
+
+/// The login-registration mechanism for a target OS, mirroring what
+/// `tauri_plugin_autostart` uses in the released build. Unknown platforms get a
+/// generic description rather than a lie.
+pub fn autostart_location_description(target_os: &str) -> &'static str {
+    match target_os {
+        "windows" => "Windows Registry Run key (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run)",
+        "macos" => "macOS LaunchAgent (~/Library/LaunchAgents)",
+        "linux" => "XDG autostart desktop entry (~/.config/autostart)",
+        _ => "platform-specific login registration (undetermined OS)",
+    }
+}
+
 // The persisted shape. Only the fields M0 reads; `serde` ignores the rest.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -448,6 +537,75 @@ mod tests {
         // No temp file is left behind by a successful atomic write.
         assert!(!directory.join("conf.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn autostart_plan_enabled_needs_a_write_only_when_not_registered() {
+        let plan = AutostartPlan::describe(true, AutostartStatus::NotRegistered, "windows");
+        assert!(plan.launch_at_startup);
+        assert!(plan.needs_change);
+        assert_eq!(plan.command_hint, "register the application to run at login");
+        assert_eq!(plan.target_os, "windows");
+
+        let already = AutostartPlan::describe(true, AutostartStatus::Registered, "windows");
+        assert!(
+            !already.needs_change,
+            "already registered must not need another write"
+        );
+    }
+
+    #[test]
+    fn autostart_plan_disabled_needs_a_write_only_when_registered() {
+        let plan = AutostartPlan::describe(false, AutostartStatus::Registered, "macos");
+        assert!(!plan.launch_at_startup);
+        assert!(plan.needs_change);
+        assert_eq!(
+            plan.command_hint,
+            "remove the application's login registration"
+        );
+
+        let already = AutostartPlan::describe(false, AutostartStatus::NotRegistered, "macos");
+        assert!(
+            !already.needs_change,
+            "no registration to remove means no write"
+        );
+    }
+
+    #[test]
+    fn autostart_plan_never_writes_on_unknown_status() {
+        for enabled in [false, true] {
+            let plan = AutostartPlan::describe(enabled, AutostartStatus::Unknown, "linux");
+            assert!(
+                !plan.needs_change,
+                "an undeterminable OS state must be a no-op, not a guess"
+            );
+        }
+    }
+
+    #[test]
+    fn autostart_plan_describes_each_supported_platform() {
+        assert_eq!(
+            autostart_location_description("windows"),
+            "Windows Registry Run key (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run)"
+        );
+        assert_eq!(
+            autostart_location_description("macos"),
+            "macOS LaunchAgent (~/Library/LaunchAgents)"
+        );
+        assert_eq!(
+            autostart_location_description("linux"),
+            "XDG autostart desktop entry (~/.config/autostart)"
+        );
+        let unknown = autostart_location_description("plan9");
+        assert!(unknown.contains("undetermined"));
+
+        // The current-platform convenience uses the compiled target OS.
+        let plan = AutostartPlan::for_current_platform(true, AutostartStatus::NotRegistered);
+        assert_eq!(plan.target_os, std::env::consts::OS);
+        assert_eq!(
+            plan.location_description,
+            autostart_location_description(std::env::consts::OS)
+        );
     }
 
     #[test]
