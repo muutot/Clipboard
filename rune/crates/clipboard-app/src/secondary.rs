@@ -579,13 +579,16 @@ fn field_row(
             &format!("field-{}", field.id),
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(12.0)
                 .center_y()
                 .child(
                     text(&field.label)
                         .font(type_::BODY)
                         .color(palette.text_primary)
-                        .min_w(180.0),
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .wrap(),
                 )
                 .child(
                     text(if field.control == "info" {
@@ -594,7 +597,8 @@ fn field_row(
                         "action"
                     })
                     .font(type_::LABEL)
-                    .color(palette.text_faint),
+                    .color(palette.text_faint)
+                    .min_w(0.0),
                 ),
             palette,
         );
@@ -615,6 +619,8 @@ fn field_row(
                 .key(format!("{id}-toggle"))
                 .role("button")
                 .label(format!("{label}: {text_value}"))
+                .grow(1.0)
+                .min_w(0.0)
                 .h(26.0)
                 .px(10.0)
                 .center()
@@ -648,6 +654,8 @@ fn field_row(
                 .key(format!("{id}-select"))
                 .role("button")
                 .label(format!("{label}: {current}"))
+                .grow(1.0)
+                .min_w(0.0)
                 .h(26.0)
                 .px(10.0)
                 .center()
@@ -691,12 +699,15 @@ fn field_row(
                 .key(format!("{id}-number"))
                 .role("spinbutton")
                 .label(format!("{label}: {number}"))
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(6.0)
                 .child(
                     row()
                         .key(format!("{id}-minus"))
                         .role("button")
                         .label("Decrease")
+                        .min_w(24.0)
                         .h(24.0)
                         .px(8.0)
                         .center()
@@ -718,13 +729,17 @@ fn field_row(
                 .child(
                     text(format!("{number}"))
                         .font(type_::LABEL)
-                        .color(palette.text_primary),
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                 )
                 .child(
                     row()
                         .key(format!("{id}-plus"))
                         .role("button")
                         .label("Increase")
+                        .min_w(24.0)
                         .h(24.0)
                         .px(8.0)
                         .center()
@@ -753,6 +768,8 @@ fn field_row(
                 .key(format!("{id}-color"))
                 .role("button")
                 .label(format!("{label}: {current}"))
+                .grow(1.0)
+                .min_w(0.0)
                 .h(26.0)
                 .px(10.0)
                 .gap(6.0)
@@ -777,7 +794,13 @@ fn field_row(
                         .radius(3.0)
                         .fill(parse_color_or(&current, palette.accent)),
                 )
-                .child(text(current).font(type_::LABEL).color(palette.text_primary))
+                .child(
+                    text(current)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .min_w(0.0)
+                        .truncate(),
+                )
         }
         "path" => {
             let current = value.as_str().unwrap_or("").to_owned();
@@ -791,6 +814,8 @@ fn field_row(
                 .key(format!("{id}-path"))
                 .role("button")
                 .label(format!("{label}: {display}"))
+                .grow(1.0)
+                .min_w(0.0)
                 .h(26.0)
                 .px(10.0)
                 .gap(8.0)
@@ -820,9 +845,16 @@ fn field_row(
                     text(display)
                         .font(type_::LABEL)
                         .color(palette.text_primary)
-                        .wrap(),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                 )
-                .child(text("Browse…").font(type_::LABEL).color(palette.accent))
+                .child(
+                    text("Browse…")
+                        .font(type_::LABEL)
+                        .color(palette.accent)
+                        .min_w(0.0),
+                )
         }
         "text" => {
             if state.settings.text_field_id.as_deref() == Some(id.as_str()) {
@@ -888,7 +920,8 @@ fn field_row(
                 let current = value.as_str().unwrap_or("").to_owned();
                 row()
                     .key(format!("{id}-text"))
-                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .gap(8.0)
                     .center_y()
                     .child(
@@ -899,7 +932,9 @@ fn field_row(
                         })
                         .font(type_::LABEL)
                         .color(palette.text_primary)
-                        .wrap(),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                     )
                     .child(
                         small_button(
@@ -914,11 +949,13 @@ fn field_row(
                     )
             }
         }
-        _ => row().key(format!("{id}-value")).child(
+        _ => row().key(format!("{id}-value")).grow(1.0).min_w(0.0).child(
             text(format!("{value}"))
                 .font(type_::LABEL)
                 .color(palette.text_muted)
-                .wrap(),
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         ),
     };
 
@@ -926,20 +963,30 @@ fn field_row(
         &format!("field-{id}"),
         row()
             .w_full()
+            .min_w(0.0)
             .gap(12.0)
             .center_y()
             .child(
                 col()
                     .key(format!("{id}-label"))
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .gap(2.0)
-                    .child(text(label).font(type_::BODY).color(palette.text_primary))
+                    .child(
+                        text(label)
+                            .font(type_::BODY)
+                            .color(palette.text_primary)
+                            .truncate(),
+                    )
                     .child(
                         text(field.control.clone())
                             .font(type_::LABEL)
-                            .color(palette.text_faint),
+                            .color(palette.text_faint)
+                            .truncate(),
                     ),
             )
-            .child(editor),
+            .child(editor.w(0.0).grow(1.0).min_w(0.0)),
         palette,
     )
 }
