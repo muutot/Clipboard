@@ -65,7 +65,14 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                 .wrap(),
         )
         .child(detail_editor(state, palette))
+        .child(detail_actions(state, detail, palette))
         .child(presentation(state, detail, kind, palette, dark))
+        .child(
+            el().key("m5-detail-meta-rule")
+                .w_full()
+                .h(1.0)
+                .fill(palette.border_subtle),
+        )
         .child(
             row()
                 .key("m1-detail-meta-row")
@@ -179,6 +186,38 @@ fn detail_editor(state: &State, palette: Palette) -> El {
     } else {
         el().key("m5-detail-edit-hidden")
     }
+}
+
+/// Tauri `DetailPanel.svelte:609-613` exposes a "Copy path" action for image/file rows; USER_GUIDE.md:70
+/// lists the file path among the detail fields. Rune can already copy text through `Tx::copy_then` and
+/// `HistoryDetail.resource_path` holds the stored resource path, so the action is wired without a new
+/// State field. Reveal / open-folder are deliberately not added: Rune's `Tx` exposes no reveal-in-
+/// explorer command (Tauri uses `reveal_in_explorer`, DetailPanel.svelte:618,628), so those would be
+/// fake buttons. The row is omitted entirely when no path exists, keeping the pane honest.
+fn detail_actions(_state: &State, detail: &HistoryDetail, palette: Palette) -> El {
+    if (detail.kind != "image" && detail.kind != "file") || detail.resource_path.is_empty() {
+        return el().key("m5-detail-actions-empty");
+    }
+    let path = detail.resource_path.clone();
+    row()
+        .key("m5-detail-actions")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(action_button(
+            "m5-detail-copy-path",
+            "Copy path",
+            palette,
+            move |_state: &mut State, tx: &mut Tx| {
+                tx.copy_then(path.clone(), |state: &mut State, result, _| {
+                    if result.is_err() {
+                        state.last_action = Some("error: clipboard copy failed".into());
+                    } else {
+                        state.last_action = Some("copied path".into());
+                    }
+                });
+            },
+        ))
 }
 
 /// F24: detail-side tag chips, mirroring `ClipboardCard.svelte`'s `tag-chips` snippet. Tags live in
