@@ -13,5 +13,6 @@ path = "src/main.rs"
 [dependencies]
 clipboard-core.workspace = true
 rune.workspace = true
+rune-kit = { workspace = true, features = ["markdown"] }
 serde.workspace = true
 serde_json.workspace = true

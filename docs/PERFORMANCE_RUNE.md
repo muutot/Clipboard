@@ -78,6 +78,16 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M5 rich rendering helpers (rune-kit)
+
+- Added `rune-kit` (same pinned rev, `default-features = false`, `markdown` feature enabled) to
+  `clipboard-app`, and a `rich.rs` helper module: `markdown_el` (Markdown via `MarkdownStyle::neutral`,
+  no full `Kit` needed), `code_el` (`syntax::highlight` + `SyntaxTheme::spans` + `rune::rich`), and a
+  conservative `language_hint`. 3 unit tests; helpers are handed to the专职 UI agent for view wiring.
+- `dsh/rune-m5-rich-api.md` records the API survey with line evidence; `dsh/rune-m5-verification.md`
+  is the M5 gate design. HTML/RTF remain deliberately plain text: no renderer exists in Rune.
+- 79 tests pass; clippy/fmt clean; release build succeeds.
+
 ## 2026-12-05 — M5 rich-format signals
 
 - `HistoryReader::detail` now detects `html_content`/`rtf_content` via `PRAGMA table_info` and
