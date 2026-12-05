@@ -4,6 +4,9 @@
 //! build already persists, and a log file. Storage, search, OCR and sync move here in later
 //! milestones (`rune_adaptor.md` §4.2, §11).
 
+pub mod auto_tag;
+pub mod backup;
+pub mod capture_gate;
 pub mod config;
 pub mod content;
 pub mod export_text;
