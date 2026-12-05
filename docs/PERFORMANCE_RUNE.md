@@ -21,16 +21,24 @@ test result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. The most recent unified
-verification is **agent-131's FINAL3 run** (report `rune/target/unified-style-check/out/FINAL3_REPORT.md`,
-gitignored): **173 tests pass (46 app + 127 core)**, three gates green (`fmt`/`clippy -D warnings`/
-`cargo test --workspace` all exit 0), one tooling release build, 7 combinations + 1 supplementary
-combination all exit 0 with per-tree assertions PASS (zero horizontal overflow, `warnings=[]`).
-FINAL3's recorded HEAD is `3865cd23`; the same 173-test count is carried forward at the current
-HEAD `4831af34` (eight follow-up commits: month date phrases, title rename, CLI, API health,
-search-suggestion UI wiring, settings-search empty state, CSV/plain-text export formatting).
-The spike is **101 commits past the `v1.8.6` fork point** (`git rev-list --count v1.8.6..HEAD`).
-Older per-round counts below are retained only as historical evidence.
+per-commit "tests ok / clippy clean" line in the former dated log. The authoritative verification
+is **ROUND35_FINAL** (agent-219, report `rune/target/unified-style-check/out/ROUND35_FINAL_REPORT.md`,
+gitignored) at committed **HEAD `cfed9726`** (**114 commits** past `v1.8.6`,
+`git rev-list --count v1.8.6..HEAD`): **273 tests pass (70 app + 203 core)**, three gates green
+(`fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0), one tooling release build,
+19 combinations all exit 0 with 21 per-tree assertions PASS (exact viewport, zero horizontal
+overflow, `warnings=[]`), and CLI `stats`/`list` output assertions 4/4 PASS. This is explicitly
+the _authoritative verdict as of `cfed9726`_, **not** a claim that the live working tree is green.
+
+> **Uncommitted round-36 work — pending re-verification.** After `cfed9726` the working tree
+> carries seven modified source files (`api.rs`, `cli.rs`, `main.rs`, `palette.rs`, `secondary.rs`,
+> `view.rs`, `clipboard-core/src/history_write.rs`) adding F27 hard-delete, F64 Bearer token,
+> F66 palette token completion, F23 global tag inventory and export filters. These changes are
+> **not committed and not covered by the 273-test verdict**; they must be re-verified when the
+> round-36 merge closes. No "current HEAD all green" claim is made here.
+
+Older totals (173 FINAL3 at `3865cd23`/`4831af34`, 128, 118, 115, 109, 97, 99, ...) below are
+retained only as historical evidence.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -45,7 +53,15 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **FINAL3 unified verification (agent-131, HEAD `3865cd23`; 173 tests at current HEAD `4831af34`)**:
+- **ROUND35_FINAL unified verification (agent-219, HEAD `cfed9726`; authoritative)**: all three
+  gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **273 passed
+  (70 app + 203 core)** — one tooling release build (exit 0), 19 combinations reused from one exe
+  (main 730×700 dark/light, settings 720×560, float 320×180, detail overlay/close/Esc, favorite
+  row + filter, currency/date value, copy-text, five settings cards) all exit 0 with 21 structural
+  assertions PASS, and CLI `stats`/`list` output assertions 4/4 PASS. This verdict covers committed
+  HEAD `cfed9726` **only**; the seven uncommitted round-36 source files listed above are not
+  included. Evidence: `rune/target/unified-style-check/out/ROUND35_FINAL_REPORT.md`.
+- **FINAL3 unified verification (agent-131, HEAD `3865cd23`; 173 tests at HEAD `4831af34`, historical)**:
   all three gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **173 passed
   (46 app + 127 core)** — plus one tooling release build (exit 0). One tooling release exe reused across a
   7-combination batch plus 1 supplementary text-detail overlay combination (main 730×700 dark/light,
@@ -108,8 +124,8 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 
 Latest runtime / fixture facts worth retaining:
 
-- **Latest full run: 173 tests (46 app + 127 core)** (agent-131 FINAL3, HEAD `3865cd23` / current
-  HEAD `4831af34`), three gates green. Older totals (144, 128, 118, 115, 109, 97, 94, 90, 83,
+- **Authoritative full run: 273 tests (70 app + 203 core)** (agent-219 ROUND35_FINAL, HEAD
+  `cfed9726`), three gates green. Older totals (173, 144, 128, 118, 115, 109, 97, 94, 90, 83,
   79, 76, 75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
 - **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
   absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
@@ -261,16 +277,28 @@ exit on failure; it resolves the same `Paths::for_current_executable()` root as 
   prefixes escaped. `clipboard_core::export_text::render_plain_text()` (`export_text.rs:1-139`,
   registered in `clipboard-core/src/lib.rs:9`) reproduces the release framing — lazy
   `\clipboard-plain-text-v1` header, `\n---\n` separator, `---`/`\` escaping (4 UTs at
-  `export_text.rs:84-139`) — and adds a title line per record. **Gap:** none of CSV/plain-text is
-  wired to a file/CLI/UI entry — the headless `CLIPBOARD_RUNE_EXPORT` and `--cli export` both write
-  the JSON snapshot only (`cli.rs:111-114,300-318`), and there is no type/date/favorite filter or
+  `export_text.rs:84-139`) — and adds a title line per record. **Gap (verdict at `cfed9726`):** none
+  of CSV/plain-text was wired to a file/CLI/UI entry — the headless `CLIPBOARD_RUNE_EXPORT` and
+  `--cli export` wrote the JSON snapshot only, and there was no type/date/favorite filter or
   settings/action-bar export UI. Status stays `degraded`; do not read this as export parity.
+  **Round-36 uncommitted work (pending re-verification):** `cli.rs:192-253` adds `export --format
+json|csv|text [--favorite] [--kind <kind>]` routed through `WriteStore::export_all_with_filter`
+  (`history_write.rs:413`) / `export_csv_with_filter` (`:513`), with UTs at `cli.rs:628-707` and
+  `history_write.rs:1277-1360`. These are source-only in the working tree, not in the 273-test verdict.
 - **F28 title rename (preview store only).** `WriteStore::rename_title()` (`history_write.rs:265`)
   changes the title and flags `metadata_json.customTitle = 1` so re-capture preserves it (UT
   `:849-880`); the UI draft editor is `State::begin/cancel/save_title_edit()` (`main.rs:485-520`)
   with the `m5-title-rename` / `m5-title-editor` controls (`view/ui_detail.rs:127-155,159-194`), offered
   only on the writable preview store — the released DB stays read-only per ADR-06. Save-as-new is
   still missing, so F28 remains `degraded`.
+- **Round-36 uncommitted write-path work (F27/F08/F23; pending re-verification).** In the working
+  tree only, `WriteStore::delete_permanently` / `empty_recycle_bin` (`history_write.rs:248,274`)
+  add the real hard-delete escapes (live row, recycle row and empty-bin, cascading `item_tags`,
+  gated by `ensure_writable` in `main.rs:823-859`); `auto_retention_after_capture()`
+  (`main.rs:612`, called at `:746,779`) makes a successful preview capture apply storage-limit
+  retention automatically with a read-only-view guard; `all_tags()` (`history_write.rs:385`)
+  exposes the cross-item DISTINCT tag inventory for the settings card (`secondary.rs:1328-1342`).
+  Source + unit tests only — **not committed, not covered by the 273-test verdict**.
 
 **Unverified / out of scope.** Real clipboard listening and self-trigger suppression (platform
 capture thread), HTML/RTF/image/file payload writes, and end-to-end A/B comparison against the
@@ -324,6 +352,11 @@ import/export and live token application. No CSS engine, no selector support (AD
   config theme and applies `ThemePack.colors` overrides before main and settings/float trees build —
   unknown token names ignored; a unit test proves an applied `accent` override changes the real
   palette while unlisted tokens stay unchanged (closes ADR-01).
+  **Round-36 uncommitted work (F66 palette-token completion; pending re-verification):** in the
+  working tree `palette.rs:37,145` adds `placeholder`/`selection`/`favorite`/`scrollbar`/
+  `modal_scrim` (plus `danger-color`/`warning-color`/`success-color`) to `Palette` and its
+  `apply_pack()` mapping, with default-value and override UTs at `palette.rs:210-280`. These match
+  `app.css`/`tokens.rs` names; source + UTs only, **not committed, not in the 273-test verdict**.
 - Refactor (current shape): `settings.rs` holds only ten top-level sections + `SettingsStore`;
   `settings_registry.rs` is a pure route table; generated `settings_inventory.rs` is the single
   field schema; `SearchIndex::from_sections` indexes route ids and a test asserts every route exists
@@ -373,17 +406,23 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   preview now defaults to `Ctrl+Alt+Shift+C` with a `CLIPBOARD_RUNE_SHORTCUT` env override — a
   normal desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
 - **F63/F64 headless side doors (degraded, not equivalent).** Both run **before** GUI/window/tray/
-  shortcut/single-instance setup (`main.rs:806-834`) and are documented in `rune/README.md` §§3/5.
-  `--cli` (`cli.rs:1-318`, dispatch `main.rs:827-834`) is a **read-only subset**: `list`/`search`
-  query the released history through `HistoryReader` and print JSON Lines (`cli.rs:121-157`),
-  `export <path>` reuses the JSON snapshot (`cli.rs:111-114`), and `stats`/`copy`/`paste`/`delete`
-  return explicit unsupported diagnostics (`cli.rs:26-35,110-117`) — no write command is faked.
-  `CLIPBOARD_RUNE_API_HEALTH` (`api.rs:1-14,49-63`) starts a **minimal** loopback `GET /health`
-  (`{"status":"ok"}`) on `127.0.0.1:<dynamic port>` with loopback-`Host`/anti-`Origin` checks;
-  bearer token, the other nine endpoints, POST/DELETE and the full security surface are explicitly
-  out of scope (`api.rs:8-14`). Both have unit tests (`cli.rs:320-402` 3 UTs, `api.rs:128-164` 4 UTs);
-  neither got a live process-level runtime check in FINAL3 — the CLI contract is compared against
-  `dsh/rune-cli-contract.md`, not the released CLI/API.
+  shortcut/single-instance setup and are documented in `rune/README.md` §§3/5. At the authoritative
+  HEAD `cfed9726` the `--cli` subset prints the **release-aligned** format: `list`/`search` produce
+  `[id] title - text` (text truncated to 80 chars, `cli.rs:261-305`) and `stats` produces
+  `total clipboard items: N` via `HistoryReader::item_count` (`cli.rs:279-291`); ROUND35_FINAL ran
+  both against an isolated fixture and asserted 4/4 output checks (`ROUND35_FINAL_REPORT.md` §5).
+  `copy`/`paste`/`delete` still return explicit unsupported diagnostics — no write command is faked.
+  `CLIPBOARD_RUNE_API_HEALTH` (`api.rs`) starts a **minimal** loopback `GET /health`
+  (`{"status":"ok"}`) on `127.0.0.1:<dynamic port>` with loopback-`Host`/anti-`Origin` checks; the
+  other nine endpoints, POST/DELETE and the full security surface remain out of scope. Both have
+  unit tests; neither got a live process-level runtime check beyond the isolated CLI fixture run.
+  **Round-36 uncommitted work (F64 Bearer token; pending re-verification):** the working tree adds
+  `CLIPBOARD_RUNE_API_TOKEN` (`api.rs:12-14,25,85`): when set, non-`/health` endpoints require
+  `Authorization: Bearer <token>` with constant-time comparison (401/403), and `/health` stays
+  token-exempt; UTs at `api.rs:223-245`. Source + UTs only, **not committed, not in the 273-test verdict**.
+  **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite`
+  (`main.rs:199-226,341-346`, `view.rs:40,894-902`) narrows the list across all storage kinds;
+  ROUND35_FINAL verified the tab and favorite-row star keys structurally (19-combination batch).
 
 **Unverified.** Tray icon activation: `Shell_NotifyIconW` error 5 under the sandbox; windows are
 opened via tray menu in code, but that click path needs a normal desktop session. Login item is
@@ -439,10 +478,25 @@ image preview and deterministic headless fixture.
   (`history.rs:435-508`) resolves 昨天/今天/本周/上周/本月/上月 plus English synonyms to half-open
   time windows; `find_date_phrase()` (`history.rs:514-530`) consumes two-word "this/last week/month"
   phrases, and `list_filtered_at` applies them to `created_at_ms` (UTs `history.rs:583-813`,
-  including `month_phrases_filter_created_at_in_sql` at `:735`). **Gap:** `now_ms` is injected as a
-  UTC frame, so windows are offset from the released build's local-calendar `startOfDay` by the
-  machine's timezone (8 h in Asia/Shanghai) — semantics are not equivalent; no Chinese word
-  segmentation either.
+  including `month_phrases_filter_created_at_in_sql` at `:735`). **Committed at `cfed9726`**
+  (`62400b86`, core only): `parse_relative_date_at` / `find_date_phrase_at` /
+  `list_filtered_at_offset` (`history.rs:129-160,466-599`) accept a caller-injected local UTC offset
+  (e.g. `+480`) and compute local-calendar day/month boundaries, matching the release's
+  `startOfDay`/`startOfMonth` with a fixed offset (no DST table); UTs at `history.rs:670-749`.
+  **Remaining gap (within the `cfed9726` verdict):** the GUI refresh path still calls
+  `reader.list_filtered(...)` (`main.rs:323-350`), i.e. the UTC-frame wrapper — no caller injects the
+  local offset, so the runtime window is still offset by the machine timezone and no Chinese word
+  segmentation exists. The core capability is verified; the wired local-timezone behaviour is not.
+- **F02 date/currency recognition + quick action (committed at `cfed9726`, `9282f188`).**
+  `clipboard_core::content::detect_date_or_currency()` / `ValueKind` (`content.rs:282-332,441-470`)
+  recognise a standalone date (`2024-01-15`, `2024/1/5`, `2024年01月05日`, `DD/MM/YYYY` with
+  calendar-validity checks) or currency (`¥ $ € £` and `USD/CNY/EUR/GBP/JPY` prefix or suffix),
+  rejecting malformed/ambiguous values (UTs `content.rs:780-877`). The plain-text detail layers a
+  quick action via `view/ui_detail.rs:451-452,641-689`: a date gets "Copy date", a currency gets
+  "Copy amount", both copying the trimmed text with `copied date`/`copied amount` feedback
+  (UTs `ui_detail.rs:967-984`). Bare dates/currency stay plain text, not a new presentation type.
+  ROUND35_FINAL exercised both value-combinations structurally (currency/date fixture rows,
+  `m5-value-copy` + Copy amount/date in the 19-combination batch).
 - **F16 detail overlay (degraded).** The detail panel is now a Tauri-parity **right-anchored 75%
   overlay popup** rather than a permanent split column: the list owns the full width and
   `m1-detail-overlay-hidden` replaces the overlay when closed (`view.rs:95-119`), the panel is the
