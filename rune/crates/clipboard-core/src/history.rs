@@ -84,17 +84,31 @@ impl HistoryReader {
     ) -> Result<Vec<HistoryRow>, HistoryError> {
         let limit = limit.clamp(1, 500);
         // Whitespace-separated terms are ANDed (F10); each term matches title, text or source app
-        // (F12). Only escaped user input goes into params, never concatenated into SQL text.
-        let terms: Vec<String> = query
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                value
-                    .split_whitespace()
-                    .map(|word| format!("%{}%", escape_like(word)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // (F12). A `tag:name` term instead filters by tag (F22). Only escaped user input goes into
+        // params, never concatenated into SQL text.
+        let mut terms: Vec<String> = Vec::new();
+        let mut tag_terms: Vec<String> = Vec::new();
+        if let Some(value) = query.map(str::trim).filter(|value| !value.is_empty()) {
+            for word in value.split_whitespace() {
+                if let Some(tag) = word.strip_prefix("tag:").filter(|tag| !tag.is_empty()) {
+                    // Tags are compared with `=` (exact), not LIKE: escaping would rewrite the
+                    // literal name and make tags containing `%`, `_` or `\` unfindable.
+                    tag_terms.push(tag.to_owned());
+                } else {
+                    terms.push(format!("%{}%", escape_like(word)));
+                }
+            }
+        }
+        // An older profile may have no item_tags table; in that case tag filters are ignored
+        // instead of failing at prepare time (same guard as the optional columns in detail()).
+        let has_tags_table = self
+            .connection
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_tags'")
+            .and_then(|mut statement| statement.exists([]))
+            .unwrap_or(false);
+        if !has_tags_table {
+            tag_terms.clear();
+        }
         // Each term gets its own positional index (?4, ?5, ...); its three columns share that
         // index. Only fixed SQL text and the index are formatted here, never user input.
         let term_sql = terms
@@ -113,6 +127,23 @@ impl HistoryReader {
         } else {
             format!("AND ({term_sql})")
         };
+        // Tag terms continue the positional numbering after text terms; each gets its own EXISTS.
+        let tag_sql = tag_terms
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let p = 4 + terms.len() + index;
+                format!(
+                    "EXISTS (SELECT 1 FROM item_tags WHERE item_id = clipboard_items.id AND tag = ?{p})"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let tag_clause = if tag_sql.is_empty() {
+            String::new()
+        } else {
+            format!("AND ({tag_sql})")
+        };
 
         let sql = format!(
             "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
@@ -124,6 +155,7 @@ impl HistoryReader {
                AND (?1 = 0 OR is_favorite = 1)
                AND (?3 IS NULL OR kind = ?3)
                {term_clause}
+               {tag_clause}
              ORDER BY last_used_at_ms DESC, id DESC
              LIMIT ?2"
         );
@@ -138,6 +170,9 @@ impl HistoryReader {
         ];
         for term in &terms {
             params.push(Box::new(term.clone())); // ?4, ?5, ... in term order
+        }
+        for tag in &tag_terms {
+            params.push(Box::new(tag.clone())); // continue after text terms
         }
         let rows = statement
             .query_map(
@@ -174,7 +209,7 @@ impl HistoryReader {
                     COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)
              FROM clipboard_items
              WHERE deleted = 1
-               AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\')
+               AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\' OR source_app LIKE ?1 ESCAPE '\\')
              ORDER BY {deleted_order} DESC, id DESC
              LIMIT ?2"
         );
@@ -352,7 +387,11 @@ mod tests {
                     text_content TEXT, resource_path TEXT, source_app TEXT, size_bytes INTEGER,
                     created_at_ms INTEGER, last_used_at_ms INTEGER,
                     is_favorite INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0
-                 );",
+);
+                  CREATE TABLE item_tags (
+                      item_id TEXT NOT NULL, tag TEXT NOT NULL,
+                      PRIMARY KEY (item_id, tag)
+                  );",
             )
             .expect("create fixture table");
         for (id, title, text, used, favorite) in rows {
@@ -441,6 +480,64 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn tag_prefix_filters_by_tag_without_a_tag_ui() {
+        let (root, connection) = fixture(
+            "tag-search",
+            &[
+                ("a", "alpha notes", "body", 300, false),
+                ("b", "alpha report", "body", 200, false),
+            ],
+        );
+        connection
+            .execute_batch(
+                "INSERT INTO item_tags (item_id, tag) VALUES ('a', 'work'), ('b', 'home');",
+            )
+            .expect("insert tags");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        let ids: Vec<String> = reader
+            .list_filtered(Some("tag:work"), false, None, 100)
+            .expect("tag search")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["a"], "tag: prefix filters by tag");
+
+        // A text term and a tag term can be combined (AND).
+        let ids: Vec<String> = reader
+            .list_filtered(Some("alpha tag:home"), false, None, 100)
+            .expect("combined")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["b"]);
+        drop(connection);
+    }
+
+    #[test]
+    fn tag_search_matches_literal_special_characters() {
+        let (root, connection) = fixture("tag-special", &[("a", "alpha", "body", 100, false)]);
+        connection
+            .execute(
+                "INSERT INTO item_tags (item_id, tag) VALUES ('a', 'a_b'), ('a', '100%'), ('a', 'back\\slash');",
+                [],
+            )
+            .expect("insert special tags");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        for tag in ["a_b", "100%", "back\\slash"] {
+            let query = format!("tag:{tag}");
+            assert_eq!(
+                reader
+                    .list_filtered(Some(&query), false, None, 100)
+                    .expect("tag search")
+                    .len(),
+                1,
+                "literal tag {tag:?} must match without LIKE escaping"
+            );
+        }
+        drop(connection);
     }
 
     #[test]
