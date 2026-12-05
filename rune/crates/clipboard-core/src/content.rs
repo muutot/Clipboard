@@ -4,7 +4,7 @@
 //! ten content types by *detecting* richer shapes inside text (URL, code, Markdown, color, etc.).
 //! This module is pure: it classifies a text payload into the presentation type the detail pane
 //! should use. Rendering rich previews (image decode, syntax highlighting) is the app crate's job
-//! and lands incrementally; classification is testable here without a GPU.
+//! and is wired into the M5 detail pane; classification stays testable here without a GPU.
 
 /// The ten presentation types the released detail pane distinguishes
 /// (`rune_adaptor.md:606`: 文本/链接/HTML/RTF/图片/多文件/文件夹/颜色/代码/Markdown).

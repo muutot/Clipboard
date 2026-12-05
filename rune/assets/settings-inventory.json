@@ -12,7 +12,10 @@
           "control": "select",
           "options": ["off", "panel", "inline"],
           "default": "off",
-          "keywords": ["Off", "Dropdown panel", "Inline hint", "inline"]
+          "keywords": ["Off", "Dropdown panel", "Inline hint", "inline"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.search-history",
@@ -21,7 +24,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["搜索历史", "recent search"]
+          "keywords": ["搜索历史", "recent search"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.clear-search-on-blur",
@@ -30,7 +36,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["失焦", "隐藏", "清空搜索", "blur", "auto clear"]
+          "keywords": ["失焦", "隐藏", "清空搜索", "blur", "auto clear"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.clear-search-on-blur-seconds",
@@ -39,7 +48,10 @@
           "control": "slider",
           "options": [],
           "default": 5,
-          "keywords": ["清空延迟", "延迟", "秒", "delay", "seconds"]
+          "keywords": ["清空延迟", "延迟", "秒", "delay", "seconds"],
+          "min": 1.0,
+          "max": 60.0,
+          "step": 1.0
         },
         {
           "id": "general.search-placeholder",
@@ -48,7 +60,10 @@
           "control": "text",
           "options": [],
           "default": "",
-          "keywords": ["提示文案", "占位", "placeholder", "hint"]
+          "keywords": ["提示文案", "占位", "placeholder", "hint"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.search-debounce-ms",
@@ -57,7 +72,10 @@
           "control": "slider",
           "options": [],
           "default": 300,
-          "keywords": ["防抖", "延迟", "输入", "debounce", "delay", "latency", "ms"]
+          "keywords": ["防抖", "延迟", "输入", "debounce", "delay", "latency", "ms"],
+          "min": 0.0,
+          "max": 1000.0,
+          "step": 50.0
         },
         {
           "id": "general.search-index-sync-mode",
@@ -66,7 +84,10 @@
           "control": "select",
           "options": ["lazy", "background"],
           "default": "lazy",
-          "keywords": ["Sync on Search", "Background Sync", "索引同步", "index sync", "outbox"]
+          "keywords": ["Sync on Search", "Background Sync", "索引同步", "index sync", "outbox"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.search-sort-rules",
@@ -75,7 +96,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.search-page-size-limit",
@@ -84,7 +108,10 @@
           "control": "slider",
           "options": [],
           "default": 500,
-          "keywords": []
+          "keywords": [],
+          "min": 500.0,
+          "max": 1000.0,
+          "step": 50.0
         },
         {
           "id": "general.search-page-size",
@@ -93,7 +120,10 @@
           "control": "slider",
           "options": [],
           "default": 100,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": 50.0
         },
         {
           "id": "general.search-cache-size",
@@ -102,7 +132,10 @@
           "control": "slider",
           "options": [],
           "default": 500,
-          "keywords": []
+          "keywords": [],
+          "min": 200.0,
+          "max": 2000.0,
+          "step": 50.0
         },
         {
           "id": "general.search-cache-eviction",
@@ -111,7 +144,10 @@
           "control": "select",
           "options": [],
           "default": "fifo",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -127,7 +163,10 @@
           "control": "select",
           "options": ["hover", "always"],
           "default": "hover",
-          "keywords": ["On hover or selection", "Always visible", "操作按钮", "actions"]
+          "keywords": ["On hover or selection", "Always visible", "操作按钮", "actions"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.group-display-mode",
@@ -136,7 +175,10 @@
           "control": "select",
           "options": ["iconText", "iconOnly", "textOnly"],
           "default": "iconText",
-          "keywords": ["Icon + Text", "Icon only", "Text only", "分组", "group", "tab", "筛选"]
+          "keywords": ["Icon + Text", "Icon only", "Text only", "分组", "group", "tab", "筛选"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.quick-copy-badge",
@@ -145,7 +187,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["#N", "快速复制", "quick copy", "badge"]
+          "keywords": ["#N", "快速复制", "quick copy", "badge"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.pin-copied-to-top",
@@ -154,7 +199,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["复制置顶", "move copied item"]
+          "keywords": ["复制置顶", "move copied item"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.paste-cleaning",
@@ -163,7 +211,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["清洗", "clean", "粘贴"]
+          "keywords": ["清洗", "clean", "粘贴"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.double-click-paste",
@@ -172,7 +223,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["双击", "粘贴", "double click", "paste", "详情"]
+          "keywords": ["双击", "粘贴", "double click", "paste", "详情"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.show-secondary-text",
@@ -181,7 +235,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["辅助文字", "preview", "secondary"]
+          "keywords": ["辅助文字", "preview", "secondary"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.max-text-lines",
@@ -190,7 +247,10 @@
           "control": "slider",
           "options": [],
           "default": 3,
-          "keywords": ["行数", "lines", "preview"]
+          "keywords": ["行数", "lines", "preview"],
+          "min": 1.0,
+          "max": 12.0,
+          "step": null
         },
         {
           "id": "general.page-size",
@@ -199,7 +259,10 @@
           "control": "slider",
           "options": [],
           "default": 100,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": 50.0
         },
         {
           "id": "general.page-size-limit",
@@ -208,7 +271,10 @@
           "control": "slider",
           "options": [],
           "default": 500,
-          "keywords": []
+          "keywords": [],
+          "min": 500.0,
+          "max": 6000.0,
+          "step": 100.0
         },
         {
           "id": "general.load-tolerance",
@@ -217,7 +283,10 @@
           "control": "slider",
           "options": [],
           "default": 100,
-          "keywords": []
+          "keywords": [],
+          "min": 50.0,
+          "max": 500.0,
+          "step": 50.0
         }
       ]
     },
@@ -233,7 +302,10 @@
           "control": "slider",
           "options": [],
           "default": 95,
-          "keywords": ["透明", "opacity"]
+          "keywords": ["透明", "opacity"],
+          "min": 60.0,
+          "max": 100.0,
+          "step": null
         },
         {
           "id": "general.window-effect",
@@ -242,7 +314,10 @@
           "control": "select",
           "options": ["off", "acrylic", "mica"],
           "default": "off",
-          "keywords": ["毛玻璃", "玻璃", "acrylic", "mica", "frosted", "blur"]
+          "keywords": ["毛玻璃", "玻璃", "acrylic", "mica", "frosted", "blur"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.window-opacity-text",
@@ -251,7 +326,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["文字", "text", "opacity"]
+          "keywords": ["文字", "text", "opacity"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.desktop-fullscreen",
@@ -260,7 +338,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["图片预览", "fullscreen"]
+          "keywords": ["图片预览", "fullscreen"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.viewer-backdrop-opacity",
@@ -269,7 +350,10 @@
           "control": "slider",
           "options": [],
           "default": 92,
-          "keywords": ["蒙版", "backdrop"]
+          "keywords": ["蒙版", "backdrop"],
+          "min": 0.0,
+          "max": 100.0,
+          "step": null
         },
         {
           "id": "general.remember-window-position",
@@ -278,7 +362,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["窗口位置", "window bounds"]
+          "keywords": ["窗口位置", "window bounds"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.float-panel-position",
@@ -287,7 +374,10 @@
           "control": "select",
           "options": ["topLeft", "topRight", "bottomLeft", "bottomRight", "center"],
           "default": "bottomRight",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -303,7 +393,10 @@
           "control": "select",
           "options": ["system", "zh-CN", "en"],
           "default": "system",
-          "keywords": ["Auto", "中文", "English", "locale"]
+          "keywords": ["Auto", "中文", "English", "locale"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.launch-at-startup",
@@ -312,7 +405,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["自动启动", "boot", "login"]
+          "keywords": ["自动启动", "boot", "login"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.close-to-tray",
@@ -321,7 +417,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["托盘", "tray"]
+          "keywords": ["托盘", "tray"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.recycle-bin",
@@ -330,7 +429,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["删除", "trash"]
+          "keywords": ["删除", "trash"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.replay-onboarding",
@@ -339,7 +441,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["导引", "新手", "引导", "指南", "onboarding", "guide", "帮助", "help"]
+          "keywords": ["导引", "新手", "引导", "指南", "onboarding", "guide", "帮助", "help"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.toast-notifications",
@@ -348,7 +453,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["提示", "toast"]
+          "keywords": ["提示", "toast"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.system-title-bar",
@@ -357,7 +465,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["标题栏", "titlebar"]
+          "keywords": ["标题栏", "titlebar"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.settings-close-button",
@@ -366,7 +477,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["关闭按钮", "Esc", "settings close"]
+          "keywords": ["关闭按钮", "Esc", "settings close"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.log-level",
@@ -384,7 +498,10 @@
             "log",
             "diagnostics",
             "verbose"
-          ]
+          ],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -400,7 +517,10 @@
           "control": "select",
           "options": ["overlay", "split"],
           "default": "overlay",
-          "keywords": ["Overlay Panel", "Split View", "详情面板", "detail panel"]
+          "keywords": ["Overlay Panel", "Split View", "详情面板", "detail panel"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "layout.card-padding-top",
@@ -409,7 +529,10 @@
           "control": "slider",
           "options": [],
           "default": 3,
-          "keywords": []
+          "keywords": [],
+          "min": 0.0,
+          "max": 20.0,
+          "step": null
         },
         {
           "id": "layout.card-padding-bottom",
@@ -418,7 +541,10 @@
           "control": "slider",
           "options": [],
           "default": 3,
-          "keywords": []
+          "keywords": [],
+          "min": 0.0,
+          "max": 20.0,
+          "step": null
         },
         {
           "id": "layout.card-gap",
@@ -427,7 +553,10 @@
           "control": "slider",
           "options": [],
           "default": 2,
-          "keywords": []
+          "keywords": [],
+          "min": 0.0,
+          "max": 20.0,
+          "step": null
         },
         {
           "id": "layout.short-text-height",
@@ -436,7 +565,10 @@
           "control": "slider",
           "options": [],
           "default": 42,
-          "keywords": []
+          "keywords": [],
+          "min": 36.0,
+          "max": 90.0,
+          "step": null
         },
         {
           "id": "layout.tall-text-height",
@@ -445,7 +577,10 @@
           "control": "slider",
           "options": [],
           "default": 42,
-          "keywords": []
+          "keywords": [],
+          "min": 42.0,
+          "max": 100.0,
+          "step": null
         },
         {
           "id": "layout.image-height",
@@ -454,7 +589,10 @@
           "control": "slider",
           "options": [],
           "default": 80,
-          "keywords": []
+          "keywords": [],
+          "min": 64.0,
+          "max": 200.0,
+          "step": null
         },
         {
           "id": "layout.search-height",
@@ -463,7 +601,10 @@
           "control": "slider",
           "options": [],
           "default": 30,
-          "keywords": []
+          "keywords": [],
+          "min": 28.0,
+          "max": 56.0,
+          "step": null
         },
         {
           "id": "layout.card-border-radius",
@@ -472,7 +613,10 @@
           "control": "slider",
           "options": [],
           "default": 5,
-          "keywords": ["圆角", "radius"]
+          "keywords": ["圆角", "radius"],
+          "min": 0.0,
+          "max": 20.0,
+          "step": null
         }
       ]
     },
@@ -488,7 +632,10 @@
           "control": "select",
           "options": ["mono", "system"],
           "default": "mono",
-          "keywords": ["字体族", "等宽", "系统字体", "font family", "mono", "system ui"]
+          "keywords": ["字体族", "等宽", "系统字体", "font family", "mono", "system ui"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "font.base",
@@ -497,7 +644,10 @@
           "control": "slider",
           "options": [],
           "default": 14,
-          "keywords": ["界面基础", "base font", "基础字号"]
+          "keywords": ["界面基础", "base font", "基础字号"],
+          "min": 11.0,
+          "max": 20.0,
+          "step": null
         },
         {
           "id": "font.secondary",
@@ -506,7 +656,10 @@
           "control": "slider",
           "options": [],
           "default": 11,
-          "keywords": ["描述文字", "secondary font", "描述字号"]
+          "keywords": ["描述文字", "secondary font", "描述字号"],
+          "min": 9.0,
+          "max": 16.0,
+          "step": null
         },
         {
           "id": "font.tiny",
@@ -515,7 +668,10 @@
           "control": "slider",
           "options": [],
           "default": 10,
-          "keywords": ["备注文字", "tiny font", "备注字号"]
+          "keywords": ["备注文字", "tiny font", "备注字号"],
+          "min": 8.0,
+          "max": 13.0,
+          "step": null
         },
         {
           "id": "font.search",
@@ -524,7 +680,10 @@
           "control": "slider",
           "options": [],
           "default": 20,
-          "keywords": ["搜索框字体", "search font", "搜索字号"]
+          "keywords": ["搜索框字体", "search font", "搜索字号"],
+          "min": 10.0,
+          "max": 24.0,
+          "step": null
         },
         {
           "id": "font.card-title",
@@ -533,7 +692,10 @@
           "control": "slider",
           "options": [],
           "default": 13,
-          "keywords": ["条目标题", "card title font", "标题字号"]
+          "keywords": ["条目标题", "card title font", "标题字号"],
+          "min": 10.0,
+          "max": 20.0,
+          "step": null
         },
         {
           "id": "font.card-preview",
@@ -542,7 +704,10 @@
           "control": "slider",
           "options": [],
           "default": 11,
-          "keywords": ["条目辅助文字", "card preview font", "辅助字号"]
+          "keywords": ["条目辅助文字", "card preview font", "辅助字号"],
+          "min": 8.0,
+          "max": 16.0,
+          "step": null
         }
       ]
     },
@@ -558,7 +723,10 @@
           "control": "select",
           "options": ["system", "dark", "light", "custom"],
           "default": "system",
-          "keywords": ["Follow system", "Dark", "Light", "外观"]
+          "keywords": ["Follow system", "Dark", "Light", "外观"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "theme.code-theme",
@@ -567,7 +735,10 @@
           "control": "select",
           "options": ["auto", "vs-dark", "one-dark", "github-light", "solarized-light"],
           "default": "auto",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -583,7 +754,10 @@
           "control": "text",
           "options": [],
           "default": "",
-          "keywords": ["CSS", "自定义样式", "stylesheet", "覆盖", "override"]
+          "keywords": ["CSS", "自定义样式", "stylesheet", "覆盖", "override"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -599,7 +773,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["彩色", "彩色图标", "单色", "图标颜色", "icons", "color"]
+          "keywords": ["彩色", "彩色图标", "单色", "图标颜色", "icons", "color"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "general.icon-colors",
@@ -608,7 +785,10 @@
           "control": "color",
           "options": [],
           "default": null,
-          "keywords": ["图标颜色", "每图标", "icon colors", "palette", "color"]
+          "keywords": ["图标颜色", "每图标", "icon colors", "palette", "color"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -624,7 +804,20 @@
           "control": "number",
           "options": ["byte", "KB", "MB", "GB"],
           "default": 500000,
-          "keywords": ["捕获", "文本", "纯文本", "上限", "大小", "长度", "capture", "size", "limit"]
+          "keywords": [
+            "捕获",
+            "文本",
+            "纯文本",
+            "上限",
+            "大小",
+            "长度",
+            "capture",
+            "size",
+            "limit"
+          ],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "capture.ignored-applications",
@@ -638,7 +831,10 @@
             "Currently ignored",
             "Add app name manually",
             "应用过滤"
-          ]
+          ],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.max-file-copy-size",
@@ -647,7 +843,10 @@
           "control": "number",
           "options": ["byte", "KB", "MB", "GB"],
           "default": 104857600,
-          "keywords": ["文件大小", "copy limit"]
+          "keywords": ["文件大小", "copy limit"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -663,7 +862,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["来源", "网页", "域名", "标题", "web", "source", "domain"]
+          "keywords": ["来源", "网页", "域名", "标题", "web", "source", "domain"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -679,7 +881,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["Pause recording", "Resume recording"]
+          "keywords": ["Pause recording", "Resume recording"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "capture.local-only",
@@ -688,7 +893,10 @@
           "control": "toggle",
           "options": [],
           "default": true,
-          "keywords": ["隐私", "网络", "离线", "privacy"]
+          "keywords": ["隐私", "网络", "离线", "privacy"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "capture.sensitive-patterns",
@@ -697,7 +905,10 @@
           "control": "text",
           "options": [],
           "default": null,
-          "keywords": ["敏感内容过滤", "正则", "regex"]
+          "keywords": ["敏感内容过滤", "正则", "regex"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -713,7 +924,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["Manage Icon Cache", "Replace Icon", "图标缓存", "替换图标"]
+          "keywords": ["Manage Icon Cache", "Replace Icon", "图标缓存", "替换图标"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -729,7 +943,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["conf.json", "配置路径"]
+          "keywords": ["conf.json", "配置路径"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.data-directory",
@@ -738,7 +955,10 @@
           "control": "path",
           "options": [],
           "default": null,
-          "keywords": ["storage path", "自定义目录"]
+          "keywords": ["storage path", "自定义目录"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.resource-directories",
@@ -747,7 +967,10 @@
           "control": "path",
           "options": [],
           "default": null,
-          "keywords": ["Screenshot Storage Directory", "Managed File Directory", "图片目录"]
+          "keywords": ["Screenshot Storage Directory", "Managed File Directory", "图片目录"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.directory-tree",
@@ -756,7 +979,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["目录结构", "文件布局"]
+          "keywords": ["目录结构", "文件布局"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.ownership-marker",
@@ -765,7 +991,10 @@
           "control": "toggle",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -781,7 +1010,10 @@
           "control": "number",
           "options": [],
           "default": 30,
-          "keywords": ["历史保留", "retention"]
+          "keywords": ["历史保留", "retention"],
+          "min": 1.0,
+          "max": 365.0,
+          "step": null
         },
         {
           "id": "storage.max-item-count",
@@ -790,7 +1022,10 @@
           "control": "number",
           "options": [],
           "default": 10000,
-          "keywords": ["容量上限", "history limit"]
+          "keywords": ["容量上限", "history limit"],
+          "min": 100.0,
+          "max": null,
+          "step": 100.0
         },
         {
           "id": "storage.recycle-bin-days",
@@ -799,7 +1034,10 @@
           "control": "number",
           "options": [],
           "default": 7,
-          "keywords": ["回收站保留", "trash retention"]
+          "keywords": ["回收站保留", "trash retention"],
+          "min": 0.0,
+          "max": 365.0,
+          "step": null
         },
         {
           "id": "storage.delete-by-kind",
@@ -808,7 +1046,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Text", "Link", "Image", "File", "分类删除", "permanent delete"]
+          "keywords": ["Text", "Link", "Image", "File", "分类删除", "permanent delete"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -824,7 +1065,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Rebuild Index", "Tantivy", "索引重建"]
+          "keywords": ["Rebuild Index", "Tantivy", "索引重建"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.database-maintenance",
@@ -833,7 +1077,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["修复数据库", "SQLite", "integrity"]
+          "keywords": ["修复数据库", "SQLite", "integrity"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.import-data",
@@ -842,7 +1089,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Import", "Import…", "备份", "backup", "PPaste"]
+          "keywords": ["Import", "Import…", "备份", "backup", "PPaste"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.resource-backup",
@@ -851,7 +1101,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["资源备份", "校验", "恢复", "backup", "restore", "checksum"]
+          "keywords": ["资源备份", "校验", "恢复", "backup", "restore", "checksum"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "storage.export-data",
@@ -877,7 +1130,10 @@
             "favorites",
             "content type",
             "date range"
-          ]
+          ],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -893,7 +1149,10 @@
           "control": "select",
           "options": [],
           "default": "off",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.encryption",
@@ -902,7 +1161,10 @@
           "control": "text",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.auto-sync",
@@ -911,7 +1173,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.auto-interval",
@@ -920,7 +1185,10 @@
           "control": "number",
           "options": [],
           "default": 300,
-          "keywords": []
+          "keywords": [],
+          "min": 10.0,
+          "max": 86400.0,
+          "step": null
         },
         {
           "id": "sync.now",
@@ -929,7 +1197,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -945,7 +1216,10 @@
           "control": "select",
           "options": [],
           "default": "off",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.segment-max-entries",
@@ -954,7 +1228,10 @@
           "control": "number",
           "options": [],
           "default": 512,
-          "keywords": []
+          "keywords": [],
+          "min": 16.0,
+          "max": 10000.0,
+          "step": null
         },
         {
           "id": "sync.max-image-bytes",
@@ -963,7 +1240,10 @@
           "control": "size",
           "options": [],
           "default": 5242880,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.max-file-bytes",
@@ -972,7 +1252,10 @@
           "control": "size",
           "options": [],
           "default": 10485760,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -988,7 +1271,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.s3-endpoint",
@@ -997,7 +1283,10 @@
           "control": "text",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.s3-remote-path",
@@ -1006,7 +1295,10 @@
           "control": "text",
           "options": [],
           "default": "clipboard-sync",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.s3-region",
@@ -1015,7 +1307,10 @@
           "control": "text",
           "options": [],
           "default": "us-east-1",
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.s3-bucket",
@@ -1024,7 +1319,10 @@
           "control": "text",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.s3-access-key",
@@ -1033,7 +1331,10 @@
           "control": "text",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.s3-secret-key",
@@ -1042,7 +1343,10 @@
           "control": "text",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "sync.rotate",
@@ -1051,7 +1355,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1067,7 +1374,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+C", "copy"]
+          "keywords": ["Ctrl+C", "copy"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.delete-item",
@@ -1076,7 +1386,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+D", "delete"]
+          "keywords": ["Ctrl+D", "delete"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.favorite-item",
@@ -1085,7 +1398,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+G", "favorite"]
+          "keywords": ["Ctrl+G", "favorite"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.find-in-detail",
@@ -1094,7 +1410,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+F", "find", "查找"]
+          "keywords": ["Ctrl+F", "find", "查找"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.open-detail",
@@ -1103,7 +1422,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+E", "Space", "view", "详情"]
+          "keywords": ["Ctrl+E", "Space", "view", "详情"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.select-all",
@@ -1112,7 +1434,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+A", "select"]
+          "keywords": ["Ctrl+A", "select"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.quick-paste",
@@ -1121,7 +1446,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["quickPaste", "快速粘贴"]
+          "keywords": ["quickPaste", "快速粘贴"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1137,7 +1465,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Ctrl+1", "quickCopy", "快速复制"]
+          "keywords": ["Ctrl+1", "quickCopy", "快速复制"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1153,7 +1484,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["keyboard.json", "配置文件"]
+          "keywords": ["keyboard.json", "配置文件"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.toggle-window",
@@ -1162,7 +1496,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["toggleWindow", "toggle", "热键"]
+          "keywords": ["toggleWindow", "toggle", "热键"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.toggle-float-panel",
@@ -1171,7 +1508,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["toggleFloatPanel", "悬浮", "float"]
+          "keywords": ["toggleFloatPanel", "悬浮", "float"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1187,7 +1527,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Arrowup", "up", "上移"]
+          "keywords": ["Arrowup", "up", "上移"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.move-selection-down",
@@ -1196,7 +1539,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Arrowdown", "down", "下移"]
+          "keywords": ["Arrowdown", "down", "下移"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-next",
@@ -1205,7 +1551,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+Arrowright", "next", "下一个"]
+          "keywords": ["Alt+Arrowright", "next", "下一个"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-prev",
@@ -1214,7 +1563,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+Arrowleft", "prev", "上一个"]
+          "keywords": ["Alt+Arrowleft", "prev", "上一个"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-all",
@@ -1223,7 +1575,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+1"]
+          "keywords": ["Alt+1"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-text",
@@ -1232,7 +1587,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+2"]
+          "keywords": ["Alt+2"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-link",
@@ -1241,7 +1599,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+3"]
+          "keywords": ["Alt+3"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-image",
@@ -1250,7 +1611,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+4"]
+          "keywords": ["Alt+4"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-file",
@@ -1259,7 +1623,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+5"]
+          "keywords": ["Alt+5"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-favorite",
@@ -1268,7 +1635,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+6"]
+          "keywords": ["Alt+6"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.switch-filter-deleted",
@@ -1277,7 +1647,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Alt+7"]
+          "keywords": ["Alt+7"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1293,7 +1666,10 @@
           "control": "select",
           "options": ["none", "copy", "copyPaste", "favorite", "detail", "delete"],
           "default": "copy",
-          "keywords": ["左键", "悬浮", "float", "left click"]
+          "keywords": ["左键", "悬浮", "float", "left click"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.float-click-right",
@@ -1302,7 +1678,10 @@
           "control": "select",
           "options": ["none", "copy", "copyPaste", "favorite", "detail", "delete"],
           "default": "none",
-          "keywords": ["右键", "悬浮", "float", "right click"]
+          "keywords": ["右键", "悬浮", "float", "right click"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "keyboard.float-click-middle",
@@ -1311,7 +1690,10 @@
           "control": "select",
           "options": ["none", "copy", "copyPaste", "favorite", "detail", "delete"],
           "default": "none",
-          "keywords": ["中键", "悬浮", "float", "middle click"]
+          "keywords": ["中键", "悬浮", "float", "middle click"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1327,7 +1709,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["Tags", "Tags", "标签管理", "重命名", "删除", "颜色"]
+          "keywords": ["Tags", "Tags", "标签管理", "重命名", "删除", "颜色"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1343,7 +1728,10 @@
           "control": "custom",
           "options": [],
           "default": null,
-          "keywords": ["自动标签", "规则", "正则", "采集", "打标", "auto tag", "regex", "pattern"]
+          "keywords": ["自动标签", "规则", "正则", "采集", "打标", "auto tag", "regex", "pattern"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "tags.auto-tag-preview",
@@ -1352,7 +1740,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["来源", "类型", "预览", "source", "type", "sample"]
+          "keywords": ["来源", "类型", "预览", "source", "type", "sample"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "tags.auto-tag-history",
@@ -1361,7 +1752,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["历史标签", "批量", "history", "auto tag"]
+          "keywords": ["历史标签", "批量", "history", "auto tag"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1377,7 +1771,10 @@
           "control": "select",
           "options": ["ppocr", "tesseract"],
           "default": "ppocr",
-          "keywords": ["ppocr", "tesseract", "文字识别"]
+          "keywords": ["ppocr", "tesseract", "文字识别"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "ocr.model",
@@ -1386,7 +1783,10 @@
           "control": "select",
           "options": ["tiny", "small", "medium"],
           "default": "small",
-          "keywords": ["模型规格", "download", "tiny", "small", "medium"]
+          "keywords": ["模型规格", "download", "tiny", "small", "medium"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "ocr.score-threshold",
@@ -1395,7 +1795,10 @@
           "control": "slider",
           "options": [],
           "default": 0.3,
-          "keywords": ["检测参数", "score threshold"]
+          "keywords": ["检测参数", "score threshold"],
+          "min": 0.05,
+          "max": 0.95,
+          "step": 0.05
         },
         {
           "id": "ocr.box-threshold",
@@ -1404,7 +1807,10 @@
           "control": "slider",
           "options": [],
           "default": 0.6,
-          "keywords": ["检测参数", "box threshold"]
+          "keywords": ["检测参数", "box threshold"],
+          "min": 0.1,
+          "max": 0.95,
+          "step": 0.05
         },
         {
           "id": "ocr.unclip-ratio",
@@ -1413,7 +1819,10 @@
           "control": "slider",
           "options": [],
           "default": 1.5,
-          "keywords": ["检测参数", "unclip ratio"]
+          "keywords": ["检测参数", "unclip ratio"],
+          "min": 1.0,
+          "max": 4.0,
+          "step": 0.1
         },
         {
           "id": "ocr.idle-release",
@@ -1422,7 +1831,10 @@
           "control": "select",
           "options": ["0", "30", "60", "180", "300", "600", "4294967295"],
           "default": 600,
-          "keywords": ["空闲卸载", "内存", "释放", "idle release"]
+          "keywords": ["空闲卸载", "内存", "释放", "idle release"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "ocr.task-status",
@@ -1431,7 +1843,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["OCR Tasks", "Pending", "OCR 队列"]
+          "keywords": ["OCR Tasks", "Pending", "OCR 队列"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1447,7 +1862,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.storage.text",
@@ -1456,7 +1874,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.storage.links",
@@ -1465,7 +1886,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.storage.images",
@@ -1474,7 +1898,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.storage.files",
@@ -1483,7 +1910,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.storage.database",
@@ -1492,7 +1922,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["Database Size"]
+          "keywords": ["Database Size"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.storage.search-index",
@@ -1501,7 +1934,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["Search Index Size", "Tantivy"]
+          "keywords": ["Search Index Size", "Tantivy"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.startup-total",
@@ -1510,7 +1946,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["startup", "启动性能"]
+          "keywords": ["startup", "启动性能"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.database-open",
@@ -1519,7 +1958,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.search-init",
@@ -1528,7 +1970,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.uptime",
@@ -1537,7 +1982,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["uptime"]
+          "keywords": ["uptime"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.peak-memory",
@@ -1546,7 +1994,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["peak memory"]
+          "keywords": ["peak memory"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.search-input",
@@ -1555,7 +2006,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["input paint latency", "输入 显示 耗时"]
+          "keywords": ["input paint latency", "输入 显示 耗时"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.search-count",
@@ -1564,7 +2018,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": []
+          "keywords": [],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.search-average",
@@ -1573,7 +2030,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["average latency"]
+          "keywords": ["average latency"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.search-p95",
@@ -1582,7 +2042,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["p95 latency"]
+          "keywords": ["p95 latency"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.performance.search-p99",
@@ -1591,7 +2054,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["p99 latency"]
+          "keywords": ["p99 latency"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.current-working-set",
@@ -1600,7 +2066,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["working set", "shared pages", "主进程内存", "共享页"]
+          "keywords": ["working set", "shared pages", "主进程内存", "共享页"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.current-private-bytes",
@@ -1609,7 +2078,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["private bytes", "private commit", "私有提交"]
+          "keywords": ["private bytes", "private commit", "私有提交"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.process-group-private-working-set",
@@ -1618,7 +2090,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["private working set", "private resident", "私有驻留", "应用内存"]
+          "keywords": ["private working set", "private resident", "私有驻留", "应用内存"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.process-group-working-set",
@@ -1634,7 +2109,10 @@
             "shared pages",
             "共享页",
             "重复计入"
-          ]
+          ],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.system-available",
@@ -1643,7 +2121,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["available memory", "物理内存"]
+          "keywords": ["available memory", "物理内存"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.javascript-heap",
@@ -1652,7 +2133,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["JavaScript heap", "浏览器内存"]
+          "keywords": ["JavaScript heap", "浏览器内存"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.process-details",
@@ -1661,7 +2145,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["PID", "process details"]
+          "keywords": ["PID", "process details"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "statistics.memory.ocr-model",
@@ -1670,7 +2157,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["model memory", "模型占用"]
+          "keywords": ["model memory", "模型占用"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     },
@@ -1696,7 +2186,10 @@
             "upgrade",
             "更新来源",
             "source"
-          ]
+          ],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "about.info",
@@ -1705,7 +2198,10 @@
           "control": "info",
           "options": [],
           "default": null,
-          "keywords": ["版本", "version", "关于", "程序位置", "位置", "location", "executable"]
+          "keywords": ["版本", "version", "关于", "程序位置", "位置", "location", "executable"],
+          "min": null,
+          "max": null,
+          "step": null
         },
         {
           "id": "about.devtools",
@@ -1714,7 +2210,10 @@
           "control": "toggle",
           "options": [],
           "default": false,
-          "keywords": ["F12", "devtools", "开发者工具", "控制台", "console"]
+          "keywords": ["F12", "devtools", "开发者工具", "控制台", "console"],
+          "min": null,
+          "max": null,
+          "step": null
         }
       ]
     }

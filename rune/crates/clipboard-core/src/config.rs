@@ -43,7 +43,7 @@ pub struct GeneralSettings {
     pub language: String,
     /// `mono` or `system`.
     pub ui_font_family: String,
-    /// Window opacity percentage, 60鈥?00.
+    /// Window opacity percentage, 60–100.
     pub window_transparency: u8,
     /// `off`, `acrylic` or `mica`.
     pub window_effect: String,

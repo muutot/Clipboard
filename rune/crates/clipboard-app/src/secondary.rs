@@ -224,14 +224,20 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
 }
 
 fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
-    // Prefer the generated inventory (all 163 fields) over the small hand-written registry.
-    let inventory_fields = state
+    // Every registry id has an inventory section; the generated 163-field inventory is the single
+    // source of truth for the detail pane. An empty section is intentional (info only), not a
+    // signal to fall back to the small hand-written registry.
+    let fields = state
         .inventory
         .section(entry.id)
-        .map(|section| section.settings.clone());
-    let field_count = inventory_fields
-        .as_ref()
-        .map_or(entry.panel.settings.len(), Vec::len);
+        .map(|section| section.settings.clone())
+        .unwrap_or_default();
+    debug_assert!(
+        !fields.is_empty() || entry.panel.settings.is_empty(),
+        "registry id '{}' has no matching inventory section",
+        entry.id
+    );
+    let field_count = fields.len();
 
     col()
         .key("settings-detail")
@@ -289,19 +295,12 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .children({
-                    let rows: Vec<El> = if let Some(fields) = &inventory_fields {
-                        fields.iter().map(|field| field_row(state, field, palette)).collect()
-                    } else {
-                        entry
-                            .panel
-                            .settings
-                            .iter()
-                            .map(|setting| setting_row(state, setting, palette))
-                            .collect()
-                    };
-                    rows
-                })
+                .children(
+                    fields
+                        .iter()
+                        .map(|field| field_row(state, field, palette))
+                        .collect::<Vec<El>>(),
+                )
                 .child(if entry.id == "custom_css" {
                     setting_card_with(
                         "theme-pack-editor",
@@ -364,9 +363,9 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                 })
                 .child(
                     text(if field_count == 0 {
-                        "This section has no typed settings in the preview yet."
+                        "This section has no editable settings in the preview."
                     } else {
-                        "Values are editable through the typed schema; persistence lands with the full panel migration."
+                        "Click a control to edit its value; changes are validated and saved immediately under the preview data root."
                     })
                     .key("settings-note")
                     .font(type_::LABEL)
@@ -401,10 +400,10 @@ fn settings_status_bar(state: &State, palette: Palette) -> El {
         )
         .child(el().key("settings-status-spacer").grow(1.0))
         .child(
-            text("Preview data root")
-                .key("settings-status-root")
+            text(state.theme_status.as_deref().unwrap_or(""))
+                .key("settings-status-message")
                 .font(type_::LABEL)
-                .color(palette.text_faint),
+                .color(palette.text_muted),
         )
 }
 
@@ -540,8 +539,30 @@ pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
         })
 }
 
+/// Validate a candidate through the field's schema before touching the store. The status bar is
+/// the shared feedback surface for the settings window, so both validation and persistence errors
+/// are reported there without changing `State` or silently dropping the edit.
+fn commit_value(
+    state: &mut State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    candidate: serde_json::Value,
+) {
+    let value = match field.validate(&candidate) {
+        Ok(value) => value,
+        Err(error) => {
+            state.theme_status = Some(error);
+            return;
+        }
+    };
+    state.settings_values.set(field.id.clone(), value);
+    match state.save_settings() {
+        Ok(()) => state.theme_status = None,
+        Err(error) => state.theme_status = Some(format!("save failed: {error}")),
+    }
+}
+
 /// Renders one field from the generated 163-field inventory. Read-only `info`/`custom` fields are
-/// shown as text; editable fields use the same type-appropriate editors as `setting_row`.
+/// shown as text; editable fields use a type-appropriate editor backed by that field's schema.
 fn field_row(
     state: &State,
     field: &clipboard_core::settings_inventory::FieldDef,
@@ -577,11 +598,13 @@ fn field_row(
     let value = state.settings_values.get(&field.id, &default);
     let id = field.id.clone();
     let label = field.label.clone();
+    let schema = field.clone();
     let editor = match field.control.as_str() {
         "toggle" => {
             let on = value.as_bool().unwrap_or(false);
             let text_value = if on { "On" } else { "Off" };
             let id = id.clone();
+            let schema = schema.clone();
             row()
                 .key(format!("{id}-toggle"))
                 .role("button")
@@ -601,10 +624,7 @@ fn field_row(
                         .get(&id, &serde_json::json!(false))
                         .as_bool()
                         .unwrap_or(false);
-                    state
-                        .settings_values
-                        .set(id.clone(), serde_json::json!(next));
-                    let _ = state.save_settings();
+                    commit_value(state, &schema, serde_json::json!(next));
                 })
                 .child(
                     text(text_value)
@@ -616,6 +636,7 @@ fn field_row(
             let current = value.as_str().unwrap_or("").to_owned();
             let options = field.options.clone();
             let id = id.clone();
+            let schema = schema.clone();
             row()
                 .key(format!("{id}-select"))
                 .role("button")
@@ -642,20 +663,22 @@ fn field_row(
                         .map_or(options[0].clone(), |index| {
                             options[(index + 1) % options.len()].clone()
                         });
-                    state
-                        .settings_values
-                        .set(id.clone(), serde_json::json!(next));
-                    let _ = state.save_settings();
+                    commit_value(state, &schema, serde_json::Value::String(next));
                 })
                 .child(text(current).font(type_::LABEL).color(palette.text_primary))
         }
         "slider" | "number" => {
             let number = value.as_f64().unwrap_or(0.0);
-            let step = number_step(&id);
-            let min = setting_min(&id);
-            let max = setting_max(&id);
+            // The inventory only records bounds the released panel declared. Fallbacks are the
+            // conservative preview defaults (step 10, range 0..1000), not invented source ranges;
+            // FieldDef::validate still clamps to the declared bounds when they exist.
+            let step = field.step.unwrap_or(10.0);
+            let min = field.min.unwrap_or(0.0);
+            let max = field.max.unwrap_or(1000.0);
             let id_minus = id.clone();
             let id_plus = id.clone();
+            let schema_minus = schema.clone();
+            let schema_plus = schema;
             row()
                 .key(format!("{id}-number"))
                 .role("spinbutton")
@@ -679,10 +702,7 @@ fn field_row(
                                 .as_f64()
                                 .unwrap_or(min);
                             let next = (current - step).max(min);
-                            state
-                                .settings_values
-                                .set(id_minus.clone(), serde_json::json!(next));
-                            let _ = state.save_settings();
+                            commit_value(state, &schema_minus, serde_json::json!(next));
                         })
                         .child(text("−").font(type_::LABEL).color(palette.text_primary)),
                 )
@@ -709,10 +729,7 @@ fn field_row(
                                 .as_f64()
                                 .unwrap_or(min);
                             let next = (current + step).min(max);
-                            state
-                                .settings_values
-                                .set(id_plus.clone(), serde_json::json!(next));
-                            let _ = state.save_settings();
+                            commit_value(state, &schema_plus, serde_json::json!(next));
                         })
                         .child(text("+").font(type_::LABEL).color(palette.text_primary)),
                 )
@@ -721,6 +738,7 @@ fn field_row(
             let current = value.as_str().unwrap_or("").to_owned();
             let id = id.clone();
             let action_id = id.clone();
+            let schema = schema.clone();
             row()
                 .key(format!("{id}-color"))
                 .role("button")
@@ -740,10 +758,7 @@ fn field_row(
                         .unwrap_or("")
                         .to_owned();
                     let next = next_preset_color(&current);
-                    state
-                        .settings_values
-                        .set(action_id.clone(), serde_json::json!(next));
-                    let _ = state.save_settings();
+                    commit_value(state, &schema, serde_json::Value::String(next.into()));
                 })
                 .child(
                     el().key(format!("{id}-swatch"))
@@ -783,129 +798,6 @@ fn field_row(
     )
 }
 
-/// One setting row with an editor appropriate to its control type. Values are validated by
-/// `SettingDef::validate` before being stored and persisted under the preview data root.
-fn setting_row(
-    state: &State,
-    setting: &clipboard_core::settings::SettingDef,
-    palette: Palette,
-) -> El {
-    use clipboard_core::settings::Control;
-
-    let value = state.settings_values.get(setting.key, &setting.default);
-    let key = setting.key;
-    let editor = match setting.control {
-        Control::Toggle => {
-            let on = value.as_bool().unwrap_or(false);
-            let label = if on { "On" } else { "Off" };
-            row()
-                .key(format!("{key}-toggle"))
-                .role("button")
-                .label(format!("{}: {}", setting.label, label))
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(if on {
-                    palette.accent
-                } else {
-                    palette.surface_bg
-                })
-                .on_press_tx(move |state: &mut State, _| {
-                    let next = !state
-                        .settings_values
-                        .get(key, &serde_json::json!(false))
-                        .as_bool()
-                        .unwrap_or(false);
-                    state.settings_values.set(key, serde_json::json!(next));
-                    let _ = state.save_settings();
-                })
-                .child(text(label).font(type_::LABEL).color(palette.text_primary))
-        }
-        Control::Select => {
-            let current = value.as_str().unwrap_or("");
-            row()
-                .key(format!("{key}-select"))
-                .role("button")
-                .label(format!("{}: {}", setting.label, current))
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(palette.surface_bg)
-                .border(1.0, palette.border_color)
-                .on_press_tx(move |state: &mut State, _| {
-                    let options = setting_options(key);
-                    if options.is_empty() {
-                        return;
-                    }
-                    let current = state
-                        .settings_values
-                        .get(key, &serde_json::json!(options[0]))
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    let next = options
-                        .iter()
-                        .position(|option| *option == current)
-                        .map_or(options[0], |index| options[(index + 1) % options.len()]);
-                    state.settings_values.set(key, serde_json::json!(next));
-                    let _ = state.save_settings();
-                })
-                .child(text(current).font(type_::LABEL).color(palette.text_primary))
-        }
-        Control::Slider | Control::Number => {
-            let number = value.as_f64().unwrap_or(0.0);
-            row()
-                .key(format!("{key}-number"))
-                .role("button")
-                .label(format!("{}: {}", setting.label, number))
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(5.0)
-                .fill(palette.surface_bg)
-                .border(1.0, palette.border_color)
-                .on_press_tx(move |state: &mut State, _| {
-                    let current = state
-                        .settings_values
-                        .get(key, &serde_json::json!(0.0))
-                        .as_f64()
-                        .unwrap_or(0.0);
-                    let next = (current + 5.0).clamp(setting_min(key), setting_max(key));
-                    state.settings_values.set(key, serde_json::json!(next));
-                    let _ = state.save_settings();
-                })
-                .child(
-                    text(format!("{number}"))
-                        .font(type_::LABEL)
-                        .color(palette.text_primary),
-                )
-        }
-        _ => row().key(format!("{key}-readonly")).child(
-            text(format!("{value}"))
-                .font(type_::LABEL)
-                .color(palette.text_muted),
-        ),
-    };
-
-    setting_card_with(
-        &format!("setting-{key}"),
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                text(setting.label)
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .min_w(180.0),
-            )
-            .child(editor),
-        palette,
-    )
-}
-
 fn setting_card_with(key: &str, content: El, palette: Palette) -> El {
     row()
         .key(key)
@@ -916,26 +808,6 @@ fn setting_card_with(key: &str, content: El, palette: Palette) -> El {
         .fill(palette.card_bg)
         .border(1.0, palette.border_subtle)
         .child(content)
-}
-
-fn setting_options(key: &str) -> Vec<&'static str> {
-    match key {
-        "general.language" => vec!["system", "en", "zh-CN"],
-        "general.windowEffect" => vec!["off", "acrylic", "mica"],
-        "general.theme" => vec!["system", "light", "dark", "custom"],
-        "general.uiFontFamily" => vec!["mono", "system"],
-        "general.searchSuggestionMode" => vec!["off", "history"],
-        _ => vec![],
-    }
-}
-
-/// Increment for a numeric setting. Text capture bytes use a larger step; page sizes use 10.
-fn number_step(key: &str) -> f64 {
-    match key {
-        "general.maxTextCaptureBytes" => 10_000.0,
-        "general.windowTransparency" => 5.0,
-        _ => 10.0,
-    }
 }
 
 /// A small, explicit palette for colour settings. The released custom CSS text editor is gone
@@ -955,24 +827,6 @@ fn parse_color_or(value: &str, fallback: rune::Color) -> rune::Color {
     rune::color::hex(value).unwrap_or(fallback)
 }
 
-fn setting_min(key: &str) -> f64 {
-    match key {
-        "general.windowTransparency" => 60.0,
-        "general.searchPageSizeLimit" | "general.pageSizeLimit" | "general.maxTextCaptureBytes" => {
-            10.0
-        }
-        _ => 0.0,
-    }
-}
-
-fn setting_max(key: &str) -> f64 {
-    match key {
-        "general.windowTransparency" => 100.0,
-        "general.maxTextCaptureBytes" => 5_000_000.0,
-        _ => 1000.0,
-    }
-}
-
 pub fn secondary_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
         Key::Escape => {
@@ -986,16 +840,6 @@ pub fn secondary_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn numeric_steps_match_setting_ranges() {
-        assert_eq!(number_step("general.windowTransparency"), 5.0);
-        assert_eq!(number_step("general.maxTextCaptureBytes"), 10_000.0);
-        assert_eq!(number_step("general.pageSizeLimit"), 10.0);
-        assert!(
-            setting_min("general.windowTransparency") < setting_max("general.windowTransparency")
-        );
-    }
 
     #[test]
     fn preset_colors_cycle_without_a_missing_value() {

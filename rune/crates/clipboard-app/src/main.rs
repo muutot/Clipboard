@@ -1,11 +1,10 @@
-//! M1 preview build of Clipboard Desktop.
+//! Rune preview build of Clipboard Desktop (milestones M0–M5 are cumulative).
 //!
-//! M1 of `rune_adaptor.md` proves the read-only main path: history list, search, detail text and
-//! keyboard navigation over the released app's own SQLite database. M0's skeleton (window, tray,
-//! single instance, read-only config, log) remains in place underneath it.
-//!
-//! The database is opened read-only (`clipboard_core::history`); nothing in this binary writes to
-//! the released app's data. Capture, mutation, settings and rich content are M2+.
+//! The released app's SQLite database is opened read-only (`clipboard_core::history`) for the
+//! main list, search, detail and keyboard path. On top of that M0 shell sit the layers added by
+//! later milestones: M2 capture/mutation against a preview-owned writable store, M3 settings and
+//! theme-pack editing, M4 tray/global shortcut plus secondary windows, and M5 rich-content detail
+//! previews. History reads never write to the released app's data.
 
 #![forbid(unsafe_code)]
 
@@ -77,7 +76,7 @@ struct State {
     theme_json: TextEdit,
     theme_pack: ThemePack,
     theme_status: Option<String>,
-    /// M3 settings search: generated 135-entry index, with a registry-derived fallback.
+    /// M3 settings search: generated 163-entry index, with a registry-derived fallback.
     settings_index: SearchIndex,
     // M5 image preview: ImageCache reads/decodes on its worker; the UI only holds a handle.
     image_cache: Option<ImageCache>,

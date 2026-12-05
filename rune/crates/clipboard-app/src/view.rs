@@ -388,6 +388,30 @@ fn rule(palette: Palette) -> El {
         .fill(palette.border_subtle)
 }
 
+/// The action bar has a fixed 730 px window and no clipping on its label, so show only the last
+/// one or two path components of the data root. The full absolute path stays in the log; a long
+/// path here would push the label's intrinsic width past the window and overflow the layout.
+fn short_data_root(data_root: &str) -> String {
+    let trimmed = data_root.trim_end_matches(['/', '\\']);
+    let parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => trimmed.to_owned(),
+        [last] => (*last).to_owned(),
+        [second, last] => format!("{second}/{last}"),
+        _ => {
+            let tail = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            if tail.chars().count() >= 24 {
+                format!("…/{tail}")
+            } else {
+                tail
+            }
+        }
+    }
+}
+
 /// Write-action bar, mirroring the released app's BulkBar: it sits directly above the status bar
 /// and keeps all M2 write operations one click away. A neutral DB badge occupies the left edge.
 fn action_bar(state: &State, palette: Palette) -> El {
@@ -435,7 +459,7 @@ fn action_bar(state: &State, palette: Palette) -> El {
         .child(el().key("m2-spacer").grow(1.0))
         .child(
             text(if action.is_empty() {
-                format!("data: {}", state.data_root)
+                format!("data: {}", short_data_root(&state.data_root))
             } else {
                 action.to_owned()
             })
@@ -512,4 +536,22 @@ fn button(key: &'static str, label: &str, palette: Palette, action: fn(&mut Stat
         .on_press_tx(action)
         .focusable(true)
         .child(text(label).font(type_::LABEL).color(palette.text_primary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_data_root;
+
+    #[test]
+    fn data_root_label_stays_short_for_long_windows_paths() {
+        assert_eq!(short_data_root("b:/tmp/rv"), "tmp/rv");
+        let long = "C:\\Users\\someone\\a-very-long-project-name\\clipboard\\preview-data";
+        let short = short_data_root(long);
+        assert!(short.chars().count() <= 26, "got {short}");
+        assert!(
+            !short.contains("Users"),
+            "no absolute prefix in the status bar"
+        );
+        assert!(short.ends_with("clipboard/preview-data"));
+    }
 }

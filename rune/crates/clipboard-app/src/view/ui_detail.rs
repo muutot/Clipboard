@@ -77,7 +77,8 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         })
 }
 
-/// `State::content_signals` already parsed the file list; classification stays pure and testable.
+/// Classification uses the metadata signals gathered by `State::content_signals` (which include a
+/// parsed file count); the full file list is parsed again only when the detail pane renders it.
 fn classify(signals: ContentSignals, detail: &HistoryDetail) -> ContentType {
     ContentType::from_signals(signals, &detail.text)
 }

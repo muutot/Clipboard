@@ -4,13 +4,8 @@
 //! or RTF renderer (see `dsh/rune-m5-rich-api.md`), so those two presentation types deliberately
 //! fall back to plain text; this module never pretends otherwise.
 //!
-//! Kept separate from the views so the UI agent can compose these `El`s without owning the
-//! `rune-kit` integration details.
-//!
-//! These helpers are consumed by the UI layer as the M5 detail pane lands. Until that wiring
-//! exists, the module-level allow keeps `-D warnings` honest without hiding real dead code in the
-//! rest of the crate; remove it once the views call all three helpers.
-#![allow(dead_code)]
+//! Kept separate from the views so the UI layer composes these `El`s without owning the
+//! `rune-kit` integration details. The M5 detail pane calls all three helpers.
 
 use rune::{El, Span, rich};
 

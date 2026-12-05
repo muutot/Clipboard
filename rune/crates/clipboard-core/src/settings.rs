@@ -208,6 +208,26 @@ impl SettingsStore {
     pub fn set(&mut self, key: impl Into<String>, value: serde_json::Value) {
         self.values.insert(key.into(), value);
     }
+
+    /// Starts from the inventory's declared defaults rather than an empty map, so export/reset
+    /// have one source of truth (`SettingsInventory::defaults()`) and a field is never read as a
+    /// bare `null` just because the user never touched it.
+    pub fn with_defaults(defaults: BTreeMap<String, serde_json::Value>) -> Self {
+        Self { values: defaults }
+    }
+
+    /// Returns the keys whose values differ from the inventory defaults. Useful for export and
+    /// for showing which settings the preview has actually overridden.
+    pub fn overrides(
+        &self,
+        defaults: &BTreeMap<String, serde_json::Value>,
+    ) -> BTreeMap<String, serde_json::Value> {
+        self.values
+            .iter()
+            .filter(|(key, value)| defaults.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +302,31 @@ mod tests {
             options: Vec::new(),
         };
         assert!(info.validate(&serde_json::json!("2.0")).is_err());
+    }
+
+    #[test]
+    fn defaults_and_overrides_have_one_source_of_truth() {
+        let defaults = BTreeMap::from([
+            ("general.theme".to_owned(), serde_json::json!("system")),
+            ("general.language".to_owned(), serde_json::json!("system")),
+        ]);
+        let mut store = SettingsStore::with_defaults(defaults.clone());
+        assert_eq!(
+            store.get("general.theme", &serde_json::json!("light")),
+            serde_json::json!("system")
+        );
+        assert!(
+            store.overrides(&defaults).is_empty(),
+            "untouched fields are not overrides"
+        );
+
+        store.set("general.theme", serde_json::json!("dark"));
+        let overrides = store.overrides(&defaults);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(
+            overrides.get("general.theme"),
+            Some(&serde_json::json!("dark"))
+        );
     }
 
     #[test]

@@ -5,6 +5,41 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — Release headless `--snap` / `--tree` via `headless-tooling`
+
+A release binary ignored `--snap` / `--tree`: Rune's agent flags compile in only under
+`any(feature = "tooling", debug_assertions)`. `clipboard-app` depended on `rune.workspace = true`
+without features, so `--release` builds had no `tooling`; debug builds did, which is why every
+earlier headless gate used a debug exe. The feature is viable — Cargo feature unification lets a
+downstream crate enable `rune/tooling`, so `rune/Cargo.toml` needs no change.
+
+**Build (headless/verification only):**
+
+```powershell
+cd B:\Program\Project\Open\Clipboard\rune
+cargo build --release -p clipboard-app --features headless-tooling
+```
+
+`clipboard-app/Cargo.toml` declares `headless-tooling = ["rune/tooling"]`. A normal
+`cargo build --release -p clipboard-app` still omits the feature, so shipping size and behavior are
+unchanged — verified below.
+
+**Verified** (Windows 11, toolchain 1.99.1, pinned Rune `10feeb1f…`):
+
+- Baseline release exe (no feature): `--snap … --tree … --size 730x700` with `CLIPBOARD_RUNE_HEADLESS=1`
+  produced no files, opened a real window and timed out at 45 s — the reported bug reproduced.
+- Feature release exe, same args + `CLIPBOARD_RUNE_FIXTURE_DB` from `scripts/make_fixture_db.py`:
+  **exit code 0 in ~1 s**, `feature-snap.png` 136,383 bytes and `feature-tree.json` 97,469 bytes
+  created; the tree contains all ten fixture labels. Evidence: `rune/target/headless-tooling-verify/out/`.
+- Default release rebuilt afterwards: 34,399,232-byte exe (feature exe was 34,413,056 bytes), and
+  the same `--snap`/`--tree` invocation again timed out with no files — confirming no side effect on
+  the ordinary release build.
+- Full gates green: `cargo fmt --all -- --check` 0, `cargo clippy --workspace --all-targets -- -D warnings`
+  0, `cargo test --workspace` 99 passed, `cargo build --release -p clipboard-app` 0.
+
+Headless snap is therefore available in debug and in release built with `--features headless-tooling`;
+a plain release build still cannot serve `--snap`/`--tree` by design.
+
 ## 2026-12-05 — M3 settings search filtering
 
 - The settings title-bar search now filters the 29-section nav tree by section id or label
@@ -77,6 +112,36 @@ reading a merge gate for the `rune` branch.
   the remote release CI. Those require network/platform tooling unavailable in this sandbox and
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
+
+## 2026-12-05 — Refactor: remove settings dead code, honest comments, headless feature
+
+- A dedicated fix agent removed ~180 lines of unreachable settings code: `setting_row` plus four
+  hardcoded key→range maps (`setting_options/min/max/number_step`) whose camelCase keys never
+  matched the 163 generated kebab-case fields. The numeric editors now use `FieldDef.min/max/step`
+  parsed from released panel source; 33 numeric fields have real bounds instead of a guessed
+  `0..1000`. `FieldDef::validate` now gates every settings write. Comments that falsely claimed
+  validation/persistence/deferred work were corrected; `rich.rs`'s stale `allow(dead_code)` removed.
+- Another fix agent added `headless-tooling = ["rune/tooling"]` to `clipboard-app` so a release
+  build can opt into `--snap`/`--tree` without shipping tooling in the default binary. Real runs:
+  plain release times out on `--snap` (bug reproduced), feature release exits 0 with 136 KB snap +
+  97 KB tree; plain release rebuild still works and still ignores headless flags.
+- The settings status-bar no longer prints a full absolute data path (it overflowed 730 px); it
+  shows a short suffix instead, with a unit test.
+- 99 tests pass (24 app + 75 core); clippy/fmt clean; both release variants build.
+
+## 2026-12-05 — Independent verification (agent-10)
+
+- A read-only verification agent re-ran every gate on the baseline tree: `fmt` 0, `clippy -D warnings`
+  0, `cargo test --workspace` 94 passed, `cargo build --release` 0. Headless fixture run reproduced
+  `[m1] history rows=10 error=None`; the 730×700 tree contained all ten fixture labels with no
+  structural warnings. Evidence: `rune/target/verify-agent-20261205/out/`.
+- Corrections from that run: total commits from the v1.8.6 fork point are **30** (including the four
+  `docs[rune]` planning commits), not 26; the debug binary is `clipboard-rune.exe`, not
+  `clipboard-app.exe`. Two real issues were found and routed to fix agents: (1) release builds lack
+  Rune's `tooling` feature so `--snap` is silently ignored there; (2) a long `data_root` path
+  overflows the settings status bar. Both are being addressed, not waved through.
+- `cargo fmt/clippy/test/release` on the then-current tree (with the new FieldDef bounds) were also
+  re-run: all green, 95 tests.
 
 ## 2026-12-05 — M3 numeric and colour setting editors
 

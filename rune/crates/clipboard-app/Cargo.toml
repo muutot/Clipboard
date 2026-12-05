@@ -10,6 +10,15 @@ publish.workspace = true
 name = "clipboard-rune"
 path = "src/main.rs"
 
+[features]
+# Headless verification only. Rune's `tooling` feature compiles the `--snap` / `--tree` /
+# `--script` agent flags into a release binary; upstream gates them behind
+# `any(feature = "tooling", debug_assertions)`, so plain `--release` silently ignores them.
+# This preview opts in explicitly for CI/gate builds:
+#   cargo build --release -p clipboard-app --features headless-tooling
+# Normal release builds omit it, so shipping exe size/behavior is unchanged.
+headless-tooling = ["rune/tooling"]
+
 [dependencies]
 clipboard-core.workspace = true
 rune.workspace = true
