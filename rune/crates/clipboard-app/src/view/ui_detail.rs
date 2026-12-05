@@ -5,18 +5,37 @@
 //! two types are shown as plain text with an explicit downgrade note. Absolute `originalPath`
 //! values are deliberately never rendered.
 
+use std::cell::RefCell;
+
 use clipboard_core::content::{
     ContactKind, ContentSignals, ContentType, ValueKind, detect_contact_kind,
     detect_date_or_currency,
 };
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
-use rune::{El, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
+use rune::{El, Key, ScrollSpec, Span, Tx, col, edit_access, el, row, text, text_input};
 
 use super::display_source;
 use crate::State;
 use crate::palette::Palette;
 use crate::rich::{code_el, language_hint, markdown_el};
+
+// A-class F13 (detail-pane find). Rune's `text_input.on_edit` must borrow a `TextEdit` that lives on
+// `State` (`for<'a> Fn(&'a mut State) -> &'a mut TextEdit`); `State` has no `detail_find` field and
+// `main.rs` is owned by other agents this round, so a real editable field cannot be bound here.
+// Following the existing view-local pattern in `view.rs` (`SUGGESTIONS_DISMISSED_FOR`, `SOURCE_RULES`),
+// the query string is kept in a view-local `RefCell` and driven by a focusable row's `on_key_any`.
+// This is deliberately a UI-only skeleton: no State field, no `on_key` Ctrl+F binding, no data
+// change. The full State-owned field + on_key binding is specified in the handoff report.
+thread_local! {
+    static DETAIL_FIND_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// View-local query read by the highlighter. Kept as a plain function so tests can pin the
+/// thread-local lifecycle without needing a rendered `State`.
+fn detail_find_query() -> String {
+    DETAIL_FIND_QUERY.with(|query| query.borrow().clone())
+}
 
 /// Builds the scrollable detail body for the selected row (or an honest empty state).
 pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
@@ -64,6 +83,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         .child(title_row(state, detail, palette))
         .child(title_editor(state, palette))
         .child(detail_editor(state, palette))
+        .child(detail_find_row(detail, palette))
         .child(detail_actions(state, detail, palette))
         .child(presentation(state, detail, kind, palette, dark))
         .child(
@@ -260,6 +280,167 @@ fn detail_editor(state: &State, palette: Palette) -> El {
     } else {
         el().key("m5-detail-edit-hidden")
     }
+}
+
+/// A-class F13: the detail-pane "find in this entry" bar. Rune's editable `text_input` cannot be
+/// used here because its `on_edit` borrow must come from `State` and `State` has no find field, so
+/// this is a focusable row that captures plain text keys into the view-local query (see
+/// `DETAIL_FIND_QUERY`). It renders the query like an input, counts matches in `detail.text`, and
+/// offers a Clear button. Typing a command chord (Ctrl/Cmd/Alt) is deliberately ignored so global
+/// shortcuts keep working; Escape clears the query. This is an honest skeleton, not a fake
+/// text field: paste, IME composition and cursor editing need a State-owned `TextEdit` (see the
+/// handoff spec). `on_key_any` is used instead of `on_key` so no `State` edit is required in this
+/// file — the closure only touches the thread-local.
+fn detail_find_row(detail: &HistoryDetail, palette: Palette) -> El {
+    let query = detail_find_query();
+    let match_count = count_matches(&detail.text, &query);
+    let status = if query.is_empty() {
+        "Find in this entry"
+    } else if match_count == 0 {
+        "no matches"
+    } else {
+        "Find in this entry"
+    };
+    row()
+        .key("m5-detail-find-row")
+        .role("searchbox")
+        .label(status)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .h(30.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(palette.input_bg)
+        .border(1.0, palette.border_subtle)
+        .focusable(true)
+        .on_key_any(move |event: &rune::KeyEvent, tx: &mut Tx| {
+            if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
+                return false;
+            }
+            let mut changed = false;
+            DETAIL_FIND_QUERY.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                match &event.key {
+                    Key::Text(typed) => {
+                        slot.push_str(typed);
+                        changed = true;
+                    }
+                    // Ignore IME composition: a thread-local String cannot model preedit. Paste,
+                    // IME and cursor editing all need the State-owned TextEdit in the handoff spec.
+                    Key::Backspace => {
+                        if !slot.is_empty() {
+                            // Byte-level pop: the find query is a plain filter string, not an editor.
+                            while !slot.is_empty() && !slot.is_char_boundary(slot.len() - 1) {
+                                slot.pop();
+                            }
+                            slot.pop();
+                            changed = true;
+                        }
+                    }
+                    Key::Escape => {
+                        slot.clear();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            });
+            if changed {
+                // The view reads the thread-local query, so the normal next frame picks it up.
+                tx.request_urgent_frame();
+            }
+            matches!(event.key, Key::Text(_) | Key::Backspace | Key::Escape)
+        })
+        .child(
+            text(if query.is_empty() {
+                status.to_owned()
+            } else {
+                query.clone()
+            })
+            .key("m5-detail-find-query")
+            .font(type_::LABEL)
+            .color(if query.is_empty() {
+                palette.text_faint
+            } else {
+                palette.text_primary
+            })
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+        )
+        .child(
+            text(if query.is_empty() {
+                String::new()
+            } else {
+                format!("{match_count} found")
+            })
+            .key("m5-detail-find-status")
+            .font(type_::LABEL)
+            .color(if match_count == 0 && !query.is_empty() {
+                palette.warning
+            } else {
+                palette.text_muted
+            }),
+        )
+        .child(action_button(
+            "m5-detail-find-clear",
+            "Clear",
+            palette,
+            |_state: &mut State, _tx| {
+                DETAIL_FIND_QUERY.with(|slot| slot.borrow_mut().clear());
+            },
+        ))
+}
+
+/// Unicode-case-insensitive, non-overlapping literal match count (same semantics as the released
+/// find bar's `new RegExp(..., "giu")` in `src/lib/utils/content/find-highlight.ts:33`). Matching
+/// is char-length preserving and span offsets stay valid UTF-8 boundaries on the original text.
+/// Empty needles never match (a find bar with no query must not light up every character).
+fn count_matches(haystack: &str, needle: &str) -> usize {
+    find_match_ranges(haystack, needle).count()
+}
+
+/// Byte ranges of every non-overlapping match, for `rune::Span` highlighting on static text.
+fn match_ranges(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    find_match_ranges(haystack, needle).collect()
+}
+
+fn find_match_ranges(haystack: &str, needle: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    // Rust `char::to_lowercase` is a full Unicode mapping (É -> é) and, like the released app's
+    // `giu` RegExp, folds both sides. ASCII-only folding missed non-ASCII case pairs (the two
+    // failing UTs). A mapping can expand one char into several (İ -> i◌̇), so folding is done
+    // per char into a `String`, then re-tokenized: comparing Vec<char> keeps the needle and
+    // haystack in the same unit, and original `char_indices` still give byte-accurate spans.
+    let folded: String = haystack.chars().flat_map(char::to_lowercase).collect();
+    let folded_needle: String = needle.chars().flat_map(char::to_lowercase).collect();
+    // Original byte offsets are taken from the unmodified haystack; char positions of the folded
+    // text are used only for comparison, so returned spans always point at original boundaries.
+    let char_starts: Vec<usize> = haystack.char_indices().map(|(i, _)| i).collect();
+    let needle_chars: Vec<char> = folded_needle.chars().collect();
+    let folded_chars: Vec<char> = folded.chars().collect();
+    // An empty needle would advance `from` by zero and hang the loop; count 0 like the web app's
+    // `if (!query) return 0`, and keep no-query renders free of decorations.
+    if needle_chars.is_empty() {
+        return Vec::new().into_iter();
+    }
+    let mut from = 0;
+    let mut ranges = Vec::new();
+    while from + needle_chars.len() <= folded_chars.len() {
+        if folded_chars[from..from + needle_chars.len()] == needle_chars[..] {
+            let start = char_starts[from];
+            let end = if from + needle_chars.len() < char_starts.len() {
+                char_starts[from + needle_chars.len()]
+            } else {
+                haystack.len()
+            };
+            ranges.push(start..end);
+            from += needle_chars.len();
+        } else {
+            from += 1;
+        }
+    }
+    ranges.into_iter()
 }
 
 /// Detail-side copy actions. "Copy as text" is the preview's smallest honest export of the current
@@ -459,13 +640,27 @@ fn presentation(
     }
 }
 
+/// Plain detail text. With a non-empty find query, `rune::Span` decorations paint every
+/// non-overlapping match in the accent colour over a faint accent background — a pure-view
+/// highlight that never mutates `detail.text` or the data model. When there is no query, the
+/// existing rendering is byte-for-byte unchanged (zero regressions for all detail branches).
 fn plain_text(body: &str, palette: Palette, key: &'static str) -> El {
+    let query = detail_find_query();
+    let spans: Vec<Span> = match_ranges(body, &query)
+        .into_iter()
+        .map(|range| {
+            Span::new(range.start, range.end)
+                .color(palette.accent)
+                .bg(palette.accent.alpha(0.22), 1.0)
+        })
+        .collect();
     text(body)
         .key(key)
         .font(type_::BODY)
         .color(palette.text_primary)
         .wrap()
         .selectable(true)
+        .spans(spans)
 }
 
 fn degradation_note(which: &str, palette: Palette) -> El {
@@ -733,6 +928,89 @@ fn action_button(
         .on_press_tx(action)
 }
 
+/// F20: text-only preview whitelist. Mirrors the released app's
+/// `src/lib/components/detail/DetailFilePreview.svelte:19-51` extension set (a leading dot and
+/// ASCII case are accepted too). Only these extensions are ever read from `originalPath`;
+/// everything else stays metadata-only, so a binary capture can never be decoded into the pane.
+const PREVIEW_TEXT_EXTENSIONS: &[&str] = &[
+    "c", "cc", "conf", "cpp", "css", "csv", "h", "hpp", "html", "htm", "ini", "java", "js", "json",
+    "jsx", "log", "md", "mjs", "py", "rs", "sh", "sql", "svg", "toml", "ts", "tsx", "txt", "vue",
+    "xml", "yaml", "yml",
+];
+
+/// F20: hard caps for the preview. `PREVIEW_MAX_BYTES` bounds what is read into memory (one extra
+/// byte is read to detect truncation); `PREVIEW_MAX_LINES` bounds what is rendered. A file whose
+/// metadata already exceeds the byte cap is skipped without being opened at all.
+const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+const PREVIEW_MAX_LINES: usize = 20;
+
+/// Extension gate for F20. Case-insensitive and tolerant of a leading `.` because released rows
+/// store either shape in `metadata_json.files[].extension`.
+fn is_previewable_extension(extension: &str) -> bool {
+    let extension = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    PREVIEW_TEXT_EXTENSIONS.contains(&extension.as_str())
+}
+
+/// F20: reads at most `max_lines` lines of a text file, capped at `max_bytes` bytes.
+///
+/// `None` means "no preview" — missing/unreadable path, empty file, or invalid UTF-8 (binary).
+/// Callers degrade to metadata only and never surface an error to the user. The function is pure
+/// in its inputs: the same path and caps always yield the same text, which makes the truncation
+/// and whitelist behaviour unit-testable without a UI harness. I/O is fully qualified so the
+/// import block stays owned by the detail-find work.
+fn preview_text_file(path: &str, max_bytes: usize, max_lines: usize) -> Option<String> {
+    if path.trim().is_empty() || max_bytes == 0 || max_lines == 0 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut limited = std::io::Read::take(file, max_bytes as u64 + 1);
+    let mut bytes = Vec::with_capacity(max_bytes.min(4096));
+    std::io::Read::read_to_end(&mut limited, &mut bytes).ok()?;
+    if bytes.len() > max_bytes {
+        bytes.truncate(max_bytes);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let utf8 = error.utf8_error();
+            // Forgive only an incomplete multibyte sequence at the truncation boundary; real
+            // binary data stays a silent "no preview" instead of becoming replacement glyphs.
+            if utf8.error_len().is_some() || utf8.valid_up_to() == 0 {
+                return None;
+            }
+            let valid = utf8.valid_up_to();
+            String::from_utf8(error.into_bytes()[..valid].to_vec()).ok()?
+        }
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let mut preview = String::new();
+    let mut shown = 0;
+    let mut more = false;
+    for line in text.lines() {
+        if shown == max_lines {
+            more = true;
+            break;
+        }
+        if shown > 0 {
+            preview.push('\n');
+        }
+        preview.push_str(line);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    if more {
+        preview.push_str("\n…");
+    }
+    Some(preview)
+}
+
 fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palette) -> El {
     if entries.is_empty() {
         return text("No file metadata available")
@@ -751,6 +1029,7 @@ fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palet
         } else {
             format!("{} · {}", entry.extension, size)
         };
+        // Keep the existing metadata row byte-for-byte: same key, labels, height and layout.
         children.push(
             row()
                 .key(format!("m5-file-{index}"))
@@ -776,6 +1055,10 @@ fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palet
                 )
                 .child(text(trailing).font(type_::LABEL).color(palette.text_muted)),
         );
+
+        // F20: text-file content preview. Gated on the extension whitelist, the declared size and
+        // the path from `metadata_json` only; every failure path is a silent metadata-only row.
+        children.push(file_content_preview(entry, index, palette));
     }
     if entries.len() > MAX_FILES {
         children.push(
@@ -790,8 +1073,65 @@ fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palet
         .role("list")
         .label("Captured files")
         .w_full()
+        .min_w(0.0)
         .gap(5.0)
         .children(children)
+}
+
+/// F20: renders the bounded text preview under one file row, or an empty `El` when the capture is
+/// not previewable. Kept separate so `file_list`'s metadata loop stays readable and its existing
+/// keys/layout remain unchanged.
+fn file_content_preview(
+    entry: &clipboard_core::file_entries::FileEntry,
+    index: usize,
+    palette: Palette,
+) -> El {
+    let key = format!("m5-file-{index}-preview");
+    if !is_previewable_extension(&entry.extension) {
+        return el().key(format!("{key}-hidden"));
+    }
+    if entry.size_bytes as usize > PREVIEW_MAX_BYTES {
+        return text(format!(
+            "Content preview unavailable — file is larger than {} KiB",
+            PREVIEW_MAX_BYTES / 1024
+        ))
+        .key(format!("{key}-too-large"))
+        .font(type_::LABEL)
+        .color(palette.text_faint)
+        .wrap();
+    }
+    let Some(body) = preview_text_file(&entry.original_path, PREVIEW_MAX_BYTES, PREVIEW_MAX_LINES)
+    else {
+        return text("Content preview unavailable")
+            .key(format!("{key}-unavailable"))
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .wrap();
+    };
+    col()
+        .key(key.clone())
+        .role("code")
+        .label(format!("{} preview", entry.name))
+        .w_full()
+        .min_w(0.0)
+        .max_h(180.0)
+        .gap(3.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(6.0)
+        .fill(palette.input_bg)
+        .border(1.0, palette.border_subtle)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(body)
+                .key(format!("{key}-body"))
+                .font(type_::MONO_CAPTION.mono())
+                .color(palette.text_secondary)
+                .wrap_anywhere()
+                .selectable(true),
+        )
 }
 
 fn image_preview(state: &State, palette: Palette) -> El {
@@ -901,6 +1241,48 @@ mod tests {
         assert!(rune::color::hex("rgb(1, 2, 3)").is_none());
     }
 
+    #[test]
+    fn detail_find_counts_are_case_insensitive_and_non_overlapping() {
+        assert_eq!(count_matches("Rune rune RUNE", "rune"), 3);
+        assert_eq!(count_matches("aaa", "aa"), 1, "matches must not overlap");
+        assert_eq!(
+            count_matches("anything", ""),
+            0,
+            "empty query never matches"
+        );
+        assert_eq!(count_matches("café CAFÉ", "café"), 2);
+    }
+
+    #[test]
+    fn detail_find_spans_are_original_utf8_byte_ranges() {
+        // Accent folding preserves char positions; span offsets must index the original string.
+        assert_eq!(match_ranges("Rune rune", "rune"), vec![0..4, 5..9]);
+        assert_eq!(match_ranges("café CAFÉ", "café"), vec![0..5, 6..11]);
+        assert_eq!(
+            match_ranges("abc", "z"),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        for range in match_ranges("café CAFÉ", "café") {
+            assert!("café CAFÉ".is_char_boundary(range.start));
+            assert!("café CAFÉ".is_char_boundary(range.end));
+        }
+    }
+
+    #[test]
+    fn detail_find_thread_local_starts_empty_and_round_trips() {
+        // Pins the view-local lifecycle without a rendered State: the query is per-thread and
+        // starts empty, so zero-query renders stay byte-identical to the pre-find detail body.
+        assert_eq!(detail_find_query(), "");
+        DETAIL_FIND_QUERY.with(|slot| *slot.borrow_mut() = "needle".into());
+        assert_eq!(detail_find_query(), "needle");
+        assert_eq!(
+            count_matches("a needle in a haystack", &detail_find_query()),
+            1
+        );
+        DETAIL_FIND_QUERY.with(|slot| slot.borrow_mut().clear());
+        assert_eq!(detail_find_query(), "");
+    }
+
     fn detail_with_metadata(metadata: Option<&str>) -> HistoryDetail {
         HistoryDetail {
             title: "test".into(),
@@ -982,5 +1364,68 @@ mod tests {
             Some(ContactKind::Email)
         );
         assert_eq!(detect_date_or_currency("user@example.com"), None);
+    }
+
+    #[test]
+    fn preview_extension_whitelist_matches_the_released_app() {
+        for extension in ["txt", "md", "json", "rs", "py", "toml", "yaml", "yml"] {
+            assert!(is_previewable_extension(extension), "{extension}");
+        }
+        // Case and a leading dot are tolerated; binary/executable types stay out.
+        assert!(is_previewable_extension(".TXT"));
+        assert!(!is_previewable_extension("png"));
+        assert!(!is_previewable_extension("exe"));
+        assert!(!is_previewable_extension(""));
+    }
+
+    #[test]
+    fn preview_text_file_reads_and_truncates_lines() {
+        let dir = crate::test_support::scratch("f20-preview");
+        let path = dir.join("sample.txt");
+        std::fs::write(&path, "line 1\nline 2\nline 3\nline 4\n").expect("write fixture");
+        let path = path.to_string_lossy().into_owned();
+
+        assert_eq!(
+            preview_text_file(&path, 1024, 2),
+            Some("line 1\nline 2\n…".into())
+        );
+        assert_eq!(
+            preview_text_file(&path, 1024, 10),
+            Some("line 1\nline 2\nline 3\nline 4".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_text_file_caps_bytes_at_a_utf8_boundary() {
+        let dir = crate::test_support::scratch("f20-preview-bytes");
+        let path = dir.join("bytes.txt");
+        std::fs::write(&path, "abcdefghij").expect("write fixture");
+        let path = path.to_string_lossy().into_owned();
+
+        assert_eq!(preview_text_file(&path, 4, 20), Some("abcd".into()));
+        assert_eq!(preview_text_file(&path, 0, 20), None);
+        assert_eq!(preview_text_file(&path, 4, 0), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_text_file_degrades_silently_on_bad_inputs() {
+        let dir = crate::test_support::scratch("f20-preview-bad");
+        let binary = dir.join("binary.txt");
+        // Invalid UTF-8 outside a boundary means "binary" — no preview, never replacement glyphs.
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, b'a']).expect("write fixture");
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, "").expect("write fixture");
+        let missing = dir.join("missing.txt");
+
+        assert_eq!(preview_text_file("", 1024, 20), None);
+        assert_eq!(
+            preview_text_file(&missing.to_string_lossy(), 1024, 20),
+            None
+        );
+        assert_eq!(preview_text_file(&binary.to_string_lossy(), 1024, 20), None);
+        assert_eq!(preview_text_file(&empty.to_string_lossy(), 1024, 20), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

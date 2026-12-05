@@ -795,22 +795,63 @@ fn info_field_row(field: &clipboard_core::settings_inventory::FieldDef, palette:
     )
 }
 
-/// F51: read-only statistics card for every `statistics.*` info field. It shows only facts the
-/// preview actually owns — the number of currently loaded history rows and the latest reported
-/// error / action status — and states plainly that this is not the released app's telemetry.
-/// A single card is rendered for each field so the section count and search hit stay intact, but
-/// the metrics themselves are identical across the cards: no per-field numbers are fabricated.
+/// F51: read-only statistics card for every `statistics.*` info field. Each card reports a
+/// different *real* preview fact where one exists — the loaded history list and its per-kind
+/// counts — and says "Preview: not measured" for fields whose telemetry the preview never
+/// collects. No timing, memory or database-file-size numbers are fabricated. One card is still
+/// rendered per field so the section count and search hits stay intact.
 fn statistics_info_card(
     state: &State,
     field: &clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
 ) -> El {
-    let row_count = state.rows.len();
     let status = state
         .history_error
         .as_deref()
         .or(state.last_action.as_deref())
         .unwrap_or("none");
+    let count_kind = |kind: &str| state.rows.iter().filter(|row| row.kind == kind).count();
+    // (primary value, provenance). Storage values come only from `state.rows`, which is the
+    // currently loaded/filtered list (capped at PAGE_SIZE), never the whole database. Every other
+    // group is explicitly unmeasured because this preview has no telemetry probes wired.
+    let (value, provenance): (String, String) = match field.id.as_str() {
+        "statistics.storage.total-records" => (
+            format!("Loaded history rows: {}", state.rows.len()),
+            format!("Last status: {status}"),
+        ),
+        "statistics.storage.text" => (
+            format!("Loaded text rows: {}", count_kind("text")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.links" => (
+            format!("Loaded link rows: {}", count_kind("link")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.images" => (
+            format!("Loaded image rows: {}", count_kind("image")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.files" => (
+            format!("Loaded file rows: {}", count_kind("file")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.database" | "statistics.storage.search-index" => (
+            "Preview: not measured".to_owned(),
+            "No file-size probe in this preview.".to_owned(),
+        ),
+        id if id.starts_with("statistics.performance.") => (
+            "Preview: not measured".to_owned(),
+            "No timing probe in this preview.".to_owned(),
+        ),
+        id if id.starts_with("statistics.memory.") => (
+            "Preview: not measured".to_owned(),
+            "No memory probe in this preview.".to_owned(),
+        ),
+        _ => (
+            "Preview: not measured".to_owned(),
+            "No local data source for this field.".to_owned(),
+        ),
+    };
     setting_card_with(
         &format!("field-{}", field.id),
         col()
@@ -826,7 +867,7 @@ fn statistics_info_card(
                     .wrap(),
             )
             .child(
-                text(format!("Loaded history rows: {row_count}"))
+                text(value)
                     .key(format!("statistics-rows-{}", field.id))
                     .font(type_::LABEL)
                     .color(palette.text_muted)
@@ -834,7 +875,7 @@ fn statistics_info_card(
                     .wrap(),
             )
             .child(
-                text(format!("Last status: {status}"))
+                text(provenance)
                     .key(format!("statistics-status-{}", field.id))
                     .font(type_::LABEL)
                     .color(palette.text_muted)
@@ -1297,6 +1338,11 @@ fn field_row(
     if field.id.starts_with("statistics.") {
         return statistics_info_card(state, field, palette);
     }
+    // F23: the released app's `listAllTags` inventory is rendered here as a read-only tag list.
+    // Keep the inventory field (and its search hit) intact instead of hiding it behind a badge.
+    if field.id == "tags.manage" {
+        return tags_manage_card(state, field, palette);
+    }
     if !field.is_editable() {
         return info_field_row(field, palette);
     }
@@ -1308,6 +1354,99 @@ fn field_row(
         field_card_body(field, editor, palette),
         palette,
     )
+}
+
+/// Pluralised count line for the read-only tag inventory (kept pure for a focused UT).
+fn tag_count_label(count: usize) -> String {
+    format!("{count} tag{} in use", if count == 1 { "" } else { "s" })
+}
+
+/// F23: read-only global tag inventory for the `tags.manage` placeholder.
+///
+/// The released app's TagManagementSettingsPanel loads `listAllTags()` (one row per distinct tag,
+/// with rename/delete/colour actions) from the shared preview store. The Rune `State` **does** own
+/// the preview `WriteStore`, so the list is real data rather than a fabricated CRUD surface: this
+/// card reads `WriteStore::all_tags()` (the cross-item DISTINCT inventory) and shows every tag.
+/// Missing/unavailable store and an empty inventory are distinct, honest states. Rename, delete
+/// and recolour remain unimplemented — the settings window has no write path for them and the
+/// detail side already shows per-item tags as chips, so no fake controls are mounted here.
+fn tags_manage_card(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    let (description, tags): (&str, Vec<String>) = match state.store.as_ref() {
+        None => (
+            "Tag management requires a preview store; none is open in this session.",
+            Vec::new(),
+        ),
+        Some(store) => match store.all_tags() {
+            Ok(tags) => ("", tags),
+            Err(_) => (
+                "The preview tag inventory could not be read right now.",
+                Vec::new(),
+            ),
+        },
+    };
+
+    let mut body = col()
+        .key("tags-manage-body")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text(&field.label)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .truncate(),
+        );
+
+    if !description.is_empty() {
+        body = body.child(
+            text(description)
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+
+    if tags.is_empty() {
+        if description.is_empty() {
+            body = body.child(
+                text("No tags are in use yet. Tags added to preview items appear here.")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+    } else {
+        body = body.child(
+            text(tag_count_label(tags.len()))
+                .font(type_::LABEL)
+                .color(palette.text_muted),
+        );
+        for tag in tags {
+            body = body.child(
+                text(tag)
+                    .font(type_::LABEL)
+                    .color(palette.text_primary)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        }
+    }
+
+    body = body.child(
+        text("Rename, delete and recolour are not available in the preview. Tags on individual items are shown as chips in the detail view.")
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .min_w(0.0)
+            .wrap(),
+    );
+
+    setting_card_with("field-tags.manage", body, palette)
 }
 
 /// Theme pack editor for `custom_css`: a JSON token editor with Apply / Export actions, extracted
@@ -1365,6 +1504,18 @@ fn theme_pack_card(state: &State, palette: Palette) -> El {
                     .key("theme-status")
                     .font(type_::LABEL)
                     .color(palette.text_muted)
+                    .wrap(),
+            )
+            // F67 (named theme preset library): `SettingsState` only keeps one active
+            // `ThemePack` plus the JSON/status (`main.rs:99-116`), and `tokens.rs` only
+            // loads/saves a pack from an explicit path (`tokens.rs:302-316`). There is no
+            // stored-pack directory scan or list API, so a browser here would be fiction.
+            .child(
+                text("Saved theme packs are loaded by name; a preset browser is not available in the preview.")
+                    .key("theme-presets-note")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
                     .wrap(),
             ),
         palette,
@@ -1684,6 +1835,13 @@ mod tests {
         assert_eq!(second, PRESET_COLORS[1]);
         let last = next_preset_color(PRESET_COLORS[PRESET_COLORS.len() - 1]);
         assert_eq!(last, first, "the palette wraps around");
+    }
+
+    #[test]
+    fn tag_count_label_pluralises_zero_one_and_many() {
+        assert_eq!(tag_count_label(1), "1 tag in use");
+        assert_eq!(tag_count_label(0), "0 tags in use");
+        assert_eq!(tag_count_label(3), "3 tags in use");
     }
 
     #[test]

@@ -11,13 +11,13 @@
 mod ui_detail;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use clipboard_core::history::HistoryRow;
 use clipboard_core::search_suggestions::{
     DEFAULT_SUGGESTION_LIMIT, Suggestion, SuggestionKind, suggest,
 };
-use rune::tok::type_;
+use rune::tok::{TextStyle, type_};
 use rune::{
     Align, Cx, El, GrowthSpec, ScrollSpec, Side, Tx, col, edit_access, el, row, text, text_input,
 };
@@ -25,8 +25,50 @@ use rune::{
 use crate::HistoryFilterKind;
 use crate::State;
 use crate::palette::Palette;
+use crate::tokens::NumberTokens;
 
-const ROW_HEIGHT: f32 = 60.0;
+/// F50: base virtual row height in points at the default density (1.0), matching the released
+/// layout. `density` scales it at render time; every row shares the one computed value so the
+/// virtual list still lays out in O(visible rows), not O(all rows).
+const ROW_HEIGHT_BASE: f32 = 60.0;
+
+/// Resolves the live `NumberTokens` from the active theme pack's numeric overrides. The pack is
+/// State-owned (`SettingsState::theme_pack`) and installed by the settings window's theme-JSON
+/// editor, so these are real user tokens, not a fabricated default. Unknown names are ignored and
+/// invalid values rejected by `NumberTokens::apply`, so a pack that only overrides colours keeps
+/// the shipped defaults.
+fn number_tokens(state: &State) -> NumberTokens {
+    let mut tokens = NumberTokens::default();
+    let _ = tokens.apply(&state.settings.theme_pack.numbers);
+    tokens
+}
+
+/// Converts `density` into the single shared virtual row height. At density 1.0 this returns the
+/// released 60pt; the clamp keeps a bad pack from collapsing rows to zero height (which would
+/// make `virtual_rows` build an unbounded number of them per frame and blow the 16ms budget).
+fn virtual_row_height(density: f32) -> f32 {
+    (ROW_HEIGHT_BASE * density).max(ROW_HEIGHT_BASE * 0.5)
+}
+
+/// Fixed line height shared by the three lines of a virtual row, derived from the row box so a
+/// larger tokenised font cannot grow its line box and paint over the next row. The three lines
+/// share `row_h - 22` points (row box minus the 6pt inter-row gap, 6pt top + 4pt bottom padding,
+/// 2×2pt gaps and 2×1pt borders). Clamped so a malformed density cannot collapse it to zero.
+fn row_line_height(row_h: f32) -> f32 {
+    ((row_h - 22.0) / 3.0).max(8.0)
+}
+
+/// Builds a `TextStyle` at a token-driven size while preserving every other aspect of the
+/// original `type_::*` constant (weight, family, tracking, variations, italic). Struct update
+/// rather than `TextStyle::new` keeps the semantic style; only `size` follows the theme pack and
+/// `line_height` is pinned to the row box so a bigger font cannot overflow into the next row.
+fn sized(base: TextStyle, size: f32, line_height: f32) -> TextStyle {
+    TextStyle {
+        size,
+        line_height,
+        ..base
+    }
+}
 
 /// The Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
 /// labels come from `HistoryFilterKind::as_str` so the literals live in one place. The F26
@@ -48,6 +90,15 @@ const FILTERS: [HistoryFilterKind; 7] = [
 // panel, so the flag self-clears on the next keystroke.
 thread_local! {
     static SUGGESTIONS_DISMISSED_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+// F58: view-local dismissal for the first-run welcome overlay. `State` has no onboarding field
+// (main.rs is not owned here), so a per-thread flag is the minimal way to give a real desktop user
+// an *escapable* welcome layer. It is intentionally NOT persisted: a restart shows it again until
+// the full State + config write-back closes the loop. Any window on this UI thread dismissing it
+// hides it for all shared-State windows, which matches the released app's single overlay.
+thread_local! {
+    static ONBOARDING_DISMISSED: Cell<bool> = const { Cell::new(false) };
 }
 
 // View-local source mapping rule set. The released app loads ordered user rules from the
@@ -124,6 +175,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else {
             el().key("m1-detail-overlay-hidden")
         })
+        // F58: first-run welcome overlay. Root-last so it paints above the detail overlay too.
+        // Dismissable in-view (thread_local flag); NOT persisted — a restart shows it again until
+        // main.rs owns the State field + config write-back. The headless switch is the same env var
+        // main.rs uses, so snapshot/tree baselines stay uncontaminated without a State field.
+        .child(
+            if !state.config.general.onboarding_completed
+                && std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_none()
+                && !ONBOARDING_DISMISSED.with(Cell::get)
+            {
+                onboarding_overlay(palette)
+            } else {
+                el().key("m1-onboarding-overlay-hidden")
+            },
+        )
 }
 
 /// Source applications already present in the loaded history rows. The released app's
@@ -457,6 +522,10 @@ fn filter_tab(
 
 fn history_list(state: &State, palette: Palette) -> El {
     let count = state.rows.len();
+    // One height for the whole virtual list: density changes the estimate and every row's box
+    // together, so scrolling stays O(visible rows) and the 10k/16ms budget is untouched.
+    let tokens = number_tokens(state);
+    let row_h = virtual_row_height(tokens.density);
     col()
         .key("m1-list-wrap")
         .grow(1.0)
@@ -531,23 +600,31 @@ fn history_list(state: &State, palette: Palette) -> El {
                         .growth(GrowthSpec::default())
                         .virtual_rows(
                             count,
-                            ROW_HEIGHT,
+                            row_h,
                             |state: &State, index| -> Cow<'_, str> {
                                 state
                                     .rows
                                     .get(index)
                                     .map_or_else(|| "".into(), |row| row.id.as_str().into())
                             },
-                            move |state: &State, index| history_row(state, index, palette),
+                            move |state: &State, index| history_row(state, index, palette, row_h),
                         ),
                 )
         })
 }
 
-fn history_row(state: &State, index: usize, palette: Palette) -> El {
+fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El {
     let Some(history_row_ref) = state.rows.get(index) else {
         return el().key("m1-row-missing");
     };
+    // Rebuild the tokens from State here: the virtual-row builder is `'static`, so it cannot
+    // borrow the ones computed in `history_list`. Cheap (a few f32s + a short map scan) and only
+    // runs for the visible overscan rows, not all 10k.
+    let tokens = number_tokens(state);
+    let line_h = row_line_height(row_h);
+    let title_font = sized(type_::BODY, tokens.font_size_card_title, line_h);
+    let preview_font = sized(type_::SECTION, tokens.font_size_card_preview, line_h);
+    let meta_font = sized(type_::SECTION, tokens.font_size_secondary, line_h);
     let selected = state.selected == Some(index);
     let checked = state.is_selected_id(&history_row_ref.id);
     let id = history_row_ref.id.clone();
@@ -561,7 +638,7 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         ))
         .checked(selected || checked)
         .w_full()
-        .h(ROW_HEIGHT - 6.0)
+        .h(row_h - 6.0)
         .px(8.0)
         .pt(6.0)
         .pb(4.0)
@@ -598,45 +675,66 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
                 state.select_by_id(&id);
             }
         })
-        // Tauri card hierarchy: title 13px (--font-size-cardTitle, inherited normal weight),
-        // preview 11px (--font-size-cardPreview), meta 11px (--font-size-secondary).
-        // Rune's coarsest type tokens are BODY 13/400, LABEL 12/500, SECTION 11.5/600,
-        // TITLE 13/600; BODY matches the title exactly, SECTION is the nearest 11px token
-        // (11.5/600, no exact 11/400 exists) for preview and meta.
+        // Tauri card hierarchy: title uses --font-size-cardTitle, preview --font-size-cardPreview,
+        // meta --font-size-secondary (all F50 number tokens, resolved from the active theme pack
+        // above). The semantic weights/family come from the original BODY/SECTION constants; only
+        // the size is token-driven, and line_height is pinned to the row box so a larger token
+        // cannot let any of the three lines overflow into the neighbouring virtual row.
         // F26: the released app marks a favourited card with a star in the title line (the
         // `--favorite-color` token in app.css). `HistoryRow` already carries `is_favorite`, so the
         // list can surface the same cue without a State/core change. The star shares the title
         // line — a separate fourth line would overflow the fixed-height virtual row and paint
         // over the next card. Screen-reader `label` stays the unadorned title + preview, so search
         // and copy text are unchanged.
-        .child(if history_row_ref.is_favorite {
+        // A-class F68 (coloured icon system): a small type colour badge sits at the start of the
+        // title row, before any star and before the title text. It shares this existing line (a
+        // fourth line would overflow the fixed virtual row), and its 8x8 pt footprint plus
+        // `.shrink_by(0.0)` keeps the title truncating cleanly at the 520pt breakpoint. Every
+        // pre-existing key (row, star, title, preview, meta) is untouched; only the new child is
+        // inserted ahead of them.
+        .child(
             row()
-                .key(format!("m1-row-title-starred-{}", history_row_ref.id))
+                .key(format!("m1-row-title-line-{}", history_row_ref.id))
                 .w_full()
                 .min_w(0.0)
                 .gap(4.0)
                 .center_y()
-                .child(
-                    text("★")
-                        .key(format!("m1-row-star-{}", history_row_ref.id))
-                        .font(type_::BODY)
-                        .color(palette.warning)
-                        .shrink_by(0.0),
-                )
-                .child(
-                    text(row_text_line(&history_row_ref.title))
-                        .font(type_::BODY)
-                        .color(palette.text_primary)
+                .child(row_type_badge(
+                    &history_row_ref.id,
+                    &history_row_ref.kind,
+                    palette,
+                ))
+                .child(if history_row_ref.is_favorite {
+                    row()
+                        .key(format!("m1-row-title-starred-{}", history_row_ref.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            text("★")
+                                .key(format!("m1-row-star-{}", history_row_ref.id))
+                                .font(title_font)
+                                .color(palette.warning)
+                                .shrink_by(0.0),
+                        )
+                        .child(
+                            text(row_text_line(&history_row_ref.title))
+                                .font(title_font)
+                                .color(palette.text_primary)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                } else {
+                    row_text(&history_row_ref.title, title_font, palette.text_primary)
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
-                )
-        } else {
-            row_text(&history_row_ref.title, type_::BODY, palette.text_primary)
-        })
+                }),
+        )
         .child(row_text(
             &history_row_ref.preview,
-            type_::SECTION,
+            preview_font,
             palette.text_secondary,
         ))
         // Released cards resolve the web source display name through ordered mapping rules
@@ -648,7 +746,7 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
                 history_row_ref.kind,
                 display_source(&history_row_ref.source_app)
             ),
-            type_::SECTION,
+            meta_font,
             palette.text_faint,
         ))
 }
@@ -664,6 +762,39 @@ fn row_text(content: &str, style: rune::tok::TextStyle, color: rune::Color) -> E
         .font(style)
         .color(color)
         .truncate()
+}
+
+/// Type-swatch colour for a stored row, copied verbatim from the released build's coloured icon
+/// system. `DEFAULT_ICON_COLORS` (`src/lib/types/clipboard.ts:274-328`) paints the released card
+/// icons `text=#4aa8ff`, `link=#2cc3a3`, `image=#a06bff`, `file=#f0914a`; `AppIcon.svelte:15-21`
+/// applies those values when `colorIcons` is on (the default, `defaults.ts:67`). The row badge uses
+/// the same four colours so the Rune preview matches the released palette exactly rather than
+/// approximating it with theme tokens (which collapse `accent`/`selection` in the light theme).
+/// `HistoryRow.kind` only carries these four storage kinds, so the five richer `ContentType`
+/// shapes (HTML/RTF/colour/code/Markdown) remain a detail-pane concern and fall back to the text
+/// blue here. The pure mapping is unit-testable without a GPU; a malformed literal is impossible
+/// because these four constants are fixed, but `.unwrap_or` keeps the function total.
+fn row_type_badge_color(kind: &str, palette: Palette) -> rune::Color {
+    let hex = match kind {
+        "link" => "#2cc3a3",
+        "image" => "#a06bff",
+        "file" => "#f0914a",
+        _ => "#4aa8ff", // text, html, rtf, code, markdown, colour all use the text blue here
+    };
+    rune::color::hex(hex).unwrap_or(palette.accent)
+}
+
+/// The small type swatch placed before the title. 8x8 pt with a 6pt radius keeps it inside the
+/// fixed virtual row height and the title line at 520px; `.shrink_by(0.0)` keeps it from being
+/// squeezed when a long title is truncated. The key is per id so every row has a stable node.
+fn row_type_badge(id: &str, kind: &str, palette: Palette) -> El {
+    el().key(format!("m1-row-type-{id}"))
+        .role("img")
+        .label(format!("{kind} content"))
+        .size(8.0, 8.0)
+        .radius(6.0)
+        .fill(row_type_badge_color(kind, palette))
+        .shrink_by(0.0)
 }
 
 /// Flattens embedded newlines/tabs to single spaces so a fixed-height virtual row paints on one
@@ -696,6 +827,69 @@ fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     Cow::Owned(flattened)
+}
+
+/// F58 static first-run welcome overlay (honest minimal slice).
+///
+/// Mirrors `detail_overlay`'s modal + hit + pinned-panel pattern: a scrim keeps the main window
+/// inert and a centered panel carries the welcome copy. It is deliberately **non-interactive**:
+/// A real "Dismiss" button flips the view-local `ONBOARDING_DISMISSED` flag so a desktop user is
+/// never trapped behind the overlay. This is intentionally NOT persisted: `onboardingCompleted`
+/// write-back needs `main.rs`/`config.rs`, which this module does not own. The full six-step wizard,
+/// focus trap and keyboard gate are likewise deferred to the `State` owner.
+fn onboarding_overlay(palette: Palette) -> El {
+    el().key("m1-onboarding-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(palette.modal_scrim)
+        .modal(true, |_: &mut State| {
+            ONBOARDING_DISMISSED.with(|flag| flag.set(true));
+        })
+        .hit()
+        .child(
+            col()
+                .key("m1-onboarding-overlay-panel")
+                .pin(None, None, None, None)
+                .center()
+                .w(560.0)
+                .max_w(560.0)
+                .px(24.0)
+                .py(20.0)
+                .gap(10.0)
+                .fill(palette.bg_settings)
+                .radius(12.0)
+                .border(1.0, palette.border_color)
+                .shadow(0.0, 32.0, palette.bg_app.alpha(0.5))
+                .child(
+                    text("Welcome to Clipboard preview")
+                        .key("m1-onboarding-title")
+                        .font(type_::TITLE)
+                        .color(palette.text_primary),
+                )
+                .child(
+                    text("Clipboard records what you copy, searches it locally, and keeps it on this device.")
+                        .key("m1-onboarding-body")
+                        .color(palette.text_secondary),
+                )
+                .child(
+                    text("Dismissal is session-only: the welcome returns on restart until onboardingCompleted is persisted.")
+                        .key("m1-onboarding-note")
+                        .color(palette.text_muted),
+                )
+                .child(
+                    button(
+                        "m1-onboarding-dismiss",
+                        "Dismiss",
+                        palette,
+                        |_: &mut State, _: &mut rune::Tx| {
+                            ONBOARDING_DISMISSED.with(|flag| flag.set(true));
+                        },
+                    )
+                    .h(28.0)
+                    .px(10.0),
+                ),
+        )
 }
 
 /// Tauri parity overlay for the default (non-split) detail display mode.
@@ -929,6 +1123,35 @@ fn action_bar(state: &State, palette: Palette) -> El {
                 }
             },
         ))
+        // F27: destructive recycle-bin actions are only reachable in the Recycle view. Both
+        // State methods carry the ADR-06 writable gate and their own report + refresh, so the
+        // view just forwards the call. `delete_permanently_selected` hard-deletes the selected
+        // row; `empty_recycle_bin` hard-deletes every recycled row. Outside Recycle we keep the
+        // keys mounted as hidden placeholders so gates that assert a stable key set do not break.
+        .child(if state.active_filter == HistoryFilterKind::Recycle {
+            action_button(
+                "m2-delete-forever",
+                "Delete forever",
+                palette,
+                |state, _| {
+                    let _ = state.delete_permanently_selected();
+                },
+            )
+        } else {
+            el().key("m2-delete-forever-hidden")
+        })
+        .child(if state.active_filter == HistoryFilterKind::Recycle {
+            action_button(
+                "m2-empty-recycle",
+                "Empty recycle bin",
+                palette,
+                |state, _| {
+                    let _ = state.empty_recycle_bin();
+                },
+            )
+        } else {
+            el().key("m2-empty-recycle-hidden")
+        })
         .child(el().key("m2-spacer").grow(1.0))
         .child(
             text(if action.is_empty() {
@@ -1023,11 +1246,12 @@ fn button(key: &'static str, label: &str, palette: Palette, action: fn(&mut Stat
 }
 
 /// Action-bar button: same control as `button()` but elastic at narrow widths. The action bar
-/// owns seven buttons plus a DB label; at the 520px detail/fixture breakpoint their natural
-/// widths would push the row past the window. `.min_w(0).shrink()` lets each button yield space
-/// in proportion to its basis while keeping all seven mounted; `.truncate()` on the caption
-/// keeps the label inside the shrunken button. role/key/label/focus/action are unchanged, so
-/// headless gates still find and press every control.
+/// owns seven buttons plus a DB label, and up to two more (Delete forever / Empty recycle bin)
+/// in the Recycle view; at the 520px detail/fixture breakpoint their natural widths would push
+/// the row past the window. `.min_w(0).shrink()` lets each button yield space in proportion to
+/// its basis while keeping every mounted button reachable; `.truncate()` on the caption keeps the
+/// label inside the shrunken button. role/key/label/focus/action are unchanged, so headless gates
+/// still find and press every control.
 fn action_button(
     key: &'static str,
     label: &str,
@@ -1136,10 +1360,41 @@ fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_source, resolve_display_source, row_text_line, search_input_width, short_data_root,
-        suggestion_pools, theme_is_dark, theme_label,
+        display_source, resolve_display_source, row_line_height, row_text_line,
+        row_type_badge_color, search_input_width, short_data_root, sized, suggestion_pools,
+        theme_is_dark, theme_label, virtual_row_height,
     };
+    use crate::tokens::NumberTokens;
     use clipboard_core::source_map::SourceRule;
+    use rune::tok::type_;
+
+    #[test]
+    fn row_type_badge_matches_released_icon_colours() {
+        // Released evidence: DEFAULT_ICON_COLORS (src/lib/types/clipboard.ts:274-328) paints
+        // text/link/image/file icons #4aa8ff/#2cc3a3/#a06bff/#f0914a. The badge reproduces those
+        // exact values, so it is identical in light and dark themes (icon colours are fixed hex
+        // in the released app too, not theme tokens).
+        for palette in [
+            crate::palette::Palette::dark(),
+            crate::palette::Palette::light(),
+        ] {
+            let hex = |kind: &str| row_type_badge_color(kind, palette);
+            assert_eq!(hex("text"), rune::color::hex("#4aa8ff").unwrap());
+            assert_eq!(hex("link"), rune::color::hex("#2cc3a3").unwrap());
+            assert_eq!(hex("image"), rune::color::hex("#a06bff").unwrap());
+            assert_eq!(hex("file"), rune::color::hex("#f0914a").unwrap());
+            // All four distinct: a viewer can tell the kinds apart without the meta line.
+            let all = [hex("text"), hex("link"), hex("image"), hex("file")];
+            for (i, a) in all.iter().enumerate() {
+                for b in all.iter().skip(i + 1) {
+                    assert_ne!(a, b, "two storage kinds share one badge colour");
+                }
+            }
+            // Unrecognised/empty kinds fall back to the released text blue.
+            assert_eq!(hex("html"), hex("text"));
+            assert_eq!(hex(""), hex("text"));
+        }
+    }
 
     #[test]
     fn row_text_is_single_line_even_with_embedded_newlines() {
@@ -1158,6 +1413,48 @@ mod tests {
         ));
         assert!(matches!(row_text_line("a\nb"), std::borrow::Cow::Owned(_)));
         assert_eq!(row_text_line("a  b"), "a b", "double spaces collapse too");
+    }
+
+    #[test]
+    fn virtual_row_height_is_uniform_and_scales_with_density() {
+        // The whole virtual list shares one height: only the estimate and every row box change
+        // together, so scrolling stays O(visible rows) and the 10k/16ms budget is untouched.
+        assert_eq!(virtual_row_height(1.0), 60.0, "released default unchanged");
+        assert_eq!(virtual_row_height(1.2), 72.0);
+        assert_eq!(virtual_row_height(0.8), 48.0);
+        // A malformed pack cannot collapse rows to zero and make virtual_rows build them all.
+        assert_eq!(virtual_row_height(0.0), super::ROW_HEIGHT_BASE * 0.5);
+        assert!(virtual_row_height(0.1) >= super::ROW_HEIGHT_BASE * 0.5);
+    }
+
+    #[test]
+    fn token_font_size_drives_style_while_weight_and_line_box_stay_fixed() {
+        // A tokenised size changes only `size`; the semantic weight/family from the type_::*
+        // constant survive and the line box is pinned so a bigger font cannot overflow its row.
+        let line_h = row_line_height(60.0);
+        let title = sized(type_::BODY, 18.0, line_h);
+        assert_eq!(title.size, 18.0);
+        assert_eq!(title.weight, type_::BODY.weight);
+        assert_eq!(title.family, type_::BODY.family);
+        assert_eq!(title.line_height, line_h);
+        let preview = sized(type_::SECTION, 14.0, line_h);
+        assert_eq!(preview.size, 14.0);
+        assert_eq!(preview.weight, type_::SECTION.weight);
+        // The line box is derived from the row box, not the font size, so a larger token cannot
+        // grow it: three lines at the pinned height still fit inside the row minus padding.
+        assert!(row_line_height(60.0) >= row_line_height(48.0));
+        assert!(row_line_height(60.0) > 0.0);
+    }
+
+    #[test]
+    fn number_tokens_resolve_defaults_without_a_pack() {
+        // With no numeric overrides the shipped defaults apply, so a colours-only theme pack
+        // renders exactly as before (density 1.0 -> 60pt, default font sizes).
+        let defaults = NumberTokens::default();
+        assert_eq!(virtual_row_height(defaults.density), 60.0);
+        assert_eq!(defaults.font_size_card_title, 13.0);
+        assert_eq!(defaults.font_size_card_preview, 11.0);
+        assert_eq!(defaults.font_size_secondary, 11.0);
     }
 
     #[test]

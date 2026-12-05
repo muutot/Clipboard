@@ -56,6 +56,19 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// Used when the settings store has no override for either key.
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 const DEFAULT_MAX_ITEM_COUNT: u32 = 10_000;
+/// F11: name of the optional local UTC offset injected into date-phrase queries. The Rune app
+/// cannot read the Windows local UTC offset through `std`, so a caller (user/CI) supplies it as
+/// `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` (minutes east of UTC, e.g. 480 for Asia/Shanghai). When
+/// absent or malformed it defaults to 0, which keeps the historical UTC-frame semantics.
+const TZ_OFFSET_ENV: &str = "CLIPBOARD_RUNE_TZ_OFFSET_MINUTES";
+
+/// Parses the injected local UTC offset once per refresh. Pure over its input so it can be unit
+/// tested without touching the process environment (whose mutation is racy under parallel tests).
+/// `None`/blank/invalid values fall back to `0`, matching `list_filtered`'s UTC frame.
+fn parse_tz_offset_minutes(raw: Option<String>) -> i64 {
+    raw.and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+}
 
 /// One in-progress text draft: the `TextEdit` bound by a view plus the row/field id it belongs to.
 /// Each owner gets its own instance, so the detail body, the title rename and the settings text
@@ -341,11 +354,25 @@ impl State {
                     // F26: the Favorite filter narrows list_filtered through its existing
                     // favorite_only parameter; Recycle is the only deleted-rows filter.
                     let favorite_only = self.active_filter == HistoryFilterKind::Favorite;
-                    reader.list_filtered(
+                    // F11: read the caller-injected local UTC offset once per refresh and pass it
+                    // to the offset-aware entry point. `std` cannot obtain the Windows local UTC
+                    // offset, so the environment is the explicit, honest injection channel; a
+                    // refresh is infrequent (debounced by 300 ms) so a single env read costs
+                    // nothing measurable. Offset 0 reproduces `list_filtered` exactly (core UT
+                    // `list_filtered_at_offset_applies_local_window_to_created_at`), so non-date
+                    // queries and unset-offset users keep byte-for-byte behaviour.
+                    let offset_minutes = parse_tz_offset_minutes(std::env::var(TZ_OFFSET_ENV).ok());
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_millis() as i64)
+                        .unwrap_or(0);
+                    reader.list_filtered_at_offset(
                         query,
                         favorite_only,
                         self.active_filter.storage_kind(),
                         PAGE_SIZE,
+                        now_ms,
+                        offset_minutes,
                     )
                 };
                 match result {
@@ -812,6 +839,64 @@ impl State {
         self.last_action = Some(format!("restored {id}"));
         self.refresh();
         Ok(())
+    }
+
+    /// F27: hard-delete the selected row, skipping the recycle bin (发布版"直接删除") and also
+    /// usable from the recycle bin view ("彻底删除"). `ensure_writable` is the ADR-06 hard gate:
+    /// the released read-only database can never reach `delete_permanently`, which destroys rows.
+    /// The soft-delete / restore paths above are left untouched. Reported through `last_action`
+    /// and refreshed like the other write actions; the view layer owns the entry point (button /
+    /// context menu) and decides whether to surface a confirmation first.
+    pub fn delete_permanently_selected(&mut self) -> Result<(), String> {
+        // ADR-06 gate first: even with no selection, the read-only view must refuse a destructive
+        // request before any selection logic can mask the reason.
+        if let Err(error) = self.ensure_writable() {
+            self.report(Err(error.clone()));
+            return Err(error);
+        }
+        let id = match self.selected_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.report(Err(error.clone()));
+                return Err(error);
+            }
+        };
+        let result = self.ensure_writable().and_then(|store| {
+            store
+                .delete_permanently(&id)
+                .map_err(|error| error.to_string())
+        });
+        match &result {
+            Ok(()) => {
+                self.last_action = Some(format!("permanently deleted {id} from preview"));
+                self.clear_selection_cascade();
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// F27: empty the preview's recycle bin — hard-delete every `deleted = 1` row and return the
+    /// number removed (发布版"清空回收站"). Same ADR-06 gate as every other destructive action:
+    /// `ensure_writable` refuses while the released database is selected. Live rows (favorites
+    /// included) are never touched; only the preview store's recycled rows disappear. Reported
+    /// and refreshed in one place; the view layer owns the confirm button / menu entry.
+    pub fn empty_recycle_bin(&mut self) -> Result<u32, String> {
+        let result = self
+            .ensure_writable()
+            .and_then(|store| store.empty_recycle_bin().map_err(|error| error.to_string()));
+        match &result {
+            Ok(removed) => {
+                self.last_action = Some(format!(
+                    "emptied recycle bin: {removed} permanently deleted from preview"
+                ));
+                self.clear_selection_cascade();
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
     }
 
     /// F-multi batch operations. Each one walks the stable-id set and calls the same single-row
@@ -1613,7 +1698,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             true
         }
         // Ctrl/Cmd+1..5 switch the first five toolbar filters (USER_GUIDE:92,110: All / Text /
-        // Links / Images / Files); the released app binds Alt+1..7, Alt is not used here.
+        // Links / Images / Files). Alt+1..7 for all seven groups is handled in the arm below.
         Key::Command(digit)
             if event.mods.cmd && !event.mods.shift && ('1'..='5').contains(&digit) =>
         {
@@ -1624,6 +1709,30 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 '4' => HistoryFilterKind::Images,
                 '5' => HistoryFilterKind::Files,
                 _ => HistoryFilterKind::All, // guarded by the match arm above
+            };
+            state.set_filter(filter);
+            true
+        }
+        // Alt+1..7 switch all seven toolbar groups (USER_GUIDE:92,110: All / Text / Links /
+        // Images / Files / Favorite / Recycle), closing through the existing set_filter. Rune
+        // delivers Alt+digit as Key::Text with only mods.alt set (see rune-edit keys.rs:24 and
+        // keys_tests.rs:167), so match that shape and keep Cmd/Ctrl/Logo chords out of the way.
+        Key::Text(ref digit)
+            if event.mods.alt
+                && !event.mods.cmd
+                && !event.mods.ctrl
+                && !event.mods.logo
+                && matches!(digit.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") =>
+        {
+            let filter = match digit.as_str() {
+                "1" => HistoryFilterKind::All,
+                "2" => HistoryFilterKind::Text,
+                "3" => HistoryFilterKind::Links,
+                "4" => HistoryFilterKind::Images,
+                "5" => HistoryFilterKind::Files,
+                "6" => HistoryFilterKind::Favorite,
+                "7" => HistoryFilterKind::Recycle,
+                _ => HistoryFilterKind::All, // guarded by the matches! above
             };
             state.set_filter(filter);
             true
@@ -1916,6 +2025,37 @@ mod tests {
         assert!(HistoryFilterKind::Recycle.include_deleted());
     }
 
+    /// F11: the injected local UTC offset is parsed strictly and always falls back to the UTC
+    /// frame. Tested through the pure helper so parallel tests never race on `std::env::set_var`.
+    #[test]
+    fn tz_offset_minutes_parsing_falls_back_to_utc() {
+        assert_eq!(parse_tz_offset_minutes(Some("480".into())), 480);
+        assert_eq!(parse_tz_offset_minutes(Some("-300".into())), -300);
+        assert_eq!(parse_tz_offset_minutes(Some("  60  ".into())), 60);
+        assert_eq!(parse_tz_offset_minutes(None), 0);
+        assert_eq!(parse_tz_offset_minutes(Some(String::new())), 0);
+        assert_eq!(parse_tz_offset_minutes(Some("not-a-number".into())), 0);
+        assert_eq!(parse_tz_offset_minutes(Some("1.5".into())), 0);
+    }
+
+    /// F11: refresh() goes through the offset-aware query even with the default offset. This
+    /// captures the wiring (offset 0 + a real `now_ms`), while the core UT proves offset 0 returns
+    /// exactly the same rows as the old `list_filtered`; a non-date query is unaffected.
+    #[test]
+    fn refresh_uses_offset_aware_query_without_regression() {
+        let scratch = test_support::scratch("refresh-offset-query");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("capture one row");
+        // A plain (non-date) query must still list the row with offset 0. `capture_test` stores
+        // text "Rune preview capture <ms>", so "preview" matches its body.
+        state.search.text = "preview".into();
+        state.refresh();
+        assert_eq!(state.rows.len(), 1, "non-date query unchanged at offset 0");
+        assert!(state.history_error.is_none());
+    }
+
     #[test]
     fn changing_the_filter_resets_selection_and_refreshes() {
         let mut state = State::new(
@@ -2094,6 +2234,39 @@ mod tests {
         }
         // Ctrl+Shift+1 is a different chord and must not change the filter.
         assert!(!on_key(&mut state, &command_key('1', true), &mut tx));
+
+        // Alt+1..7 switch all seven toolbar groups (USER_GUIDE:92,110). Rune delivers Alt+digit
+        // as Key::Text with only mods.alt set (rune-edit keys.rs:24, keys_tests.rs:167).
+        let alt_key = |digit: &str| KeyEvent {
+            key: Key::Text(digit.into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        for (digit, expected) in [
+            ("1", HistoryFilterKind::All),
+            ("2", HistoryFilterKind::Text),
+            ("3", HistoryFilterKind::Links),
+            ("4", HistoryFilterKind::Images),
+            ("5", HistoryFilterKind::Files),
+            ("6", HistoryFilterKind::Favorite),
+            ("7", HistoryFilterKind::Recycle),
+        ] {
+            assert!(on_key(&mut state, &alt_key(digit), &mut tx));
+            assert_eq!(state.active_filter, expected, "Alt+{digit}");
+        }
+        // A Cmd/Ctrl-modified digit is the Command chord path, not the Alt path; a bare digit
+        // and Alt+8 (no eighth group) stay unclaimed.
+        assert!(!on_key(&mut state, &alt_key("8"), &mut tx));
+        assert!(!on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("1".into()),
+                mods: rune::Mods::default(),
+            },
+            &mut tx
+        ));
 
         // Unknown chords remain unclaimed so Rune's own handlers can use them.
         assert!(!on_key(&mut state, &command_key('z', false), &mut tx));
@@ -2638,5 +2811,96 @@ mod tests {
             Some(text.as_str()),
             "the result is surfaced through last_action"
         );
+    }
+
+    /// F27: the single-row hard delete refreshes the list, clears the selection cascade, reports
+    /// through `last_action`, and is gated by ADR-06 — the released read-only DB is refused.
+    #[test]
+    fn delete_permanently_selected_hard_deletes_and_respects_the_writable_gate() {
+        let scratch = test_support::scratch("perm-selected");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Read-only view: the gate must refuse before any row can be touched.
+        let error = state
+            .delete_permanently_selected()
+            .expect_err("must refuse in read-only view");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+
+        // Preview view: seed one row and hard-delete it through the State method.
+        state.use_preview = true;
+        state.capture_test().expect("capture into preview");
+        assert_eq!(state.rows.len(), 1);
+        state.select(0);
+        state.delete_permanently_selected().expect("hard delete");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("permanently deleted")),
+            "reported: {:?}",
+            state.last_action
+        );
+        assert!(state.selected.is_none(), "selection cascade cleared");
+        assert_eq!(state.rows.len(), 0, "list refreshed after hard delete");
+        let stats = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .stats()
+            .expect("stats");
+        assert_eq!(stats.total_items, 0, "row is gone, not soft-deleted");
+    }
+
+    /// F27: emptying the recycle bin returns the count of removed rows, keeps live rows, reports
+    /// and refreshes, and is gated by ADR-06 like every other destructive action.
+    #[test]
+    fn empty_recycle_bin_removes_only_deleted_rows_and_respects_the_writable_gate() {
+        let scratch = test_support::scratch("empty-bin-state");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Read-only view: refuse before touching the store.
+        let error = state
+            .empty_recycle_bin()
+            .expect_err("must refuse in read-only view");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+
+        state.use_preview = true;
+        let store = state.store.as_ref().expect("preview store");
+        let live = store.capture("keep", "test", false).expect("live row").id;
+        let trash = store.capture("trash", "test", false).expect("trash row").id;
+        store.soft_delete(&trash).expect("soft delete trash");
+
+        let removed = state.empty_recycle_bin().expect("empty bin");
+        assert_eq!(removed, 1);
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("emptied recycle bin: 1")),
+            "reported: {:?}",
+            state.last_action
+        );
+        assert_eq!(
+            state.rows.len(),
+            1,
+            "only the live row survives the refresh"
+        );
+        assert_eq!(state.rows[0].id, live);
+        let stats = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .stats()
+            .expect("stats");
+        assert_eq!(stats.total_items, 1);
+        assert_eq!(stats.deleted_items, 0);
     }
 }
