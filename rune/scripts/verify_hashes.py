@@ -80,7 +80,8 @@ def validate_manifest(raw: bytes, label: str, problems: list[str]) -> dict | Non
             problems.append(f"{label}: insecure asset URL for {target}: {url!r}")
         if not HEX64.fullmatch(str(asset.get("sha256", ""))):
             problems.append(f"{label}: bad sha256 for {target}")
-        if not isinstance(asset.get("size_bytes"), int) or asset["size_bytes"] < 0:
+        size = asset.get("size_bytes")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
             problems.append(f"{label}: bad size_bytes for {target}")
     return manifest
 
