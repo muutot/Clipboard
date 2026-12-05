@@ -77,11 +77,13 @@ Remove-Item Env:CLIPBOARD_RUNE_DATA_DIR, Env:CLIPBOARD_RUNE_HEADLESS, Env:CLIPBO
 
 Notes, all backed by source/docs:
 
-- `CLIPBOARD_RUNE_HEADLESS=1` skips the single-instance lock (`crates/clipboard-app/src/main.rs:702-705`)
+- `CLIPBOARD_RUNE_HEADLESS=1` skips the single-instance lock (`crates/clipboard-app/src/main.rs:840-843`)
   and makes both secondary windows visible so Rune's `--script` can address their keys
-  (`main.rs:748-755`, `main.rs:766-769`). A normal launch starts with only the main window.
+  (`main.rs:932-952`, `main.rs:955-970`; the `visible: headless` lines are 949 and 965). A normal
+  launch starts with only the main window.
 - `CLIPBOARD_RUNE_FIXTURE_DB` is honoured **only** alongside `CLIPBOARD_RUNE_HEADLESS`, so a normal
-  launch can never be redirected to a different history file (`main.rs:160-171`).
+  launch can never be redirected to a different history file (`main.rs:181-189`; the same gate is
+  repeated by the CLI path at `cli.rs:162-170`).
 - Rune tooling flags supported by the pinned revision include `--snap <png>`, `--tree <json>`,
   `--size WxH`, `--scale N`, `--theme light|dark`, `--settle`, `--script <file>`,
   `--until-idle T`, `--tree-at`, `--crop` (`dsh/rune-m5-verification.md:104`, upstream `tooling/args.rs`).
@@ -93,8 +95,40 @@ Notes, all backed by source/docs:
 - A plain `--release` binary silently ignores `--snap`/`--tree` (flags are compiled in only under
   `debug_assertions` or `rune/tooling`); use the debug build or `--features headless-tooling`
   (`crates/clipboard-app/Cargo.toml:14-19`, `docs/PERFORMANCE_RUNE.md` "Headless in release").
+- The main-window search box debounces input by 300 ms (`SEARCH_DEBOUNCE`,
+  `crates/clipboard-app/src/main.rs:50-53`): consecutive keystrokes collapse into one query after the
+  text holds still, so typing does not hit the database per key (`main.rs:936-958`). This applies to
+  the GUI search only; `--cli search` runs one query directly.
 
-## 3. Fixture / manifest / packaging scripts
+## 3. Read-only CLI (`--cli`)
+
+`clipboard-rune --cli <command> [args]` is a **local, read-only subset** of the released CLI
+contract (`cli.rs:1-13`, dispatch in `main.rs:827-834`). It runs before any GUI, window, event loop,
+config load, or single-instance claim — arguments are read straight from `std::env::args_os()`
+(`cli.rs:54-70`) and non-UTF-8 arguments are rejected, never panicking.
+
+```
+clipboard-rune --cli list [limit]                   # default limit 20
+clipboard-rune --cli search <query> [limit]         # default limit 50
+clipboard-rune --cli export <path>                  # JSON snapshot (same path as CLIPBOARD_RUNE_EXPORT)
+clipboard-rune --cli stats | copy | paste | delete  # explicit "unsupported" diagnostics
+```
+
+`list` and `search` open the **released** history read-only through `HistoryReader` and print one
+compact JSON object per row (`id` / `kind` / `title`), i.e. JSON Lines — not the release build's
+`[id] title - text` format (`cli.rs:121-157`). `list` accepts a positional or `--limit` limit and
+`search` accepts `<query>`/`--query` plus a positional or `--limit` limit (`cli.rs:246-318`);
+positional limits are a Rune-specific difference. Both honour `CLIPBOARD_RUNE_FIXTURE_DB` only when
+`CLIPBOARD_RUNE_HEADLESS` is set (`cli.rs:162-170`). `export <path>` reuses `run_export()`, so it
+writes the preview-owned store's JSON snapshot, not the released history (`cli.rs:111-114`).
+
+`stats`, `copy`, `paste` and `delete` are **not implementations**: they return explicit gap
+diagnostics (`cli.rs:26-35,110-117`) — `HistoryReader` has no item-count/stats API for the released
+DB; `copy`/`paste` need a platform clipboard (and paste additionally the privacy gate) that Rune
+does not have; `delete` is impossible on a read-only DB. Unknown commands, malformed options and
+non-UTF-8 arguments fail closed with a non-zero exit (`main.rs:828-832`). No write command is faked.
+
+## 4. Fixture / manifest / packaging scripts
 
 All four scripts live in `rune/scripts/`. Run them from `rune/` with `python scripts/<name>.py`.
 
@@ -160,17 +194,18 @@ any file (`scripts/verify_hashes.py:1-12,117-154`). A local three-copy run retur
 The https-URL mode was only smoke-tested against unreachable URLs (fail-closed); a real three-channel
 download is **not** claimed.
 
-## 4. Environment variables
+## 5. Environment variables
 
-| Variable                    | Source                                      | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| --------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CLIPBOARD_RUNE_DATA_DIR`   | `clipboard-core/src/paths.rs:27-29,43-44`   | Overrides the preview's own data root (`data_root`) only; the read-only released-data root is unchanged. Empty values are ignored. For disposable profiles / gates; normal runs do not need it.                                                                                                                                                                                                                                                    |
-| `CLIPBOARD_RUNE_HEADLESS`   | `clipboard-app/src/main.rs:702-705,163-164` | Presence (any value, e.g. `1`) skips the single-instance lock, makes secondary windows visible for `--script`, and is required before `CLIPBOARD_RUNE_FIXTURE_DB` is honoured. Normal launches keep the one-instance rule.                                                                                                                                                                                                                         |
-| `CLIPBOARD_RUNE_FIXTURE_DB` | `clipboard-app/src/main.rs:163-171`         | Path to a fixture SQLite DB used as the history source. **Only honoured when `CLIPBOARD_RUNE_HEADLESS` is also set.**                                                                                                                                                                                                                                                                                                                              |
-| `CLIPBOARD_RUNE_SHORTCUT`   | `clipboard-app/src/main.rs:740-747`         | Global show shortcut accelerator. Default `Ctrl+Alt+Shift+C` (avoids the released app's `Alt+C`, which caused a fatal registration conflict).                                                                                                                                                                                                                                                                                                      |
-| `CLIPBOARD_RUNE_EXPORT`     | `clipboard-app/src/main.rs:638-696`         | `CLIPBOARD_RUNE_EXPORT=<path>` exports the preview's own writable store (`WriteStore::export_all()`) as pretty JSON to `<path>` plus `WriteStore::stats()` to the sibling `<stem>.stats.json`, with no GUI, window, tray, shortcut or single-instance lock. Runs before all GUI setup; errors go to stderr and exit non-zero. Honours `CLIPBOARD_RUNE_DATA_DIR` for the source store. Note the name is `CLIPBOARD_RUNE_EXPORT`, not bare `EXPORT`. |
+| Variable                    | Source                                                   | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------------------------- | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CLIPBOARD_RUNE_DATA_DIR`   | `clipboard-core/src/paths.rs:29,43-44`                   | Overrides the preview's own data root (`data_root`) only; the read-only released-data root is unchanged. Empty values are ignored (`.filter(                                                                                                                                                                                                                                                                                                                                | value | !value.is_empty())`, `paths.rs:43`). For disposable profiles / gates; normal runs do not need it. |
+| `CLIPBOARD_RUNE_HEADLESS`   | `clipboard-app/src/main.rs:181-182,840-843`              | Presence (any value, e.g. `1`) skips the single-instance lock (`main.rs:840-843`), makes both secondary windows visible for `--script` (`main.rs:949,965`), and is required before `CLIPBOARD_RUNE_FIXTURE_DB` is honoured (`main.rs:181-182`; the CLI path repeats the gate at `cli.rs:163-164`). Normal launches keep the one-instance rule.                                                                                                                              |
+| `CLIPBOARD_RUNE_FIXTURE_DB` | `clipboard-app/src/main.rs:181-189`                      | Path to a fixture SQLite DB used as the history source. **Only honoured when `CLIPBOARD_RUNE_HEADLESS` is also set** (`cli.rs:162-170` applies the same gate).                                                                                                                                                                                                                                                                                                              |
+| `CLIPBOARD_RUNE_SHORTCUT`   | `clipboard-app/src/main.rs:878-879`                      | Global show shortcut accelerator, read via `std::env::var` with default `Ctrl+Alt+Shift+C` (avoids the released app's `Alt+C`, which caused a fatal registration conflict).                                                                                                                                                                                                                                                                                                 |
+| `CLIPBOARD_RUNE_EXPORT`     | `clipboard-app/src/main.rs:806,815-825`                  | `CLIPBOARD_RUNE_EXPORT=<path>` exports the preview's own writable store (`WriteStore::export_all()`) as pretty JSON to `<path>` plus `WriteStore::stats()` to the sibling `<stem>.stats.json`, with no GUI, window, tray, shortcut or single-instance lock. Runs before all GUI setup; errors go to stderr and exit non-zero. Honours `CLIPBOARD_RUNE_DATA_DIR` for the source store (`main.rs:816-819`). Note the name is `CLIPBOARD_RUNE_EXPORT`, not bare `EXPORT`.      |
+| `CLIPBOARD_RUNE_API_HEALTH` | `clipboard-app/src/api.rs:1-14,49-63`; `main.rs:807-810` | Presence (any value, e.g. `1`) starts a **minimal loopback health endpoint** before any GUI/tray/shortcut side effect: `GET /health` on `127.0.0.1:<dynamic port>` returns `{"status":"ok"}`, printing the bound port once to stdout. Loopback `Host` is required and `Origin` is rejected (403). This is **not** the released Local API — bearer token, the other nine endpoints, POST/DELETE and the full security surface are deliberately out of scope (`api.rs:8-14`). |
 
-## 5. Suggested cleanups (recorded, **not** applied)
+## 6. Suggested cleanups (recorded, **not** applied)
 
 These are observations only — merging scripts would change already-verified behaviour, so no code
 was changed. Do not act without a deliberate decision and re-verification.
@@ -191,5 +226,5 @@ was changed. Do not act without a deliberate decision and re-verification.
 4. **Headless command templates in `dsh/rune-m3-verification.md` / `dsh/rune-m5-verification.md`
    predate the product fixes** (they still describe `single_instance` blocking headless and a
    tooling feature that must be added). Those gaps are already fixed in current source
-   (`main.rs:702-705`, `crates/clipboard-app/Cargo.toml:20`). Let the "dsh" notes serve as historical
+   (`main.rs:840-843`, `crates/clipboard-app/Cargo.toml:20`). Let the "dsh" notes serve as historical
    research; this README is the current-source command surface.

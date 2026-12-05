@@ -150,6 +150,19 @@ debounced path. Changing the value re-runs the search effect via
 - `loadSearchPage()` uses `searchLoadRequestId`, the current offset, and `display.searchPageSize` for scroll pagination, and drops ids already in `indexedIds` before appending so OFFSET drift cannot produce a duplicate keyed-each key.
 - `searchHasMore` is bounded by both the true total and configured candidate cap (`searchOffset < min(totalCount, maxResults)`); an empty page still ends pagination as a backstop.
 
+### Rune preview
+
+The independent `rune/` spike does not share the release cache described above. As of 2026-12-06
+(agent-171), its main window debounces the search query by `SEARCH_DEBOUNCE` = 300 ms, mirroring the
+release `searchDebounceMs` default: `State::query_settled` restarts the quiet period on each new
+trimmed text and queries only once the text has held still (`rune/crates/clipboard-app/src/main.rs:50-53,936-958`,
+with UTs at `:1675-1738`; `Tx::wake_after` keeps the event loop alive until the deadline). It has
+**no result cache** — no Tantivy ID cache, result cache, or frontend spare cache; each settled query
+opens a read-only SQLite connection and scans (`dsh/rune-search-cache-design.md:11-17,51-80`). The
+released build, by contrast, keeps the layered result/ID caches above with request-generation stale
+guards and stale-while-revalidate list loading (`src/AGENTS.md:26`). Do not assume release cache
+invariants apply to Rune, or copy Rune's cache-free behavior into release documentation.
+
 When changing query, filter, sort, or mutation behavior, audit both first-page and pagination request IDs. A stale pagination response must never append to a newer query. Keep offset reset and result invalidation together.
 
 ## Frontend spare-result cache

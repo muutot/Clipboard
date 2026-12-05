@@ -21,12 +21,16 @@ test result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. The most recent full
-verification was **agent-118's unified run at HEAD `9fd7c27a`**: 144 tests pass (36 app + 108
-core), one tooling release build, eight headless combinations clean (zero overflow, warnings=[]).
-Since then several independently verified feature units landed (CSV/plain-text export, date
-phrases, overlay detail pane, CLI/API health, etc.); the next unified gate run will refresh this
-statement. Older per-round counts below are retained only as historical evidence.
+per-commit "tests ok / clippy clean" line in the former dated log. The most recent unified
+verification is **agent-131's FINAL3 run** (report `rune/target/unified-style-check/out/FINAL3_REPORT.md`,
+gitignored): **173 tests pass (46 app + 127 core)**, three gates green (`fmt`/`clippy -D warnings`/
+`cargo test --workspace` all exit 0), one tooling release build, 7 combinations + 1 supplementary
+combination all exit 0 with per-tree assertions PASS (zero horizontal overflow, `warnings=[]`).
+FINAL3's recorded HEAD is `3865cd23`; the same 173-test count is carried forward at the current
+HEAD `4831af34` (eight follow-up commits: month date phrases, title rename, CLI, API health,
+search-suggestion UI wiring, settings-search empty state, CSV/plain-text export formatting).
+The spike is **101 commits past the `v1.8.6` fork point** (`git rev-list --count v1.8.6..HEAD`).
+Older per-round counts below are retained only as historical evidence.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -41,6 +45,15 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
+- **FINAL3 unified verification (agent-131, HEAD `3865cd23`; 173 tests at current HEAD `4831af34`)**:
+  all three gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **173 passed
+  (46 app + 127 core)** — plus one tooling release build (exit 0). One tooling release exe reused across a
+  7-combination batch plus 1 supplementary text-detail overlay combination (main 730×700 dark/light,
+  detail overlay for folder + plain text, Close/Esc dismissal, settings 720×560, float 320×180):
+  all exit 0, exact viewport, `warnings=[]`, zero horizontal overflow, ten content types, six filter
+  tabs, 29 settings nav keys, overlay detail contract 8/8. Search-suggestion UI, runtime theme
+  toggle and settings-search empty state each got a runtime structural check. Evidence:
+  `rune/target/unified-style-check/out/FINAL3_REPORT.md`.
 - **Round-28 unified verification (agent-105, HEAD `2393166e`)**: all five gates green — `fmt` 0,
   `clippy -D warnings` 0, `cargo test --workspace` **128 passed (30 app + 98 core)**, both release
   variants build. One tooling release exe reused across a seven-combination batch (main 730×700
@@ -95,9 +108,9 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 
 Latest runtime / fixture facts worth retaining:
 
-- **Latest full run: 144 tests (36 app + 108 core)** at HEAD `9fd7c27a`, all five gates green
-  (agent-118). Older totals (97, 94, 90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical and
-  intentionally omitted.
+- **Latest full run: 173 tests (46 app + 127 core)** (agent-131 FINAL3, HEAD `3865cd23` / current
+  HEAD `4831af34`), three gates green. Older totals (144, 128, 118, 115, 109, 97, 94, 90, 83,
+  79, 76, 75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
 - **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
   absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
   regression test; `rune/target/agent12-longpath/` holds the post-fix snap + tree.
@@ -228,18 +241,36 @@ error 5 as in M0.
 separate from the released database (ADR-06); the released file is never opened for writing. UI
 switches between the read-only released view (M1) and the writable preview view (M2).
 
-**Key evidence.** Semantics covered by 8 unit tests against the released repository's write funnel:
+**Key evidence.** Semantics covered by unit tests against the released repository's write funnel:
 dedup on `(kind, content_hash)` reuses a row and records reuse as `last_used_at_ms`; re-capture
 revives a soft-deleted row; a user-authored `customTitle` survives re-capture; favorites are
 monotonic on dedup but can be cleared explicitly; soft delete / restore; text edit; tags add/remove;
 invalid input and missing/deleted rows are errors. UI actions: Switch DB, Capture, Favorite,
 Delete, Restore — all refresh the list and report the outcome in the action bar. `export_all()`
-produces a read-only `version/schema_version/format/items/tags` JSON snapshot (2 UT, soft-deleted
-rows excluded); `stats()` returns total/deleted/favorite counts and total bytes (i64). Neither is
-wired to a Tauri command, but the preview exposes a headless `CLIPBOARD_RUNE_EXPORT=<path>` entry
+(`history_write.rs:344`) produces a read-only `version/schema_version/format/items/tags` JSON
+snapshot (soft-deleted rows excluded); `stats()` (`history_write.rs:474`) returns total/deleted/
+favorite counts and total bytes (i64). Neither is wired to a Tauri command, but the preview exposes
+a headless `CLIPBOARD_RUNE_EXPORT=<path>` entry (`main.rs:806,815-825`, `run_export` at `:766-804`)
 that writes the snapshot plus a sibling `<stem>.stats.json` with no GUI side effects and a non-zero
 exit on failure; it resolves the same `Paths::for_current_executable()` root as a normal launch, so
 `CLIPBOARD_RUNE_DATA_DIR` isolation is honoured.
+
+- **F59 export formats — three data-layer formats now implemented (degraded, not equivalent).**
+  JSON is the `export_all()` snapshot above. `WriteStore::export_csv()` (`history_write.rs:424`,
+  `csv_field` at `:668`, UTs `:985,997,1006`) emits RFC 4180 CSV with commas/quotes/newlines/formula
+  prefixes escaped. `clipboard_core::export_text::render_plain_text()` (`export_text.rs:1-139`,
+  registered in `clipboard-core/src/lib.rs:9`) reproduces the release framing — lazy
+  `\clipboard-plain-text-v1` header, `\n---\n` separator, `---`/`\` escaping (4 UTs at
+  `export_text.rs:84-139`) — and adds a title line per record. **Gap:** none of CSV/plain-text is
+  wired to a file/CLI/UI entry — the headless `CLIPBOARD_RUNE_EXPORT` and `--cli export` both write
+  the JSON snapshot only (`cli.rs:111-114,300-318`), and there is no type/date/favorite filter or
+  settings/action-bar export UI. Status stays `degraded`; do not read this as export parity.
+- **F28 title rename (preview store only).** `WriteStore::rename_title()` (`history_write.rs:265`)
+  changes the title and flags `metadata_json.customTitle = 1` so re-capture preserves it (UT
+  `:849-880`); the UI draft editor is `State::begin/cancel/save_title_edit()` (`main.rs:485-520`)
+  with the `m5-title-rename` / `m5-title-editor` controls (`view/ui_detail.rs:127-155,159-194`), offered
+  only on the writable preview store — the released DB stays read-only per ADR-06. Save-as-new is
+  still missing, so F28 remains `degraded`.
 
 **Unverified / out of scope.** Real clipboard listening and self-trigger suppression (platform
 capture thread), HTML/RTF/image/file payload writes, and end-to-end A/B comparison against the
@@ -341,10 +372,23 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   made startup fatal (`rune: shortcut is already registered`, owned by the released app); the
   preview now defaults to `Ctrl+Alt+Shift+C` with a `CLIPBOARD_RUNE_SHORTCUT` env override — a
   normal desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
+- **F63/F64 headless side doors (degraded, not equivalent).** Both run **before** GUI/window/tray/
+  shortcut/single-instance setup (`main.rs:806-834`) and are documented in `rune/README.md` §§3/5.
+  `--cli` (`cli.rs:1-318`, dispatch `main.rs:827-834`) is a **read-only subset**: `list`/`search`
+  query the released history through `HistoryReader` and print JSON Lines (`cli.rs:121-157`),
+  `export <path>` reuses the JSON snapshot (`cli.rs:111-114`), and `stats`/`copy`/`paste`/`delete`
+  return explicit unsupported diagnostics (`cli.rs:26-35,110-117`) — no write command is faked.
+  `CLIPBOARD_RUNE_API_HEALTH` (`api.rs:1-14,49-63`) starts a **minimal** loopback `GET /health`
+  (`{"status":"ok"}`) on `127.0.0.1:<dynamic port>` with loopback-`Host`/anti-`Origin` checks;
+  bearer token, the other nine endpoints, POST/DELETE and the full security surface are explicitly
+  out of scope (`api.rs:8-14`). Both have unit tests (`cli.rs:320-402` 3 UTs, `api.rs:128-164` 4 UTs);
+  neither got a live process-level runtime check in FINAL3 — the CLI contract is compared against
+  `dsh/rune-cli-contract.md`, not the released CLI/API.
 
 **Unverified.** Tray icon activation: `Shell_NotifyIconW` error 5 under the sandbox; windows are
 opened via tray menu in code, but that click path needs a normal desktop session. Login item is
-not implemented.
+not implemented. The CLI/health side doors have unit-test and contract evidence only, no live
+process-level runtime proof.
 
 ## M5 — rich-content rendering
 
@@ -391,9 +435,39 @@ image preview and deterministic headless fixture.
   the single-instance lock and tray for headless gates. Verified: `history rows=10 error=None` and
   all ten labels in the tree; `rune/target/fixture/detail2.png` + `detail2.json` are structural
   evidence.
+- **F11 date-phrase search (degraded).** `clipboard_core::history::parse_relative_date()`
+  (`history.rs:435-508`) resolves 昨天/今天/本周/上周/本月/上月 plus English synonyms to half-open
+  time windows; `find_date_phrase()` (`history.rs:514-530`) consumes two-word "this/last week/month"
+  phrases, and `list_filtered_at` applies them to `created_at_ms` (UTs `history.rs:583-813`,
+  including `month_phrases_filter_created_at_in_sql` at `:735`). **Gap:** `now_ms` is injected as a
+  UTC frame, so windows are offset from the released build's local-calendar `startOfDay` by the
+  machine's timezone (8 h in Asia/Shanghai) — semantics are not equivalent; no Chinese word
+  segmentation either.
+- **F16 detail overlay (degraded).** The detail panel is now a Tauri-parity **right-anchored 75%
+  overlay popup** rather than a permanent split column: the list owns the full width and
+  `m1-detail-overlay-hidden` replaces the overlay when closed (`view.rs:95-119`), the panel is the
+  root's last child so it paints above normal flow (`view.rs:677-711`, `m1-detail-close` at `:739`),
+  and Esc/click-outside first dismiss it before the window hides (`main.rs:1126-1137`). FINAL3
+  verified at 730×700: default full width with no permanent detail, click → overlay panel
+  `[182.5,0,547.5,700]` with left 25% visible, Close and Esc both dismiss; 8/8 tree assertions PASS.
+  **Gap:** only the overlay mode exists — side-by-side split mode and slide-in animation are not
+  implemented, so this stays `degraded`.
+- **F14 search-suggestion UI (degraded).** Pure model `clipboard_core::search_suggestions::suggest()`
+  (`search_suggestions.rs:1-163`, 8-cap, case-folded dedupe) is wired into a window-clamped dropdown
+  `m1-search-suggestions` (`view.rs:202-248`) with click-to-accept and Esc light-dismiss. FINAL3
+  runtime: tap `m1-search` → type `fix` produced `m1-search-suggestions` + `m1-suggestion-fixture`;
+  empty query shows `m1-search-suggestions-hidden`. **Gap:** `State` exposes no search-history or tag
+  pool (`view.rs:217-220` passes empty slices), and Tab/→/↑↓ keyboard navigation + inline suffix
+  completion are absent — not equivalent.
+- **Theme toggle + settings-search empty state (runtime verified).** FINAL3 tapped `m1-theme-toggle`
+  and saw root fill flip dark↔light with the button label following (in-memory only, config not
+  immediately persisted); typing `zzzznotfound` into `settings-search` produced
+  `settings-search-empty` / `-title` / `-hint` and hid the normal note. These are runtime structural
+  checks, not human-visual sign-off.
 
 **Unverified.** Human visual review of rendered PNGs (the harness model cannot view images);
-rich-text HTML/RTF parity (no Rune renderer); OCR entry (no OCR dependency wired).
+rich-text HTML/RTF parity (no Rune renderer); OCR entry (no OCR dependency wired); F11 local-timezone
+semantic parity and F16 split-mode parity (stated gaps above).
 
 ## M6 — update metadata and packaging contracts
 
@@ -503,16 +577,22 @@ An evidence-based audit (agent-77) ticked all 81 function points from the `READM
 and `docs/USER_GUIDE.md` main flows. The full matrix with per-row source, evidence, difference and
 confirmation flag is in `dsh/rune-equivalence-matrix.md` (research output, not committed). Counts:
 
-| Status     | Count | Meaning                                                                                                      |
-| ---------- | ----- | ------------------------------------------------------------------------------------------------------------ |
-| equivalent | 10    | implementation + UT/headless/documented evidence                                                             |
-| degraded   | 37    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)                             |
-| missing    | 28    | no implementation (OCR pipeline, platform clipboard FFI, installers, auto-update, CLI/HTTP API, backup/sync) |
-| unverified | 6     | code exists but no real-hardware/CI/visual evidence                                                          |
+| Status     | Count | Meaning                                                                                        |
+| ---------- | ----- | ---------------------------------------------------------------------------------------------- |
+| equivalent | 10    | implementation + UT/headless/documented evidence                                               |
+| degraded   | 44    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)               |
+| missing    | 21    | no implementation (OCR pipeline, platform clipboard FFI, installers, auto-update, backup/sync) |
+| unverified | 6     | code exists but no real-hardware/CI/visual evidence                                            |
 
-This audit was refreshed after the parallel replication rounds (agent-109): F10/F33/F59 moved to
-degraded, F12 to equivalent; F21/F22/F26/F27 remain degraded with stronger evidence. Only a handful
-of degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS notarisation). The
-remaining 69 need explicit user confirmation. **Conclusion: the Rune preview is
-a spike, not a shipping replacement** — "full rune_adaptor" is far from complete, and this matrix is
-the honest basis for deciding whether to continue or archive.
+**Current matrix:** `dsh/rune-equivalence-matrix.md` is **Updated at HEAD `4831af34`, 173 tests**
+with the refreshed 10/44/21/6 split over 81 function points (seven items moved missing→degraded).
+After agent-109, nine more items were
+**status-unchanged but evidence-refreshed** (matrix §2): F11 (date phrases → degraded), F14 (search
+suggestions → degraded), F16 (detail overlay → degraded, side-by-side split still absent), F28
+(body edit + title rename → degraded, save-as-new absent), F59 (three export formats → degraded),
+F48 (settings-search empty state), F66/F67 (runtime theme toggle), F63/F64 (CLI only a read-only
+subset; API only a minimal `/health` endpoint → degraded, not equivalent). Only a handful of
+degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS notarisation); 69
+still need explicit user confirmation. **Conclusion: the Rune preview is a spike, not a shipping
+replacement** — "full rune_adaptor" is far from complete, and this matrix is the honest basis for
+deciding whether to continue or archive.
