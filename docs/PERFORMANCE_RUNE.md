@@ -5,6 +5,16 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M3 editable settings values
+
+- Settings rows now render type-appropriate editors: toggles, cycling selects and bounded numeric
+  controls derived from `SettingDef`. Each edit updates `SettingsStore` and persists to
+  `<preview data root>/conf/settings.json` via temp-file + rename (ADR-06 separation preserved).
+- Values load on startup; missing/invalid override files fall back to schema defaults without
+  blocking the app. 54 core tests + 11 app tests pass; clippy/fmt clean; release build succeeds.
+- Known gaps: search field present but does not filter the 135-entry index yet; theme-pack import/export
+  UI and live token preview are not wired; controls cover the typed subset of the 29 sections.
+
 ## 2026-12-05 — M3 settings registry and navigation UI
 
 - Added `clipboard_core::settings_registry`: all 29 sections from `settings-navigation.ts`

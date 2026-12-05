@@ -67,6 +67,7 @@ struct State {
     settings_section: usize,
     settings_query: TextEdit,
     settings_values: SettingsStore,
+    settings_path: PathBuf,
 }
 
 impl State {
@@ -101,6 +102,7 @@ impl State {
             settings_section: 0,
             settings_query: TextEdit::new(""),
             settings_values: SettingsStore::default(),
+            settings_path: paths.data_root().join("conf").join("settings.json"),
         };
         state.refresh();
         state
@@ -423,12 +425,13 @@ fn main() {
     });
     let float_window = app.shared_window(float_panel);
 
-    let state = State::new(
+    let mut state = State::new(
         config.clone(),
         source.display().to_string(),
         paths.data_root().to_path_buf(),
         &paths,
     );
+    state.load_settings();
     // Evidence that M1's read-only path actually reached the released database; a missing
     // database is recorded as an error on the status bar, not silently rendered as "no rows".
     logger.info(&format!(
@@ -515,6 +518,27 @@ fn poll(state: &mut State, _seconds: f64, _tx: &mut rune::Tx) -> bool {
 }
 
 impl State {
+    /// Loads the preview's own settings overrides. A missing file is normal and yields defaults.
+    fn load_settings(&mut self) {
+        if let Ok(bytes) = std::fs::read(&self.settings_path)
+            && let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes)
+        {
+            self.settings_values = store;
+        }
+    }
+
+    /// Persists settings overrides under the preview data root (ADR-06: never the released dir).
+    fn save_settings(&self) -> Result<(), String> {
+        if let Some(parent) = self.settings_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let bytes =
+            serde_json::to_vec_pretty(&self.settings_values).map_err(|error| error.to_string())?;
+        let temp = self.settings_path.with_extension("json.tmp");
+        std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+        std::fs::rename(&temp, &self.settings_path).map_err(|error| error.to_string())
+    }
+
     fn query_changed(&self) -> bool {
         self.applied_query != self.search.text
     }

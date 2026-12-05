@@ -141,26 +141,7 @@ fn detail_pane(
                 .font(type_::LABEL)
                 .color(palette.text_faint),
         )
-        .children(settings.iter().map(|setting| {
-            let value = state.settings_values.get(setting.key, &setting.default);
-            row()
-                .key(format!("setting-{}", setting.key))
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text(setting.label)
-                        .font(type_::BODY)
-                        .color(palette.text_primary)
-                        .min_w(180.0),
-                )
-                .child(
-                    text(format!("{value}"))
-                        .font(type_::LABEL)
-                        .color(palette.text_muted)
-                        .wrap(),
-                )
-        }))
+        .children(settings.iter().map(|setting| setting_row(state, setting, palette)))
         .child(
             text(if settings.is_empty() {
                 "This section has no typed settings in the preview yet."
@@ -223,6 +204,155 @@ pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
                 .font(type_::LABEL)
                 .color(palette.text_muted),
         })
+}
+
+/// One setting row with an editor appropriate to its control type. Values are validated by
+/// `SettingDef::validate` before being stored and persisted under the preview data root.
+fn setting_row(
+    state: &State,
+    setting: &clipboard_core::settings::SettingDef,
+    palette: Palette,
+) -> El {
+    use clipboard_core::settings::Control;
+
+    let value = state.settings_values.get(setting.key, &setting.default);
+    let key = setting.key;
+    let editor = match setting.control {
+        Control::Toggle => {
+            let on = value.as_bool().unwrap_or(false);
+            let label = if on { "On" } else { "Off" };
+            row()
+                .key(format!("{key}-toggle"))
+                .role("button")
+                .label(format!("{}: {}", setting.label, label))
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(if on {
+                    palette.accent
+                } else {
+                    palette.surface_bg
+                })
+                .on_press_tx(move |state: &mut State, _| {
+                    let next = !state
+                        .settings_values
+                        .get(key, &serde_json::json!(false))
+                        .as_bool()
+                        .unwrap_or(false);
+                    state.settings_values.set(key, serde_json::json!(next));
+                    let _ = state.save_settings();
+                })
+                .child(text(label).font(type_::LABEL).color(palette.text_primary))
+        }
+        Control::Select => {
+            let current = value.as_str().unwrap_or("");
+            row()
+                .key(format!("{key}-select"))
+                .role("button")
+                .label(format!("{}: {}", setting.label, current))
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(palette.surface_bg)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |state: &mut State, _| {
+                    let options = setting_options(key);
+                    if options.is_empty() {
+                        return;
+                    }
+                    let current = state
+                        .settings_values
+                        .get(key, &serde_json::json!(options[0]))
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let next = options
+                        .iter()
+                        .position(|option| *option == current)
+                        .map_or(options[0], |index| options[(index + 1) % options.len()]);
+                    state.settings_values.set(key, serde_json::json!(next));
+                    let _ = state.save_settings();
+                })
+                .child(text(current).font(type_::LABEL).color(palette.text_primary))
+        }
+        Control::Slider | Control::Number => {
+            let number = value.as_f64().unwrap_or(0.0);
+            row()
+                .key(format!("{key}-number"))
+                .role("button")
+                .label(format!("{}: {}", setting.label, number))
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(palette.surface_bg)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |state: &mut State, _| {
+                    let current = state
+                        .settings_values
+                        .get(key, &serde_json::json!(0.0))
+                        .as_f64()
+                        .unwrap_or(0.0);
+                    let next = (current + 5.0).clamp(setting_min(key), setting_max(key));
+                    state.settings_values.set(key, serde_json::json!(next));
+                    let _ = state.save_settings();
+                })
+                .child(
+                    text(format!("{number}"))
+                        .font(type_::LABEL)
+                        .color(palette.text_primary),
+                )
+        }
+        _ => row().key(format!("{key}-readonly")).child(
+            text(format!("{value}"))
+                .font(type_::LABEL)
+                .color(palette.text_muted),
+        ),
+    };
+
+    row()
+        .key(format!("setting-{key}"))
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            text(setting.label)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .min_w(180.0),
+        )
+        .child(editor)
+}
+
+fn setting_options(key: &str) -> Vec<&'static str> {
+    match key {
+        "general.language" => vec!["system", "en", "zh-CN"],
+        "general.windowEffect" => vec!["off", "acrylic", "mica"],
+        "general.theme" => vec!["system", "light", "dark", "custom"],
+        "general.uiFontFamily" => vec!["mono", "system"],
+        "general.searchSuggestionMode" => vec!["off", "history"],
+        _ => vec![],
+    }
+}
+
+fn setting_min(key: &str) -> f64 {
+    match key {
+        "general.windowTransparency" => 60.0,
+        "general.searchPageSizeLimit" | "general.pageSizeLimit" | "general.maxTextCaptureBytes" => {
+            10.0
+        }
+        _ => 0.0,
+    }
+}
+
+fn setting_max(key: &str) -> f64 {
+    match key {
+        "general.windowTransparency" => 100.0,
+        "general.maxTextCaptureBytes" => 5_000_000.0,
+        _ => 1000.0,
+    }
 }
 
 pub fn secondary_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
