@@ -1744,6 +1744,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn text_editor_is_reused_and_cleared_between_fields() {
@@ -2537,8 +2538,12 @@ mod tests {
     /// Rune's `virtual_rows` builds only mounted rows, so the cost must be independent of the
     /// total row count. This is a headless frame with real layout/paint setup, not a claim about
     /// a specific GPU.
-    #[test]
-    fn ten_thousand_rows_stay_within_a_frame_budget() {
+    ///
+    /// Shared by the default-token and token-override variants below: both build the same 10k
+    /// fixture, warm the layout caches, and time one steady-state frame against the same 16 ms
+    /// budget. `number_overrides` is installed into `state.settings.theme_pack.numbers` — the
+    /// same path `view::number_tokens` reads at render time — before any frame runs.
+    fn assert_10k_frame_budget_with_numbers(number_overrides: BTreeMap<String, f32>) {
         use std::time::Instant;
 
         use rune::{Env, Runtime};
@@ -2549,6 +2554,7 @@ mod tests {
             PathBuf::new(),
             &Paths::resolve(None, None),
         );
+        state.settings.theme_pack.numbers = number_overrides;
         state.rows = (0..10_000)
             .map(|index| HistoryRow {
                 id: format!("row-{index}"),
@@ -2581,6 +2587,23 @@ mod tests {
             elapsed.as_millis() < 16,
             "a 10,000-row frame took {elapsed:?}; the M1 budget is 16 ms"
         );
+    }
+
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget() {
+        assert_10k_frame_budget_with_numbers(BTreeMap::new());
+    }
+
+    /// F50 closure: the same 10k budget must still hold when the theme pack overrides density and
+    /// card font sizes — the exact tokens that drive row height (`60 * density`) and card text.
+    /// Without this variant the pure-function UT in `tokens.rs` never proves the overridden path
+    /// stays inside the frame budget.
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget_with_number_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("density".to_owned(), 2.0_f32);
+        overrides.insert("font-size-cardTitle".to_owned(), 20.0_f32);
+        assert_10k_frame_budget_with_numbers(overrides);
     }
 
     /// Headless export is pure file logic: no Rune runtime, window or event loop. It writes the
