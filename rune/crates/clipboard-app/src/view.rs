@@ -306,6 +306,24 @@ fn detail_pane(state: &State, palette: Palette) -> El {
                     .font(type_::LABEL)
                     .color(palette.text_muted),
                 )
+                .child(if let Some(image) = &state.preview_image {
+                    el().key("m5-image-preview")
+                        .w_full()
+                        .h(180.0)
+                        .radius(6.0)
+                        .role("img")
+                        .label("Image preview")
+                        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                } else {
+                    el().key("m5-image-empty")
+                })
+                .child(
+                    text(state.image_status.as_deref().unwrap_or(""))
+                        .key("m5-image-status")
+                        .font(type_::LABEL)
+                        .color(palette.text_faint)
+                        .wrap(),
+                )
                 .child(
                     text(if detail.resource_path.is_empty() {
                         String::new()

@@ -25,10 +25,11 @@ use clipboard_core::history::{HistoryDetail, HistoryReader, HistoryRow};
 use clipboard_core::history_write::WriteStore;
 use clipboard_core::logging::{Level, Logger};
 use clipboard_core::settings::SettingsStore;
+use clipboard_core::settings_search::SearchIndex;
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
-    App, AppHandle, AppSpec, CloseResponse, Key, KeyEvent, SharedWindowSpec, TextEdit, Tray,
-    TrayEvent, TrayIcon, TrayItem, TraySpec, WindowBackdrop, WindowOptions,
+    App, AppHandle, AppSpec, CloseResponse, Image, ImageCache, Key, KeyEvent, SharedWindowSpec,
+    TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Waker, WindowBackdrop, WindowOptions,
 };
 
 /// Reverse-DNS identifier for the preview build (ADR-06).
@@ -74,6 +75,12 @@ struct State {
     theme_json: TextEdit,
     theme_pack: ThemePack,
     theme_status: Option<String>,
+    /// M3 settings search: generated 135-entry index, with a registry-derived fallback.
+    settings_index: SearchIndex,
+    // M5 image preview: ImageCache reads/decodes on its worker; the UI only holds a handle.
+    image_cache: Option<ImageCache>,
+    preview_image: Option<Image>,
+    image_status: Option<String>,
 }
 
 impl State {
@@ -112,6 +119,12 @@ impl State {
             theme_json: TextEdit::new("{}"),
             theme_pack: ThemePack::default(),
             theme_status: None,
+            settings_index: SearchIndex::from_sections(
+                &clipboard_core::settings_registry::sections(),
+            ),
+            image_cache: None,
+            preview_image: None,
+            image_status: None,
         };
         state.refresh();
         state
@@ -158,6 +171,28 @@ impl State {
         self.applied_query = self.search.text.clone();
     }
 
+    /// Called once with the event-loop waker; ImageCache uses it to wake the view when a worker
+    /// finishes decoding. No file I/O happens on the UI thread (M5).
+    fn setup(&mut self, waker: Waker) {
+        self.image_cache = Some(ImageCache::new(waker));
+    }
+
+    fn load_image_preview(&mut self, path: &str, scale: f32) {
+        self.preview_image = None;
+        if path.is_empty() {
+            self.image_status = Some("image has no resource path".into());
+            return;
+        }
+        let Some(cache) = &self.image_cache else {
+            self.image_status = Some("image cache unavailable".into());
+            return;
+        };
+        // `file_scaled` reads and downsamples on Rune's worker; the UI only keeps a handle.
+        let image = cache.file_scaled(std::path::Path::new(path), 320.0, scale);
+        self.preview_image = Some(image);
+        self.image_status = Some(format!("previewing {path}"));
+    }
+
     fn select(&mut self, index: usize) {
         if index >= self.rows.len() {
             return;
@@ -165,6 +200,7 @@ impl State {
         self.selected = Some(index);
         let id = self.rows[index].id.clone();
         self.load_detail(&id);
+        self.refresh_image_preview();
     }
 
     /// Selects by stable id, which is what virtualized row handlers must use: an index is only
@@ -175,6 +211,22 @@ impl State {
         };
         self.selected = Some(index);
         self.load_detail(id);
+        self.refresh_image_preview();
+    }
+
+    /// Starts a scaled image preview for the selected row when it is an image resource.
+    fn refresh_image_preview(&mut self) {
+        let Some(detail) = &self.detail else {
+            self.preview_image = None;
+            return;
+        };
+        if detail.kind == "image" {
+            let path = detail.resource_path.clone();
+            self.load_image_preview(&path, 1.0);
+        } else {
+            self.preview_image = None;
+            self.image_status = None;
+        }
     }
 
     fn load_detail(&mut self, id: &str) {
@@ -333,6 +385,7 @@ fn main() {
     let (width, height) = window_size(&config);
     let spec = AppSpec::<State> {
         min_size: Some((MIN_WIDTH, MIN_HEIGHT)),
+        setup: Some(State::setup),
         on_key: Some(on_key),
         poll: Some(poll),
         ..AppSpec::new(
@@ -533,6 +586,15 @@ impl State {
             && let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes)
         {
             self.settings_values = store;
+        }
+        // The generated inventory is a build-time artifact in the repo; the preview reads it
+        // from beside its own settings file if present, otherwise the registry fallback stays.
+        let index_path = self.settings_path.with_file_name("search-index.json");
+        if let Ok(bytes) = std::fs::read(&index_path)
+            && let Ok(index) = SearchIndex::load_from_json(&bytes)
+            && !index.entries.is_empty()
+        {
+            self.settings_index = index;
         }
     }
 

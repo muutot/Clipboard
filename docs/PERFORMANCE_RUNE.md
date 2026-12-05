@@ -78,6 +78,16 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M5 image resource preview
+
+- Added `ImageCache`-backed image preview in the detail pane. `AppSpec::setup` receives Rune's
+  `Waker` and builds the cache; selecting an `image` row calls `file_scaled(path, 320pt, scale)`,
+  which reads and downsamples on Rune's worker (no file I/O on the UI thread), and the view paints
+  the handle with `pixels_fit(..., SurfaceFit::Fit)`.
+- Deliberately not done: file-list/HTML/RTF rich rendering, Markdown and syntax highlighting,
+  and an OCR entry. Those are the remaining M5 rich-content phases.
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M5 content classification entry
 
 - Added `clipboard_core::content::ContentType`: pure classification of the ten content types the

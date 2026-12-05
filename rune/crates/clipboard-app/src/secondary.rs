@@ -73,14 +73,22 @@ fn nav_pane(
     selected: usize,
     palette: Palette,
 ) -> El {
-    let query = state.settings_query.text.trim().to_ascii_lowercase();
+    let query = state.settings_query.text.trim();
+    let lower = query.to_ascii_lowercase();
+    let hits = if query.is_empty() {
+        None
+    } else {
+        Some(state.settings_index.matching_sections(query))
+    };
     let visible: Vec<(usize, &clipboard_core::settings_registry::SectionEntry)> = entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-            query.is_empty()
-                || entry.id.contains(&query)
-                || entry.label.to_ascii_lowercase().contains(&query)
+            hits.as_ref().is_none_or(|ids| {
+                ids.iter().any(|id| id == entry.id)
+                    || entry.id.contains(&lower)
+                    || entry.label.to_ascii_lowercase().contains(&lower)
+            })
         })
         .collect();
     col()

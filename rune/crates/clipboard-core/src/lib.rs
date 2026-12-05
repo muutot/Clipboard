@@ -14,6 +14,7 @@ pub mod paths;
 pub mod platform;
 pub mod settings;
 pub mod settings_registry;
+pub mod settings_search;
 #[cfg(test)]
 mod test_support;
 pub mod update;
