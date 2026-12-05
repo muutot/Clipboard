@@ -516,7 +516,23 @@ impl SettingsState {
         if let Ok(bytes) = std::fs::read(&self.path)
             && let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes)
         {
-            self.values = store;
+            let (clean, rejected) = self.inventory.validate_store(&store);
+            self.values = clean;
+            if !rejected.is_empty() {
+                // Persist the cleaned store once, so a bad hand-edit does not produce the same
+                // warning on every startup. If persistence itself fails, say so: the in-memory
+                // values are safe but the next launch will warn again.
+                let not_persisted = self.save().is_err();
+                self.theme_status = Some(format!(
+                    "{} invalid setting value(s) dropped on load{}",
+                    rejected.len(),
+                    if not_persisted {
+                        " (not persisted)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
         }
         // The generated inventory is a build-time artifact in the repo; the preview reads it
         // from beside its own settings file if present, otherwise the registry fallback stays.

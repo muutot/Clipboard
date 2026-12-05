@@ -222,8 +222,12 @@ import/export and live token application. No CSS engine, no selector support (AD
   write; the old camelCase key→range maps never matched the 163 kebab-case generated fields.
   Path fields use Rune's native folder picker (`tx.open_folder`); text fields use one shared
   `TextEdit` with Edit/Save/Cancel (IME-safe, no per-field widget), both routed through the same
-  validate→set→save path. Under headless gates both secondary windows are visible so their controls
-  can be addressed by `--script`; normal launches still start with only the main window.
+  validate→set→save path. Loading a hand-edited `settings.json` runs every known value through
+  `FieldDef::validate`; invalid values are dropped and counted in the status bar, while unknown keys
+  are preserved for forward compatibility. Selects with no declared options (backend-owned enums)
+  accept any non-empty string so a future value is not silently reset. Under headless gates both secondary
+  windows are visible so their controls can be addressed by `--script`; normal launches still start
+  with only the main window.
 - Persistence: `SettingsStore` + stable dotted keys; `PreviewConfig::save_atomic` writes the
   preview's own `conf/conf.json` via temp-file + rename (ADR-06 separation — never the released
   directory), with missing/invalid override files falling back to schema defaults without blocking.

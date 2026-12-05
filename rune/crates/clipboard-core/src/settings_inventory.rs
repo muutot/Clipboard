@@ -59,7 +59,16 @@ impl FieldDef {
                 let text = value
                     .as_str()
                     .ok_or_else(|| format!("{} must be a string", self.id))?;
-                if self.options.iter().any(|option| option == text) {
+                // An empty option list means the backend owns the enum (e.g. the generated
+                // inventory cannot enumerate remote provider values), so the client must not
+                // narrow arbitrary non-empty strings to a default and silently lose data.
+                if self.options.is_empty() {
+                    if text.is_empty() {
+                        Err(format!("{} must be a non-empty string", self.id))
+                    } else {
+                        Ok(serde_json::Value::String(text.into()))
+                    }
+                } else if self.options.iter().any(|option| option == text) {
                     Ok(serde_json::Value::String(text.into()))
                 } else {
                     Err(format!("{} is not one of {:?}", self.id, self.options))
@@ -106,6 +115,35 @@ impl SettingsInventory {
 
     pub fn section(&self, id: &str) -> Option<&InventorySection> {
         self.sections.iter().find(|section| section.id == id)
+    }
+
+    pub fn field(&self, id: &str) -> Option<&FieldDef> {
+        self.sections
+            .iter()
+            .flat_map(|section| section.settings.iter())
+            .find(|field| field.id == id)
+    }
+
+    /// Sanitizes a persisted store against the generated schema. Unknown keys are kept (a newer
+    /// release may have written values this build does not know yet), but a known field whose
+    /// stored value fails `FieldDef::validate` is dropped so it falls back to its declared default
+    /// instead of reaching a control that cannot render it. Returns the reasons for the drops.
+    pub fn validate_store(
+        &self,
+        store: &crate::settings::SettingsStore,
+    ) -> (crate::settings::SettingsStore, Vec<String>) {
+        let mut clean = store.clone();
+        let mut reasons = Vec::new();
+        let known: Vec<String> = clean.values.keys().cloned().collect();
+        for id in known {
+            if let Some(field) = self.field(&id)
+                && let Err(error) = field.validate(&clean.values[&id])
+            {
+                clean.values.remove(&id);
+                reasons.push(error);
+            }
+        }
+        (clean, reasons)
     }
 
     /// Builds the search index projection used by the settings window. Includes every field, so
@@ -198,6 +236,52 @@ mod tests {
             (field.min, field.max, field.step),
             (Some(60.0), Some(100.0), Some(5.0))
         );
+    }
+
+    #[test]
+    fn a_loaded_store_drops_invalid_known_values_but_keeps_unknown_keys() {
+        let inventory = SettingsInventory::from_json(FIXTURE.as_bytes()).expect("parse");
+        let mut store = crate::settings::SettingsStore::default();
+        store.set("general.language", serde_json::json!("zh-CN")); // valid select
+        store.set("general.toggle", serde_json::json!("yes")); // unknown key, keep as-is
+        let (clean, reasons) = inventory.validate_store(&store);
+        assert!(reasons.is_empty(), "unknown keys are not validated");
+        assert_eq!(clean.values.len(), 2);
+
+        let mut store = crate::settings::SettingsStore::default();
+        store.set("general.language", serde_json::json!(42)); // invalid select value
+        let (clean, reasons) = inventory.validate_store(&store);
+        assert!(!reasons.is_empty(), "invalid value is reported");
+        assert!(
+            !clean.values.contains_key("general.language"),
+            "invalid value is dropped"
+        );
+    }
+
+    #[test]
+    fn empty_options_select_keeps_backend_owned_values_on_load() {
+        let inventory = SettingsInventory::from_json(
+            r#"{"sections":[{"id":"sync","label":"Sync","settings":[
+                {"id":"sync.provider","label":"Provider","control":"select",
+                 "options":[],"default":"off"}
+            ]}]}"#
+                .as_bytes(),
+        )
+        .expect("parse");
+        let field = inventory.field("sync.provider").expect("field");
+        let legacy = serde_json::Value::String("lru".into());
+        assert_eq!(field.validate(&legacy).expect("validate"), legacy);
+        assert!(
+            field
+                .validate(&serde_json::Value::String(String::new()))
+                .is_err()
+        );
+
+        let mut store = crate::settings::SettingsStore::default();
+        store.set("sync.provider", legacy.clone());
+        let (clean, reasons) = inventory.validate_store(&store);
+        assert!(reasons.is_empty(), "backend-owned value is valid");
+        assert_eq!(clean.values.get("sync.provider"), Some(&legacy));
     }
 
     #[test]
