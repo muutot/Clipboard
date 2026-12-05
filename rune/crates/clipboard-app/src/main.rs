@@ -94,17 +94,21 @@ struct State {
     shortcut_status: Option<String>,
     // M3 settings window: route, search, values, theme pack and inventory.
     settings: SettingsState,
-    // M5 image preview: ImageCache reads/decodes on its worker; the UI only holds a handle.
-    // Created lazily on the first image row, so a text-only session pays no cache/worker cost.
-    image_cache: Option<ImageCache>,
-    image_waker: Option<Waker>,
-    preview_image: Option<Image>,
-    image_status: Option<String>,
+    // M5 media preview state, grouped so the God State does not scatter image/file concerns.
+    media: MediaState,
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
-    /// Parsed once on selection; both classification and the detail file list read this instead
-    /// of parsing metadata_json on every rendered frame.
-    pub selected_files: Vec<clipboard_core::file_entries::FileEntry>,
+}
+
+/// Selection-derived media state: the image decoder handle, its waker, and the parsed file list.
+/// `ImageCache` is created lazily on the first image row, so a text-only session pays no worker
+/// cost; the file list is parsed once per selection instead of on every rendered frame.
+pub struct MediaState {
+    pub image_cache: Option<ImageCache>,
+    pub image_waker: Option<Waker>,
+    pub preview_image: Option<Image>,
+    pub image_status: Option<String>,
+    pub files: Vec<clipboard_core::file_entries::FileEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,12 +206,14 @@ impl State {
                 text_editor: TextEdit::new(""),
                 text_field_id: None,
             },
-            image_cache: None,
-            image_waker: None,
-            preview_image: None,
-            image_status: None,
+            media: MediaState {
+                image_cache: None,
+                image_waker: None,
+                preview_image: None,
+                image_status: None,
+                files: Vec::new(),
+            },
             active_filter: HistoryFilterKind::All,
-            selected_files: Vec::new(),
         };
         state.refresh();
         state
@@ -225,7 +231,7 @@ impl State {
             Err(error) => {
                 self.rows.clear();
                 self.detail = None;
-                self.selected_files.clear();
+                self.media.files.clear();
                 self.clear_image_preview();
                 self.selected = None;
                 self.history_error = Some(error.to_string());
@@ -248,7 +254,7 @@ impl State {
                         {
                             self.selected = None;
                             self.detail = None;
-                            self.selected_files.clear();
+                            self.media.files.clear();
                             self.clear_image_preview();
                         }
                     }
@@ -256,7 +262,7 @@ impl State {
                         self.history_error = Some(error.to_string());
                         self.rows.clear();
                         self.detail = None;
-                        self.selected_files.clear();
+                        self.media.files.clear();
                         self.clear_image_preview();
                     }
                 }
@@ -268,30 +274,30 @@ impl State {
     /// Called once with the event-loop waker. Keep it until an image row is actually selected;
     /// building `ImageCache` here would spawn its worker even for a text-only session.
     fn setup(&mut self, waker: Waker) {
-        self.image_waker = Some(waker);
+        self.media.image_waker = Some(waker);
     }
 
     fn load_image_preview(&mut self, path: &str, scale: f32) {
-        self.preview_image = None;
+        self.media.preview_image = None;
         if path.is_empty() {
-            self.image_status = Some("image has no resource path".into());
+            self.media.image_status = Some("image has no resource path".into());
             return;
         }
-        if self.image_cache.is_none() {
-            let Some(waker) = self.image_waker.clone() else {
-                self.image_status = Some("image cache unavailable".into());
+        if self.media.image_cache.is_none() {
+            let Some(waker) = self.media.image_waker.clone() else {
+                self.media.image_status = Some("image cache unavailable".into());
                 return;
             };
-            self.image_cache = Some(ImageCache::new(waker));
+            self.media.image_cache = Some(ImageCache::new(waker));
         }
-        let Some(cache) = &self.image_cache else {
-            self.image_status = Some("image cache unavailable".into());
+        let Some(cache) = &self.media.image_cache else {
+            self.media.image_status = Some("image cache unavailable".into());
             return;
         };
         // `file_scaled` reads and downsamples on Rune's worker; the UI only keeps a handle.
         let image = cache.file_scaled(std::path::Path::new(path), 320.0, scale);
-        self.preview_image = Some(image);
-        self.image_status = Some(format!("previewing {path}"));
+        self.media.preview_image = Some(image);
+        self.media.image_status = Some(format!("previewing {path}"));
     }
 
     fn select(&mut self, index: usize) {
@@ -351,7 +357,7 @@ impl State {
                 None
             }
         };
-        self.selected_files = self
+        self.media.files = self
             .detail
             .as_ref()
             .map(|detail| {
@@ -369,7 +375,7 @@ impl State {
         self.use_preview = !self.use_preview;
         self.selected = None;
         self.detail = None;
-        self.selected_files.clear();
+        self.media.files.clear();
         self.clear_image_preview();
         self.last_action = Some(if self.use_preview {
             "preview database (writable)".into()
@@ -430,7 +436,7 @@ impl State {
         self.last_action = Some(format!("moved {id} to recycle bin"));
         self.selected = None;
         self.detail = None;
-        self.selected_files.clear();
+        self.media.files.clear();
         self.clear_image_preview();
         self.refresh();
         Ok(())
@@ -490,9 +496,9 @@ impl State {
     /// Drops the image preview and its worker pool. Called whenever the selection is cleared by a
     /// path that does not go through `refresh_image_preview` (filter change, delete, DB toggle).
     fn clear_image_preview(&mut self) {
-        self.preview_image = None;
-        self.image_status = None;
-        self.image_cache = None;
+        self.media.preview_image = None;
+        self.media.image_status = None;
+        self.media.image_cache = None;
     }
 
     /// Classification signals for the selected row, for the detail pane's ten-type rendering.
@@ -501,7 +507,7 @@ impl State {
         let Some(detail) = &self.detail else {
             return ContentSignals::default();
         };
-        let files = &self.selected_files;
+        let files = &self.media.files;
         let kind = clipboard_core::file_entries::FileSetKind::classify(files, &detail.title);
         ContentSignals {
             storage_kind: match detail.kind.as_str() {
@@ -525,7 +531,7 @@ impl State {
         self.active_filter = filter;
         self.selected = None;
         self.detail = None;
-        self.selected_files.clear();
+        self.media.files.clear();
         self.clear_image_preview();
         self.refresh();
     }
@@ -1019,7 +1025,7 @@ mod tests {
             has_rtf: false,
             metadata_json: Some(r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#.into()),
         });
-        state.selected_files = clipboard_core::file_entries::parse_file_entries(Some(
+        state.media.files = clipboard_core::file_entries::parse_file_entries(Some(
             r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#,
         ));
         let signals = state.content_signals();

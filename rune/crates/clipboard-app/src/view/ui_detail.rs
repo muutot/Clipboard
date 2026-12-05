@@ -141,13 +141,13 @@ fn presentation(
                     .color(palette.text_muted),
             )
             .child(
-                text(state.image_status.as_deref().unwrap_or(""))
+                text(state.media.image_status.as_deref().unwrap_or(""))
                     .key("m5-image-status")
                     .font(type_::LABEL)
                     .color(palette.text_faint)
                     .wrap(),
             ),
-        ContentType::MultiFile | ContentType::Folder => file_list(&state.selected_files, palette),
+        ContentType::MultiFile | ContentType::Folder => file_list(&state.media.files, palette),
         ContentType::Color => color_value(&detail.text, palette),
         ContentType::Link => col()
             .key("m5-link")
@@ -165,7 +165,7 @@ fn presentation(
             if detail.kind == "file" {
                 // A single captured file classifies as plain text (content.rs), but the row still
                 // carries file metadata: render the name/size instead of a meaningless body.
-                file_list(&state.selected_files, palette)
+                file_list(&state.media.files, palette)
             } else {
                 plain_text(&detail.text, palette, "m1-detail-text")
             }
@@ -274,7 +274,7 @@ fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palet
 }
 
 fn image_preview(state: &State, palette: Palette) -> El {
-    let image = match &state.preview_image {
+    let image = match &state.media.preview_image {
         Some(image) => image,
         None => return el().key("m5-image-empty"),
     };
