@@ -78,6 +78,18 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M7 DPI and theme consistency (local evidence)
+
+- Headless `--snap --size 730x700 --scale 2` produced `rune/target/fixture/light-2x.png`
+  (141 KB); dark 1x produced `detail2.png` (98 KB). Both PNGs are **1460×1400 physical pixels**,
+  i.e. 730×700 logical points at 2× density — Rune's `--size` is logical, as documented.
+- Pixel samples (PIL, numeric — no human visual claim): dark top-left `(27,27,27,242)` and centre
+  `(30,30,30)` match `app.css` `--bg-app: #1b1b1b`; light top-left `(249,249,250,242)` and centre
+  `(255,255,255)` match `#f8f8f9`/card white. Alpha 242 ≈ 95% comes from `window_transparency`.
+  Both trees contain all ten fixture rows. This is local evidence for DPI/theme parity; macOS and
+  Linux rendering still needs their CI jobs.
+- `cargo test --workspace` 90 pass; clippy/fmt clean.
+
 ## 2026-12-05 — M5 headless fixture gate
 
 - Added `CLIPBOARD_RUNE_FIXTURE_DB` (honoured only with `CLIPBOARD_RUNE_HEADLESS=1`) and
