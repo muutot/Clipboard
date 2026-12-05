@@ -444,7 +444,6 @@ preview binary self-reports which platform gates it can possibly cover.
   settings-window delta (+15–25 MiB target). These remain `unverified`, not passes.
 - Self-report is honest by construction: a compile-time capability is explicitly **not** runtime
   proof. Only Windows was compiled and smoke-tested locally.
-
 - §12.2 partial structural evidence (agent-78): 10 headless combinations (main window dark/light
   at 730×700 / 520×400 / 1280×900; settings dark/light at 520×400 / 720×560) all produced a tree
   and snap with exact viewport, `warnings=[]` and no pollution keys. Four main-window combinations
@@ -463,3 +462,21 @@ preview binary self-reports which platform gates it can possibly cover.
   compiled by a local Windows run; the matching CI job is the only real gate for those halves.
 - **Human-eye visual review**: appearance at target window sizes/themes is not proven by type/build
   checks or numeric pixel samples; it needs rendered inspection on a normal desktop.
+
+## Acceptance status (§12.1 functional equivalence)
+
+An evidence-based audit (agent-77) ticked all 81 function points from the `README.md` feature table
+and `docs/USER_GUIDE.md` main flows. The full matrix with per-row source, evidence, difference and
+confirmation flag is in `dsh/rune-equivalence-matrix.md` (research output, not committed). Counts:
+
+| Status     | Count | Meaning                                                                                                      |
+| ---------- | ----- | ------------------------------------------------------------------------------------------------------------ |
+| equivalent | 9     | implementation + UT/headless/documented evidence                                                             |
+| degraded   | 34    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)                             |
+| missing    | 32    | no implementation (OCR pipeline, platform clipboard FFI, installers, auto-update, CLI/HTTP API, backup/sync) |
+| unverified | 6     | code exists but no real-hardware/CI/visual evidence                                                          |
+
+Only a handful of degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS
+notarisation). The remaining ~70 need explicit user confirmation. **Conclusion: the Rune preview is
+a spike, not a shipping replacement** — "full rune_adaptor" is far from complete, and this matrix is
+the honest basis for deciding whether to continue or archive.
