@@ -113,14 +113,33 @@ impl HistoryReader {
             .map_err(|error| HistoryError::Query(error.to_string()))
     }
 
-    /// Full text of one item, for the M1 detail pane.
+    /// Full text of one item, for the M1 detail pane and M5 content classification.
+    ///
+    /// The released DB predates `html_content`/`rtf_content`; those columns are detected via
+    /// `PRAGMA table_info` and read only when present, so an older profile never fails to open an
+    /// item (the same lesson as the NULL-timestamp fix).
     pub fn detail(&self, id: &str) -> Result<Option<HistoryDetail>, HistoryError> {
-        let sql = "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
-                          COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0),
-                          COALESCE(kind, 'text'), COALESCE(resource_path, '')
-                   FROM clipboard_items WHERE id = ?1 AND deleted = 0";
+        let has_html_column = self.has_column("html_content");
+        let has_rtf_column = self.has_column("rtf_content");
+        let html_expr = if has_html_column {
+            "CASE WHEN html_content IS NULL THEN 0 ELSE 1 END"
+        } else {
+            "0"
+        };
+        let rtf_expr = if has_rtf_column {
+            "CASE WHEN rtf_content IS NULL THEN 0 ELSE 1 END"
+        } else {
+            "0"
+        };
+        let sql = format!(
+            "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
+                    COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0),
+                    COALESCE(kind, 'text'), COALESCE(resource_path, ''),
+                    {html_expr}, {rtf_expr}
+             FROM clipboard_items WHERE id = ?1 AND deleted = 0"
+        );
         self.connection
-            .query_row(sql, [id], |row| {
+            .query_row(&sql, [id], |row| {
                 Ok(HistoryDetail {
                     title: row.get(0)?,
                     text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -129,10 +148,28 @@ impl HistoryReader {
                     last_used_at_ms: row.get(4)?,
                     kind: row.get(5)?,
                     resource_path: row.get(6)?,
+                    has_html: row.get::<_, i32>(7)? != 0,
+                    has_rtf: row.get::<_, i32>(8)? != 0,
                 })
             })
             .optional()
             .map_err(|error| HistoryError::Query(error.to_string()))
+    }
+
+    /// Whether the released schema has a column. Used to keep old profiles readable.
+    fn has_column(&self, name: &str) -> bool {
+        let mut statement = match self
+            .connection
+            .prepare("PRAGMA table_info(clipboard_items)")
+        {
+            Ok(statement) => statement,
+            Err(_) => return false,
+        };
+        let rows = match statement.query_map([], |row| row.get::<_, String>(1)) {
+            Ok(rows) => rows,
+            Err(_) => return false,
+        };
+        rows.filter_map(Result::ok).any(|column| column == name)
     }
 }
 
@@ -147,6 +184,9 @@ pub struct HistoryDetail {
     pub kind: String,
     /// Path to the stored resource for image/file items; empty for text/link.
     pub resource_path: String,
+    /// Rich formats available on this row. False on legacy profiles without those columns.
+    pub has_html: bool,
+    pub has_rtf: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

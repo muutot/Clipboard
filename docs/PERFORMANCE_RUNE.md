@@ -78,6 +78,13 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M5 rich-format signals
+
+- `HistoryReader::detail` now detects `html_content`/`rtf_content` via `PRAGMA table_info` and
+  exposes `has_html`/`has_rtf`; legacy profiles without those columns keep loading (same lesson as
+  the NULL-timestamp fix). These signals feed the ten-type classifier for HTML/RTF presentation.
+- 76 tests pass; clippy/fmt clean.
+
 ## 2026-12-05 — M5 ten-type content classification
 
 - `ContentType` now covers the exact ten types in `rune_adaptor.md:606` (text/link/html/rtf/image/
