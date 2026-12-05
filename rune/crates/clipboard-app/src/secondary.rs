@@ -112,7 +112,10 @@ fn top_bar(state: &State, palette: Palette) -> El {
                 .size(20.0, 20.0)
                 .center()
                 .radius(10.0)
-                .fill(palette.hover_bg)
+                // Tauri `SearchField.svelte:119-139` `.search-clear` is
+                // transparent at rest and paints `--hover-bg` only on hover.
+                .fill(rune::Color::TRANSPARENT)
+                .hover_fill(palette.hover_bg)
                 .on_press(|state: &mut crate::State| state.settings.query.clear())
                 .child(text("×").font(type_::LABEL).color(palette.text_muted))
         } else {
@@ -450,10 +453,18 @@ fn small_button(
         .px(12.0)
         .center()
         .radius(6.0)
+        // Tauri quiet action buttons (`.settings-action-btn`,
+        // settings-shared.css:221-245) are transparent at rest and paint
+        // `--hover-bg` on hover; only the accent variant is filled.
         .fill(if accent {
             palette.accent
         } else {
-            palette.surface_bg
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(if accent {
+            palette.accent
+        } else {
+            palette.hover_bg
         })
         .border(
             1.0,
@@ -483,10 +494,16 @@ fn small_button_tx(
         .px(12.0)
         .center()
         .radius(6.0)
+        // Same transparent rest / hover-fill rule as `small_button`.
         .fill(if accent {
             palette.accent
         } else {
-            palette.surface_bg
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(if accent {
+            palette.accent
+        } else {
+            palette.hover_bg
         })
         .border(
             1.0,
@@ -779,7 +796,12 @@ fn field_row(
                 .px(10.0)
                 .center()
                 .radius(5.0)
-                .fill(palette.surface_bg)
+                // Tauri `.settings-select` (settings-shared.css:335-350) is a
+                // 1px `--border-color` border over `--input-bg`, which the
+                // settings shell scopes to transparent
+                // (StorageSettingsDialog.svelte:575). A solid `surface_bg`
+                // fill made this read as a button instead of a field.
+                .fill(rune::Color::TRANSPARENT)
                 .border(1.0, palette.border_color)
                 .on_press_tx(move |state: &mut State, _| {
                     if options.is_empty() {
@@ -831,7 +853,10 @@ fn field_row(
                         .px(8.0)
                         .center()
                         .radius(5.0)
-                        .fill(palette.surface_bg)
+                        // Number steppers are settings controls too: transparent
+                        // at rest like the shell's `--input-bg`, not a solid
+                        // `surface_bg` button (same rule as `.settings-select`).
+                        .fill(rune::Color::TRANSPARENT)
                         .border(1.0, palette.border_color)
                         .on_press_tx(move |state: &mut State, _| {
                             let current = state
@@ -863,7 +888,9 @@ fn field_row(
                         .px(8.0)
                         .center()
                         .radius(5.0)
-                        .fill(palette.surface_bg)
+                        // Transparent stepper rest state, matching the minus
+                        // button above (Tauri `--input-bg: transparent`).
+                        .fill(rune::Color::TRANSPARENT)
                         .border(1.0, palette.border_color)
                         .on_press_tx(move |state: &mut State, _| {
                             let current = state
@@ -894,7 +921,9 @@ fn field_row(
                 .gap(6.0)
                 .center()
                 .radius(5.0)
-                .fill(palette.surface_bg)
+                // Same border-only control treatment as select/number:
+                // transparent `--input-bg` over the card, not a solid tile.
+                .fill(rune::Color::TRANSPARENT)
                 .border(1.0, palette.border_color)
                 .on_press_tx(move |state: &mut State, _| {
                     let current = state
@@ -940,7 +969,9 @@ fn field_row(
                 .gap(8.0)
                 .center()
                 .radius(5.0)
-                .fill(palette.surface_bg)
+                // Tauri path rows (`.dir-input-row input`, settings-shared.css:709-721)
+                // are bordered over transparent `--input-bg`, not solid tiles.
+                .fill(rune::Color::TRANSPARENT)
                 .border(1.0, palette.border_color)
                 .on_press_tx(move |_: &mut State, tx: &mut Tx| {
                     let options = FileDialogOptions {
