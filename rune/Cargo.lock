@@ -611,6 +611,7 @@ version = "2.0.0-rune.0"
 dependencies = [
  "chrono",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

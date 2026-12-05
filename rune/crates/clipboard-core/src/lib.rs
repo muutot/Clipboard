@@ -14,6 +14,7 @@ pub mod paths;
 pub mod settings;
 #[cfg(test)]
 mod test_support;
+pub mod update;
 
 pub use config::PreviewConfig;
 pub use paths::Paths;

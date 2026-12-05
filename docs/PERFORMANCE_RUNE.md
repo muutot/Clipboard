@@ -5,6 +5,17 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M6 update metadata foundation
+
+- Added `clipboard_core::update`: `latest.json` manifest parsing/validation (ADR-10), semver
+  comparison including `2.0.0-rune.N` prereleases, and the three mirrored manifest URLs required
+  by ADR-13 (GitHub / GitCode / CDN). Rejects insecure URLs, bad SHA-256 hex and duplicate targets.
+  5 unit tests cover the rules.
+- Deliberately not done: HTTP fetch, SHA-256 streamed download, NSIS/dmg/AppImage installers and
+  the remote release CI. Those require network/platform tooling unavailable in this sandbox and
+  are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
+- `cargo test --workspace` / clippy / rustfmt clean.
+
 ## 2026-12-05 — M5 content classification entry
 
 - Added `clipboard_core::content::ContentType`: pure classification of the ten content types the
