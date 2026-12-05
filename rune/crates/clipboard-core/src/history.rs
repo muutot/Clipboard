@@ -131,9 +131,11 @@ impl HistoryReader {
     /// `PRAGMA table_info` and read only when present, so an older profile never fails to open an
     /// item (the same lesson as the NULL-timestamp fix).
     pub fn detail(&self, id: &str) -> Result<Option<HistoryDetail>, HistoryError> {
-        let has_html_column = self.has_column("html_content");
-        let has_rtf_column = self.has_column("rtf_content");
-        let has_metadata_column = self.has_column("metadata_json");
+        // One PRAGMA scan for all three optional columns instead of three separate prepares.
+        let columns = self.column_names();
+        let has_html_column = columns.contains("html_content");
+        let has_rtf_column = columns.contains("rtf_content");
+        let has_metadata_column = columns.contains("metadata_json");
         let html_expr = if has_html_column {
             "CASE WHEN html_content IS NULL THEN 0 ELSE 1 END"
         } else {
@@ -175,20 +177,23 @@ impl HistoryReader {
             .map_err(|error| HistoryError::Query(error.to_string()))
     }
 
-    /// Whether the released schema has a column. Used to keep old profiles readable.
-    fn has_column(&self, name: &str) -> bool {
-        let mut statement = match self
+    /// Column names of the released table, read in one PRAGMA pass. Used to keep old profiles
+    /// readable without assuming `html_content`/`rtf_content`/`metadata_json` exist.
+    fn column_names(&self) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let Ok(mut statement) = self
             .connection
             .prepare("PRAGMA table_info(clipboard_items)")
-        {
-            Ok(statement) => statement,
-            Err(_) => return false,
+        else {
+            return names;
         };
-        let rows = match statement.query_map([], |row| row.get::<_, String>(1)) {
-            Ok(rows) => rows,
-            Err(_) => return false,
+        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(1)) else {
+            return names;
         };
-        rows.filter_map(Result::ok).any(|column| column == name)
+        for name in rows.flatten() {
+            names.insert(name);
+        }
+        names
     }
 }
 
