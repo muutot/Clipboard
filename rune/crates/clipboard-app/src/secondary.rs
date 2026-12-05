@@ -649,6 +649,110 @@ fn field_row(
                 })
                 .child(text(current).font(type_::LABEL).color(palette.text_primary))
         }
+        "slider" | "number" => {
+            let number = value.as_f64().unwrap_or(0.0);
+            let step = number_step(&id);
+            let min = setting_min(&id);
+            let max = setting_max(&id);
+            let id_minus = id.clone();
+            let id_plus = id.clone();
+            row()
+                .key(format!("{id}-number"))
+                .role("spinbutton")
+                .label(format!("{label}: {number}"))
+                .gap(6.0)
+                .child(
+                    row()
+                        .key(format!("{id}-minus"))
+                        .role("button")
+                        .label("Decrease")
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(palette.surface_bg)
+                        .border(1.0, palette.border_color)
+                        .on_press_tx(move |state: &mut State, _| {
+                            let current = state
+                                .settings_values
+                                .get(&id_minus, &serde_json::json!(min))
+                                .as_f64()
+                                .unwrap_or(min);
+                            let next = (current - step).max(min);
+                            state
+                                .settings_values
+                                .set(id_minus.clone(), serde_json::json!(next));
+                            let _ = state.save_settings();
+                        })
+                        .child(text("−").font(type_::LABEL).color(palette.text_primary)),
+                )
+                .child(
+                    text(format!("{number}"))
+                        .font(type_::LABEL)
+                        .color(palette.text_primary),
+                )
+                .child(
+                    row()
+                        .key(format!("{id}-plus"))
+                        .role("button")
+                        .label("Increase")
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(palette.surface_bg)
+                        .border(1.0, palette.border_color)
+                        .on_press_tx(move |state: &mut State, _| {
+                            let current = state
+                                .settings_values
+                                .get(&id_plus, &serde_json::json!(min))
+                                .as_f64()
+                                .unwrap_or(min);
+                            let next = (current + step).min(max);
+                            state
+                                .settings_values
+                                .set(id_plus.clone(), serde_json::json!(next));
+                            let _ = state.save_settings();
+                        })
+                        .child(text("+").font(type_::LABEL).color(palette.text_primary)),
+                )
+        }
+        "color" => {
+            let current = value.as_str().unwrap_or("").to_owned();
+            let id = id.clone();
+            let action_id = id.clone();
+            row()
+                .key(format!("{id}-color"))
+                .role("button")
+                .label(format!("{label}: {current}"))
+                .h(26.0)
+                .px(10.0)
+                .gap(6.0)
+                .center()
+                .radius(5.0)
+                .fill(palette.surface_bg)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |state: &mut State, _| {
+                    let current = state
+                        .settings_values
+                        .get(&action_id, &serde_json::json!(""))
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let next = next_preset_color(&current);
+                    state
+                        .settings_values
+                        .set(action_id.clone(), serde_json::json!(next));
+                    let _ = state.save_settings();
+                })
+                .child(
+                    el().key(format!("{id}-swatch"))
+                        .size(14.0, 14.0)
+                        .radius(3.0)
+                        .fill(parse_color_or(&current, palette.accent)),
+                )
+                .child(text(current).font(type_::LABEL).color(palette.text_primary))
+        }
         _ => row().key(format!("{id}-value")).child(
             text(format!("{value}"))
                 .font(type_::LABEL)
@@ -825,6 +929,32 @@ fn setting_options(key: &str) -> Vec<&'static str> {
     }
 }
 
+/// Increment for a numeric setting. Text capture bytes use a larger step; page sizes use 10.
+fn number_step(key: &str) -> f64 {
+    match key {
+        "general.maxTextCaptureBytes" => 10_000.0,
+        "general.windowTransparency" => 5.0,
+        _ => 10.0,
+    }
+}
+
+/// A small, explicit palette for colour settings. The released custom CSS text editor is gone
+/// by ADR-01, so only enumerated token colours are offered here.
+const PRESET_COLORS: [&str; 8] = [
+    "#1a6ae8", "#2576f8", "#d32f2f", "#388e3c", "#f9a825", "#f5c842", "#666666", "#1a1a1a",
+];
+
+fn next_preset_color(current: &str) -> &'static str {
+    match PRESET_COLORS.iter().position(|color| *color == current) {
+        Some(index) => PRESET_COLORS[(index + 1) % PRESET_COLORS.len()],
+        None => PRESET_COLORS[0],
+    }
+}
+
+fn parse_color_or(value: &str, fallback: rune::Color) -> rune::Color {
+    rune::color::hex(value).unwrap_or(fallback)
+}
+
 fn setting_min(key: &str) -> f64 {
     match key {
         "general.windowTransparency" => 60.0,
@@ -850,5 +980,37 @@ pub fn secondary_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_steps_match_setting_ranges() {
+        assert_eq!(number_step("general.windowTransparency"), 5.0);
+        assert_eq!(number_step("general.maxTextCaptureBytes"), 10_000.0);
+        assert_eq!(number_step("general.pageSizeLimit"), 10.0);
+        assert!(
+            setting_min("general.windowTransparency") < setting_max("general.windowTransparency")
+        );
+    }
+
+    #[test]
+    fn preset_colors_cycle_without_a_missing_value() {
+        let first = next_preset_color("");
+        assert_eq!(first, PRESET_COLORS[0]);
+        let second = next_preset_color(first);
+        assert_eq!(second, PRESET_COLORS[1]);
+        let last = next_preset_color(PRESET_COLORS[PRESET_COLORS.len() - 1]);
+        assert_eq!(last, first, "the palette wraps around");
+    }
+
+    #[test]
+    fn an_invalid_colour_falls_back_to_the_accent() {
+        let fallback = Palette::dark().accent;
+        assert_eq!(parse_color_or("not-a-colour", fallback), fallback);
+        assert_ne!(parse_color_or("#ff0000", fallback), fallback);
     }
 }

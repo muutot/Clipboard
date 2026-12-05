@@ -78,6 +78,15 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M3 numeric and colour setting editors
+
+- The settings detail pane now edits numeric fields (bounded −/+ spinbutton with per-key step and
+  min/max) and colour fields (an explicit 8-colour preset cycling with a swatch), both persisting
+  through `SettingsStore::save_settings`. Text/path fields stay read-only: editing a path without a
+  real native file dialog would risk user data, so that is deferred rather than faked.
+- 3 unit tests cover steps/bounds, preset wrap-around and invalid-colour fallback. 94 tests pass;
+  clippy/fmt clean; release build succeeds.
+
 ## 2026-12-05 — M6 manifest contract (Python generator ↔ Rust validator)
 
 - Added `rune/scripts/make_manifest.py`, which builds `latest.json` from built assets with the
