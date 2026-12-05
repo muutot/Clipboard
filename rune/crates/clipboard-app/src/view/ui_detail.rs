@@ -5,7 +5,10 @@
 //! two types are shown as plain text with an explicit downgrade note. Absolute `originalPath`
 //! values are deliberately never rendered.
 
-use clipboard_core::content::{ContactKind, ContentSignals, ContentType, detect_contact_kind};
+use clipboard_core::content::{
+    ContactKind, ContentSignals, ContentType, ValueKind, detect_contact_kind,
+    detect_date_or_currency,
+};
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
 use rune::{El, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
@@ -259,23 +262,53 @@ fn detail_editor(state: &State, palette: Palette) -> El {
     }
 }
 
-/// Tauri `DetailPanel.svelte:609-613` exposes a "Copy path" action for image/file rows; USER_GUIDE.md:70
-/// lists the file path among the detail fields. Rune can already copy text through `Tx::copy_then` and
-/// `HistoryDetail.resource_path` holds the stored resource path, so the action is wired without a new
-/// State field. Reveal / open-folder are deliberately not added: Rune's `Tx` exposes no reveal-in-
+/// Detail-side copy actions. "Copy as text" is the preview's smallest honest export of the current
+/// entry: Rune has no output-path picker, so copying the full `detail.text` to the clipboard via
+/// `Tx::copy_then` is the real, usable minimal form of "export this item" (the same path Enter and
+/// Ctrl/Cmd+Shift+C use in `main.rs:865,1513-1516`). No file is written and none is claimed.
+///
+/// "Copy path" is kept for image/file rows (Tauri `DetailPanel.svelte:609-613`, USER_GUIDE.md:70):
+/// `HistoryDetail.resource_path` holds the stored path and `Tx::copy_then` copies it without a new
+/// State field. Reveal / open-folder are deliberately not added — Rune's `Tx` has no reveal-in-
 /// explorer command (Tauri uses `reveal_in_explorer`, DetailPanel.svelte:618,628), so those would be
-/// fake buttons. The row is omitted entirely when no path exists, keeping the pane honest.
+/// fake buttons. The whole row is omitted when there is neither text nor a path, keeping the pane
+/// honest. Both buttons share the `.action_button` language and sit in one right-to-left-safe row;
+/// `.min_w(0.0)` lets the row shrink inside the 268 pt detail pane at 520 px windows.
 fn detail_actions(_state: &State, detail: &HistoryDetail, palette: Palette) -> El {
-    if (detail.kind != "image" && detail.kind != "file") || detail.resource_path.is_empty() {
+    let text = detail.text.clone();
+    let has_path =
+        (detail.kind == "image" || detail.kind == "file") && !detail.resource_path.is_empty();
+    if text.is_empty() && !has_path {
         return el().key("m5-detail-actions-empty");
     }
-    let path = detail.resource_path.clone();
-    row()
+
+    let mut actions = row()
         .key("m5-detail-actions")
         .w_full()
+        .min_w(0.0)
         .gap(6.0)
-        .center_y()
-        .child(action_button(
+        .center_y();
+
+    if !text.is_empty() {
+        actions = actions.child(action_button(
+            "m5-detail-copy-text",
+            "Copy as text",
+            palette,
+            move |_state: &mut State, tx: &mut Tx| {
+                tx.copy_then(text.clone(), |state: &mut State, result, _| {
+                    if result.is_err() {
+                        state.last_action = Some("error: clipboard copy failed".into());
+                    } else {
+                        state.last_action = Some("copied text".into());
+                    }
+                });
+            },
+        ));
+    }
+
+    if has_path {
+        let path = detail.resource_path.clone();
+        actions = actions.child(action_button(
             "m5-detail-copy-path",
             "Copy path",
             palette,
@@ -288,7 +321,10 @@ fn detail_actions(_state: &State, detail: &HistoryDetail, palette: Palette) -> E
                     }
                 });
             },
-        ))
+        ));
+    }
+
+    actions
 }
 
 /// F24: detail-side tag chips, mirroring `ClipboardCard.svelte`'s `tag-chips` snippet. Tags live in
@@ -411,7 +447,12 @@ fn presentation(
                 // way the released app layers detectQuickActions over its plain text detail.
                 match detect_contact_kind(&detail.text) {
                     Some(kind) => contact_value(kind, &detail.text, palette),
-                    None => plain_text(&detail.text, palette, "m1-detail-text"),
+                    // Contact quick-actions keep priority; only when there is no contact match do
+                    // we layer a date/currency copy action, mirroring the contact pattern.
+                    None => match detect_date_or_currency(&detail.text) {
+                        Some(kind) => dated_value(kind, &detail.text, palette),
+                        None => plain_text(&detail.text, palette, "m1-detail-text"),
+                    },
                 }
             }
         }
@@ -595,6 +636,58 @@ fn contact_value(kind: ContactKind, body: &str, palette: Palette) -> El {
         .gap(6.0)
         .child(plain_text(body, palette, "m1-detail-text"))
         .child(actions)
+}
+
+/// Quick-action row for a standalone date or currency value detected inside a plain-text detail.
+/// A date gets "Copy date", currency gets "Copy amount"; both copy the trimmed text and reuse the
+/// `action_button` + `copy_then` + `last_action` path so the visuals and feedback match contacts.
+fn dated_value(kind: ValueKind, body: &str, palette: Palette) -> El {
+    let value = body.trim().to_owned();
+    let copy_value = value.clone();
+    let label = value_copy_label(kind);
+    let feedback = value_copy_feedback(kind);
+    let actions = row()
+        .key("m5-value-actions")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(action_button(
+            "m5-value-copy",
+            label,
+            palette,
+            move |_state: &mut State, tx: &mut Tx| {
+                tx.copy_then(copy_value.clone(), move |state: &mut State, result, _| {
+                    if result.is_err() {
+                        state.last_action = Some("error: clipboard copy failed".into());
+                    } else {
+                        state.last_action = Some(feedback.into());
+                    }
+                });
+            },
+        ));
+
+    col()
+        .key("m5-value")
+        .w_full()
+        .gap(6.0)
+        .child(plain_text(body, palette, "m1-detail-text"))
+        .child(actions)
+}
+
+/// Copy-action label for a detected date/currency value.
+fn value_copy_label(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Date => "Copy date",
+        ValueKind::Currency => "Copy amount",
+    }
+}
+
+/// last_action feedback after a successful date/currency copy.
+fn value_copy_feedback(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Date => "copied date",
+        ValueKind::Currency => "copied amount",
+    }
 }
 
 /// Copy-action label for a detected contact kind, mirroring the released quick-action labels.
@@ -868,5 +961,26 @@ mod tests {
     fn ordinary_text_has_no_contact_quick_action() {
         assert_eq!(detect_contact_kind("Meeting notes for tomorrow"), None);
         assert_eq!(detect_contact_kind("Email me at user@example.com"), None);
+    }
+
+    #[test]
+    fn date_currency_quick_actions_map_labels_and_feedback() {
+        assert_eq!(value_copy_label(ValueKind::Date), "Copy date");
+        assert_eq!(value_copy_label(ValueKind::Currency), "Copy amount");
+        assert_eq!(value_copy_feedback(ValueKind::Date), "copied date");
+        assert_eq!(value_copy_feedback(ValueKind::Currency), "copied amount");
+    }
+
+    #[test]
+    fn date_currency_detector_drives_the_right_value_kind() {
+        // content.rs UTs cover the detector's pattern boundaries; here we pin the wiring contract.
+        assert_eq!(detect_date_or_currency("2024-01-15"), Some(ValueKind::Date));
+        assert_eq!(detect_date_or_currency("$99.99"), Some(ValueKind::Currency));
+        // Contact values must still win over a date/currency reading.
+        assert_eq!(
+            detect_contact_kind("user@example.com"),
+            Some(ContactKind::Email)
+        );
+        assert_eq!(detect_date_or_currency("user@example.com"), None);
     }
 }

@@ -196,6 +196,8 @@ pub enum HistoryFilterKind {
     Links,
     Images,
     Files,
+    /// F26: favorite-only view across every storage kind (filter chip in view.rs).
+    Favorite,
     /// Soft-deleted rows (recycle bin view, F27).
     Recycle,
 }
@@ -208,6 +210,7 @@ impl HistoryFilterKind {
             Self::Links => "Links",
             Self::Images => "Images",
             Self::Files => "Files",
+            Self::Favorite => "Favorite",
             Self::Recycle => "Recycle",
         }
     }
@@ -218,7 +221,9 @@ impl HistoryFilterKind {
             Self::Links => Some("link"),
             Self::Images => Some("image"),
             Self::Files => Some("file"),
-            Self::All | Self::Recycle => None,
+            // Favorite cuts across every storage kind; list_filtered's favorite_only
+            // parameter does the narrowing in refresh().
+            Self::All | Self::Favorite | Self::Recycle => None,
         }
     }
 
@@ -333,7 +338,15 @@ impl State {
                 let result = if self.active_filter.include_deleted() {
                     reader.list_deleted(query, PAGE_SIZE)
                 } else {
-                    reader.list_filtered(query, false, self.active_filter.storage_kind(), PAGE_SIZE)
+                    // F26: the Favorite filter narrows list_filtered through its existing
+                    // favorite_only parameter; Recycle is the only deleted-rows filter.
+                    let favorite_only = self.active_filter == HistoryFilterKind::Favorite;
+                    reader.list_filtered(
+                        query,
+                        favorite_only,
+                        self.active_filter.storage_kind(),
+                        PAGE_SIZE,
+                    )
                 };
                 match result {
                     Ok(rows) => {
@@ -544,10 +557,28 @@ impl State {
     /// `ensure_writable` is the ADR-06 gate: the released database is opened read-only and
     /// never reaches `enforce_retention`, which hard-deletes rows.
     ///
-    /// This is manual-only: stepper +1 must not silently delete history. The count reported
-    /// through `last_action` is the number of rows hard-deleted from the preview database;
-    /// favorites and recycle-bin rows are exempt inside `enforce_retention` itself.
+    /// Manual entry point for the Storage Limits cleanup. The count reported through
+    /// `last_action` is the number of rows hard-deleted from the preview database; favorites and
+    /// recycle-bin rows are exempt inside `enforce_retention` itself. Stepper +1 never calls this
+    /// directly — only the explicit button and the post-capture auto path do.
     pub fn apply_retention(&mut self) -> Result<u32, String> {
+        let result = self.enforce_retention_now();
+        match &result {
+            Ok(removed) => {
+                self.last_action = Some(format!(
+                    "retention applied: {removed} permanently deleted from preview"
+                ));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// Shared core of manual and auto retention: read the two Storage Limits values from the
+    /// same SettingsStore the steppers write, and run `enforce_retention` against the preview
+    /// store. No `refresh` and no `last_action` here so callers control their own reporting.
+    fn enforce_retention_now(&self) -> Result<u32, String> {
         let retention_days = self
             .settings
             .values
@@ -568,20 +599,33 @@ impl State {
             .as_u64()
             .unwrap_or(DEFAULT_MAX_ITEM_COUNT as u64)
             .min(u32::MAX as u64) as u32;
-        let result = self
-            .ensure_writable()?
+        self.ensure_writable()?
             .enforce_retention(max_items, retention_days)
-            .map_err(|error| error.to_string());
-        match &result {
-            Ok(removed) => {
-                self.last_action = Some(format!(
-                    "retention applied: {removed} permanently deleted from preview"
-                ));
-            }
-            Err(error) => self.report(Err(error.clone())),
+            .map_err(|error| error.to_string())
+    }
+
+    /// F08: after a successful preview capture, apply the same Storage Limits cleanup the manual
+    /// button uses. Runs only when `use_preview` is active (ADR-06: the released database is never
+    /// written), and a failure is reported through `last_action` without failing the capture —
+    /// the caller has already committed the write and refreshed before this runs. `WriteStore`
+    /// keeps a single connection for the session, so this adds no per-capture connection cost.
+    fn auto_retention_after_capture(&mut self) {
+        if !self.use_preview {
+            return;
         }
-        self.refresh();
-        result
+        match self.enforce_retention_now() {
+            Ok(removed) => {
+                if removed > 0 {
+                    let previous = self.last_action.clone().unwrap_or_default();
+                    self.last_action = Some(format!(
+                        "{previous} — retention: {removed} permanently deleted from preview"
+                    ));
+                    // The capture path already refreshed; only re-read when rows were removed.
+                    self.refresh();
+                }
+            }
+            Err(error) => self.report(Err(error)),
+        }
     }
 
     /// F52: read-only integrity check of the preview database. The connection is opened by
@@ -699,6 +743,7 @@ impl State {
             outcome.id
         ));
         self.refresh();
+        self.auto_retention_after_capture();
         Ok(())
     }
 
@@ -731,6 +776,7 @@ impl State {
             outcome.id
         ));
         self.refresh();
+        self.auto_retention_after_capture();
         Ok(())
     }
 
@@ -1479,11 +1525,17 @@ fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
     match event.key {
-        // Tauri `onclose` semantics: Escape first dismisses the open detail panel; only when no
-        // panel is open does it fall through to the window's hide/close action.
+        // F31: Escape peels one layer at a time — detail overlay, then multi-selection, then
+        // the active list filter, and only on a completely pristine main view closes the window.
+        // The detail overlay's own `on_escape` (view.rs detail_overlay) also calls close_detail,
+        // so both paths are idempotent (close_detail merely clears the flag).
         Key::Escape => {
             if state.detail_open {
                 state.close_detail();
+            } else if !state.selected_ids.is_empty() {
+                state.clear_selected_ids();
+            } else if state.active_filter != HistoryFilterKind::All {
+                state.set_filter(HistoryFilterKind::All);
             } else {
                 tx.close_window();
             }
@@ -1857,6 +1909,11 @@ mod tests {
         assert_eq!(HistoryFilterKind::Links.storage_kind(), Some("link"));
         assert_eq!(HistoryFilterKind::Images.storage_kind(), Some("image"));
         assert_eq!(HistoryFilterKind::Files.storage_kind(), Some("file"));
+        // F26: Favorite cuts across every kind (storage_kind None) but is NOT a deleted-rows view.
+        assert_eq!(HistoryFilterKind::Favorite.as_str(), "Favorite");
+        assert_eq!(HistoryFilterKind::Favorite.storage_kind(), None);
+        assert!(!HistoryFilterKind::Favorite.include_deleted());
+        assert!(HistoryFilterKind::Recycle.include_deleted());
     }
 
     #[test]
@@ -1874,6 +1931,78 @@ mod tests {
         // Setting the same filter again is a no-op.
         state.set_filter(HistoryFilterKind::Images);
         assert_eq!(state.active_filter, HistoryFilterKind::Images);
+    }
+
+    /// F26: switching to the Favorite filter narrows the live list to favorite rows only,
+    /// exercising the `favorite_only` argument refresh() forwards to list_filtered.
+    #[test]
+    fn favorite_filter_lists_only_favorite_rows() {
+        let scratch = test_support::scratch("favorite-filter");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("first capture");
+        std::thread::sleep(std::time::Duration::from_millis(2)); // distinct now_ms() text/hash
+        state.capture_test().expect("second capture");
+        assert_eq!(state.rows.len(), 2, "two rows before filtering");
+        // Mark exactly one row favorite through the same store path the UI uses.
+        let favorite_id = state.rows[0].id.clone();
+        state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .set_favorite(&favorite_id, true)
+            .expect("favorite one row");
+
+        state.set_filter(HistoryFilterKind::Favorite);
+        assert_eq!(state.active_filter, HistoryFilterKind::Favorite);
+        assert_eq!(state.rows.len(), 1, "only the favorite row is listed");
+        assert_eq!(state.rows[0].id, favorite_id);
+
+        // Returning to All restores both rows.
+        state.set_filter(HistoryFilterKind::All);
+        assert_eq!(state.rows.len(), 2);
+    }
+
+    /// F31: Escape peels one layer at a time — detail overlay, multi-selection, active filter —
+    /// before the window-close branch. Each step is independently observable without window
+    /// plumbing; the final close_window branch is covered by the existing on_key claim assertions.
+    #[test]
+    fn escape_cascades_detail_selection_then_filter() {
+        let scratch = test_support::scratch("escape-cascade");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+        let escape = || KeyEvent::from(Key::Escape);
+
+        // Layer 1: open detail closes first, leaving filter/selection untouched.
+        state.detail_open = true;
+        state.selected_ids.insert("a".into());
+        state.active_filter = HistoryFilterKind::Images;
+        assert!(on_key(&mut state, &escape(), &mut tx));
+        assert!(!state.detail_open, "detail overlay dismissed");
+        assert_eq!(
+            state.selected_ids.len(),
+            1,
+            "selection survives detail close"
+        );
+        assert_eq!(state.active_filter, HistoryFilterKind::Images);
+
+        // Layer 2: multi-selection clears next.
+        assert!(on_key(&mut state, &escape(), &mut tx));
+        assert!(state.selected_ids.is_empty(), "selection cleared");
+        assert_eq!(
+            state.active_filter,
+            HistoryFilterKind::Images,
+            "filter survives"
+        );
+
+        // Layer 3: non-All filter resets to All (set_filter also refreshes).
+        assert!(on_key(&mut state, &escape(), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::All);
+
+        // Layer 4 would call tx.close_window(); just assert the key is still claimed.
+        assert!(on_key(&mut state, &escape(), &mut tx));
     }
 
     /// Builds a KeyEvent the way Rune's input layer does: `Command(c)` carries the Ctrl/Cmd
@@ -2370,6 +2499,59 @@ mod tests {
             "the count is reported through last_action"
         );
         assert_eq!(state.rows.len(), 1, "the list refreshes after deletion");
+    }
+
+    /// F08: a successful preview capture automatically applies retention using the same stored
+    /// SettingsStore values as the manual button, keeps the capture status in `last_action`, and
+    /// does not run when the released (read-only) database is the active view.
+    #[test]
+    fn capture_auto_applies_retention_in_preview_only() {
+        let scratch = test_support::scratch("capture-auto-retention");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        // Keep the cap above the default 10_000 so the first captures are not evicted. Tighten
+        // to 1 only after seeding a row, then capture again to trigger the auto pass.
+        state.use_preview = true;
+        state.capture_test().expect("seed row");
+        std::thread::sleep(std::time::Duration::from_millis(2)); // distinct now_ms() text/hash
+        state.capture_test().expect("second row");
+        state
+            .settings
+            .values
+            .set("storage.max-item-count", serde_json::json!(1));
+        assert_eq!(
+            state.rows.len(),
+            2,
+            "two rows before the triggering capture"
+        );
+
+        state
+            .capture_test()
+            .expect("capture that triggers auto retention");
+        assert_eq!(
+            state.rows.len(),
+            1,
+            "auto retention hard-deleted the excess"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("captured") && text.contains("retention:")),
+            "capture status is preserved and retention reported: {:?}",
+            state.last_action
+        );
+
+        // Read-only view: auto retention must not even attempt to write.
+        state.use_preview = false;
+        let before = state.last_action.clone();
+        // toggle_preview-style capture is gated by ensure_writable, so call the auto helper
+        // directly to prove the use_preview guard short-circuits.
+        state.auto_retention_after_capture();
+        assert_eq!(
+            state.last_action, before,
+            "no write/status change in read-only view"
+        );
     }
 
     /// F44 preview gate: an ignored source sets `last_action` and writes nothing; an allowed

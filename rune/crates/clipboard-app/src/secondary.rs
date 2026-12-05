@@ -35,6 +35,7 @@ const EXTRA_CARDS: &[(&str, CardFactory)] = &[
     ("general_general", autostart_info_card),
     ("storage_limits", retention_action_card),
     ("storage_tools", integrity_check_card),
+    ("storage_tools", export_info_card),
     ("capture", ignored_apps_card),
 ];
 
@@ -407,17 +408,18 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
                             .collect::<Vec<El>>()
                     },
                 )
-                // One table lookup replaces six id-specific if branches and their hidden
-                // placeholders; search-empty keeps all extra cards unmounted as before.
+                // One table lookup replaces the old id-specific if branches and their hidden
+                // placeholders; `filter` (rather than `find`) lets one section mount more than
+                // one extra card — `storage_tools` now has both integrity check and export info.
+                // Search-empty keeps all extra cards unmounted as before.
                 .children(
                     if search_empty {
                         Vec::new()
                     } else {
                         EXTRA_CARDS
                             .iter()
-                            .find(|(id, _)| *id == entry.id)
+                            .filter(|(id, _)| *id == entry.id)
                             .map(|(_, card)| card(state, palette))
-                            .into_iter()
                             .collect::<Vec<El>>()
                     },
                 )
@@ -788,6 +790,64 @@ fn info_field_row(field: &clipboard_core::settings_inventory::FieldDef, palette:
                 .font(type_::LABEL)
                 .color(palette.text_faint)
                 .min_w(0.0),
+            ),
+        palette,
+    )
+}
+
+/// F51: read-only statistics card for every `statistics.*` info field. It shows only facts the
+/// preview actually owns — the number of currently loaded history rows and the latest reported
+/// error / action status — and states plainly that this is not the released app's telemetry.
+/// A single card is rendered for each field so the section count and search hit stay intact, but
+/// the metrics themselves are identical across the cards: no per-field numbers are fabricated.
+fn statistics_info_card(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    let row_count = state.rows.len();
+    let status = state
+        .history_error
+        .as_deref()
+        .or(state.last_action.as_deref())
+        .unwrap_or("none");
+    setting_card_with(
+        &format!("field-{}", field.id),
+        col()
+            .key(format!("statistics-body-{}", field.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(&field.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text(format!("Loaded history rows: {row_count}"))
+                    .key(format!("statistics-rows-{}", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text(format!("Last status: {status}"))
+                    .key(format!("statistics-status-{}", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text("Preview-only counts; not a live performance monitor. The released app's telemetry is not wired here.")
+                    .key(format!("statistics-note-{}", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
             ),
         palette,
     )
@@ -1230,6 +1290,13 @@ fn field_row(
     if let Some(hidden) = hidden_placeholder(&field.id) {
         return hidden;
     }
+    // F51: every `statistics.*` field is a read-only info placeholder. Route them to one honest
+    // card backed by data the preview actually has (the loaded history rows and the last reported
+    // error/action) instead of the generic "info" badge. No CPU/memory/telemetry numbers are
+    // invented: the released app's performance monitor is not connected to this build.
+    if field.id.starts_with("statistics.") {
+        return statistics_info_card(state, field, palette);
+    }
     if !field.is_editable() {
         return info_field_row(field, palette);
     }
@@ -1534,6 +1601,33 @@ fn integrity_check_card(state: &State, palette: Palette) -> El {
                 .min_w(0.0)
                 .wrap(),
         ),
+        palette,
+    )
+}
+
+/// F59 export capability card (read-only). The data layer exists in `clipboard-core`
+/// (`WriteStore::export_all` / `export_csv` in `history_write.rs`, `render_plain_text` in
+/// `export_text.rs`), but the Rune GUI has no output-path picker, so there is no button here that
+/// pretends to export a file. The only proven preview surfaces are headless: the
+/// `CLIPBOARD_RUNE_EXPORT=<path>` env mode dumps the store's own JSON snapshot plus a sibling
+/// `<stem>.stats.json` before any GUI side effect (`main.rs:1089-1127,1142-1152`; README.md:205),
+/// and `--cli export <path>` reuses the same `run_export()` (`cli.rs:111-114`; README.md:113,122-123).
+/// CSV and plain-text renderers are implemented and unit-tested but carry no UI or headless entry
+/// point yet. Type/date/favorite filtering and an action-bar export UI likewise need new `State`
+/// methods and an output path, which are outside this preview. Stating that here is more honest
+/// than a fake "export" button.
+fn export_info_card(_state: &State, palette: Palette) -> El {
+    info_card(
+        "export-info",
+        "export-info-body",
+        "Export (data layer ready, no UI entry)",
+        "JSON / CSV / plain-text exporters are implemented in the core crate. The preview can \\
+         only dump a JSON snapshot headlessly via CLIPBOARD_RUNE_EXPORT=<path> or \\
+         --cli export <path> (no GUI window, no path picker). CSV and plain-text have data-layer \\
+         renderers but no preview entry point. Filtering by type / date / favorite and an \\
+         action-bar export UI are not wired into the preview: a UI file export needs an output \\
+         path and new State methods, which are outside this build.",
+        4.0,
         palette,
     )
 }

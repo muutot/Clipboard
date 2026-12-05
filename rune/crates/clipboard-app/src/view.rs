@@ -28,14 +28,16 @@ use crate::palette::Palette;
 
 const ROW_HEIGHT: f32 = 60.0;
 
-/// The six Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
-/// labels come from `HistoryFilterKind::as_str` so the literals live in one place.
-const FILTERS: [HistoryFilterKind; 6] = [
+/// The Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
+/// labels come from `HistoryFilterKind::as_str` so the literals live in one place. The F26
+/// favourites tab cuts across every storage kind (`main.rs` routes it through `favorite_only`).
+const FILTERS: [HistoryFilterKind; 7] = [
     HistoryFilterKind::All,
     HistoryFilterKind::Text,
     HistoryFilterKind::Links,
     HistoryFilterKind::Images,
     HistoryFilterKind::Files,
+    HistoryFilterKind::Favorite,
     HistoryFilterKind::Recycle,
 ];
 
@@ -339,11 +341,11 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
                 .label("History groups")
                 .gap(3.0)
                 .center_y()
-                // The 6-tab strip must give way to the right-side Hide/Quit controls when the
+                // The tab strip must give way to the right-side Hide/Quit controls when the
                 // window narrows (e.g. the 520px detail/fixture breakpoint). Without elastic
-                // shrink the strip keeps its ~330pt natural width and pushes Quit 14px out of
-                // the viewport. `min_w(0)` + `shrink()` lets it compress; each tab keeps its
-                // role/label and its text truncates, so all six remain reachable.
+                // shrink the strip keeps its natural width and pushes Quit out of the viewport.
+                // `min_w(0)` + `shrink()` lets it compress; each tab keeps its role/label and its
+                // text truncates, so every tab (including F26 Favorite) remains reachable.
                 .min_w(0.0)
                 .shrink()
                 .children(FILTERS.iter().copied().map(|kind| {
@@ -543,17 +545,20 @@ fn history_list(state: &State, palette: Palette) -> El {
 }
 
 fn history_row(state: &State, index: usize, palette: Palette) -> El {
-    let Some(row) = state.rows.get(index) else {
+    let Some(history_row_ref) = state.rows.get(index) else {
         return el().key("m1-row-missing");
     };
     let selected = state.selected == Some(index);
-    let checked = state.is_selected_id(&row.id);
-    let id = row.id.clone();
+    let checked = state.is_selected_id(&history_row_ref.id);
+    let id = history_row_ref.id.clone();
 
     col()
-        .key(format!("m1-row-{}", row.id))
+        .key(format!("m1-row-{}", history_row_ref.id))
         .role("button")
-        .label(format!("{}, {}", row.title, row.preview))
+        .label(format!(
+            "{}, {}",
+            history_row_ref.title, history_row_ref.preview
+        ))
         .checked(selected || checked)
         .w_full()
         .h(ROW_HEIGHT - 6.0)
@@ -598,9 +603,39 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         // Rune's coarsest type tokens are BODY 13/400, LABEL 12/500, SECTION 11.5/600,
         // TITLE 13/600; BODY matches the title exactly, SECTION is the nearest 11px token
         // (11.5/600, no exact 11/400 exists) for preview and meta.
-        .child(row_text(&row.title, type_::BODY, palette.text_primary))
+        // F26: the released app marks a favourited card with a star in the title line (the
+        // `--favorite-color` token in app.css). `HistoryRow` already carries `is_favorite`, so the
+        // list can surface the same cue without a State/core change. The star shares the title
+        // line — a separate fourth line would overflow the fixed-height virtual row and paint
+        // over the next card. Screen-reader `label` stays the unadorned title + preview, so search
+        // and copy text are unchanged.
+        .child(if history_row_ref.is_favorite {
+            row()
+                .key(format!("m1-row-title-starred-{}", history_row_ref.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text("★")
+                        .key(format!("m1-row-star-{}", history_row_ref.id))
+                        .font(type_::BODY)
+                        .color(palette.warning)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text(row_text_line(&history_row_ref.title))
+                        .font(type_::BODY)
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+        } else {
+            row_text(&history_row_ref.title, type_::BODY, palette.text_primary)
+        })
         .child(row_text(
-            &row.preview,
+            &history_row_ref.preview,
             type_::SECTION,
             palette.text_secondary,
         ))
@@ -608,7 +643,11 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         // (`source-mapping.svelte.ts:39-58`); route the meta line through the same resolver.
         // The preview rule set is empty, so this renders the raw `source_app` unchanged.
         .child(row_text(
-            &format!("{} · {}", row.kind, display_source(&row.source_app)),
+            &format!(
+                "{} · {}",
+                history_row_ref.kind,
+                display_source(&history_row_ref.source_app)
+            ),
             type_::SECTION,
             palette.text_faint,
         ))
