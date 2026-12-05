@@ -741,68 +741,132 @@ fn commit_value(
     }
 }
 
-/// Renders one field from the generated 163-field inventory. Read-only `info`/`custom` fields are
-/// shown as text; editable fields use a type-appropriate editor backed by that field's schema.
-fn field_row(
-    state: &State,
-    field: &clipboard_core::settings_inventory::FieldDef,
+/// The two inventory placeholders that are already mounted as dedicated cards in `detail_pane`
+/// (or intentionally omitted from the preview) must not render a second card. Returns the hidden
+/// element for those ids; `capture.sourceMapping` is deliberately excluded because it needs its
+/// replacement explanation card in the main flow.
+fn hidden_placeholder(field_id: &str) -> Option<El> {
+    match field_id {
+        // The real Ignored Applications UI is the dedicated card mounted by `detail_pane` in the
+        // `capture` section. Hide this inventory placeholder so the section does not show two cards.
+        "capture.ignored-applications" => {
+            Some(el().key("field-capture-ignored-applications-hidden"))
+        }
+        // The read-only integrity check is mounted as `integrity_check_card` in `storage_tools`.
+        // Hide this inventory placeholder: its "check and attempt repairs" label overstates the
+        // preview, which only runs PRAGMA integrity_check and never repairs or vacuums.
+        "storage.database-maintenance" => {
+            Some(el().key("field-storage-database-maintenance-hidden"))
+        }
+        _ => None,
+    }
+}
+
+/// Read-only `info`/`custom` rows are rendered as an explicit label/badge pair instead of an editor.
+fn info_field_row(field: &clipboard_core::settings_inventory::FieldDef, palette: Palette) -> El {
+    setting_card_with(
+        &format!("field-{}", field.id),
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .child(
+                text(&field.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .wrap(),
+            )
+            .child(
+                text(if field.control == "info" {
+                    "info"
+                } else {
+                    "action"
+                })
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0),
+            ),
+        palette,
+    )
+}
+
+/// The editable text field's active editor: input plus Save/Cancel on their own row.
+fn text_edit_row(
+    id: &str,
+    label: &str,
+    draft: &rune::TextEdit,
+    schema: clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
 ) -> El {
-    // `capture.sourceMapping` is a `custom` (read-only) inventory placeholder. The released app
-    // edits ordered web-source renaming rules in Capture → Web source and stores them in the
-    // `sourceMapping` config group; the Rune preview has no rule editor and no rule set, so it
-    // shows raw source names. Replace the generic "custom" badge with an honest note rather than
-    // pretending the rules are configurable here.
-    if field.id == "capture.sourceMapping" {
-        return source_mapping_info_card(field, palette);
-    }
-    // The real Ignored Applications UI is the dedicated card mounted by `detail_pane` in the
-    // `capture` section. Hide this inventory placeholder so the section does not show two cards.
-    if field.id == "capture.ignored-applications" {
-        return el().key("field-capture-ignored-applications-hidden");
-    }
-    // The read-only integrity check is mounted as `integrity_check_card` in `storage_tools`.
-    // Hide this inventory placeholder: its "check and attempt repairs" label overstates the
-    // preview, which only runs PRAGMA integrity_check and never repairs or vacuums.
-    if field.id == "storage.database-maintenance" {
-        return el().key("field-storage-database-maintenance-hidden");
-    }
-    if !field.is_editable() {
-        return setting_card_with(
-            &format!("field-{}", field.id),
-            row()
+    // Two rows: the input fills the editor column, and Save/Cancel sit on their own
+    // right-aligned row. The editor column grows into the space left by the label
+    // instead of taking 100% of the card width: a fixed-width input plus inline
+    // buttons overflowed the detail pane at 720x560 (and worse at 520x400), pushing
+    // the buttons outside the scroll viewport. `.min_w(0.0)` lets the column shrink
+    // below its content width at narrow window sizes.
+    col()
+        .key(format!("{id}-text-edit"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text_input(draft, type_::BODY)
+                .key(format!("{id}-text-input"))
+                .label(label)
                 .w_full()
-                .min_w(0.0)
-                .gap(12.0)
-                .center_y()
+                .h(28.0)
+                .on_edit(|state: &mut crate::State| state.settings.text_draft.editor_mut()),
+        )
+        .child(
+            row()
+                .key(format!("{id}-text-actions"))
+                .w_full()
+                .gap(6.0)
+                .justify_end()
                 .child(
-                    text(&field.label)
-                        .font(type_::BODY)
-                        .color(palette.text_primary)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .wrap(),
+                    small_button_tx(
+                        format!("{id}-text-save"),
+                        "Save",
+                        palette,
+                        move |state: &mut State, _| {
+                            let typed = state.settings.text_draft.editor.text.clone();
+                            commit_value(state, &schema, serde_json::Value::String(typed));
+                            state.settings.cancel_text_edit();
+                        },
+                        true,
+                    )
+                    .h(26.0)
+                    .px(8.0),
                 )
                 .child(
-                    text(if field.control == "info" {
-                        "info"
-                    } else {
-                        "action"
-                    })
-                    .font(type_::LABEL)
-                    .color(palette.text_faint)
-                    .min_w(0.0),
+                    small_button(
+                        format!("{id}-text-cancel"),
+                        "Cancel",
+                        palette,
+                        |state: &mut State| state.settings.cancel_text_edit(),
+                        false,
+                    )
+                    .h(26.0)
+                    .px(8.0),
                 ),
-            palette,
-        );
-    }
+        )
+}
 
-    let default = field.default.clone().unwrap_or(serde_json::json!(null));
-    let value = state.settings.values.get(&field.id, &default);
+/// Build the control for one editable field. Each branch keeps the original key, label, styling,
+/// and handler clones; only the surrounding function boundary moved.
+fn field_editor(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    value: &serde_json::Value,
+    palette: Palette,
+) -> El {
     let id = field.id.clone();
     let label = field.label.clone();
     let schema = field.clone();
-    let editor = match field.control.as_str() {
+    match field.control.as_str() {
         "toggle" => {
             let on = value.as_bool().unwrap_or(false);
             let text_value = if on { "On" } else { "Off" };
@@ -1065,65 +1129,13 @@ fn field_row(
         }
         "text" => {
             if state.settings.text_draft.active_id() == Some(id.as_str()) {
-                let schema = schema.clone();
-                // Two rows: the input fills the editor column, and Save/Cancel sit on their own
-                // right-aligned row. The editor column grows into the space left by the label
-                // instead of taking 100% of the card width: a fixed-width input plus inline
-                // buttons overflowed the detail pane at 720x560 (and worse at 520x400), pushing
-                // the buttons outside the scroll viewport. `.min_w(0.0)` lets the column shrink
-                // below its content width at narrow window sizes.
-                col()
-                    .key(format!("{id}-text-edit"))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .child(
-                        text_input(&state.settings.text_draft.editor, type_::BODY)
-                            .key(format!("{id}-text-input"))
-                            .label(&label)
-                            .w_full()
-                            .h(28.0)
-                            .on_edit(|state: &mut crate::State| {
-                                state.settings.text_draft.editor_mut()
-                            }),
-                    )
-                    .child(
-                        row()
-                            .key(format!("{id}-text-actions"))
-                            .w_full()
-                            .gap(6.0)
-                            .justify_end()
-                            .child(
-                                small_button_tx(
-                                    format!("{id}-text-save"),
-                                    "Save",
-                                    palette,
-                                    move |state: &mut State, _| {
-                                        let typed = state.settings.text_draft.editor.text.clone();
-                                        commit_value(
-                                            state,
-                                            &schema,
-                                            serde_json::Value::String(typed),
-                                        );
-                                        state.settings.cancel_text_edit();
-                                    },
-                                    true,
-                                )
-                                .h(26.0)
-                                .px(8.0),
-                            )
-                            .child(
-                                small_button(
-                                    format!("{id}-text-cancel"),
-                                    "Cancel",
-                                    palette,
-                                    |state: &mut State| state.settings.cancel_text_edit(),
-                                    false,
-                                )
-                                .h(26.0)
-                                .px(8.0),
-                            ),
-                    )
+                text_edit_row(
+                    &id,
+                    &label,
+                    &state.settings.text_draft.editor,
+                    schema,
+                    palette,
+                )
             } else {
                 let id = id.clone();
                 let current = value.as_str().unwrap_or("").to_owned();
@@ -1166,36 +1178,67 @@ fn field_row(
                 .min_w(0.0)
                 .truncate(),
         ),
-    };
+    }
+}
 
+/// The shared two-column card body: label + control type on the left, editor on the right.
+fn field_card_body(
+    field: &clipboard_core::settings_inventory::FieldDef,
+    editor: El,
+    palette: Palette,
+) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .key(format!("{}-label", field.id))
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&field.label)
+                        .font(type_::BODY)
+                        .color(palette.text_primary)
+                        .truncate(),
+                )
+                .child(
+                    text(field.control.clone())
+                        .font(type_::LABEL)
+                        .color(palette.text_faint)
+                        .truncate(),
+                ),
+        )
+        .child(editor.w(0.0).grow(1.0).min_w(0.0))
+}
+
+/// Renders one field from the generated 163-field inventory. Read-only `info`/`custom` fields are
+/// shown as text; editable fields use a type-appropriate editor backed by that field's schema.
+fn field_row(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    // `capture.sourceMapping` is a read-only placeholder replaced by an honest explanation card
+    // (see `source_mapping_info_card`), not hidden — keep that distinction from `hidden_placeholder`.
+    if field.id == "capture.sourceMapping" {
+        return source_mapping_info_card(field, palette);
+    }
+    if let Some(hidden) = hidden_placeholder(&field.id) {
+        return hidden;
+    }
+    if !field.is_editable() {
+        return info_field_row(field, palette);
+    }
+    let default = field.default.clone().unwrap_or(serde_json::json!(null));
+    let value = state.settings.values.get(&field.id, &default);
+    let editor = field_editor(state, field, &value, palette);
     setting_card_with(
-        &format!("field-{id}"),
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(12.0)
-            .center_y()
-            .child(
-                col()
-                    .key(format!("{id}-label"))
-                    .w(0.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(label)
-                            .font(type_::BODY)
-                            .color(palette.text_primary)
-                            .truncate(),
-                    )
-                    .child(
-                        text(field.control.clone())
-                            .font(type_::LABEL)
-                            .color(palette.text_faint)
-                            .truncate(),
-                    ),
-            )
-            .child(editor.w(0.0).grow(1.0).min_w(0.0)),
+        &format!("field-{}", field.id),
+        field_card_body(field, editor, palette),
         palette,
     )
 }
