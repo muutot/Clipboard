@@ -67,6 +67,23 @@ impl HistoryReader {
         Ok(Self { connection })
     }
 
+    /// Number of non-deleted items, matching the released CLI's `stats` output
+    /// (`src-tauri/src/cli/mod.rs:181-184`) and repository query
+    /// (`src-tauri/src/storage/repository/impls.rs:719-732`).
+    pub fn item_count(&self) -> Result<u32, HistoryError> {
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM clipboard_items WHERE deleted = 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| HistoryError::Query(error.to_string()))?;
+        u32::try_from(count).map_err(|_| {
+            HistoryError::Query(format!("clipboard item count overflows u32: {count}"))
+        })
+    }
+
     /// Non-deleted rows, newest use first, with an optional case-insensitive query over title and
     /// text preview. `limit` is clamped to 1–500, matching the released build's page size cap.
     pub fn list(
@@ -96,7 +113,8 @@ impl HistoryReader {
     }
 
     /// Same query as [`Self::list_filtered`] with `now_ms` injected, so relative-date tests can use
-    /// a fixed instant instead of the wall clock.
+    /// a fixed instant instead of the wall clock. Keeps the UTC frame (`offset_minutes = 0`); see
+    /// [`Self::list_filtered_at_offset`] for local-timezone date phrases.
     fn list_filtered_at(
         &self,
         query: Option<&str>,
@@ -104,6 +122,23 @@ impl HistoryReader {
         kind: Option<&str>,
         limit: u32,
         now_ms: i64,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
+        self.list_filtered_at_offset(query, favorite_only, kind, limit, now_ms, 0)
+    }
+
+    /// Like [`Self::list_filtered_at`] with an explicit local UTC offset in minutes (east of UTC,
+    /// e.g. `+480` for Asia/Shanghai), so relative-date phrases use the caller's local calendar day
+    /// boundaries. `offset_minutes` is injected by the caller (main.rs): `std` cannot read the
+    /// Windows local offset and this crate stays timezone-agnostic. `created_at_ms` values in the
+    /// DB remain raw UTC, so the window is converted back to UTC by the date parser.
+    pub fn list_filtered_at_offset(
+        &self,
+        query: Option<&str>,
+        favorite_only: bool,
+        kind: Option<&str>,
+        limit: u32,
+        now_ms: i64,
+        offset_minutes: i64,
     ) -> Result<Vec<HistoryRow>, HistoryError> {
         let limit = limit.clamp(1, 500);
         // Whitespace-separated terms are ANDed (F10); each term matches title, text or source app
@@ -119,7 +154,9 @@ impl HistoryReader {
         // first phrase supplies the single window applied by the query.
         let mut date_spans: Vec<(usize, usize, (i64, i64))> = Vec::new();
         let mut cursor = 0;
-        while let Some((offset, count, window)) = find_date_phrase(&tokens[cursor..], now_ms) {
+        while let Some((offset, count, window)) =
+            find_date_phrase_at(&tokens[cursor..], now_ms, offset_minutes)
+        {
             let start = cursor + offset;
             date_spans.push((start, count, window));
             cursor = start + count;
@@ -425,19 +462,26 @@ fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// Recognize one whitespace-delimited date phrase, returning its token span and a half-open
-/// `[start_ms, end_ms)` window. `now_ms` is injected so this is a pure calculation: no system
-/// clock and no timezone database are consulted here. The semantics follow the released build's
-/// `src/lib/utils/search/date-query.ts`, interpreted in the caller's UTC/local frame.
+/// Recognize one whitespace-delimited date phrase, returning a half-open `[start_ms, end_ms)`
+/// window in raw UTC milliseconds. `now_ms` and `offset_minutes` are injected, so this is a pure
+/// calculation: no system clock and no timezone database are consulted here. `offset_minutes` is
+/// the caller's local UTC offset east of UTC (e.g. `+480` for Asia/Shanghai); it must be injected
+/// by main.rs because `std` cannot read the Windows local offset. A fixed offset is used (no DST
+/// table), matching the released build's `startOfDay`/`startOfMonth` local-calendar semantics.
 ///
 /// Covers day, week and month phrases. `end_ms` is the start of the first excluded calendar unit,
 /// which keeps every window half-open and avoids the millisecond rounding of the released
-/// `endOfDay`. Month boundaries use integer civil-calendar arithmetic on the injected `now_ms`
-/// (epoch day 0 = 1970-01-01, a Thursday); no timezone database or chrono dependency is involved.
-pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
+/// `endOfDay`. Month boundaries use integer civil-calendar arithmetic (epoch day 0 = 1970-01-01,
+/// a Thursday); no chrono dependency is involved. The window is computed on a "pseudo-local"
+/// timeline (`now_ms + offset`) and then shifted back to UTC so it can be compared directly with
+/// the raw `created_at_ms` values in the database.
+pub fn parse_relative_date_at(query: &str, now_ms: i64, offset_minutes: i64) -> Option<(i64, i64)> {
     const DAY_MS: i64 = 86_400_000;
     let token = query.trim().to_ascii_lowercase();
-    let today_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+    let offset_ms = offset_minutes.saturating_mul(60_000);
+    // Shift into the caller's local frame so the integer calendar below sees local midnight and
+    // local month boundaries, exactly as the released JS `date-query.ts` does with `startOfDay`.
+    let local_now_ms = now_ms.saturating_add(offset_ms);
 
     // Howard Hinnant's proleptic-Gregorian conversion, integer-only. Kept local to this function
     // so no other function in the module changes; both directions are exact over the day range
@@ -468,11 +512,12 @@ pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
         era * 146_097 + doe - 719_468
     }
 
-    // First instant of a month in the injected frame. Working on (year, month) pairs makes the
+    // First instant of a month in the local frame. Working on (year, month) pairs makes the
     // December/January rollover and short months (e.g. March 31 -> February 1) need no special
     // casing, unlike subtracting a fixed number of days.
     let first_of_month = |year: i64, month: i64| days_from_civil(year, month, 1) * DAY_MS;
-    let (year, month, _) = civil_from_days(now_ms.div_euclid(DAY_MS));
+    let today_start = local_now_ms.div_euclid(DAY_MS) * DAY_MS;
+    let (year, month, _) = civil_from_days(local_now_ms.div_euclid(DAY_MS));
     let this_month_start = first_of_month(year, month);
     let (next_year, next_month) = if month == 12 {
         (year + 1, 1)
@@ -487,33 +532,47 @@ pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
     };
     let last_month_start = first_of_month(prev_year, prev_month);
 
-    match token.as_str() {
-        "今天" | "today" => Some((today_start, today_start + DAY_MS)),
-        "昨天" | "yesterday" => Some((today_start - DAY_MS, today_start)),
+    // Compute the window in the local frame, then convert both bounds back to raw UTC.
+    let (start_local, end_local) = match token.as_str() {
+        "今天" | "today" => (today_start, today_start + DAY_MS),
+        "昨天" | "yesterday" => (today_start - DAY_MS, today_start),
         "本周" | "这周" | "this week" => {
             // 1970-01-01 was a Thursday. Shifting the epoch day by 3 makes weekday 0 = Monday, so
             // `rem_euclid(7)` is the number of whole days since this week's Monday.
-            let days_since_monday = (now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
+            let days_since_monday = (local_now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
             let week_start = today_start - days_since_monday * DAY_MS;
-            Some((week_start, today_start + DAY_MS))
+            (week_start, today_start + DAY_MS)
         }
         "上周" | "last week" => {
-            let days_since_monday = (now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
+            let days_since_monday = (local_now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
             let last_week_start = today_start - (days_since_monday + 7) * DAY_MS;
-            Some((last_week_start, last_week_start + 7 * DAY_MS))
+            (last_week_start, last_week_start + 7 * DAY_MS)
         }
-        "本月" | "这个月" | "this month" => Some((this_month_start, next_month_start)),
-        "上月" | "上个月" | "last month" => Some((last_month_start, this_month_start)),
-        _ => None,
-    }
+        "本月" | "这个月" | "this month" => (this_month_start, next_month_start),
+        "上月" | "上个月" | "last month" => (last_month_start, this_month_start),
+        _ => return None,
+    };
+    Some((
+        start_local.saturating_sub(offset_ms),
+        end_local.saturating_sub(offset_ms),
+    ))
 }
 
-/// Locate the first date phrase in `tokens`, if any. `parse_relative_date` handles a single
-/// token; two-word English phrases ("this week" / "last week" / "this month" / "last month") are
-/// joined here before lookup so their tokens are consumed together. The join is deliberately
-/// narrow: only a known `this`/`last` + `week`/`month` pair is recognized, so ordinary words are
-/// still left for the LIKE terms.
-fn find_date_phrase(tokens: &[&str], now_ms: i64) -> Option<(usize, usize, (i64, i64))> {
+/// UTC-frame wrapper for [`parse_relative_date_at`] (offset = 0). Kept for existing callers and
+/// tests; use the `_at` variant when the caller knows the local UTC offset.
+pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
+    parse_relative_date_at(query, now_ms, 0)
+}
+
+/// Locate the first date phrase in `tokens`, if any, using the caller's local UTC offset. Two-word
+/// English phrases ("this week" / "last week" / "this month" / "last month") are joined here before
+/// lookup so their tokens are consumed together. The join is deliberately narrow: only a known
+/// `this`/`last` + `week`/`month` pair is recognized, so ordinary words are still left for LIKE.
+fn find_date_phrase_at(
+    tokens: &[&str],
+    now_ms: i64,
+    offset_minutes: i64,
+) -> Option<(usize, usize, (i64, i64))> {
     for (index, first) in tokens.iter().enumerate() {
         let first_lower = first.to_ascii_lowercase();
         if matches!(first_lower.as_str(), "this" | "last")
@@ -522,16 +581,22 @@ fn find_date_phrase(tokens: &[&str], now_ms: i64) -> Option<(usize, usize, (i64,
             let second_lower = second.to_ascii_lowercase();
             if matches!(second_lower.as_str(), "week" | "month") {
                 let phrase = format!("{first_lower} {second_lower}");
-                if let Some(window) = parse_relative_date(&phrase, now_ms) {
+                if let Some(window) = parse_relative_date_at(&phrase, now_ms, offset_minutes) {
                     return Some((index, 2, window));
                 }
             }
         }
-        if let Some(window) = parse_relative_date(first, now_ms) {
+        if let Some(window) = parse_relative_date_at(first, now_ms, offset_minutes) {
             return Some((index, 1, window));
         }
     }
     None
+}
+
+/// UTC-frame wrapper for [`find_date_phrase_at`] (offset = 0). Kept for existing tests.
+#[cfg(test)]
+fn find_date_phrase(tokens: &[&str], now_ms: i64) -> Option<(usize, usize, (i64, i64))> {
+    find_date_phrase_at(tokens, now_ms, 0)
 }
 
 #[cfg(test)]
@@ -599,6 +664,93 @@ mod tests {
         assert_eq!(end - start, DAY_MS);
         // The upper bound is exclusive.
         assert_eq!(end, now_ms);
+    }
+
+    #[test]
+    fn parse_relative_date_at_plus_480_shifts_local_calendar_window() {
+        const DAY_MS: i64 = 86_400_000;
+        const OFFSET_MINUTES: i64 = 480; // Asia/Shanghai, UTC+8
+        let offset_ms = OFFSET_MINUTES * 60_000;
+        // 2026-08-25T04:00:00Z == 2026-08-25 12:00 local at UTC+8. The previous UTC-midnight test
+        // instant was 1_787_616_000_000; four hours later sits in the *same* local calendar day.
+        let now_ms = 1_787_616_000_000 + 4 * 3_600_000;
+
+        // Old UTC-frame wrapper: calendar day starts at 2026-08-25T00:00Z.
+        let (utc_start, utc_end) = parse_relative_date("today", now_ms).expect("UTC today");
+        assert_eq!(utc_start, 1_787_616_000_000);
+        assert_eq!(utc_end, utc_start + DAY_MS);
+
+        // UTC+8 frame: local midnight is 2026-08-25T00:00+08 == 2026-08-24T16:00Z, exactly 8h
+        // earlier than the UTC-frame start. This is the semantic fix for F11.
+        let (local_start, local_end) =
+            parse_relative_date_at("today", now_ms, OFFSET_MINUTES).expect("local today");
+        assert_eq!(local_start, utc_start - offset_ms);
+        assert_eq!(local_end, utc_end - offset_ms);
+        assert_eq!(local_end - local_start, DAY_MS);
+        assert_ne!(
+            local_start, utc_start,
+            "+480 window must differ from UTC window"
+        );
+
+        // "昨天"/"yesterday" shifts by the same 8 hours and stays half-open.
+        let (local_yday_start, local_yday_end) =
+            parse_relative_date_at("昨天", now_ms, OFFSET_MINUTES).expect("local yesterday");
+        assert_eq!(local_yday_start, local_start - DAY_MS);
+        assert_eq!(local_yday_end, local_start);
+        let (utc_yday_start, utc_yday_end) =
+            parse_relative_date("yesterday", now_ms).expect("UTC yesterday");
+        assert_eq!(local_yday_start, utc_yday_start - offset_ms);
+        assert_eq!(local_yday_end, utc_yday_end - offset_ms);
+
+        // offset = 0 must reproduce the old wrapper exactly (backward compatibility).
+        assert_eq!(
+            parse_relative_date_at("今天", now_ms, 0),
+            parse_relative_date("今天", now_ms)
+        );
+    }
+
+    #[test]
+    fn list_filtered_at_offset_applies_local_window_to_created_at() {
+        const DAY_MS: i64 = 86_400_000;
+        const OFFSET_MINUTES: i64 = 480;
+        let offset_ms = OFFSET_MINUTES * 60_000;
+        let now_ms = 1_787_616_000_000 + 4 * 3_600_000; // 2026-08-25 12:00 local (UTC+8)
+        // Local "today" window in UTC: [Aug24 16:00Z, Aug25 16:00Z).
+        // UTC "today" window:            [Aug25 00:00Z, Aug26 00:00Z).
+        let local_only = now_ms - 6 * 3_600_000; // Aug24 22:00Z -> local today, not UTC today
+        let utc_only = now_ms + 13 * 3_600_000; // Aug25 17:00Z -> UTC today, not local today
+        let in_both = now_ms; // Aug25 04:00Z -> in both windows
+        assert!(local_only >= 1_787_616_000_000 - offset_ms && local_only < now_ms);
+        assert!(utc_only >= 1_787_616_000_000 && utc_only < now_ms + DAY_MS);
+
+        let (root, connection) = fixture(
+            "tz-filter",
+            &[
+                ("local-only", "alpha note", "body", local_only, false),
+                ("utc-only", "alpha note", "body", utc_only, false),
+                ("in-both", "alpha note", "body", in_both, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+
+        // With the caller-injected +480 offset, only rows in the local calendar day survive.
+        let ids: Vec<String> = reader
+            .list_filtered_at_offset(Some("今天"), false, None, 100, now_ms, OFFSET_MINUTES)
+            .expect("local today query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["in-both", "local-only"]);
+
+        // With offset 0 the old UTC-frame semantics are preserved.
+        let ids: Vec<String> = reader
+            .list_filtered_at_offset(Some("今天"), false, None, 100, now_ms, 0)
+            .expect("UTC today query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["utc-only", "in-both"]);
+        drop(connection);
     }
 
     #[test]
@@ -814,6 +966,35 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["yesterday"], "date + text terms are ANDed");
         drop(connection);
+    }
+
+    #[test]
+    fn item_count_counts_only_live_rows() {
+        let (root, connection) = fixture(
+            "item-count",
+            &[
+                ("a", "Alpha", "one", 100, false),
+                ("b", "Beta", "two", 200, true),
+            ],
+        );
+        connection
+            .execute(
+                "INSERT INTO clipboard_items
+                 (id, kind, title, text_content, source_app, size_bytes, created_at_ms, last_used_at_ms, deleted)
+                 VALUES ('gone', 'text', 'deleted', 'body', 'fixture', 1, 300, 300, 1)",
+                [],
+            )
+            .expect("insert deleted fixture row");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        assert_eq!(reader.item_count().expect("count"), 2);
+        drop(connection);
+    }
+
+    #[test]
+    fn item_count_is_zero_for_an_empty_database() {
+        let (root, _connection) = fixture("item-count-empty", &[]);
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        assert_eq!(reader.item_count().expect("count"), 0);
     }
 
     #[test]
