@@ -635,7 +635,66 @@ impl SettingsState {
     }
 }
 
+/// Headless export of the preview's own writable store.
+///
+/// `CLIPBOARD_RUNE_EXPORT=<path>` makes the process dump `WriteStore::export_all()` as pretty JSON
+/// to `<path>` and `WriteStore::stats()` to a sibling `<stem>.stats.json`, then exit before any
+/// window, tray, shortcut or single-instance lock is created. Errors go to stderr and end the
+/// process with a non-zero status so a failed export is never mistaken for a successful one.
+///
+/// `data_root` is passed in so the same logic can be exercised with a temp `Paths` in a unit test;
+/// `main` supplies `Paths::resolve(None, None).data_root()` (the documented production root, which
+/// also honours `CLIPBOARD_RUNE_DATA_DIR` for disposable profiles).
+fn run_export(data_root: &std::path::Path, out_path: &std::path::Path) -> Result<(), String> {
+    let store = WriteStore::open(data_root).map_err(|error| error.to_string())?;
+    let export = store.export_all().map_err(|error| error.to_string())?;
+    let stats = store.stats().map_err(|error| error.to_string())?;
+    let export_json = serde_json::to_vec_pretty(&export).map_err(|error| error.to_string())?;
+    // `StoreStats` is a plain read-only count struct without a Serialize impl; build the JSON
+    // from its public fields here so the core crate stays untouched.
+    let stats_value = serde_json::json!({
+        "total_items": stats.total_items,
+        "deleted_items": stats.deleted_items,
+        "favorite_items": stats.favorite_items,
+        "total_bytes": stats.total_bytes,
+    });
+    let stats_json = serde_json::to_vec_pretty(&stats_value).map_err(|error| error.to_string())?;
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(out_path, &export_json).map_err(|error| error.to_string())?;
+
+    let mut stats_path = out_path.to_path_buf();
+    let stem = out_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("export");
+    stats_path.set_file_name(format!("{stem}.stats.json"));
+    std::fs::write(&stats_path, &stats_json).map_err(|error| error.to_string())?;
+
+    println!(
+        "exported {} item(s) to {} (stats: {})",
+        export["items"].as_array().map_or(0, Vec::len),
+        out_path.display(),
+        stats_path.display()
+    );
+    Ok(())
+}
+
 fn main() {
+    // A headless export runs before every GUI side effect: no app id, no single-instance claim, no
+    // config/logger, no window, no tray and no global shortcut. This makes the capability usable
+    // from a script and verifiable on this machine without opening a window.
+    if let Some(out_path) = std::env::var_os("CLIPBOARD_RUNE_EXPORT") {
+        let data_root = Paths::resolve(None, None).data_root().to_path_buf();
+        if let Err(error) = run_export(&data_root, std::path::Path::new(&out_path)) {
+            eprintln!("clipboard-rune export failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     rune::set_app_id(APP_ID);
     // Headless verification (`--snap` / `--tree`) must be able to run alongside a real preview or
     // the released app; claiming the single-instance lock would make those gates fail for the
@@ -1360,5 +1419,45 @@ mod tests {
             elapsed.as_millis() < 16,
             "a 10,000-row frame took {elapsed:?}; the M1 budget is 16 ms"
         );
+    }
+
+    /// Headless export is pure file logic: no Rune runtime, window or event loop. It writes the
+    /// snapshot and a sibling stats file from the preview store, and both must describe the rows
+    /// that were actually captured (items/tags/version in the export, counts in the stats).
+    #[test]
+    fn headless_export_writes_snapshot_and_sibling_stats() {
+        let scratch = test_support::scratch("headless-export");
+        let data_root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(data_root.clone()));
+        let store = WriteStore::open(paths.data_root()).expect("open preview store");
+        let first = store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+        store.capture("beta", "test", true).expect("capture beta");
+        store.add_tag(&first.id, "work").expect("tag alpha");
+
+        let out_path = scratch.join("nested").join("export.json");
+        run_export(paths.data_root(), &out_path).expect("headless export");
+
+        let export_bytes = std::fs::read(&out_path).expect("export file exists");
+        let export: serde_json::Value =
+            serde_json::from_slice(&export_bytes).expect("export is JSON");
+        assert_eq!(export["version"], 1, "export carries a format version");
+        assert!(
+            export.get("tags").is_some_and(serde_json::Value::is_object),
+            "export carries a tags object"
+        );
+        let items = export["items"].as_array().expect("export carries items");
+        assert_eq!(items.len(), 2, "both captured rows are exported");
+        assert!(
+            items.iter().any(|item| item["text_content"] == "alpha"),
+            "first row present in export"
+        );
+
+        let stats_path = scratch.join("nested").join("export.stats.json");
+        let stats_bytes = std::fs::read(&stats_path).expect("stats file exists");
+        let stats: serde_json::Value = serde_json::from_slice(&stats_bytes).expect("stats is JSON");
+        assert_eq!(stats["total_items"], 2);
+        assert_eq!(stats["deleted_items"], 0);
     }
 }
