@@ -463,6 +463,7 @@ impl State {
         };
         let files =
             clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref());
+        let kind = clipboard_core::file_entries::FileSetKind::classify(&files, &detail.title);
         ContentSignals {
             storage_kind: match detail.kind.as_str() {
                 "link" => "link",
@@ -473,9 +474,7 @@ impl State {
             has_html: detail.has_html,
             has_rtf: detail.has_rtf,
             file_count: files.len(),
-            is_folder: files.len() == 1
-                && files[0].extension.is_empty()
-                && (detail.title.ends_with('/') || detail.title.ends_with('\\')),
+            is_folder: kind == clipboard_core::file_entries::FileSetKind::Folder,
         }
     }
 
@@ -935,6 +934,41 @@ mod tests {
             inventory.section("sync_s3").is_some(),
             "panel-extracted sync section included"
         );
+    }
+
+    #[test]
+    fn content_signals_uses_the_shared_file_set_classifier() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert_eq!(
+            state.content_signals().file_count,
+            0,
+            "no selection is a neutral signal"
+        );
+
+        state.detail = Some(clipboard_core::history::HistoryDetail {
+            title: "My Folder/".into(),
+            text: String::new(),
+            source_app: String::new(),
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            kind: "file".into(),
+            resource_path: String::new(),
+            has_html: false,
+            has_rtf: false,
+            metadata_json: Some(r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#.into()),
+        });
+        let signals = state.content_signals();
+        assert_eq!(signals.file_count, 1);
+        assert!(
+            signals.is_folder,
+            "folder flag comes from FileSetKind, not a second heuristic"
+        );
+        assert_eq!(signals.storage_kind, "file");
     }
 
     #[test]
