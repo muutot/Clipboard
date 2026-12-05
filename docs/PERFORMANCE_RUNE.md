@@ -21,9 +21,12 @@ test result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. The latest run is the
-**agent-70 verification of HEAD `d32abc9d`** (round 21): five gates green, **118 tests pass
-(27 app + 91 core)**, headless main window clean under a 198-character data path.
+per-commit "tests ok / clippy clean" line in the former dated log. The most recent full
+verification was **agent-118's unified run at HEAD `9fd7c27a`**: 144 tests pass (36 app + 108
+core), one tooling release build, eight headless combinations clean (zero overflow, warnings=[]).
+Since then several independently verified feature units landed (CSV/plain-text export, date
+phrases, overlay detail pane, CLI/API health, etc.); the next unified gate run will refresh this
+statement. Older per-round counts below are retained only as historical evidence.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -92,8 +95,9 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 
 Latest runtime / fixture facts worth retaining:
 
-- **Five gates green, 97 tests (24 app + 73 core)** is the current count; older totals (94, 95,
-  90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
+- **Latest full run: 144 tests (36 app + 108 core)** at HEAD `9fd7c27a`, all five gates green
+  (agent-118). Older totals (97, 94, 90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical and
+  intentionally omitted.
 - **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
   absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
   regression test; `rune/target/agent12-longpath/` holds the post-fix snap + tree.
