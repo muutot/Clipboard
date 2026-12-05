@@ -317,7 +317,7 @@ fn status_bar(state: &State, palette: Palette) -> El {
         format!("Database: {error}")
     } else {
         format!(
-            "{} rows · Alt+C shows · ↑↓ navigate · Enter copies · Esc hides · data: {}",
+            "{} rows · Ctrl+Alt+Shift+C shows · ↑↓ navigate · Enter copies · Esc hides · data: {}",
             state.rows.len(),
             state.data_root
         )

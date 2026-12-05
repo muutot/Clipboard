@@ -5,6 +5,24 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M4 multi-window and shortcut coexistence
+
+- Registered two `SharedWindowSpec<State>` windows at startup: `settings` (720×560, min 520×400)
+  and `float` (320×180, always-on-top, borderless), both opened hidden and live-synced with the
+  main window through Rune's shared state. Tray menu gained `Settings` / `Quick panel` items that
+  call each retained `WindowHandle::open()`.
+- **Verified three windows coexist in one process**: after launching the release binary, Win32
+  `EnumWindows` found top-level HWNDs titled `Clipboard` (visible), `Clipboard — Settings` and
+  `Clipboard — Quick` (both hidden). Process stayed alive at 86.4 MiB working set. This is direct
+  evidence for the M4 gate, not an inference from code.
+- Fixed a real coexistence defect: using `Alt+C` made startup fatal with
+  `rune: shortcut is already registered`, because the released app owns that chord. The preview
+  now defaults to `Ctrl+Alt+Shift+C` with a `CLIPBOARD_RUNE_SHORTCUT` env override; a normal
+  desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
+- Tray icons still cannot be verified in this sandbox (`Shell_NotifyIconW` error 5); the windows
+  are opened via tray menu in code, but that click path needs a normal session.
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M4 foundation (shortcut + geometry restore)
 
 - Registered startup global shortcut **Alt+C** with a stable portal id

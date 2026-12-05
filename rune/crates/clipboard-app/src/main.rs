@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod palette;
+mod secondary;
 #[cfg(test)]
 mod test_support;
 mod tokens;
@@ -23,8 +24,8 @@ use clipboard_core::history_write::WriteStore;
 use clipboard_core::logging::{Level, Logger};
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
-    App, AppHandle, AppSpec, CloseResponse, Key, KeyEvent, TextEdit, Tray, TrayEvent, TrayIcon,
-    TrayItem, TraySpec, WindowBackdrop, WindowOptions,
+    App, AppHandle, AppSpec, CloseResponse, Key, KeyEvent, SharedWindowSpec, TextEdit, Tray,
+    TrayEvent, TrayIcon, TrayItem, TraySpec, WindowBackdrop, WindowOptions,
 };
 
 /// Reverse-DNS identifier for the preview build (ADR-06).
@@ -323,8 +324,10 @@ fn main() {
         )
     };
 
+    let accelerator =
+        std::env::var("CLIPBOARD_RUNE_SHORTCUT").unwrap_or_else(|_| "Ctrl+Alt+Shift+C".to_owned());
     let mut app = App::new(spec).global_shortcut_named(
-        "Alt+C",
+        &accelerator,
         "com.clipboard.desktop.rune.show",
         "Show Clipboard preview",
         on_show_shortcut,
@@ -375,6 +378,43 @@ fn main() {
             .on_close_request(|_, _| CloseResponse::Close);
     }
 
+    // M4: two secondary windows sharing State. Rune keeps them live-synced with the main window,
+    // and closing either leaves the app and the other windows alive (three windows coexist).
+    // They are opened hidden so the preview still starts with just the main window; the tray/view
+    // can open them by key later when the full settings UI lands.
+    let settings = SharedWindowSpec::new(
+        "settings",
+        "Clipboard — Settings",
+        (720.0, 560.0),
+        secondary::settings_view,
+    )
+    .min_size((520.0, 400.0))
+    .on_key(secondary::secondary_key)
+    .keep_running()
+    .options(WindowOptions {
+        visible: false,
+        borderless: false,
+        ..WindowOptions::default()
+    });
+    let settings_window = app.shared_window(settings);
+
+    let float_panel = SharedWindowSpec::new(
+        "float",
+        "Clipboard — Quick",
+        (320.0, 180.0),
+        secondary::float_view,
+    )
+    .on_key(secondary::secondary_key)
+    .keep_running()
+    .options(WindowOptions {
+        visible: false,
+        borderless: true,
+        always_on_top: true,
+        min_size: Some((240.0, 120.0)),
+        ..WindowOptions::default()
+    });
+    let float_window = app.shared_window(float_panel);
+
     let state = State::new(
         config.clone(),
         source.display().to_string(),
@@ -400,7 +440,7 @@ fn main() {
     let app = app.on_ready(move |_| {
         let errors = ready_handle.take_shortcut_errors();
         if errors.is_empty() {
-            ready_logger.info("[m4] global shortcut Alt+C registered");
+            ready_logger.info("[m4] global shortcut registered");
             return;
         }
         let summary = errors
@@ -414,7 +454,12 @@ fn main() {
         });
     });
 
-    let tray = make_tray(handle, Arc::clone(&logger));
+    let tray = make_tray(
+        handle,
+        Arc::clone(&logger),
+        settings_window.clone(),
+        float_window.clone(),
+    );
     if tray.is_none() {
         logger.warn("[m1] no system tray available; window can still be closed from the view");
     }
@@ -467,7 +512,12 @@ impl State {
     }
 }
 
-fn make_tray(handle: AppHandle<State>, logger: Arc<Logger>) -> Option<Tray> {
+fn make_tray(
+    handle: AppHandle<State>,
+    logger: Arc<Logger>,
+    settings_window: rune::WindowHandle,
+    float_window: rune::WindowHandle,
+) -> Option<Tray> {
     let icon = match TrayIcon::from_png_resized(
         include_bytes!("../../../../src-tauri/icons/32x32.png"),
         32,
@@ -484,6 +534,8 @@ fn make_tray(handle: AppHandle<State>, logger: Arc<Logger>) -> Option<Tray> {
         .menu(vec![
             TrayItem::action("show", "Show window"),
             TrayItem::action("hide", "Hide window"),
+            TrayItem::action("settings", "Settings"),
+            TrayItem::action("float", "Quick panel"),
             TrayItem::Separator,
             TrayItem::action("quit", "Quit preview"),
         ]);
@@ -495,8 +547,12 @@ fn make_tray(handle: AppHandle<State>, logger: Arc<Logger>) -> Option<Tray> {
         TrayEvent::Menu(id) => match id.as_str() {
             "show" => handle.open(),
             "hide" => handle.hide(),
+            // M4: secondary windows are opened by their retained WindowHandle. `open()` shows the
+            // same tree; closing either window does not quit the app (SharedWindowSpec semantics).
+            "settings" => settings_window.open(),
+            "float" => float_window.open(),
             "quit" => handle.quit(),
-            _ => event_logger.warn(&format!("[m1] unknown tray action: {id}")),
+            _ => event_logger.warn(&format!("[m4] unknown tray action: {id}")),
         },
         _ => {}
     })
@@ -504,8 +560,12 @@ fn make_tray(handle: AppHandle<State>, logger: Arc<Logger>) -> Option<Tray> {
     .ok()
 }
 
-/// Global Alt+C: show/focus the main window from any application. Registered at startup; a
-/// conflict is surfaced via `take_shortcut_errors` in `on_ready` rather than being swallowed.
+/// Global shortcut: show/focus the main window from any application.
+///
+/// The released app already owns `Alt+C` (`keyboard-defaults.json`), and Rune treats a
+/// registration conflict as a fatal startup error. ADR-06 requires both builds to coexist, so the
+/// preview uses a distinct chord by default and allows an env override for local testing. The
+/// accelerator is read once in `main`; the handler only uses the shared `AppHandle`.
 fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
     if let Some(handle) = &state.handle {
         handle.open();
