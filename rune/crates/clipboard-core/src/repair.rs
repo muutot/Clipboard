@@ -85,10 +85,19 @@ pub fn check_integrity(conn: &Connection) -> Result<IntegrityReport, RepairError
 /// is belt and braces so even a future edit that issues a write statement here fails instead of
 /// damaging a user's history. The file is closed when this function returns.
 pub fn check_integrity_file(path: &Path) -> Result<IntegrityReport, RepairError> {
+    let connection = open_read_only_guarded(path)?;
+    check_integrity(&connection)
+}
+
+/// Opens `path` read-only with the concurrent-writer guard. Shared with the unit test so the
+/// applied pragmas are verified on the real production connection setup.
+fn open_read_only_guarded(path: &Path) -> Result<Connection, RepairError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)?;
-    connection.execute_batch("PRAGMA query_only = ON;")?;
-    check_integrity(&connection)
+    // Wait for a concurrent writer instead of failing instantly with SQLITE_BUSY. The released
+    // build writes this same file; 5s matches `src-tauri/src/storage/recovery.rs`.
+    connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
+    Ok(connection)
 }
 
 /// Outcome of an FTS reindex request.
@@ -229,6 +238,37 @@ mod tests {
                 .is_err(),
             "query_only must reject writes on the connection used for the check"
         );
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_connection_has_busy_timeout_and_query_only() {
+        // Structural proof of the concurrent-writer guard: the opened file connection must carry
+        // both pragmas. A timing-based "waits instead of failing" test would depend on wall-clock
+        // scheduling and be flaky; reading the pragmas back is deterministic and proves the exact
+        // setting that makes SQLite wait rather than return SQLITE_BUSY immediately.
+        let dir = crate::test_support::scratch("repair-file-busy-timeout");
+        let path = dir.join("guarded.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE items (id TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+        let conn = super::open_read_only_guarded(&path).unwrap();
+
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        let query_only: i64 = conn
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            timeout, 5000,
+            "busy_timeout must hold when a writer is active"
+        );
+        assert_eq!(query_only, 1, "read-only guard must remain in place");
+
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }

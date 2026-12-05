@@ -131,11 +131,11 @@ pub struct OcrResult {
     pub model_version: String,
     pub language: Option<String>,
     /// Recognised full text. This is the released contract's `full_text`
-    /// (`ocr_result.rs:31`); the task brief's `text` is kept as an alias field
-    /// so both naming conventions are available.
+    /// (`ocr_result.rs:31`) and the single authoritative text field. The task
+    /// brief's `text` JSON name is accepted on input via a serde alias, so a
+    /// caller can never desynchronise two copies of the same text.
+    #[serde(alias = "text")]
     pub full_text: String,
-    /// Alias of `full_text` for the task brief's `text` field name.
-    pub text: String,
     pub blocks: Vec<OcrTextBlock>,
     pub image_hash: String,
     pub created_at_ms: i64,
@@ -159,7 +159,6 @@ impl OcrResult {
             model_version: String::new(),
             language: None,
             full_text: String::new(),
-            text: String::new(),
             blocks: Vec::new(),
             image_hash: image_hash.into(),
             created_at_ms,
@@ -193,7 +192,6 @@ impl OcrResult {
         result.model_version = model_version.into();
         result.language = language.map(str::to_owned);
         result.full_text = text.into();
-        result.text = result.full_text.clone();
         result.blocks = blocks;
         result.completed_at_ms = Some(created_at_ms);
         result
@@ -214,11 +212,6 @@ impl OcrResult {
         result
     }
 
-    /// Whether no further transition is expected.
-    pub fn is_terminal(&self) -> bool {
-        self.status.is_terminal()
-    }
-
     /// Text of a successful result; `None` for pending/processing/failed.
     ///
     /// An empty `Some("")` for a completed result with no recognised text is
@@ -229,11 +222,6 @@ impl OcrResult {
         } else {
             None
         }
-    }
-
-    /// Alias of `success_text()` for the task brief's `text` naming.
-    pub fn text(&self) -> Option<&str> {
-        self.success_text()
     }
 
     /// Whether a completed result carries no text and no blocks.
@@ -286,20 +274,20 @@ mod tests {
     fn result_status_state_machine() {
         let mut result = OcrResult::pending("r1", "item1", "hash1", 1000);
         assert_eq!(result.status, OcrStatus::Pending);
-        assert!(!result.is_terminal());
+        assert!(!result.status.is_terminal());
         assert_eq!(result.success_text(), None);
         assert!(!result.is_empty());
 
         result.status = OcrStatus::Processing;
-        assert!(!result.is_terminal());
+        assert!(!result.status.is_terminal());
 
         result.status = OcrStatus::Completed;
-        assert!(result.is_terminal());
+        assert!(result.status.is_terminal());
         assert_eq!(result.success_text(), Some(""));
         assert!(result.is_empty());
 
         result.status = OcrStatus::Failed;
-        assert!(result.is_terminal());
+        assert!(result.status.is_terminal());
         assert_eq!(result.success_text(), None);
     }
 
@@ -361,11 +349,28 @@ mod tests {
         assert!(json.contains("\"itemId\":\"item2\""));
         assert!(json.contains("\"modelVersion\":\"v6-small\""));
         assert!(json.contains("\"fullText\":\"你好\""));
-        assert!(json.contains("\"text\":\"你好\""));
+        // Only one text field is emitted: the old duplicated `text` key must be gone
+        // (the nested block's own `text` field is unrelated).
+        assert!(!json.contains("\"text\":\"你好\""));
         let back: OcrResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back, result);
         assert_eq!(back.success_text(), Some("你好"));
         assert!(!back.is_empty());
+    }
+
+    #[test]
+    fn result_deserializes_legacy_text_key_into_full_text() {
+        // The released task-brief JSON used `text` instead of `fullText`; the serde
+        // alias keeps that payload readable while `full_text` stays the sole field.
+        let json = r#"{
+            "id": "r5", "itemId": "item5", "status": "completed", "engine": "ppocr",
+            "modelVersion": "v6-small", "language": null, "text": "legacy text",
+            "blocks": [], "imageHash": "hash5", "createdAtMs": 5000,
+            "completedAtMs": 5000, "errorMessage": null
+        }"#;
+        let result: OcrResult = serde_json::from_str(json).unwrap();
+        assert_eq!(result.full_text, "legacy text");
+        assert_eq!(result.success_text(), Some("legacy text"));
     }
 
     #[test]
@@ -374,7 +379,7 @@ mod tests {
         assert_eq!(result.status, OcrStatus::Failed);
         assert_eq!(result.error_message.as_deref(), Some("engine crashed"));
         assert_eq!(result.completed_at_ms, Some(3000));
-        assert!(result.is_terminal());
+        assert!(result.status.is_terminal());
         assert_eq!(result.success_text(), None);
     }
 
@@ -385,9 +390,7 @@ mod tests {
         assert!(result.is_empty());
         assert_eq!(result.success_text(), Some(""));
         result.full_text = "recognized".to_owned();
-        result.text = result.full_text.clone();
         assert!(!result.is_empty());
         assert_eq!(result.success_text(), Some("recognized"));
-        assert_eq!(result.text(), Some("recognized"));
     }
 }

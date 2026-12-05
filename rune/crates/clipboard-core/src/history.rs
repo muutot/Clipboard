@@ -58,8 +58,11 @@ impl HistoryReader {
         let connection = Connection::open_with_flags(path, flags)
             .map_err(|error| HistoryError::Open(path.display().to_string(), error.to_string()))?;
         // Belt and braces: even a `INSERT` issued by a future edit of this module fails.
+        // `busy_timeout` keeps a read-only query from failing instantly with SQLITE_BUSY when the
+        // released Tauri build is writing the same file; 5s matches the released source
+        // (`src-tauri/src/storage/database.rs::configure_connection`).
         connection
-            .execute_batch("PRAGMA query_only = ON;")
+            .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
             .map_err(|error| HistoryError::Open(path.display().to_string(), error.to_string()))?;
         Ok(Self { connection })
     }
@@ -197,10 +200,7 @@ impl HistoryReader {
         };
 
         let sql = format!(
-            "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
-                    COALESCE(substr(text_content, 1, 2048), ''),
-                    COALESCE(source_app, ''), COALESCE(is_favorite, 0),
-                    COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)
+            "SELECT {LIST_COLUMNS}
              FROM clipboard_items
              WHERE deleted = 0
                AND (?1 = 0 OR is_favorite = 1)
@@ -259,10 +259,7 @@ impl HistoryReader {
             "COALESCE(last_used_at_ms, created_at_ms)"
         };
         let sql = format!(
-            "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
-                    COALESCE(substr(text_content, 1, 2048), ''),
-                    COALESCE(source_app, ''), COALESCE(is_favorite, 0),
-                    COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)
+            "SELECT {LIST_COLUMNS}
              FROM clipboard_items
              WHERE deleted = 1
                AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\' OR source_app LIKE ?1 ESCAPE '\\')
@@ -399,8 +396,13 @@ impl std::fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
+/// SELECT column list shared by the live and deleted history queries. Kept next to
+/// [`map_history_row`] because the positional `row.get(n)` indices there are bound to this exact
+/// order — editing one place now cannot silently misalign the other.
+const LIST_COLUMNS: &str = "id, COALESCE(kind, ''), COALESCE(title, ''), COALESCE(substr(text_content, 1, 2048), ''), COALESCE(source_app, ''), COALESCE(is_favorite, 0), COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)";
+
 /// Shared SELECT row mapping for live and deleted history queries. Uses the same column order as
-/// both `list_filtered` and `list_deleted`.
+/// both `list_filtered` and `list_deleted` (via [`LIST_COLUMNS`]).
 fn map_history_row(row: &rusqlite::Row<'_>) -> Result<HistoryRow, rusqlite::Error> {
     Ok(HistoryRow {
         id: row.get(0)?,
