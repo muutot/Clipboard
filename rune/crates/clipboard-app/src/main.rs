@@ -58,6 +58,9 @@ struct State {
     store: Option<WriteStore>,
     use_preview: bool,
     last_action: Option<String>,
+    // M4: AppHandle is stored so a global shortcut (a plain fn handler) can show/focus the window.
+    handle: Option<AppHandle<State>>,
+    shortcut_status: Option<String>,
 }
 
 impl State {
@@ -87,6 +90,8 @@ impl State {
             store,
             use_preview: false,
             last_action: None,
+            handle: None,
+            shortcut_status: None,
         };
         state.refresh();
         state
@@ -318,7 +323,12 @@ fn main() {
         )
     };
 
-    let mut app = App::new(spec);
+    let mut app = App::new(spec).global_shortcut_named(
+        "Alt+C",
+        "com.clipboard.desktop.rune.show",
+        "Show Clipboard preview",
+        on_show_shortcut,
+    );
     let handle = app.handle();
 
     let mut options = WindowOptions {
@@ -330,8 +340,26 @@ fn main() {
         always_on_top: config.general.always_on_top,
         ..WindowOptions::default()
     };
-    if let (Some(x), Some(y)) = (config.window.x, config.window.y) {
-        options.position = Some((x, y));
+    if let Some(rect) = clipboard_core::geometry::WindowRect::from_config(
+        config.window.x,
+        config.window.y,
+        config.window.width,
+        config.window.height,
+    ) {
+        // The released build persists `outer_position()` (physical pixels), the same space Rune's
+        // `WindowOptions::position` documents. Clamp to the current displays so a saved window
+        // cannot land off-screen after a monitor change (M4).
+        let areas: Vec<clipboard_core::geometry::WorkArea> = rune::displays()
+            .iter()
+            .map(|display| clipboard_core::geometry::WorkArea {
+                x: display.position.0,
+                y: display.position.1,
+                width: display.size.0,
+                height: display.size.1,
+            })
+            .collect();
+        let restored = rect.clamped_to(&areas);
+        options.position = Some((restored.x, restored.y));
     }
     app = app.window_options(options);
 
@@ -360,7 +388,31 @@ fn main() {
         state.rows.len(),
         state.history_error
     ));
-    let app = app.init(move || state);
+    let init_handle = handle.clone();
+    let app = app.init(move || {
+        let mut state = state;
+        state.handle = Some(init_handle.clone());
+        state
+    });
+
+    let ready_handle = handle.clone();
+    let ready_logger = Arc::clone(&logger);
+    let app = app.on_ready(move |_| {
+        let errors = ready_handle.take_shortcut_errors();
+        if errors.is_empty() {
+            ready_logger.info("[m4] global shortcut Alt+C registered");
+            return;
+        }
+        let summary = errors
+            .iter()
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        ready_logger.warn(&format!("[m4] global shortcut failed: {summary}"));
+        ready_handle.update(move |state, _| {
+            state.shortcut_status = Some(summary.clone());
+        });
+    });
 
     let tray = make_tray(handle, Arc::clone(&logger));
     if tray.is_none() {
@@ -450,6 +502,14 @@ fn make_tray(handle: AppHandle<State>, logger: Arc<Logger>) -> Option<Tray> {
     })
     .map_err(|error| error_logger.warn(&format!("[m1] tray unavailable: {error}")))
     .ok()
+}
+
+/// Global Alt+C: show/focus the main window from any application. Registered at startup; a
+/// conflict is surfaced via `take_shortcut_errors` in `on_ready` rather than being swallowed.
+fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
+    if let Some(handle) = &state.handle {
+        handle.open();
+    }
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {

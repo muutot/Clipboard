@@ -311,11 +311,13 @@ fn detail_pane(state: &State, palette: Palette) -> El {
 }
 
 fn status_bar(state: &State, palette: Palette) -> El {
-    let status = if let Some(error) = &state.history_error {
+    let status = if let Some(error) = &state.shortcut_status {
+        format!("Shortcut conflict: {error}")
+    } else if let Some(error) = &state.history_error {
         format!("Database: {error}")
     } else {
         format!(
-            "{} rows · ↑↓ navigate · Enter copies · Esc hides · data: {}",
+            "{} rows · Alt+C shows · ↑↓ navigate · Enter copies · Esc hides · data: {}",
             state.rows.len(),
             state.data_root
         )

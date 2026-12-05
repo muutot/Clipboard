@@ -5,6 +5,22 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M4 foundation (shortcut + geometry restore)
+
+- Registered startup global shortcut **Alt+C** with a stable portal id
+  (`com.clipboard.desktop.rune.show`). Its handler shows/focuses the main window via the stored
+  `AppHandle`. Registration errors (e.g. `ShortcutError::Conflict`) are read in `on_ready`, logged,
+  and surfaced in the status bar as `Shortcut conflict: ...` instead of being swallowed.
+- Added `clipboard_core::geometry`: pure window-rect restore with the released build's 730×500
+  minimum and work-area clamping. Saved bounds now come from `conf.json` and are clamped to the
+  current displays before being applied, so a window saved on a large monitor cannot reopen
+  off-screen after a monitor change. 5 unit tests cover partial/undersized/offscreen cases.
+- Tray menu already provides show/hide/quit from M0; login item and a true settings/float window
+  are not implemented yet. Multi-window and shortcut-conflict UI need a normal desktop session:
+  the sandbox blocks `Shell_NotifyIconW` (error 5) and has no real input, so those remain
+  `unverified` rather than claimed green.
+- `cargo test --workspace`: 50 tests pass; clippy/fmt clean; release build succeeds.
+
 ## 2026-12-05 — M3 foundation (tokens + settings schema)
 
 - Added `tokens.rs`: the full `app.css` colour-token set (36 colours) as overridable data, with a

@@ -5,6 +5,7 @@
 //! milestones (`rune_adaptor.md` §4.2, §11).
 
 pub mod config;
+pub mod geometry;
 pub mod history;
 pub mod history_write;
 pub mod logging;
