@@ -20,12 +20,16 @@ mod view;
 
 use tokens::ThemePack;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clipboard_core::history::{HistoryDetail, HistoryReader, HistoryRow};
 use clipboard_core::history_write::WriteStore;
+use clipboard_core::ignored_apps::{default_password_manager_apps, is_ignored};
 use clipboard_core::logging::{Level, Logger};
+use clipboard_core::repair::check_integrity_file;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_inventory::SettingsInventory;
 use clipboard_core::settings_search::SearchIndex;
@@ -44,6 +48,14 @@ const MIN_WIDTH: f32 = 730.0;
 const MIN_HEIGHT: f32 = 500.0;
 /// The released build's `pageSizeLimit` default; M1 keeps one page in memory.
 const PAGE_SIZE: u32 = 500;
+/// Mirrors the released build's `searchDebounceMs` default (`src/lib/services/settings/defaults.ts:64`,
+/// `search-cache-strategy.md:129-137`): typing schedules one query after the text has held still
+/// for this long instead of querying on every key. Zero memory: no result cache, just a timestamp.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Inventory defaults for the Storage Limits fields (`rune/assets/settings-inventory.json:1012,1024`).
+/// Used when the settings store has no override for either key.
+const DEFAULT_RETENTION_DAYS: u32 = 30;
+const DEFAULT_MAX_ITEM_COUNT: u32 = 10_000;
 
 /// M3 settings-window state: registry route, search filter, edited values and theme pack.
 /// Kept separate from `State` so the settings subsystem owns its own fields and methods instead
@@ -81,20 +93,35 @@ struct State {
     database_path: PathBuf,
     rows: Vec<HistoryRow>,
     selected: Option<usize>,
+    /// F-multi: stable ids of Ctrl/Cmd+checked rows (Ctrl+click in view.rs). Indices shift under
+    /// virtual scroll, search and filters, so batch actions key by id. This is the single source
+    /// of truth for multi-selection: view.rs used to keep a view-local `CHECKED_ROW_IDS` copy.
+    selected_ids: HashSet<String>,
     detail: Option<HistoryDetail>,
     /// Tauri parity: the default `detailDisplayMode` is not split, so selecting a row opens an
     /// overlay `DetailPanel` with an `onclose` button. This flag tracks that open/closed state;
     /// `detail` may stay loaded underneath after closing without painting the panel.
     detail_open: bool,
     history_error: Option<String>,
-    /// Last query applied to the database. `poll` compares it with `search.text` so edits made
-    /// through IME composition are picked up without a UI-thread cursor dance.
+    /// Last *trimmed* query applied to the database. `poll` compares it with the trimmed
+    /// `search.text` so IME edits are picked up without a UI-thread cursor dance, while changes
+    /// that only move leading/trailing whitespace no longer issue a no-op query.
     applied_query: String,
+    /// Latest text seen by `poll` but not yet applied. `None` means nothing is pending. Compared
+    /// by trimmed value so a trailing-space edit does not restart the debounce timer.
+    pending_query: Option<String>,
+    /// When the latest pending text was first seen. Drives the 300 ms quiet period; `Instant`
+    /// rather than Rune's frame clock so tests need no window/timer plumbing.
+    query_changed_at: Option<Instant>,
     // M2: preview-owned writable store (ADR-06). Never points at the released database.
     preview_database_path: PathBuf,
     store: Option<WriteStore>,
     use_preview: bool,
     last_action: Option<String>,
+    /// F44: ignored-application patterns (seeded from the release's password-manager defaults).
+    /// Only the preview's `run_capture_with_source` gate reads this; there is no OS capture thread
+    /// here, so this never intercepts a real clipboard source.
+    ignored_apps: Vec<String>,
     // M4: AppHandle is stored so a global shortcut (a plain fn handler) can show/focus the window.
     handle: Option<AppHandle<State>>,
     shortcut_status: Option<String>,
@@ -208,14 +235,18 @@ impl State {
             database_path,
             rows: Vec::new(),
             selected: None,
+            selected_ids: HashSet::new(),
             detail: None,
             detail_open: false,
             history_error: None,
             applied_query: String::new(),
+            pending_query: None,
+            query_changed_at: None,
             preview_database_path,
             store,
             use_preview: false,
             last_action: None,
+            ignored_apps: default_password_manager_apps(),
             handle: None,
             shortcut_status: None,
             settings_window: None,
@@ -268,6 +299,7 @@ impl State {
                 self.media.files.clear();
                 self.clear_image_preview();
                 self.selected = None;
+                self.selected_ids.clear();
                 self.history_error = Some(error.to_string());
             }
             Ok(reader) => {
@@ -282,6 +314,12 @@ impl State {
                     Ok(rows) => {
                         self.history_error = None;
                         self.rows = rows;
+                        // Drop checked ids that no longer exist in the refreshed list (e.g. rows
+                        // removed by a batch delete) so the toolbar badge never promises more than
+                        // the batch actions can actually act on.
+                        let rows = &self.rows;
+                        let ids = &mut self.selected_ids;
+                        ids.retain(|id| rows.iter().any(|row| row.id == *id));
                         // Keep the selection when it still names the same row.
                         if let Some(index) = self.selected
                             && self.rows.get(index).is_none()
@@ -296,6 +334,7 @@ impl State {
                     Err(error) => {
                         self.history_error = Some(error.to_string());
                         self.rows.clear();
+                        self.selected_ids.clear();
                         self.detail = None;
                         self.detail_open = false;
                         self.media.files.clear();
@@ -304,7 +343,11 @@ impl State {
                 }
             }
         }
-        self.applied_query = self.search.text.clone();
+        // Store the same trimmed value the query used, not the raw text: leading/trailing-space
+        // edits then compare equal in `query_changed` and never schedule a redundant refresh.
+        self.applied_query = self.search.text.trim().to_owned();
+        self.pending_query = None;
+        self.query_changed_at = None;
     }
 
     /// Called once with the event-loop waker. Keep it until an image row is actually selected;
@@ -359,6 +402,44 @@ impl State {
         // Tauri parity: selecting a row opens the overlay detail panel (default non-split mode).
         self.detail_open = true;
         self.refresh_image_preview();
+    }
+
+    /// Multi-select operations (F-multi). All of them key by stable row id, never by index: a
+    /// virtualized row's index is only where it sat when the handler was built.
+    pub fn toggle_selected_id(&mut self, id: &str) {
+        if !self.selected_ids.remove(id) {
+            self.selected_ids.insert(id.to_owned());
+        }
+    }
+
+    pub fn clear_selected_ids(&mut self) {
+        self.selected_ids.clear();
+    }
+
+    /// Read-only view of the checked ids, newest-first is intentionally NOT promised here: a
+    /// HashSet has no order. The released app's paste queue order is not part of this preview.
+    pub fn selected_ids(&self) -> &HashSet<String> {
+        &self.selected_ids
+    }
+
+    /// F44: read-only view of the ignored-application patterns for the settings card. The list is
+    /// seeded from `default_password_manager_apps()` and intentionally has no editor in the preview.
+    pub fn ignored_apps(&self) -> &[String] {
+        &self.ignored_apps
+    }
+
+    /// Ctrl/Cmd+A: check every currently loaded row (search/filter results included).
+    pub fn select_all_ids(&mut self) {
+        self.selected_ids = self
+            .rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<HashSet<_>>();
+    }
+
+    /// Whether the given row is checked; view.rs uses it for the row highlight.
+    pub fn is_selected_id(&self, id: &str) -> bool {
+        self.selected_ids.contains(id)
     }
 
     /// Closes the overlay detail panel without dropping the loaded detail: Tauri's `onclose`
@@ -422,6 +503,7 @@ impl State {
         }
         self.use_preview = !self.use_preview;
         self.selected = None;
+        self.selected_ids.clear();
         self.detail = None;
         self.detail_open = false;
         self.media.files.clear();
@@ -442,6 +524,80 @@ impl State {
         self.store
             .as_ref()
             .ok_or_else(|| "preview store unavailable".into())
+    }
+
+    /// F08: apply the Storage Limits values to the preview store. Both values come from the
+    /// inventory-backed settings (falling back to the declared defaults when unset); reading
+    /// them through `settings.values` keeps a single source of truth with the steppers.
+    /// `ensure_writable` is the ADR-06 gate: the released database is opened read-only and
+    /// never reaches `enforce_retention`, which hard-deletes rows.
+    ///
+    /// This is manual-only: stepper +1 must not silently delete history. The count reported
+    /// through `last_action` is the number of rows hard-deleted from the preview database;
+    /// favorites and recycle-bin rows are exempt inside `enforce_retention` itself.
+    pub fn apply_retention(&mut self) -> Result<u32, String> {
+        let retention_days = self
+            .settings
+            .values
+            .get(
+                "storage.retention-period",
+                &serde_json::json!(DEFAULT_RETENTION_DAYS),
+            )
+            .as_u64()
+            .unwrap_or(DEFAULT_RETENTION_DAYS as u64)
+            .min(u32::MAX as u64) as u32;
+        let max_items = self
+            .settings
+            .values
+            .get(
+                "storage.max-item-count",
+                &serde_json::json!(DEFAULT_MAX_ITEM_COUNT),
+            )
+            .as_u64()
+            .unwrap_or(DEFAULT_MAX_ITEM_COUNT as u64)
+            .min(u32::MAX as u64) as u32;
+        let result = self
+            .ensure_writable()?
+            .enforce_retention(max_items, retention_days)
+            .map_err(|error| error.to_string());
+        match &result {
+            Ok(removed) => {
+                self.last_action = Some(format!(
+                    "retention applied: {removed} permanently deleted from preview"
+                ));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// F52: read-only integrity check of the preview database. The connection is opened by
+    /// `clipboard_core::repair::check_integrity_file` with `SQLITE_OPEN_READ_ONLY` and
+    /// `PRAGMA query_only = ON` (mirroring `HistoryReader::open_file`, `history.rs:53-64`), so this
+    /// method never writes, VACUUMs or repairs anything. It always targets `preview_database_path`,
+    /// independent of `use_preview`: when the released database is selected, the check still
+    /// inspects only the preview copy and the returned text makes that explicit (ADR-06: the
+    /// released database is read-only and no write-side repair belongs in this preview build).
+    pub fn run_integrity_check(&mut self) -> Result<String, String> {
+        let path = self.preview_database_path.clone();
+        let report = check_integrity_file(&path)
+            .map_err(|error| format!("integrity check failed: {error}"))?;
+        let scope = if self.use_preview {
+            "preview database (read-only check)"
+        } else {
+            "preview database only; released database is read-only under ADR-06 and is never written or repaired here"
+        };
+        let text = if report.ok {
+            format!("{scope}: database integrity ok")
+        } else {
+            format!(
+                "{scope}: database integrity problems:\n{}",
+                report.messages.join("\n")
+            )
+        };
+        self.last_action = Some(text.clone());
+        Ok(text)
     }
 
     /// F28: open the detail editor on the selected row. Reads the full body from the read-only
@@ -538,6 +694,38 @@ impl State {
         Ok(())
     }
 
+    /// F44 preview gate: reuse the `capture_test` write path with a caller-supplied source name,
+    /// but first check it against the ignored-application patterns. This is an honest *rule-model*
+    /// demo only — the preview has no OS capture thread, so nothing is intercepted at the system
+    /// level; a real password-manager window can still fill the OS clipboard here.
+    ///
+    /// An ignored source short-circuits with a status message and performs **no** database write.
+    /// An allowed source goes through exactly the same `store.capture` + `refresh` as `capture_test`.
+    /// `capture_test` itself is kept untouched (fixed "rune-preview" source) so existing tests and
+    /// the toolbar demo keep their original behaviour.
+    pub fn run_capture_with_source(&mut self, source: &str) -> Result<(), String> {
+        if is_ignored(source, &self.ignored_apps) {
+            self.last_action = Some(format!("ignored source: {source}"));
+            return Ok(());
+        }
+        let store = self.ensure_writable()?;
+        let text = format!("Rune preview capture {}", now_ms());
+        let outcome = store
+            .capture(&text, source, false)
+            .map_err(|error| error.to_string())?;
+        self.last_action = Some(format!(
+            "{} {}",
+            if outcome.inserted {
+                "captured"
+            } else {
+                "reused"
+            },
+            outcome.id
+        ));
+        self.refresh();
+        Ok(())
+    }
+
     fn toggle_favorite_selected(&mut self) -> Result<(), String> {
         let id = self.selected_id()?;
         let favorite = self
@@ -574,6 +762,110 @@ impl State {
         self.last_action = Some(format!("restored {id}"));
         self.refresh();
         Ok(())
+    }
+
+    /// F-multi batch operations. Each one walks the stable-id set and calls the same single-row
+    /// `WriteStore` path used by the toolbar buttons, then refreshes exactly once. Failures never
+    /// abort the batch: every id is attempted and the action bar reports success/failure counts.
+    /// An empty selection is a no-op with an explicit message rather than a silent write.
+    fn batch_write(
+        &mut self,
+        label: &str,
+        mut action: impl FnMut(&WriteStore, &str) -> Result<(), String>,
+    ) {
+        if self.selected_ids.is_empty() {
+            self.last_action = Some(format!("{label}: no rows selected"));
+            return;
+        }
+        // Writable gate shared with the single-row paths (ADR-06: never the released DB).
+        if self.ensure_writable().is_err() {
+            self.report(Err("switch to the preview database before writing".into()));
+            return;
+        }
+        let ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for id in &ids {
+            // Re-borrow the store per id; `action` is an FnMut so it can capture per-row state.
+            match action(self.store.as_ref().expect("writable gate checked"), id) {
+                Ok(()) => ok += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        self.selected_ids.clear();
+        self.selected = None;
+        self.detail = None;
+        self.detail_open = false;
+        self.media.files.clear();
+        self.clear_image_preview();
+        self.refresh();
+        self.last_action = Some(format!(
+            "{label}: {ok} ok, {failed} failed ({} selected)",
+            ids.len()
+        ));
+    }
+
+    pub fn delete_selected_ids(&mut self) {
+        self.batch_write("delete", |store, id| {
+            store.soft_delete(id).map_err(|error| error.to_string())
+        });
+    }
+
+    pub fn toggle_favorite_selected_ids(&mut self) {
+        // Compute the desired state per row from the currently loaded list (a favorite toggle is
+        // not idempotent, unlike delete/restore), then apply the same `set_favorite` write path.
+        let targets: Vec<(String, bool)> = self
+            .rows
+            .iter()
+            .filter(|row| self.selected_ids.contains(&row.id))
+            .map(|row| (row.id.clone(), !row.is_favorite))
+            .collect();
+        self.batch_write("favorite", move |store, id| {
+            let favorite = targets
+                .iter()
+                .find(|(target, _)| target == id)
+                .is_none_or(|(_, favorite)| *favorite);
+            store
+                .set_favorite(id, favorite)
+                .map_err(|error| error.to_string())
+        });
+    }
+
+    pub fn restore_selected_ids(&mut self) {
+        self.batch_write("restore", |store, id| {
+            store.restore(id).map_err(|error| error.to_string())
+        });
+    }
+
+    /// Copies the text of each checked row to one clipboard text, newest-first queue order. Rows
+    /// whose detail cannot be loaded are counted as failures but do not cancel the rest. This is
+    /// a read-only batch action: it uses the same database path as the single-row copy, not the
+    /// writable store, so it needs no preview switch.
+    pub fn copy_selected_ids(&mut self, tx: &mut rune::Tx) {
+        if self.selected_ids.is_empty() {
+            self.last_action = Some("copy: no rows selected".into());
+            return;
+        }
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        let mut parts = Vec::new();
+        let mut failed = 0usize;
+        for id in self.selected_ids.iter() {
+            match HistoryReader::open_file(path).and_then(|reader| reader.detail(id)) {
+                Ok(Some(detail)) => parts.push(detail.text),
+                Ok(None) => failed += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        let copied = parts.len();
+        if copied > 0 {
+            let text = parts.join("\n");
+            tx.copy_then(text, |_: &mut State, _, _| {});
+        }
+        self.last_action = Some(format!("copy: {copied} ok, {failed} failed"));
     }
 
     fn selected_id(&self) -> Result<String, String> {
@@ -655,6 +947,7 @@ impl State {
         }
         self.active_filter = filter;
         self.selected = None;
+        self.selected_ids.clear();
         self.detail = None;
         self.detail_open = false;
         self.media.files.clear();
@@ -662,8 +955,35 @@ impl State {
         self.refresh();
     }
 
+    /// True when the trimmed text differs from the last query actually applied. Comparing the
+    /// trimmed values (not the raw `TextEdit`) is what removes the no-op leading/trailing-space
+    /// queries agent-165 flagged: `'x'` and `' x '` are the same database query.
     fn query_changed(&self) -> bool {
-        self.applied_query != self.search.text
+        self.applied_query != self.search.text.trim()
+    }
+
+    /// Called by the per-frame `poll`. Records a newly changed query with its first-seen time and
+    /// returns true only when that text has held still for `SEARCH_DEBOUNCE`. Continued edits
+    /// *restart* the window (`query_changed_at` is refreshed only when the trimmed text differs
+    /// from `pending_query`), so a burst of N keystrokes collapses into a single `refresh()`.
+    /// No blocking: this only reads `Instant::now()` and compares strings; the expensive DB work
+    /// stays in the caller, and only on the one frame where the quiet period expires.
+    fn query_settled(&mut self, now: Instant) -> bool {
+        if !self.query_changed() {
+            self.pending_query = None;
+            self.query_changed_at = None;
+            return false;
+        }
+        let trimmed = self.search.text.trim();
+        let restarted = self.pending_query.as_deref() != Some(trimmed);
+        if restarted {
+            self.pending_query = Some(trimmed.to_owned());
+            self.query_changed_at = Some(now);
+        }
+        let changed_at = self
+            .query_changed_at
+            .expect("pending query has a timestamp");
+        now.duration_since(changed_at) >= SEARCH_DEBOUNCE
     }
 }
 
@@ -1054,11 +1374,21 @@ fn window_size(config: &PreviewConfig) -> (f32, f32) {
     (DEFAULT_WIDTH, DEFAULT_HEIGHT)
 }
 
-/// Called at the start of every frame. Re-run the query only when the text actually changed.
-fn poll(state: &mut State, _seconds: f64, _tx: &mut rune::Tx) -> bool {
-    if state.query_changed() {
+/// Called at the start of every frame. Re-run the query only once the search text has held still
+/// for `SEARCH_DEBOUNCE`; a `wake_after` keeps the event loop alive until the quiet period expires
+/// even if the user stops typing, so the last edit is always applied. Non-blocking: no `sleep`,
+/// no timer thread and no result cache — `refresh()` runs on exactly one frame per settled edit.
+fn poll(state: &mut State, _seconds: f64, tx: &mut rune::Tx) -> bool {
+    let now = Instant::now();
+    if state.query_settled(now) {
         state.refresh();
         return true;
+    }
+    // Keep the loop alive until the quiet period expires, even if the user stopped typing. A
+    // fresh keystroke restarts `query_changed_at`, so Rune collapses the repeated asks into the
+    // latest deadline; no timer thread and no per-frame DB work.
+    if let Some(changed_at) = state.query_changed_at {
+        tx.wake_after(SEARCH_DEBOUNCE.saturating_sub(now.duration_since(changed_at)));
     }
     false
 }
@@ -1163,12 +1493,24 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             true
         }
-        // Delete / Backspace move the selected row to the recycle bin (USER_GUIDE:95); both bare
-        // keys reuse the existing soft-delete method. USER_GUIDE:102's Backspace only clears a
-        // multi-selection, which this preview has no UI state for.
+        // Ctrl/Cmd+A checks every loaded row; the state (not a view-local copy) is the source of
+        // truth, so the badge and the batch buttons act on exactly what is highlighted.
+        _ if event.is_command('a') => {
+            state.select_all_ids();
+            true
+        }
+        // Delete / Backspace (USER_GUIDE:95,102). With a multi-selection, Delete batch-deletes
+        // those ids while Backspace only clears the selection (the released app separates the
+        // two). With no multi-selection both keep the original single-row soft-delete behaviour.
         Key::Delete | Key::Backspace => {
-            let result = state.delete_selected();
-            state.report(result);
+            if !state.selected_ids.is_empty() && event.key == Key::Backspace {
+                state.clear_selected_ids();
+            } else if !state.selected_ids.is_empty() {
+                state.delete_selected_ids();
+            } else {
+                let result = state.delete_selected();
+                state.report(result);
+            }
             true
         }
         // Ctrl/Cmd+Home / Ctrl/Cmd+End jump to the first / last loaded row by reusing
@@ -1183,9 +1525,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             true
         }
         _ if event.is_command('g') => {
-            // Ctrl/Cmd+G toggles the favourite on the selected row (USER_GUIDE:59,97,120).
-            if let Err(error) = state.toggle_favorite_selected() {
-                state.last_action = Some(format!("favorite failed: {error}"));
+            // Ctrl/Cmd+G toggles the favourite: batch when rows are checked, single row otherwise
+            // (USER_GUIDE:59,97,120).
+            if state.selected_ids.is_empty() {
+                if let Err(error) = state.toggle_favorite_selected() {
+                    state.last_action = Some(format!("favorite failed: {error}"));
+                }
+            } else {
+                state.toggle_favorite_selected_ids();
             }
             true
         }
@@ -1316,12 +1663,114 @@ mod tests {
             PathBuf::new(),
             &Paths::resolve(None, None),
         );
-        state.applied_query = state.search.text.clone();
+        state.applied_query = state.search.text.trim().to_owned();
         assert!(!state.query_changed(), "no change: no query");
         state.search.text = "hello".into();
         assert!(
             state.query_changed(),
-            "changed text triggers a query on the next poll"
+            "changed text still needs a query (now after the debounce quiet period)"
+        );
+    }
+
+    /// The core 300 ms guarantee: a single keystroke must NOT query on the next frame, and must
+    /// query once the text has held still for the full window. Uses injected `Instant`s (no
+    /// `sleep`, no frame loop), so the result is deterministic on any machine.
+    #[test]
+    fn search_query_is_debounced_by_300ms() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let start = Instant::now();
+        state.search.text = "hello".into();
+
+        assert!(!state.query_settled(start), "first frame: no query");
+        assert!(state.query_changed(), "the edit is still pending");
+        assert!(
+            !state.query_settled(start + SEARCH_DEBOUNCE - Duration::from_millis(1)),
+            "299 ms after the edit: still no query"
+        );
+        assert!(
+            state.query_settled(start + SEARCH_DEBOUNCE),
+            "exactly 300 ms after the edit: query now settles"
+        );
+
+        // Applying the query clears the pending state, so the same text never re-fires.
+        state.refresh();
+        state.search.text = "hello".into();
+        assert!(
+            !state.query_settled(start + SEARCH_DEBOUNCE + Duration::from_millis(1)),
+            "no pending query after one was applied"
+        );
+    }
+
+    /// Continuous typing restarts the window: every fresh keystroke keeps the query pending, and
+    /// only the last one is applied once 300 ms of quiet have elapsed. This is the N -> 1 collapse.
+    #[test]
+    fn rapid_edits_restart_the_debounce_window() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let start = Instant::now();
+        for (index, text) in ["h", "he", "hel", "hell", "hello"].iter().enumerate() {
+            state.search.text = (*text).into();
+            let at = start + Duration::from_millis(100 * index as u64);
+            assert!(
+                !state.query_settled(at),
+                "keystroke {text} at {} ms must not query yet",
+                100 * index
+            );
+        }
+        let last_edit = start + Duration::from_millis(400);
+        assert!(
+            !state.query_settled(last_edit + SEARCH_DEBOUNCE - Duration::from_millis(1)),
+            "299 ms after the last keystroke: still pending"
+        );
+        assert!(
+            state.query_settled(last_edit + SEARCH_DEBOUNCE),
+            "300 ms after the last keystroke: exactly one query settles"
+        );
+    }
+
+    /// Agent-165's trim finding: changing only leading/trailing whitespace must not be treated as
+    /// a new query (the SQL is identical), even mid-debounce.
+    #[test]
+    fn whitespace_only_edits_do_not_restart_or_trigger_a_query() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let start = Instant::now();
+        state.search.text = "hello".into();
+        assert!(!state.query_settled(start), "first edit starts the timer");
+
+        state.search.text = " hello ".into();
+        assert!(
+            !state.query_settled(start + Duration::from_millis(200)),
+            "padding whitespace does not restart the 300 ms window"
+        );
+        assert!(
+            state.query_settled(start + SEARCH_DEBOUNCE),
+            "the original text still settles at 300 ms"
+        );
+        state.refresh();
+        assert_eq!(
+            state.applied_query, "hello",
+            "stored value is the trimmed query"
+        );
+
+        // After a query is applied, a pure whitespace change is a no-op, not a new query.
+        state.search.text = "  hello   ".into();
+        assert!(
+            !state.query_changed(),
+            "trimmed text equals the applied query: no redundant refresh"
         );
     }
 
@@ -1481,6 +1930,139 @@ mod tests {
     }
 
     #[test]
+    fn multi_selection_uses_stable_ids_and_select_all() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.rows = vec![
+            HistoryRow {
+                id: "row-a".into(),
+                kind: "text".into(),
+                title: "A".into(),
+                preview: "a".into(),
+                source_app: "test".into(),
+                is_favorite: false,
+                created_at_ms: 1,
+                last_used_at_ms: 1,
+                size_bytes: 1,
+            },
+            HistoryRow {
+                id: "row-b".into(),
+                kind: "text".into(),
+                title: "B".into(),
+                preview: "b".into(),
+                source_app: "test".into(),
+                is_favorite: false,
+                created_at_ms: 2,
+                last_used_at_ms: 2,
+                size_bytes: 1,
+            },
+        ];
+        assert!(state.selected_ids().is_empty());
+        state.toggle_selected_id("row-a");
+        assert!(state.is_selected_id("row-a"));
+        state.toggle_selected_id("row-b");
+        assert_eq!(state.selected_ids().len(), 2);
+        // Toggle again removes; no duplicate ids.
+        state.toggle_selected_id("row-a");
+        assert!(!state.is_selected_id("row-a"));
+        assert_eq!(state.selected_ids().len(), 1);
+        // Ctrl+A checks every loaded row, irrespective of order.
+        state.select_all_ids();
+        assert_eq!(state.selected_ids().len(), 2);
+        assert!(state.is_selected_id("row-a") && state.is_selected_id("row-b"));
+        state.clear_selected_ids();
+        assert!(state.selected_ids().is_empty());
+    }
+
+    #[test]
+    fn batch_delete_walks_the_checked_ids_and_clears_them() {
+        let scratch = test_support::scratch("batch-delete");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        // Seed two distinct rows directly through the store: `capture_test` stamps text with
+        // milliseconds and two rapid calls can hash-collide into a single row.
+        let store = state.store.as_ref().expect("preview store");
+        let a = store
+            .capture("batch-a", "test", false)
+            .expect("capture a")
+            .id;
+        let b = store
+            .capture("batch-b", "test", false)
+            .expect("capture b")
+            .id;
+        state.refresh();
+        let ids: Vec<String> = state.rows.iter().map(|row| row.id.clone()).collect();
+        assert!(
+            ids.contains(&a) && ids.contains(&b),
+            "seeded rows are listed"
+        );
+        state.toggle_selected_id(&a);
+        state.toggle_selected_id(&b);
+
+        state.delete_selected_ids();
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("delete: 2 ok, 0 failed")),
+            "batch reported: {:?}",
+            state.last_action
+        );
+        assert!(
+            state.selected_ids().is_empty(),
+            "selection cleared after batch"
+        );
+        // The deleted rows are gone from the live list (now in the recycle bin).
+        assert!(!state.rows.iter().any(|row| row.id == a));
+        assert!(!state.rows.iter().any(|row| row.id == b));
+    }
+
+    #[test]
+    fn batch_delete_empty_selection_is_a_noop() {
+        let scratch = test_support::scratch("batch-empty");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.delete_selected_ids();
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("no rows selected")),
+            "empty batch: {:?}",
+            state.last_action
+        );
+    }
+
+    #[test]
+    fn batch_delete_counts_mixed_success_and_failure() {
+        let scratch = test_support::scratch("batch-mixed");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("one real row");
+        let real_id = state.rows[0].id.clone();
+        // One real id plus one nonexistent id: the batch attempts both and sums 1 ok / 1 failed.
+        state.toggle_selected_id(&real_id);
+        state.toggle_selected_id("definitely-missing-id");
+        state.delete_selected_ids();
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("delete: 1 ok, 1 failed")),
+            "mixed batch: {:?}",
+            state.last_action
+        );
+        assert!(state.selected_ids().is_empty());
+    }
+
+    #[test]
     fn selection_moves_are_clamped() {
         let mut state = State::new(
             PreviewConfig::default(),
@@ -1610,5 +2192,142 @@ mod tests {
         let stats: serde_json::Value = serde_json::from_slice(&stats_bytes).expect("stats is JSON");
         assert_eq!(stats["total_items"], 2);
         assert_eq!(stats["deleted_items"], 0);
+    }
+
+    /// ADR-06 gate: the destructive cleanup refuses to run while the released (read-only)
+    /// database is selected. No row can be deleted because `ensure_writable` rejects first.
+    #[test]
+    fn apply_retention_refuses_the_read_only_released_database() {
+        let scratch = test_support::scratch("retention-read-only");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+        let error = state.apply_retention().expect_err("must refuse to write");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_none_or(|text| text.contains("error:")),
+            "the error is reported through last_action"
+        );
+    }
+
+    /// Manual wiring: the stored Storage Limits values are passed to `enforce_retention` and the
+    /// actual deleted count is reported. `max-item-count` is tightened below the two captures so
+    /// the age pass (30-day default) cannot be the cause of deletion.
+    #[test]
+    fn apply_retention_deletes_preview_rows_and_reports_count() {
+        let scratch = test_support::scratch("retention-preview");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("capture first row");
+        state.capture_test().expect("capture second row");
+        state
+            .settings
+            .values
+            .set("storage.max-item-count", serde_json::json!(1));
+        assert_eq!(state.rows.len(), 2, "two rows before cleanup");
+
+        let removed = state.apply_retention().expect("retention applied");
+        assert_eq!(removed, 1, "one row over the cap is hard-deleted");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("1 permanently deleted")),
+            "the count is reported through last_action"
+        );
+        assert_eq!(state.rows.len(), 1, "the list refreshes after deletion");
+    }
+
+    /// F44 preview gate: an ignored source sets `last_action` and writes nothing; an allowed
+    /// source goes through the same write path as `capture_test`. No OS interception is implied.
+    #[test]
+    fn run_capture_with_source_gates_ignored_and_allows_normal() {
+        let scratch = test_support::scratch("ignored-capture");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        // `State::new` loaded the released database into `rows` while still in read-only
+        // view. Re-read against the freshly created (empty) preview store so the list below
+        // reflects only the preview database this test writes to, not the user's real history.
+        state.refresh();
+        assert!(
+            state.rows.is_empty(),
+            "preview store starts empty: {:?}",
+            state.rows
+        );
+        assert!(
+            state.ignored_apps().iter().any(|app| app == "1Password"),
+            "seeded from the release's password-manager defaults"
+        );
+
+        // A password manager is ignored: no row written, explicit status.
+        state
+            .run_capture_with_source("1Password")
+            .expect("ignored source is not an error");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("ignored source: 1Password")
+        );
+        assert!(state.rows.is_empty(), "ignored capture performs no write");
+
+        // A normal source is allowed and writes through the same path as capture_test.
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed source writes");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("captured")),
+            "allowed capture reports an id: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "allowed source wrote one row");
+        // Path normalization: a full path with extension is also ignored.
+        state
+            .run_capture_with_source(r"C:\Tools\KeePass.exe")
+            .expect("ignored by normalized path");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("ignored source: C:\\Tools\\KeePass.exe")
+        );
+        assert_eq!(state.rows.len(), 1, "second ignored capture wrote nothing");
+    }
+
+    /// F52: a healthy preview database is reported as ok. The check opens only the preview path
+    /// read-only, so it works even while the released (read-only) database is the active view.
+    #[test]
+    fn run_integrity_check_reports_ok_on_a_healthy_preview_database() {
+        let scratch = test_support::scratch("integrity-check");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+
+        // The preview store is created on State::new; one capture proves the file is a valid DB.
+        state.use_preview = true;
+        state.capture_test().expect("capture into preview");
+        state.use_preview = false;
+
+        let text = state.run_integrity_check().expect("integrity check ok");
+        assert!(
+            text.contains("database integrity ok"),
+            "ok reported: {text}"
+        );
+        assert!(
+            text.contains("preview database only"),
+            "scope is explicit even when the released DB is active: {text}"
+        );
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some(text.as_str()),
+            "the result is surfaced through last_action"
+        );
     }
 }

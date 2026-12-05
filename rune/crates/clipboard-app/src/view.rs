@@ -37,6 +37,31 @@ thread_local! {
     static SUGGESTIONS_DISMISSED_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+// View-local source mapping rule set. The released app loads ordered user rules from the
+// `sourceMapping` config group (edited in Capture → Web source settings) and renames browser
+// captures via `resolveName` (`source-mapping.svelte.ts:39-58`). Rune's `State` has no rule field
+// and `main.rs` is not owned here, so the preview keeps the set empty: `resolve_source` then
+// returns the raw name verbatim and display is unchanged. This mirrors the suggestions thread-local
+// above; a future rule entry point can turn it into a `RefCell<Vec<…>>` without touching `State`.
+thread_local! {
+    static SOURCE_RULES: Vec<clipboard_core::source_map::SourceRule> = const { Vec::new() };
+}
+
+/// Apply the released app's ordered source-mapping rules to a raw source name. The rule slice is
+/// passed explicitly so the same path is unit-testable with real rules even though the preview's
+/// view-local set is empty. Domain rules match exact / `.` subdomain suffix, keyword rules use
+/// case-insensitive substring containment, and the first hit wins (`source_map.rs:68-90`).
+fn resolve_display_source(raw: &str, rules: &[clipboard_core::source_map::SourceRule]) -> String {
+    clipboard_core::source_map::resolve_source(raw, rules)
+}
+
+/// Preview display path: empty rule set means the raw `source_app` renders unchanged. Kept
+/// non-`pub` but reachable from the `ui_detail` child module via `super::display_source`, so the
+/// detail meta can route through the same resolver when its owner picks it up.
+fn display_source(raw: &str) -> String {
+    SOURCE_RULES.with(|rules| resolve_display_source(raw, rules))
+}
+
 fn dismiss_suggestions(state: &State) {
     SUGGESTIONS_DISMISSED_FOR.with(|slot| {
         *slot.borrow_mut() = Some(state.search.text.clone());
@@ -354,6 +379,19 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
                 .color(palette.text_faint)
                 .shrink_by(0.0),
         )
+        // Released BulkBar selection total (ClipboardCard.svelte:74-75 / bulk.svelte.ts:41):
+        // only painted while rows are checked, like the released bar, so the idle 520px toolbar
+        // keeps its fixed-width Hide/Quit controls. The count comes from the State-owned
+        // `selected_ids` set, the same set the batch Delete/Favorite/Restore buttons act on.
+        .child(if !state.selected_ids().is_empty() {
+            text(format!("{} selected", state.selected_ids().len()))
+                .key("m1-toolbar-selected")
+                .font(type_::LABEL)
+                .color(palette.accent)
+                .shrink_by(0.0)
+        } else {
+            el().key("m1-toolbar-selected-hidden")
+        })
         .child(secondary_button(
             "m1-open-settings",
             "Settings",
@@ -520,12 +558,14 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         return el().key("m1-row-missing");
     };
     let selected = state.selected == Some(index);
+    let checked = state.is_selected_id(&row.id);
     let id = row.id.clone();
 
     col()
         .key(format!("m1-row-{}", row.id))
         .role("button")
         .label(format!("{}, {}", row.title, row.preview))
+        .checked(selected || checked)
         .w_full()
         .h(ROW_HEIGHT - 6.0)
         .px(8.0)
@@ -535,7 +575,7 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         .radius(7.0)
         // Tauri ClipboardCard: transparent at rest, --hover-bg on hover, selection colour mixed
         // into the selected surface. Never a permanently elevated card.
-        .fill(if selected {
+        .fill(if selected || checked {
             palette.accent.alpha(0.14)
         } else {
             rune::Color::TRANSPARENT
@@ -544,7 +584,7 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         .press_fill(palette.hover_bg)
         .border(
             1.0,
-            if selected {
+            if selected || checked {
                 palette.accent.alpha(0.70)
             } else {
                 rune::Color::TRANSPARENT
@@ -552,7 +592,18 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
         )
         .hover_border(palette.border_color)
         .clip_rounded(7.0)
-        .on_press_tx(move |state: &mut State, _tx: &mut Tx| state.select_by_id(&id))
+        // Ctrl/Cmd+click toggles the row's checkbox highlight and leaves `state.selected` (and
+        // therefore the detail overlay) alone, matching the released `selectItem` branch
+        // (+page.svelte:1360-1363). A plain click still selects via `select_by_id`. `Tx::mods()`
+        // reports the modifiers held at press time in the pinned Rune rev.
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            let mods = tx.mods();
+            if mods.ctrl || mods.cmd {
+                state.toggle_selected_id(&id);
+            } else {
+                state.select_by_id(&id);
+            }
+        })
         // Tauri card hierarchy: title 13px (--font-size-cardTitle, inherited normal weight),
         // preview 11px (--font-size-cardPreview), meta 11px (--font-size-secondary).
         // Rune's coarsest type tokens are BODY 13/400, LABEL 12/500, SECTION 11.5/600,
@@ -564,8 +615,11 @@ fn history_row(state: &State, index: usize, palette: Palette) -> El {
             type_::SECTION,
             palette.text_secondary,
         ))
+        // Released cards resolve the web source display name through ordered mapping rules
+        // (`source-mapping.svelte.ts:39-58`); route the meta line through the same resolver.
+        // The preview rule set is empty, so this renders the raw `source_app` unchanged.
         .child(row_text(
-            &format!("{} · {}", row.kind, row.source_app),
+            &format!("{} · {}", row.kind, display_source(&row.source_app)),
             type_::SECTION,
             palette.text_faint,
         ))
@@ -779,26 +833,63 @@ fn action_bar(state: &State, palette: Palette) -> El {
                 .color(palette.accent)
                 .truncate(),
         )
-        .child(button("m2-switch", "Switch", palette, |state, _| {
+        .child(action_button("m2-switch", "Switch", palette, |state, _| {
             let result = state.toggle_preview();
             state.report(result);
         }))
-        .child(button("m2-capture", "Capture", palette, |state, _| {
-            let result = state.capture_test();
-            state.report(result);
+        .child(action_button(
+            "m2-capture",
+            "Capture",
+            palette,
+            |state, _| {
+                let result = state.capture_test();
+                state.report(result);
+            },
+        ))
+        .child(action_button("m2-copy", "Copy", palette, |state, tx| {
+            if state.selected_ids().is_empty() {
+                // Single-row path matches Enter / Ctrl+Shift+C: copy the open detail's text.
+                if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
+                    tx.copy_then(text, |_: &mut State, _, _| {});
+                }
+            } else {
+                state.copy_selected_ids(tx);
+            }
         }))
-        .child(button("m2-favorite", "Favorite", palette, |state, _| {
-            let result = state.toggle_favorite_selected();
-            state.report(result);
+        .child(action_button(
+            "m2-favorite",
+            "Favorite",
+            palette,
+            |state, _| {
+                if state.selected_ids().is_empty() {
+                    let result = state.toggle_favorite_selected();
+                    state.report(result);
+                } else {
+                    state.toggle_favorite_selected_ids();
+                }
+            },
+        ))
+        .child(action_button("m2-delete", "Delete", palette, |state, _| {
+            if state.selected_ids().is_empty() {
+                let result = state.delete_selected();
+                state.report(result);
+            } else {
+                state.delete_selected_ids();
+            }
         }))
-        .child(button("m2-delete", "Delete", palette, |state, _| {
-            let result = state.delete_selected();
-            state.report(result);
-        }))
-        .child(button("m2-restore", "Restore", palette, |state, _| {
-            let result = state.restore_selected();
-            state.report(result);
-        }))
+        .child(action_button(
+            "m2-restore",
+            "Restore",
+            palette,
+            |state, _| {
+                if state.selected_ids().is_empty() {
+                    let result = state.restore_selected();
+                    state.report(result);
+                } else {
+                    state.restore_selected_ids();
+                }
+            },
+        ))
         .child(el().key("m2-spacer").grow(1.0))
         .child(
             text(if action.is_empty() {
@@ -892,6 +983,44 @@ fn button(key: &'static str, label: &str, palette: Palette, action: fn(&mut Stat
         .child(text(label).font(type_::LABEL).color(palette.text_primary))
 }
 
+/// Action-bar button: same control as `button()` but elastic at narrow widths. The action bar
+/// owns seven buttons plus a DB label; at the 520px detail/fixture breakpoint their natural
+/// widths would push the row past the window. `.min_w(0).shrink()` lets each button yield space
+/// in proportion to its basis while keeping all seven mounted; `.truncate()` on the caption
+/// keeps the label inside the shrunken button. role/key/label/focus/action are unchanged, so
+/// headless gates still find and press every control.
+fn action_button(
+    key: &'static str,
+    label: &str,
+    palette: Palette,
+    action: fn(&mut State, &mut Tx),
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(palette.surface_bg)
+        .border(1.0, palette.border_color)
+        .hover_fill(palette.hover_bg)
+        .hover_border(palette.text_faint)
+        .press_fill(palette.hover_bg)
+        .on_press_tx(action)
+        .focusable(true)
+        .min_w(0.0)
+        .shrink()
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(palette.text_primary)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
 /// Toolbar entry that reopens a secondary shared window through its retained `WindowHandle`.
 /// Styled like the main window's new filters: transparent at rest, 7pt corners, accent border on
 /// hover, text truncates and the button never forces the 520px toolbar to overflow (Hide/Quit
@@ -968,9 +1097,10 @@ fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        row_text_line, search_input_width, short_data_root, suggestion_pools, theme_is_dark,
-        theme_label,
+        display_source, resolve_display_source, row_text_line, search_input_width, short_data_root,
+        suggestion_pools, theme_is_dark, theme_label,
     };
+    use clipboard_core::source_map::SourceRule;
 
     #[test]
     fn row_text_is_single_line_even_with_embedded_newlines() {
@@ -1060,6 +1190,38 @@ mod tests {
         // 520pt detail/fixture breakpoint still leaves a positive, clamped panel width.
         assert!(search_input_width(520.0, true) > 0.0);
         assert_eq!(search_input_width(50.0, true), 0.0);
+    }
+
+    #[test]
+    fn preview_display_source_is_raw_with_empty_rules() {
+        // No UI entry point edits the preview rule set yet, so the display path must be a
+        // byte-for-byte pass-through of the row's `source_app` (no fabricated rules).
+        assert_eq!(display_source("VS Code"), "VS Code");
+        assert_eq!(display_source("docs.example.com"), "docs.example.com");
+        assert_eq!(display_source(""), "");
+    }
+
+    #[test]
+    fn display_source_resolver_applies_first_matching_rule() {
+        // The same function the row/detail path uses honours the released app's ordered,
+        // first-hit-wins semantics when a rule set is supplied (domain + keyword kinds).
+        let rules = [
+            SourceRule::domain("example.com", "Example"),
+            SourceRule::keyword("pull request", "GH PRs"),
+        ];
+        assert_eq!(
+            resolve_display_source("docs.example.com", &rules),
+            "Example"
+        );
+        assert_eq!(
+            resolve_display_source("notexample.com", &rules),
+            "notexample.com"
+        );
+        assert_eq!(
+            resolve_display_source("Fix a PULL REQUEST", &rules),
+            "GH PRs"
+        );
+        assert_eq!(resolve_display_source("mozilla.org", &rules), "mozilla.org");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
 use rune::{El, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
 
+use super::display_source;
 use crate::State;
 use crate::palette::Palette;
 use crate::rich::{code_el, language_hint, markdown_el};
@@ -82,7 +83,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                 )
                 .child(text("·").font(type_::LABEL).color(palette.text_faint))
                 .child(
-                    text(&detail.source_app)
+                    text(display_source(&detail.source_app))
                         .key("m1-detail-source-app")
                         .font(type_::LABEL)
                         .color(palette.text_muted)
@@ -390,7 +391,8 @@ fn presentation(
                     .font(type_::LABEL)
                     .color(palette.text_faint)
                     .wrap(),
-            ),
+            )
+            .child(ocr_unavailable_note(palette)),
         ContentType::MultiFile | ContentType::Folder => file_list(&state.media.files, palette),
         ContentType::Color => color_value(&detail.text, palette),
         ContentType::Link => link_value(&detail.text, palette),
@@ -429,6 +431,21 @@ fn degradation_note(which: &str, palette: Palette) -> El {
     .font(type_::LABEL)
     .color(palette.warning)
     .wrap()
+}
+
+/// Honest OCR status downgrade for the preview build. The released app shows a live OCR status
+/// (completed / pending / failed / empty) in `DetailOcrTab.svelte:97-175`, driven by `State`-side
+/// polling of `get_clipboard_item_ocr`. Rune's `State` has no OCR field and no OCR engine, so there
+/// is no status to render: show a plain warning line instead of a fake dot/result. This mirrors the
+/// existing `degradation_note` pattern but explicitly marks the absence as a preview limitation,
+/// not a released-build capability. Full status UI needs `main.rs` to add ocr_status/ocr_text
+/// fields plus poll wiring (contract §3.4 / design §3).
+fn ocr_unavailable_note(palette: Palette) -> El {
+    text("OCR status unavailable in preview — this build has no OCR engine; the released app supports recognition.")
+        .key("m5-ocr-unavailable")
+        .font(type_::LABEL)
+        .color(palette.warning)
+        .wrap()
 }
 
 fn color_value(body: &str, palette: Palette) -> El {

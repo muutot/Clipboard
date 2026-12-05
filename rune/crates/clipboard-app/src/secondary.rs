@@ -460,6 +460,23 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
                 } else {
                     el().key("autostart-card-hidden")
                 })
+                .child(if !search_empty && entry.id == "storage_limits" {
+                    retention_action_card(state, palette)
+                } else {
+                    el().key("retention-card-hidden")
+                })
+                .child(if !search_empty && entry.id == "storage_tools" {
+                    integrity_check_card(state, palette)
+                } else {
+                    el().key("integrity-check-card-hidden")
+                })
+                .child(if !search_empty && entry.id == "capture" {
+                    // F44 preview card lives in the `capture` section, next to the
+                    // `capture.ignored-applications` placeholder it demonstrates.
+                    ignored_apps_card(state, palette)
+                } else {
+                    el().key("ignored-apps-card-hidden")
+                })
                 .child(if search_empty {
                     el().key("settings-note-hidden")
                 } else {
@@ -787,6 +804,25 @@ fn field_row(
     field: &clipboard_core::settings_inventory::FieldDef,
     palette: Palette,
 ) -> El {
+    // `capture.sourceMapping` is a `custom` (read-only) inventory placeholder. The released app
+    // edits ordered web-source renaming rules in Capture → Web source and stores them in the
+    // `sourceMapping` config group; the Rune preview has no rule editor and no rule set, so it
+    // shows raw source names. Replace the generic "custom" badge with an honest note rather than
+    // pretending the rules are configurable here.
+    if field.id == "capture.sourceMapping" {
+        return source_mapping_info_card(field, palette);
+    }
+    // The real Ignored Applications UI is the dedicated card mounted by `detail_pane` in the
+    // `capture` section. Hide this inventory placeholder so the section does not show two cards.
+    if field.id == "capture.ignored-applications" {
+        return el().key("field-capture-ignored-applications-hidden");
+    }
+    // The read-only integrity check is mounted as `integrity_check_card` in `storage_tools`.
+    // Hide this inventory placeholder: its "check and attempt repairs" label overstates the
+    // preview, which only runs PRAGMA integrity_check and never repairs or vacuums.
+    if field.id == "storage.database-maintenance" {
+        return el().key("field-storage-database-maintenance-hidden");
+    }
     if !field.is_editable() {
         return setting_card_with(
             &format!("field-{}", field.id),
@@ -1218,6 +1254,38 @@ fn field_row(
     )
 }
 
+/// Read-only explanation card for the `capture.sourceMapping` inventory placeholder. The released
+/// build resolves browser card/detail names through ordered user rules (`source-mapping.svelte.ts:
+/// 39-58`) edited in Capture → Web source settings; the preview has no rule editor or rule set, so
+/// cards keep raw source names. Stating that limit here is more honest than a fake "custom" badge.
+fn source_mapping_info_card(
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    setting_card_with(
+        &format!("field-{}", field.id),
+        col()
+            .key("source-mapping-info-body")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(&field.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .truncate(),
+            )
+            .child(
+                text("Source mapping rules are configured in the released app; preview shows raw source names.")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
 /// Read-only explanation of the F77 autostart decision (§12.1). The persisted
 /// `general.launch-at-startup` preference is the only input; `AutostartStatus::Unknown`
 /// is used on purpose because core never queries the OS (that belongs to the platform
@@ -1261,6 +1329,183 @@ fn autostart_info_card(state: &State, palette: Palette) -> El {
             )
             .child(
                 text(description)
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
+/// F44 ignored-application preview card. Lists the seeded ignore patterns read-only and offers
+/// two demo buttons that run `State::run_capture_with_source`, so the gate can be observed without
+/// editing the list. This is deliberately a *rule-model preview only*: there is no OS capture
+/// thread in Rune, so nothing is intercepted at the platform layer.
+fn ignored_apps_card(state: &State, palette: Palette) -> El {
+    let apps = state.ignored_apps().join(", ");
+    setting_card_with(
+        "ignored-apps-preview",
+        col()
+            .key("ignored-apps-body")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text("Ignored applications (preview gate)")
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .truncate(),
+            )
+            .child(
+                text(format!("Currently ignored: {apps}"))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text(
+                    "Preview gate only; OS-level app-name interception requires the platform layer.",
+                )
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(
+                row()
+                    .key("ignored-apps-demo-buttons")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(small_button(
+                        "ignored-apps-demo-1password",
+                        "1Password",
+                        palette,
+                        |state: &mut crate::State| {
+                            let _ = state.run_capture_with_source("1Password");
+                        },
+                        false,
+                    ))
+                    .child(small_button(
+                        "ignored-apps-demo-notepad",
+                        "Notepad",
+                        palette,
+                        |state: &mut crate::State| {
+                            let _ = state.run_capture_with_source("Notepad");
+                        },
+                        false,
+                    )),
+            )
+            .child(
+                text(state.last_action.as_deref().unwrap_or(""))
+                    .key("ignored-apps-demo-status")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
+/// Storage Limits action card (F08). The two steppers above only persist values; this explicit
+/// button is the sole trigger for the destructive cleanup, so a single stepper increment can never
+/// delete data. Feedback comes from `State::last_action`, the shared status surface also used by
+/// the main window.
+fn retention_action_card(state: &State, palette: Palette) -> El {
+    setting_card_with(
+        "retention-apply",
+        col()
+            .key("retention-apply-body")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text("Apply retention now")
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .truncate(),
+            )
+            .child(
+                text(
+                    "Permanently deletes old, non-favorite rows from the preview database only. \\
+                     Favorites and the recycle bin are exempt. The released database is read-only \\
+                     under ADR-06 and is never touched. Run manually so changing a limit with the \\
+                     steppers does not silently delete history.",
+                )
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(small_button(
+                "retention-apply-button",
+                "Apply retention now",
+                palette,
+                |state: &mut crate::State| {
+                    // Errors are reported through `last_action` by `apply_retention` itself.
+                    let _ = state.apply_retention();
+                },
+                false,
+            ))
+            .child(
+                text(state.last_action.as_deref().unwrap_or(""))
+                    .key("retention-apply-status")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
+/// F52 Storage Maintenance action card. This is a **read-only check**, not a repair: it opens the
+/// preview database with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and runs
+/// `PRAGMA integrity_check`. It never writes, VACUUMs, quarantines, or rebuilds anything — the
+/// write-side repair belongs to the released app's platform layer, not to this preview build.
+/// Feedback reuses `State::last_action`, the shared status surface also used by the main window.
+fn integrity_check_card(state: &State, palette: Palette) -> El {
+    setting_card_with(
+        "integrity-check",
+        col()
+            .key("integrity-check-body")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text("Check preview database integrity")
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .truncate(),
+            )
+            .child(
+                text(
+                    "Read-only check of the preview database only — no repair, no VACUUM, no \\
+                     index rebuild. The released database is read-only under ADR-06; write-side \\
+                     repair belongs to the released app's platform layer and is not available \\
+                     here.",
+                )
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(small_button(
+                "integrity-check-button",
+                "Check preview database integrity",
+                palette,
+                |state: &mut crate::State| {
+                    // Errors and ok/problem text are both reported through `last_action`.
+                    let _ = state.run_integrity_check();
+                },
+                false,
+            ))
+            .child(
+                text(state.last_action.as_deref().unwrap_or(""))
+                    .key("integrity-check-status")
                     .font(type_::LABEL)
                     .color(palette.text_muted)
                     .min_w(0.0)
