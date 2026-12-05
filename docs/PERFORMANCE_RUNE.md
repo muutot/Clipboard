@@ -1,449 +1,112 @@
 # Rune preview performance evidence
 
-Point-in-time evidence for the Rune preview (`rune/` workspace). The released Tauri build keeps
-its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the first entry for
-the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
-reading a merge gate for the `rune` branch.
+This is the **current-status evidence ledger for the Rune preview** (the independent `rune/` Cargo
+workspace). The Rune preview is a migration spike: it does not touch, replace, or affect the
+released Tauri build, whose own baseline lives in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md).
+`rune_adaptor.md` §10.4 makes a memory reading a merge gate for the `rune` branch, so this document
+keeps the measurements that gate depends on.
 
-## 2026-12-05 — Release headless `--snap` / `--tree` via `headless-tooling`
+Content is organised by milestone (M0–M7), not by commit date. Each section records **only facts
+still true now** — capability, key evidence (numbers / paths / commands), and anything not yet
+proven, explicitly marked `unverified`. Superseded build-up (earlier test counts, intermediate
+"test result: ok / clippy clean" restatements, and work-in-progress claims later replaced) has been
+removed; see [Current verification baseline](#current-verification-baseline) for the one authoritative
+test result.
 
-A release binary ignored `--snap` / `--tree`: Rune's agent flags compile in only under
-`any(feature = "tooling", debug_assertions)`. `clipboard-app` depended on `rune.workspace = true`
-without features, so `--release` builds had no `tooling`; debug builds did, which is why every
-earlier headless gate used a debug exe. The feature is viable — Cargo feature unification lets a
-downstream crate enable `rune/tooling`, so `rune/Cargo.toml` needs no change.
+> Legend — **verified**: backed by a recorded local run or a structural/runtime check on Windows.
+> **unverified**: implementation may exist, but the required runtime, visual, platform, packaging,
+> or release evidence is absent. A green headless run is never treated as proof of a human-visible,
+> platform-specific, or packaged outcome.
 
-**Build (headless/verification only):**
+## Current verification baseline
+
+This is the single authoritative validation statement for the preview; it supersedes every
+per-commit "tests ok / clippy clean" line in the former dated log. It reflects two independent
+runs: the **agent-14 independent re-verification** on the pre-refactor tree, and the **post-refactor
+re-verification after the settings-model / `SettingsState` refactor** (commit `8ff20efd`).
+
+Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
 ```powershell
 cd B:\Program\Project\Open\Clipboard\rune
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p clipboard-app
 cargo build --release -p clipboard-app --features headless-tooling
 ```
 
-`clipboard-app/Cargo.toml` declares `headless-tooling = ["rune/tooling"]`. A normal
-`cargo build --release -p clipboard-app` still omits the feature, so shipping size and behavior are
-unchanged — verified below.
-
-**Verified** (Windows 11, toolchain 1.99.1, pinned Rune `10feeb1f…`):
-
-- Baseline release exe (no feature): `--snap … --tree … --size 730x700` with `CLIPBOARD_RUNE_HEADLESS=1`
-  produced no files, opened a real window and timed out at 45 s — the reported bug reproduced.
-- Feature release exe, same args + `CLIPBOARD_RUNE_FIXTURE_DB` from `scripts/make_fixture_db.py`:
-  **exit code 0 in ~1 s**, `feature-snap.png` 136,383 bytes and `feature-tree.json` 97,469 bytes
-  created; the tree contains all ten fixture labels. Evidence: `rune/target/headless-tooling-verify/out/`.
-- Default release rebuilt afterwards: 34,399,232-byte exe (feature exe was 34,413,056 bytes), and
-  the same `--snap`/`--tree` invocation again timed out with no files — confirming no side effect on
-  the ordinary release build.
-- Full gates green: `cargo fmt --all -- --check` 0, `cargo clippy --workspace --all-targets -- -D warnings`
-  0, `cargo test --workspace` 99 passed, `cargo build --release -p clipboard-app` 0.
-
-Headless snap is therefore available in debug and in release built with `--features headless-tooling`;
-a plain release build still cannot serve `--snap`/`--tree` by design.
-
-## 2026-12-05 — M3 settings search filtering
-
-- The settings title-bar search now filters the 29-section nav tree by section id or label
-  (case-insensitive); clearing it restores all routes. This is the first slice of the 135-entry
-  search index described in `dsh/rune-m3-ui-design.md`; full cross-setting search is still pending.
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M3 live token application
-
-- A validated theme pack now feeds the painted palette: `State::palette()` resolves the config
-  theme and applies `ThemePack.colors` overrides before both the main view and the settings/float
-  views build their trees. Unknown token names are ignored; a unit test proves an applied `accent`
-  override changes the actual palette while unlisted tokens stay unchanged.
-- This closes the ADR-01 loop: token JSON → validated pack → real rendered colours, with no CSS
-  engine and no selector support (ADR-08/09).
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M3 theme-pack import/export UI
-
-- The `custom_css` settings route (renamed "Theme tokens" per ADR-01) now hosts a JSON editor for
-  `ThemePack` with Apply/Export actions. Apply validates JSON, rejects selector-like values, and
-  installs the pack without changing the previous one on failure; Export serializes the active
-  pack into the editor and copies it to the clipboard.
-- This is an ADR-08/09 theme pack, not a CSS engine: only enumerated colour/number token names are
-  accepted; any selector-shaped value is rejected. Live token application to the rendered views
-  is still pending — the editor currently validates and stores the pack.
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M3 editable settings values
-
-- Settings rows now render type-appropriate editors: toggles, cycling selects and bounded numeric
-  controls derived from `SettingDef`. Each edit updates `SettingsStore` and persists to
-  `<preview data root>/conf/settings.json` via temp-file + rename (ADR-06 separation preserved).
-- Values load on startup; missing/invalid override files fall back to schema defaults without
-  blocking the app. 54 core tests + 11 app tests pass; clippy/fmt clean; release build succeeds.
-- Known gaps: search field present but does not filter the 135-entry index yet; theme-pack import/export
-  UI and live token preview are not wired; controls cover the typed subset of the 29 sections.
-
-## 2026-12-05 — M3 settings registry and navigation UI
-
-- Added `clipboard_core::settings_registry`: all 29 sections from `settings-navigation.ts`
-  (28 navigable + search-only `capture_source`), split into the three design batches
-  (9/9/11), each with a stable route id and a typed `Panel`. 4 tests verify uniqueness, batch
-  inventory, the search-only section and route/panel identity.
-- The settings window now renders a real nav tree (29 routes, clickable, with active highlight)
-  and a detail pane showing the selected section's typed settings and values. A search field is
-  present in the title bar; filtering across the 135 search entries remains a later step.
-- Panel controls are currently read-only value displays backed by `SettingsStore`; writable
-  controls and persistence are the next M3 increment. Not claimed as complete settings migration.
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M7 platform capability matrix
-
-- Added `clipboard_core::platform::Capabilities`: compile-time capability reporting for Windows,
-  macOS and Linux, plus the three release targets from ADR-11. The settings window shows the
-  current matrix so a preview binary self-reports which platform gates it can possibly cover.
-- **Platform-gate honesty**: only Windows was compiled and smoke-tested in this session. macOS
-  (Apple Silicon) and Linux (X11 + Wayland) tray/shortcut/transparent-window behavior is not
-  verified here; per `docs/PITFALLS.md`, the matching CI job is the only gate for those halves.
-  A compile-time capability is explicitly not runtime proof.
-- `cargo test --workspace` / clippy / rustfmt clean; Windows release build succeeds.
-
-## 2026-12-05 — M6 update metadata foundation
-
-- Added `clipboard_core::update`: `latest.json` manifest parsing/validation (ADR-10), semver
-  comparison including `2.0.0-rune.N` prereleases, and the three mirrored manifest URLs required
-  by ADR-13 (GitHub / GitCode / CDN). Rejects insecure URLs, bad SHA-256 hex and duplicate targets.
-  5 unit tests cover the rules.
-- Deliberately not done: HTTP fetch, SHA-256 streamed download, NSIS/dmg/AppImage installers and
-  the remote release CI. Those require network/platform tooling unavailable in this sandbox and
-  are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
-- `cargo test --workspace` / clippy / rustfmt clean.
-
-## 2026-12-05 — Refactor: unify settings model and split SettingsState
-
-- Removed the duplicate hand-written settings model: `settings.rs` now holds only ten top-level
-  sections + `SettingsStore`; `settings_registry.rs` is a pure 29-route table; the generated
-  `settings_inventory.rs` (163 fields, min/max/step, `validate()`) is the single field schema.
-  `SearchIndex::from_sections` now indexes route ids and a new test asserts every route exists in
-  the inventory. Net −268 lines; 97 tests pass (24 app + 73 core — the two removed tests were the
-  deleted `SettingDef` model's own validation tests).
-- `main.rs`'s three scattered `impl State` blocks were merged into one, then the nine settings/theme
-  fields were extracted into `SettingsState` (`section/query/values/path/index/inventory/theme_*`).
-  `State.settings` is now one field; `secondary.rs` has 21 call-site updates, no `Deref` magic.
-- `project-structure.md` routing updated in the same commit (documentation currency gate).
-- An independent read-only verifier re-ran all five gates plus a headless long-path fixture run on
-  the pre-refactor baseline: 99 tests, zero overflow nodes, ten content types present. Its results
-  predate these concurrent edits; this section records the post-refactor re-run instead.
-- `cargo fmt/clippy -- -D warnings/test --workspace/release/headless-tooling release` all green.
-
-## 2026-12-05 — Refactor: remove settings dead code, honest comments, headless feature
-
-- A dedicated fix agent removed ~180 lines of unreachable settings code: `setting_row` plus four
-  hardcoded key→range maps (`setting_options/min/max/number_step`) whose camelCase keys never
-  matched the 163 generated kebab-case fields. The numeric editors now use `FieldDef.min/max/step`
-  parsed from released panel source; 33 numeric fields have real bounds instead of a guessed
-  `0..1000`. `FieldDef::validate` now gates every settings write. Comments that falsely claimed
-  validation/persistence/deferred work were corrected; `rich.rs`'s stale `allow(dead_code)` removed.
-- Another fix agent added `headless-tooling = ["rune/tooling"]` to `clipboard-app` so a release
-  build can opt into `--snap`/`--tree` without shipping tooling in the default binary. Real runs:
-  plain release times out on `--snap` (bug reproduced), feature release exits 0 with 136 KB snap +
-  97 KB tree; plain release rebuild still works and still ignores headless flags.
-- The settings status-bar no longer prints a full absolute data path (it overflowed 730 px); it
-  shows a short suffix instead, with a unit test.
-- 99 tests pass (24 app + 75 core); clippy/fmt clean; both release variants build.
-
-## 2026-12-05 — Independent verification (agent-10)
-
-- A read-only verification agent re-ran every gate on the baseline tree: `fmt` 0, `clippy -D warnings`
-  0, `cargo test --workspace` 94 passed, `cargo build --release` 0. Headless fixture run reproduced
-  `[m1] history rows=10 error=None`; the 730×700 tree contained all ten fixture labels with no
-  structural warnings. Evidence: `rune/target/verify-agent-20261205/out/`.
-- Corrections from that run: total commits from the v1.8.6 fork point are **30** (including the four
-  `docs[rune]` planning commits), not 26; the debug binary is `clipboard-rune.exe`, not
-  `clipboard-app.exe`. Two real issues were found and routed to fix agents: (1) release builds lack
-  Rune's `tooling` feature so `--snap` is silently ignored there; (2) a long `data_root` path
-  overflows the settings status bar. Both are being addressed, not waved through.
-- `cargo fmt/clippy/test/release` on the then-current tree (with the new FieldDef bounds) were also
-  re-run: all green, 95 tests.
-
-## 2026-12-05 — M3 numeric and colour setting editors
-
-- The settings detail pane now edits numeric fields (bounded −/+ spinbutton with per-key step and
-  min/max) and colour fields (an explicit 8-colour preset cycling with a swatch), both persisting
-  through `SettingsStore::save_settings`. Text/path fields stay read-only: editing a path without a
-  real native file dialog would risk user data, so that is deferred rather than faked.
-- 3 unit tests cover steps/bounds, preset wrap-around and invalid-colour fallback. 94 tests pass;
-  clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — M6 manifest contract (Python generator ↔ Rust validator)
-
-- Added `rune/scripts/make_manifest.py`, which builds `latest.json` from built assets with the
-  exact shape of `clipboard_core::update::Manifest` (https URL, 64-hex SHA-256, unique targets,
-  `2.0.0-rune.N` version). Generated a real sample from a fixture asset and checked it in as
-  `rune/assets/sample-latest.json`; a Rust test parses and validates those Python-generated bytes.
-  This is a real cross-language contract check for ADR-10/13, not just a matching schema claim.
-- M6 packaging CI is a reviewed draft in `dsh/rune-m6-ci-draft.yml` + `rune-m6-ci-notes.md`
-  (PyYAML static check passed; no `v*` trigger; all action pins reused from existing workflows).
-  NSIS/dmg bundle/deb/rpm/AppImage/GitCode/CDN sync remain explicit TODOs in that draft — they
-  need real runners and credentials, and are not claimed done.
-- 91 tests pass; clippy/fmt clean.
-
-## 2026-12-05 — M7 DPI and theme consistency (local evidence)
-
-- Headless `--snap --size 730x700 --scale 2` produced `rune/target/fixture/light-2x.png`
-  (141 KB); dark 1x produced `detail2.png` (98 KB). Both PNGs are **1460×1400 physical pixels**,
-  i.e. 730×700 logical points at 2× density — Rune's `--size` is logical, as documented.
-- Pixel samples (PIL, numeric — no human visual claim): dark top-left `(27,27,27,242)` and centre
-  `(30,30,30)` match `app.css` `--bg-app: #1b1b1b`; light top-left `(249,249,250,242)` and centre
-  `(255,255,255)` match `#f8f8f9`/card white. Alpha 242 ≈ 95% comes from `window_transparency`.
-  Both trees contain all ten fixture rows. This is local evidence for DPI/theme parity; macOS and
-  Linux rendering still needs their CI jobs.
-- `cargo test --workspace` 90 pass; clippy/fmt clean.
-
-## 2026-12-05 — M5 headless fixture gate
-
-- Added `CLIPBOARD_RUNE_FIXTURE_DB` (honoured only with `CLIPBOARD_RUNE_HEADLESS=1`) and
-  `rune/scripts/make_fixture_db.py`, which writes 10 rows covering all ten presentation types.
-  This closes the G3 headless gap: the preview can now render a deterministic fixture instead of
-  the user's history, and a normal launch can never be redirected to another database.
-- **Verified**: headless `--snap`/`--tree` with the fixture logged `history rows=10 error=None`;
-  the tree contains all ten fixture labels (plain text, URL, HTML, RTF, Markdown, code, color,
-  image, three files, folder). Evidence: `rune/target/fixture/detail2.png` + `detail2.json`.
-  This is structural evidence, not human visual review (the harness model cannot view PNGs).
-- 90 tests pass; clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — Ten-type detail rendering wired in
-
-- UI agent wired the real Toolbar filter tabs (`State::set_filter`) and the detail pane by
-  `ContentType`: Markdown via `rune-kit`, code via `syntax` highlight + language hint, file lists
-  via `parse_file_entries` showing only name/extension/size (never `original_path`), color swatch,
-  image preview retained. HTML/RTF remain plain text with an explicit degradation note — Rune has
-  no renderer, so this is an ADR trade-off, not a claim of rich-text parity.
-- `content_signals()` drives classification from stored signals; `set_filter` dead-code warning is
-  gone. 90 tests pass; clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — Toolbar filter backend and manifest generation
-
-- `HistoryReader::list_filtered(query, favorite_only, kind, limit)` adds storage-kind filtering
-  matching the Tauri Toolbar groups (All/Text/Links/Images/Files). `State::active_filter` +
-  `set_filter` drive it and reset selection on change; 2 app tests cover the mapping/reset.
-- `State::content_signals()` converts the selected `HistoryDetail` (kind, html/rtf presence,
-  parsed file count, folder flag) into `ContentSignals` for the ten-type classifier, so the UI no
-  longer needs to guess from text alone.
-- `Manifest::to_json_pretty()` validates before serializing and `load_from_bytes()` validates bytes
-  from any mirror, closing the ADR-13 "same bytes everywhere" loop at the data layer.
-- UI agent is wiring the filter tabs and rich helpers; until then clippy flags `set_filter` unused
-  in the binary target — that gate is expected to go green when the UI lands.
-
-## 2026-12-05 — Tauri-like UI layout and headless gate
-
-- Dedicated UI agent restructured the main window into Tauri-equivalent bands: 52px search header,
-  38px filter toolbar, list/detail split, write-action bar, 32px status bar; settings window got a
-  168px grouped nav + detail cards + status bar. M1/M2/M3 functions (virtual list, copy, writes,
-  theme editor, search filter, three windows) all preserved; 10k-row frame test still green.
-- Added `CLIPBOARD_RUNE_HEADLESS=1` to skip the single-instance lock and tray for headless gates.
-  `--snap` now works: `rune/target/headless-snap.png` (98 KB) and `rune/target/ui-snap/main2.json`
-  are real evidence; the tree shows bounds 730×700, 52px header, keyed roles. Human visual review
-  is still pending — the harness model cannot view PNGs.
-- 83 tests pass; clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — M5 file-list payload parsing
-
-- Added `clipboard_core::file_entries`: parses the released `metadata_json.files[]` camelCase
-  payload, accepts the legacy `path` key, applies the frontend's name/extension fallbacks, and
-  returns an empty list for NULL/malformed metadata (never an error). 4 unit tests.
-- `HistoryDetail.metadata_json` is now exposed via the same `PRAGMA table_info` guard as html/rtf,
-  so legacy profiles keep working. 83 tests pass; clippy/fmt clean.
-
-## 2026-12-05 — M5 rich rendering helpers (rune-kit)
-
-- Added `rune-kit` (same pinned rev, `default-features = false`, `markdown` feature enabled) to
-  `clipboard-app`, and a `rich.rs` helper module: `markdown_el` (Markdown via `MarkdownStyle::neutral`,
-  no full `Kit` needed), `code_el` (`syntax::highlight` + `SyntaxTheme::spans` + `rune::rich`), and a
-  conservative `language_hint`. 3 unit tests; helpers are handed to the专职 UI agent for view wiring.
-- `dsh/rune-m5-rich-api.md` records the API survey with line evidence; `dsh/rune-m5-verification.md`
-  is the M5 gate design. HTML/RTF remain deliberately plain text: no renderer exists in Rune.
-- 79 tests pass; clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — M5 rich-format signals
-
-- `HistoryReader::detail` now detects `html_content`/`rtf_content` via `PRAGMA table_info` and
-  exposes `has_html`/`has_rtf`; legacy profiles without those columns keep loading (same lesson as
-  the NULL-timestamp fix). These signals feed the ten-type classifier for HTML/RTF presentation.
-- 76 tests pass; clippy/fmt clean.
-
-## 2026-12-05 — M5 ten-type content classification
-
-- `ContentType` now covers the exact ten types in `rune_adaptor.md:606` (text/link/html/rtf/image/
-  multi-file/folder/color/code/markdown), with `ContentSignals` carrying storage kind, html/rtf
-  presence, file count and folder flag. Classification prefers stored signals over text-shape
-  heuristics so a Markdown-looking file list is still classified by what it is.
-- The earlier six-type `detect()` remains as a text-only convenience used by the detail badge.
-  6 tests cover signals and the stable ten names; 76 tests pass total, clippy/fmt clean.
-
-## 2026-12-05 — M3 full settings inventory wired in
-
-- Generated (via subagent, from Svelte source with per-field line evidence) and embedded the full
-  settings inventory: **29 sections / 163 settings / 135 search templates** in
-  `rune/assets/settings-inventory.json`. The settings detail pane now renders all 163 fields from
-  the inventory (editable toggles/selects; info/custom shown read-only) instead of the 15-field
-  hand-written subset. `capture_source` (search-only) and the three sync sections (extracted from
-  `SyncPanel.svelte`, no search template in the released app) are present.
-- `settings_search.rs` models id/label/description/keyword matching; the embedded inventory feeds
-  it, so the settings nav filter now searches real Chinese keywords and setting ids, not just
-  section labels. Fallback to the registry index remains if the embedded JSON is invalid.
-- 75 tests pass; clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — M5 image resource preview
-
-- Added `ImageCache`-backed image preview in the detail pane. `AppSpec::setup` receives Rune's
-  `Waker` and builds the cache; selecting an `image` row calls `file_scaled(path, 320pt, scale)`,
-  which reads and downsamples on Rune's worker (no file I/O on the UI thread), and the view paints
-  the handle with `pixels_fit(..., SurfaceFit::Fit)`.
-- Deliberately not done: file-list/HTML/RTF rich rendering, Markdown and syntax highlighting,
-  and an OCR entry. Those are the remaining M5 rich-content phases.
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M5 content classification entry
-
-- Added `clipboard_core::content::ContentType`: pure classification of the ten content types the
-  released UI shows (`text/link/markdown/code/color` plus storage `image/file` → `resource`).
-  `HistoryReader::detail` now returns `kind` and `resource_path`; the detail pane shows the
-  detected type badge and resource path. 4 unit tests cover detection rules.
-- Deliberately not done: image decode/preview, rich-text/HTML rendering, Markdown rendering,
-  syntax highlighting, and an OCR entry. Those need real image/font/OCR deps and are M5's later
-  phases; this commit is the classification entry point, not a claim that rich content works.
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M4 multi-window and shortcut coexistence
-
-- Registered two `SharedWindowSpec<State>` windows at startup: `settings` (720×560, min 520×400)
-  and `float` (320×180, always-on-top, borderless), both opened hidden and live-synced with the
-  main window through Rune's shared state. Tray menu gained `Settings` / `Quick panel` items that
-  call each retained `WindowHandle::open()`.
-- **Verified three windows coexist in one process**: after launching the release binary, Win32
-  `EnumWindows` found top-level HWNDs titled `Clipboard` (visible), `Clipboard — Settings` and
-  `Clipboard — Quick` (both hidden). Process stayed alive at 86.4 MiB working set. This is direct
-  evidence for the M4 gate, not an inference from code.
-- Fixed a real coexistence defect: using `Alt+C` made startup fatal with
-  `rune: shortcut is already registered`, because the released app owns that chord. The preview
-  now defaults to `Ctrl+Alt+Shift+C` with a `CLIPBOARD_RUNE_SHORTCUT` env override; a normal
-  desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
-- Tray icons still cannot be verified in this sandbox (`Shell_NotifyIconW` error 5); the windows
-  are opened via tray menu in code, but that click path needs a normal session.
-- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
-
-## 2026-12-05 — M4 foundation (shortcut + geometry restore)
-
-- Registered startup global shortcut **Alt+C** with a stable portal id
-  (`com.clipboard.desktop.rune.show`). Its handler shows/focuses the main window via the stored
-  `AppHandle`. Registration errors (e.g. `ShortcutError::Conflict`) are read in `on_ready`, logged,
-  and surfaced in the status bar as `Shortcut conflict: ...` instead of being swallowed.
-- Added `clipboard_core::geometry`: pure window-rect restore with the released build's 730×500
-  minimum and work-area clamping. Saved bounds now come from `conf.json` and are clamped to the
-  current displays before being applied, so a window saved on a large monitor cannot reopen
-  off-screen after a monitor change. 5 unit tests cover partial/undersized/offscreen cases.
-- Tray menu already provides show/hide/quit from M0; login item and a true settings/float window
-  are not implemented yet. Multi-window and shortcut-conflict UI need a normal desktop session:
-  the sandbox blocks `Shell_NotifyIconW` (error 5) and has no real input, so those remain
-  `unverified` rather than claimed green.
-- `cargo test --workspace`: 50 tests pass; clippy/fmt clean; release build succeeds.
-
-## 2026-12-05 — M3 foundation (tokens + settings schema)
-
-- Added `tokens.rs`: the full `app.css` colour-token set (36 colours) as overridable data, with a
-  `ThemePack` JSON import/export (ADR-08/09) and a consistency test that fails if `app.css` gains
-  or loses a variable. Added `NumberTokens` for the font-size/density tokens M3 requires; the
-  verification subagent flagged their absence as a gate defect, and the fix is in this commit.
-- Added `clipboard_core::settings`: 10 sections (matching `settings-navigation.ts`), a typed
-  `SettingDef`/`Panel` schema with controls (toggle/select/slider/text/number/path/color/info) and
-  value validation, plus `SettingsStore` with stable dotted keys. This is the data model the
-  settings window will render; the 29-section/135-item inventory comes from the design doc
-  `dsh/rune-m3-ui-design.md`.
-- `PreviewConfig::save_atomic` writes the preview's own `conf/conf.json` via temp-file + rename,
-  so a crash cannot leave a half-written file (ADR-06: never the released directory).
-- `cargo test --workspace`: 45 tests pass (11 app + 34 core); clippy and rustfmt clean.
-- Not yet done: the settings window UI, token application in the main view, and cross-window
-  broadcast. The design/verification plans are in `dsh/rune-m3-ui-design.md` and
-  `dsh/rune-m3-verification.md`; they list the exact gates and the sandbox limits (IME, tray,
-  real multi-window).
-
-## 2026-12-05 — M2 write path
-
-- Added a **preview-owned** writable SQLite store (`clipboard_core::history_write`), separate
-  from the released database (ADR-06). The released file is never opened for writing; the UI
-  switches between the read-only released view (M1) and the writable preview view (M2).
-- Semantics covered by 8 unit tests against the released repository's write funnel: dedup on
-  `(kind, content_hash)` reuses a row and records reuse as `last_used_at_ms`; a re-capture revives
-  a soft-deleted row; a user-authored `customTitle` survives re-capture; favorites are monotonic
-  on dedup but can be cleared explicitly; soft delete/restore; text edit; tags add/remove; invalid
-  input and missing/deleted rows are errors.
-- UI actions: Switch DB, Capture, Favorite, Delete, Restore. Capture inserts a timestamped text
-  row into the preview store; all writes refresh the list and report the outcome in the action bar.
-- `cargo test --workspace`: 37 tests pass; `cargo clippy --workspace --all-targets -- -D warnings`
-  and rustfmt are clean. Release build succeeds.
-- Out of scope here: real clipboard listening/self-trigger suppression (platform capture thread),
-  HTML/RTF/image/file payloads, cross-version behavior comparison against the running Tauri app.
-  M2's behavioral comparison is against the released repository source and its unit-test
-  semantics, not an end-to-end A/B run.
-
-## 2026-12-05 — M1 read-only main path
-
-Same machine/toolchain as the M0 entry above.
-
-- Build: `cargo build --release -p clipboard-app`, 32 s incremental, 30,842,880-byte binary.
-- `cargo test --workspace`: 27 tests pass; `cargo clippy --workspace --all-targets -- -D warnings`
-  and `cargo fmt --all -- --check` are clean.
-- Real-data smoke: the released app's `storage/` directory was copied into a disposable portable
-  profile (`rune/target/release/storage/`). The preview logged `history rows=1 error=None`, i.e. it
-  read the live record from the released SQLite file without writing to it. A first run failed
-  with `Invalid column type Null at index: 7` because an older real row has NULL timestamps;
-  the reader now COALESCEs nullable text/int columns, and a regression test covers it.
-- Memory at 12 s, isolated data dir, one process: **43.0 MiB private working set**, 105.6 MiB
-  working set, 72.6 MiB commit — still inside the M1 ≤140 MiB total and ≤60 MiB private targets.
-- 10,000 synthetic rows: headless `Runtime` frame after three warmup frames took <16 ms
-  (`ten_thousand_rows_stay_within_a_frame_budget`), confirming `virtual_rows` does not build the
-  whole list. This is a frame-budget check, not a GPU-specific benchmark.
-- Not verified here: IME composition in the search field. Rune's `TextEdit` has native IMM32
-  composition support in the pinned revision, but a sandboxed session cannot type into a window;
-  the M1 kill criterion needs a normal desktop to confirm with a real IME. Tray remains blocked by
-  `Shell_NotifyIconW` error 5 in the sandbox, as in M0.
-
-## 2026-12-05 — M0 skeleton
-
-Environment: Windows 11 build 29712, Intel UHD Graphics 770 (integrated, shared GPU memory),
-28 logical processors, 32 GiB RAM. Toolchain 1.99.1. Upstream `anomalyco/rune` pinned to
+Results, latest first:
+
+- **Post-refactor re-verification**: all five gates green — `fmt` 0, `clippy -D warnings` 0,
+  `cargo test --workspace` **97 tests pass (24 app + 73 core)**, both release variants build.
+  The drop from 99 to 97 is intentional: the refactor removed the duplicate hand-written
+  `SettingDef` model and its two validation tests; no coverage was lost (the generated inventory
+  is now the single schema). The headless long-path run on the refactored tree logged
+  `history rows=10 error=None`, contained **zero overflow nodes** and all ten fixture labels.
+  Evidence: `rune/target/verify-agent14-20261205/` (snap.png / tree.json / fixture.sqlite3).
+- **agent-14 independent re-verification (pre-refactor baseline)**: all five gates green with
+  **99 tests pass**, plus a headless long-path fixture run with **zero overflow nodes** and all ten
+  content types present. Evidence: `rune/target/verify-agent-20261205/out/`. This run also
+  established that total commits from the v1.8.6 fork point are **30** (including the four
+  `docs[rune]` planning commits), and that the debug binary is `clipboard-rune.exe`, not
+  `clipboard-app.exe`.
+
+Latest runtime / fixture facts worth retaining:
+
+- **Five gates green, 97 tests (24 app + 73 core)** is the current count; older totals (94, 95,
+  90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
+- **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
+  absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
+  regression test; `rune/target/agent12-longpath/` holds the post-fix snap + tree.
+- **History fixture**: `history rows=10 error=None`, all ten presentation labels present.
+- **Fixture count**: ten types (plain text, URL, HTML, RTF, Markdown, code, color, image, three
+  files, folder), generated by `rune/scripts/make_fixture_db.py`.
+- **Headless in release — pitfall + fix (still valid)**: Rune's agent flags compile in only under
+  `any(feature = "tooling", debug_assertions)`; `clipboard-app` depended on `rune.workspace = true`
+  without features, so a plain `--release` build silently ignored `--snap`/`--tree` (earlier headless
+  gates had all used a debug exe). `clipboard-app/Cargo.toml` declares
+  `headless-tooling = ["rune/tooling"]`; Cargo feature unification lets the downstream crate enable
+  `rune/tooling`, so `rune/Cargo.toml` needs no change. Measured (Windows 11, toolchain 1.99.1,
+  pinned Rune `10feeb1f…`): plain release with `CLIPBOARD_RUNE_HEADLESS=1` produced no files and
+  timed out at 45 s; feature release with `CLIPBOARD_RUNE_FIXTURE_DB` exited **0 in ~1 s**, writing
+  `feature-snap.png` **136,383 bytes** and `feature-tree.json` **97,469 bytes** containing all ten
+  fixture labels (evidence `rune/target/headless-tooling-verify/out/`); a plain release rebuilt
+  afterwards was **34,399,232 bytes** vs the feature exe's **34,413,056 bytes** and still timed out
+  on `--snap`/`--tree` — confirming no side effect on the ordinary shipping build. Headless snap is
+  therefore available in debug and in release built with `--features headless-tooling`; a plain
+  release cannot serve those flags by design (shipping size/behaviour unchanged).
+
+Evidence paths below are **gitignored temporary artifacts** (`rune/target/` is ignored in
+`.gitignore`); they are reproducible with the re-run commands in `rune/scripts/`. The scripts
+present today are `make_fixture_db.py` (deterministic 10-row fixture DB) and `make_manifest.py`
+(`latest.json` generator). The headless gate commands above are the canonical re-run recipe.
+
+## M0 — skeleton, toolchain and baseline footprint
+
+**Capability.** Independent `rune/` workspace, upstream `anomalyco/rune` pinned to
 `10feeb1f400a778e59e28cee93051bdd126b814b`; all nine `[patch.crates-io]` entries resolve to the
-same git source (no "patch was not used" warning).
+same git source (no "patch was not used" warning). Tray shell + read-only config loading.
 
-Build: `cargo build --release -p clipboard-app` in `rune/`, 2 m 37 s, producing a 29,095,936-byte
-`clipboard-rune.exe`. The workspace profile uses `codegen-units = 16` and incremental compilation;
-the extreme release profile is still a GitHub-Actions concern only (AGENTS.md).
+**Key evidence.** Windows 11 build 29712, Intel UHD Graphics 770 (integrated, shared memory),
+28 logical processors, 32 GiB RAM; toolchain 1.99.1.
 
-Measurement: the process was started with `CLIPBOARD_RUNE_DATA_DIR` pointed at a disposable
-directory under `rune/target/`, sampled after 18 s with `Win32_PerfFormattedData_PerfProc_Process`
-and `Get-Process`. One process, no WebView children.
-
-| Property            | M0 skeleton | M0 limit | Result |
-| ------------------- | ----------: | -------: | :----: |
-| Private working set |    45.1 MiB | ≤ 60 MiB |  pass  |
-| Total working set   |    99.0 MiB |        — |   —    |
-| Private commit      |    75.2 MiB |        — |   —    |
-| Process count       |           1 |        — |   —    |
-
-The 60 MiB limit in `rune_adaptor.md` §11 is applied to **private** working set, the same basis the
-upstream Rune examples were measured on in the migration survey (38.3–49.9 MiB). Total working
-set is recorded alongside it because §10.2 names `WorkingSet` as the primary metric; the two must
-not be compared with the released Tauri figure (423 MiB total, 53 MiB private) without saying
-which is meant. The preview is below the released build on both.
-
-### What was and was not verified
-
-- Verified: clean release build; one process stays alive at 18 s and responds to Windows;
-  a log file is created under the preview data directory; read-only config loading logs a warning
-  and falls back to defaults when the released config is absent; 17 unit tests pass;
-  `cargo clippy --workspace --all-targets -- -D warnings` is clean.
-- Not verified in this environment: the tray icon. `Shell_NotifyIconW` returned Win32 error 5
-  (access denied) under the agent's sandbox, so the app logged `tray unavailable` and kept running.
-  The view's Hide/Quit buttons remain available; tray activation needs a normal desktop session.
-- Not applicable yet: 1,000-record scrolling, IME input, settings panels, multi-window behavior.
-  Those are M1–M4 gates.
-
-### Reproduce
+- Build: `cargo build --release -p clipboard-app` in `rune/`, 2 m 37 s, 29,095,936-byte
+  `clipboard-rune.exe`. Workspace uses `codegen-units = 16` + incremental; the extreme release
+  profile stays a GitHub-Actions-only concern (AGENTS.md).
+- Measurement: `CLIPBOARD_RUNE_DATA_DIR` pointed at a disposable dir under `rune/target/`, sampled
+  after 18 s with `Win32_PerfFormattedData_PerfProc_Process` + `Get-Process`; one process, no
+  WebView children. Private working set **45.1 MiB** (≤ 60 MiB limit, pass), total working set
+  99.0 MiB, private commit 75.2 MiB, 1 process. The 60 MiB limit in `rune_adaptor.md` §11 is on
+  **private** working set (upstream examples measured 38.3–49.9 MiB); total working set is recorded
+  alongside because §10.2 names `WorkingSet` as primary — do not compare the two bases with the
+  released Tauri figure (423 MiB total, 53 MiB private) without saying which is meant. The preview
+  is below the released build on both.
+- Build note: `stacker` (a transitive Rune dependency for stack growth) compiles one C helper;
+  MSVC `cl.exe` fails with D8050 when Cargo enables debug info, so this workspace sets
+  `[profile.dev] debug = false`. Release builds unaffected; remove that setting if a future Rune
+  revision drops the C helper.
+- Reproduce (still valid):
 
 ```powershell
 cd B:\Program\Project\Open\Clipboard\rune
@@ -464,8 +127,230 @@ Stop-Process -Id $p.Id -Force
 Remove-Item Env:CLIPBOARD_RUNE_DATA_DIR
 ```
 
-### Build note
+**Unverified.** Tray icon: `Shell_NotifyIconW` returns Win32 error 5 (access denied) under the
+agent sandbox, so the app logs `tray unavailable` and keeps running; tray activation needs a normal
+desktop session (Hide/Quit buttons remain available). Not applicable at M0: 1,000-row scrolling,
+IME input, settings panels, multi-window (later gates).
 
-`stacker`, a transitive Rune dependency for stack growth, compiles one C helper. MSVC's `cl.exe`
-fails with D8050 when Cargo enables debug info, so this workspace sets `[profile.dev] debug = false`.
-Release builds were unaffected. If a future Rune revision drops the C helper, remove that setting.
+## M1 — read-only main path
+
+**Capability.** Reads the released app's SQLite history read-only into a disposable preview profile;
+virtualised list, search and detail with type badge + resource path.
+
+**Key evidence.** Same machine/toolchain as M0. Build `cargo build --release -p clipboard-app`,
+32 s incremental, 30,842,880-byte binary. Real-data smoke: released `storage/` copied into
+`rune/target/release/storage/`; preview logged `history rows=1 error=None` without writing to the
+released file. A first run failed with `Invalid column type Null at index: 7` because an older real
+row has NULL timestamps; the reader now COALESCEs nullable text/int columns and a regression test
+covers it.
+
+- Memory at 12 s, isolated data dir, one process: **43.0 MiB private working set**, 105.6 MiB
+  working set, 72.6 MiB commit — inside the M1 ≤140 MiB total / ≤60 MiB private targets.
+- 10,000 synthetic rows: headless `Runtime` frame after three warmup frames took **<16 ms**
+  (`ten_thousand_rows_stay_within_a_frame_budget`), confirming `virtual_rows` does not build the
+  whole list. This is a frame-budget check, not a GPU-specific benchmark.
+- Content classification entry: `clipboard_core::content::ContentType` classifies the ten released
+  UI types (text/link/markdown/code/color plus storage image/file → resource); 4 unit tests.
+
+**Unverified.** IME composition in the search field: Rune's `TextEdit` has native IMM32 composition
+support in the pinned revision, but a sandboxed session cannot type into a window; the M1 kill
+criterion needs a normal desktop with a real IME. Tray remains blocked by `Shell_NotifyIconW`
+error 5 as in M0.
+
+## M2 — preview-owned write path
+
+**Capability.** A **preview-owned** writable SQLite store (`clipboard_core::history_write`),
+separate from the released database (ADR-06); the released file is never opened for writing. UI
+switches between the read-only released view (M1) and the writable preview view (M2).
+
+**Key evidence.** Semantics covered by 8 unit tests against the released repository's write funnel:
+dedup on `(kind, content_hash)` reuses a row and records reuse as `last_used_at_ms`; re-capture
+revives a soft-deleted row; a user-authored `customTitle` survives re-capture; favorites are
+monotonic on dedup but can be cleared explicitly; soft delete / restore; text edit; tags add/remove;
+invalid input and missing/deleted rows are errors. UI actions: Switch DB, Capture, Favorite,
+Delete, Restore — all refresh the list and report the outcome in the action bar.
+
+**Unverified / out of scope.** Real clipboard listening and self-trigger suppression (platform
+capture thread), HTML/RTF/image/file payload writes, and end-to-end A/B comparison against the
+running Tauri app. M2's behavioural comparison is against the released repository source and its
+unit-test semantics, not a live A/B run.
+
+## M3 — settings, tokens and themes
+
+**Capability.** Full settings inventory, editable values, navigation + search, theme-pack
+import/export and live token application. No CSS engine, no selector support (ADR-08/09).
+
+**Key evidence.**
+
+- Inventory: generated from Svelte source with per-field line evidence into
+  `rune/assets/settings-inventory.json` — **29 sections / 163 settings / 135 search templates**.
+  Detail pane renders all 163 fields (editable toggles/selects; info/custom read-only) instead of a
+  15-field subset; `capture_source` (search-only) and three sync sections (no search template in
+  the released app) are present. `settings_search.rs` matches id/label/description/keyword, so nav
+  filter searches real Chinese keywords and setting ids; falls back to the registry index if the
+  embedded JSON is invalid.
+- Registry + navigation: `clipboard_core::settings_registry` is a pure 29-route table (28 navigable
+  - search-only `capture_source`) split into the three design batches (9/9/11), each with stable
+    route id and typed `Panel`; 4 tests cover uniqueness, batch inventory, search-only section, and
+    route/panel identity. Settings window renders a clickable 29-route nav tree with active highlight
+    and a detail pane; title-bar search filters by section id or label (case-insensitive), clearing
+    restores all routes (first slice of the 135-entry index; full cross-setting search still pending).
+- Editors: type-appropriate controls derived from `SettingDef` — toggles, cycling selects, bounded
+  numeric controls (per-key step/min/max, parsed from released panel source; 33 numeric fields now
+  have real bounds instead of a guessed `0..1000`), 8-colour preset cycling with swatch. `FieldDef`
+  (generated `settings_inventory.rs`, min/max/step + `validate()`) now gates **every** settings
+  write; the old camelCase key→range maps never matched the 163 kebab-case generated fields. Text/
+  path fields stay read-only: editing a path without a native file dialog would risk user data, so
+  it is deferred rather than faked.
+- Persistence: `SettingsStore` + stable dotted keys; `PreviewConfig::save_atomic` writes the
+  preview's own `conf/conf.json` via temp-file + rename (ADR-06 separation — never the released
+  directory), with missing/invalid override files falling back to schema defaults without blocking.
+- Tokens: `tokens.rs` holds the full `app.css` colour-token set (36 colours) as overridable data,
+  `ThemePack` JSON import/export (ADR-08/09), and a consistency test that fails if `app.css` gains
+  or loses a variable; `NumberTokens` covers font-size/density. `State::palette()` resolves the
+  config theme and applies `ThemePack.colors` overrides before main and settings/float trees build —
+  unknown token names ignored; a unit test proves an applied `accent` override changes the real
+  palette while unlisted tokens stay unchanged (closes ADR-01).
+- Refactor (current shape): `settings.rs` holds only ten top-level sections + `SettingsStore`;
+  `settings_registry.rs` is a pure route table; generated `settings_inventory.rs` is the single
+  field schema; `SearchIndex::from_sections` indexes route ids and a test asserts every route exists
+  in the inventory (net −268 lines). `main.rs` has one merged `impl State`; `SettingsState`
+  consolidates the nine settings/theme fields (`section/query/values/path/index/inventory/theme_*`);
+  `State.settings` is one field (21 `secondary.rs` call-site updates, no `Deref` magic).
+  `project-structure.md` routing was updated in the same commit (documentation currency gate).
+- Settled defects: >180 lines of unreachable settings code removed (`setting_row` and four hardcoded
+  key→range maps); comments falsely claiming validation/persistence/deferred work corrected;
+  `rich.rs`'s stale `allow(dead_code)` removed; status-bar data-path overflow fixed (see baseline).
+
+**Unverified.** Full cross-setting search over all 135 entries (only nav filtering is wired);
+cross-window broadcast of settings/theme changes to other open windows; text/path field editing
+(no native file dialog); human-visual review of theme application (only numeric palette sampling
+exists — see M7).
+
+## M4 — multi-window and shortcuts
+
+**Capability.** Three windows in one process sharing `State`: main, `settings` (720×560, min
+520×400) and `float` (320×180, always-on-top, borderless), both opened hidden and live-synced;
+tray `Settings` / `Quick panel` items call each retained `WindowHandle::open()`.
+
+**Key evidence.**
+
+- Verified three windows coexist: after launching the release binary, Win32 `EnumWindows` found
+  top-level HWNDs titled `Clipboard` (visible), `Clipboard — Settings` and `Clipboard — Quick`
+  (both hidden); process stayed alive at 86.4 MiB working set — direct evidence, not inference.
+- Geometry: `clipboard_core::geometry` restores window rects with the released build's 730×500
+  minimum and work-area clamping; saved bounds come from `conf.json` and are clamped to current
+  displays so a window saved on a large monitor cannot reopen off-screen (5 unit tests cover
+  partial/undersized/offscreen cases).
+- Shortcut: startup global shortcut with a stable portal id (`com.clipboard.desktop.rune.show`);
+  its handler shows/focuses the main window via stored `AppHandle`; registration errors (e.g.
+  `ShortcutError::Conflict`) are read in `on_ready`, logged, and surfaced in the status bar as
+  `Shortcut conflict: ...` instead of swallowed. **Fixed a real coexistence defect**: `Alt+C`
+  made startup fatal (`rune: shortcut is already registered`, owned by the released app); the
+  preview now defaults to `Ctrl+Alt+Shift+C` with a `CLIPBOARD_RUNE_SHORTCUT` env override — a
+  normal desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
+
+**Unverified.** Tray icon activation: `Shell_NotifyIconW` error 5 under the sandbox; windows are
+opened via tray menu in code, but that click path needs a normal desktop session. Login item is
+not implemented.
+
+## M5 — rich-content rendering
+
+**Capability.** Ten-type detail rendering wired to real Toolbar filter tabs, with worker-backed
+image preview and deterministic headless fixture.
+
+**Key evidence.**
+
+- Classification: `ContentType` covers the exact ten types in `rune_adaptor.md:606` (text, link,
+  html, rtf, image, multi-file, folder, color, code, markdown) with `ContentSignals` carrying
+  storage kind, html/rtf presence, file count and folder flag. Classification prefers stored
+  signals over text-shape heuristics so a Markdown-looking file list is still classified by what it
+  is. The earlier six-type `detect()` remains as a text-only convenience for the detail badge
+  (6 tests). `HistoryReader::detail` exposes `kind` and `resource_path`, and detects
+  `html_content`/`rtf_content` via `PRAGMA table_info` to expose `has_html`/`has_rtf` (legacy
+  profiles without those columns still load — same lesson as the NULL-timestamp fix).
+- Rendering: `rune-kit` (same pinned rev, `default-features = false`, `markdown` feature) + `rich.rs`
+  helpers — `markdown_el` (`MarkdownStyle::neutral`, no full `Kit`), `code_el`
+  (`syntax::highlight` + `SyntaxTheme::spans` + `rune::rich`), conservative `language_hint`. API
+  survey in `dsh/rune-m5-rich-api.md`; gate design in `dsh/rune-m5-verification.md`. Wired view:
+  Markdown via `rune-kit`, code via syntax highlight + language hint, file lists via
+  `parse_file_entries` showing only name/extension/size (never `original_path`), colour swatch,
+  image preview retained. HTML/RTF remain plain text with an explicit degradation note — Rune has
+  no renderer (ADR trade-off, not rich-text parity).
+- File-list payload: `clipboard_core::file_entries` parses the released `metadata_json.files[]`
+  camelCase payload, accepts the legacy `path` key, applies the frontend's name/extension
+  fallbacks, returns empty for NULL/malformed metadata (never an error; 4 unit tests).
+  `HistoryDetail.metadata_json` is exposed via the same `PRAGMA table_info` guard.
+- Image preview: `ImageCache`-backed; `AppSpec::setup` receives Rune's `Waker` and builds the cache;
+  selecting an `image` row calls `file_scaled(path, 320pt, scale)` on Rune's worker (no file I/O on
+  UI thread), painted with `pixels_fit(..., SurfaceFit::Fit)`.
+- UI layout: main window restructured into Tauri-equivalent bands — 52px search header, 38px filter
+  toolbar, list/detail split, write-action bar, 32px status bar; settings window got 168px grouped
+  nav + detail cards + status bar. M1/M2/M3 functions preserved; 10k-row frame test stays green.
+- Filter backend: `HistoryReader::list_filtered(query, favorite_only, kind, limit)` adds
+  storage-kind filtering matching the Tauri Toolbar groups (All/Text/Links/Images/Files);
+  `State::active_filter` + `set_filter` drive it and reset selection on change (2 app tests).
+  `State::content_signals()` converts the selected `HistoryDetail` into `ContentSignals`; the
+  former `set_filter` dead-code warning is gone.
+- Headless gate: `CLIPBOARD_RUNE_FIXTURE_DB` (honoured only with `CLIPBOARD_RUNE_HEADLESS=1`) +
+  `rune/scripts/make_fixture_db.py` write 10 rows covering all ten presentation types (plain text,
+  URL, HTML, RTF, Markdown, code, color, image, three files, folder), closing the G3 gap with a
+  deterministic fixture that can never redirect a normal launch. `CLIPBOARD_RUNE_HEADLESS=1` skips
+  the single-instance lock and tray for headless gates. Verified: `history rows=10 error=None` and
+  all ten labels in the tree; `rune/target/fixture/detail2.png` + `detail2.json` are structural
+  evidence.
+
+**Unverified.** Human visual review of rendered PNGs (the harness model cannot view images);
+rich-text HTML/RTF parity (no Rune renderer); OCR entry (no OCR dependency wired).
+
+## M6 — update metadata and packaging contracts
+
+**Capability.** Manifest contract foundation for the release/update path — parsing, validation,
+version comparison, and a cross-language generator↔validator check.
+
+**Key evidence.**
+
+- `clipboard_core::update`: `latest.json` manifest parsing/validation (ADR-10), semver comparison
+  including `2.0.0-rune.N` prereleases, three mirrored manifest URLs (GitHub / GitCode / CDN,
+  ADR-13), rejects insecure URLs, bad SHA-256 hex and duplicate targets (5 unit tests).
+  `Manifest::to_json_pretty()` validates before serializing and `load_from_bytes()` validates bytes
+  from any mirror — the ADR-13 "same bytes everywhere" loop at the data layer.
+- `rune/scripts/make_manifest.py` builds `latest.json` with the exact shape of
+  `clipboard_core::update::Manifest` (https URL, 64-hex SHA-256, unique targets, `2.0.0-rune.N`).
+  A real sample generated from a fixture asset is checked in as `rune/assets/sample-latest.json`;
+  a Rust test parses and validates those Python-generated bytes — a real cross-language contract
+  check, not just a matching schema claim.
+- Packaging CI is a reviewed **draft only** in `dsh/rune-m6-ci-draft.yml` + `rune-m6-ci-notes.md`
+  (PyYAML static check passed; no `v*` trigger; action pins reused from existing workflows).
+
+**Unverified.** The packaged release itself and everything requiring real runners/credentials is
+**not done and not claimed**: **NSIS installer, dmg bundle, deb, rpm, AppImage, GitCode sync and
+CDN publish**; HTTP fetch, SHA-256 streamed download, and the remote release CI. Until M7 lands
+those gates, the released Tauri workflow remains the shipping path.
+
+## M7 — platform capability matrix, DPI/theme and packaging
+
+**Capability.** Compile-time capability reporting for Windows, macOS and Linux plus the three ADR-11
+release targets; `clipboard_core::platform::Capabilities` is shown in the settings window so a
+preview binary self-reports which platform gates it can possibly cover.
+
+**Key evidence (local, Windows only).**
+
+- DPI/theme consistency: headless `--snap --size 730x700 --scale 2` produced
+  `rune/target/fixture/light-2x.png` (141 KB); dark 1x produced `detail2.png` (98 KB). Both PNGs
+  are **1460×1400 physical pixels** (730×700 logical points at 2× density) — Rune's `--size` is
+  logical, as documented. Numeric pixel samples (PIL, no human visual claim): dark top-left
+  `(27,27,27,242)` and centre `(30,30,30)` match `app.css` `--bg-app: #1b1b1b`; light top-left
+  `(249,249,250,242)` and centre `(255,255,255)` match `#f8f8f9` / card white; alpha 242 ≈ 95%
+  comes from `window_transparency`. Both trees contain all ten fixture rows.
+- Self-report is honest by construction: a compile-time capability is explicitly **not** runtime
+  proof. Only Windows was compiled and smoke-tested locally.
+
+**Unverified.** Do not let headless green stand in for any of these:
+
+- **Packaging / distribution**: NSIS, dmg bundle, deb, rpm, AppImage, GitCode sync and CDN publish.
+- **Real hardware**: macOS (Apple Silicon) and Linux (X11 + Wayland) tray, shortcut and
+  transparent-window behavior. Per `docs/PITFALLS.md`, code behind `#[cfg(target_os = ...)]` is not
+  compiled by a local Windows run; the matching CI job is the only real gate for those halves.
+- **Human-eye visual review**: appearance at target window sizes/themes is not proven by type/build
+  checks or numeric pixel samples; it needs rendered inspection on a normal desktop.
