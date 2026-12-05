@@ -1,0 +1,345 @@
+//! Read-only access to the released app's clipboard history.
+//!
+//! M1 of `rune_adaptor.md` needs the main path (history list, search, detail) without any write
+//! capability. The released SQLite file stays owned by the Tauri build; this module only ever
+//! opens it with `SQLITE_OPEN_READ_ONLY` and `query_only`, so a mistake here cannot mutate a
+//! user's clipboard history or its WAL.
+//!
+//! The query deliberately selects only columns present in both the current released schema and
+//! older portable databases: the migration survey found a real profile without `html_content`
+//! and `rtf_content`. Rich content is M5's problem; M1 renders text summaries.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+/// Where the released build keeps its database (`src-tauri/src/config/types.rs` and
+/// `storage::StoragePaths`).
+const DATABASE_RELATIVE_PATH: &str = "storage/database/clipboard.sqlite3";
+
+/// One row as rendered by the M1 list. Full bodies are fetched separately for the detail pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    /// Bounded to 2048 characters, matching the Tauri summary query.
+    pub preview: String,
+    pub source_app: String,
+    pub is_favorite: bool,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+    pub size_bytes: i64,
+}
+
+/// A read-only handle to the released database. Created per query so a long-running preview never
+/// holds a connection against a file the released app may be writing.
+#[derive(Debug)]
+pub struct HistoryReader {
+    connection: Connection,
+}
+
+impl HistoryReader {
+    /// Opens the database under `data_root` read-only. A missing file is reported as `Missing`
+    /// rather than created: creating an empty database here would silently hide a configuration
+    /// problem and could be mistaken for real history.
+    pub fn open(data_root: &Path) -> Result<Self, HistoryError> {
+        let path = data_root.join(DATABASE_RELATIVE_PATH);
+        Self::open_file(&path)
+    }
+
+    /// Opens one explicit file read-only, for tests and for non-default layouts.
+    pub fn open_file(path: &Path) -> Result<Self, HistoryError> {
+        if !path.is_file() {
+            return Err(HistoryError::Missing(path.display().to_string()));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(path, flags)
+            .map_err(|error| HistoryError::Open(path.display().to_string(), error.to_string()))?;
+        // Belt and braces: even a `INSERT` issued by a future edit of this module fails.
+        connection
+            .execute_batch("PRAGMA query_only = ON;")
+            .map_err(|error| HistoryError::Open(path.display().to_string(), error.to_string()))?;
+        Ok(Self { connection })
+    }
+
+    /// Non-deleted rows, newest use first, with an optional case-insensitive query over title and
+    /// text preview. `limit` is clamped to 1–500, matching the released build's page size cap.
+    pub fn list(
+        &self,
+        query: Option<&str>,
+        favorite_only: bool,
+        limit: u32,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
+        let limit = limit.clamp(1, 500);
+        let like = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("%{}%", escape_like(value)));
+
+        let sql = "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
+                    COALESCE(substr(text_content, 1, 2048), ''),
+                    COALESCE(source_app, ''), COALESCE(is_favorite, 0),
+                    COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)
+             FROM clipboard_items
+             WHERE deleted = 0
+               AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\')
+               AND (?2 = 0 OR is_favorite = 1)
+             ORDER BY last_used_at_ms DESC, id DESC
+             LIMIT ?3";
+        let mut statement = self
+            .connection
+            .prepare(sql)
+            .map_err(|error| HistoryError::Query(error.to_string()))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![like, i32::from(favorite_only), i64::from(limit)],
+                |row| {
+                    Ok(HistoryRow {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        title: row.get(2)?,
+                        preview: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        source_app: row.get(4)?,
+                        is_favorite: row.get::<_, i32>(5)? != 0,
+                        created_at_ms: row.get(6)?,
+                        last_used_at_ms: row.get(7)?,
+                        size_bytes: row.get(8)?,
+                    })
+                },
+            )
+            .map_err(|error| HistoryError::Query(error.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| HistoryError::Query(error.to_string()))
+    }
+
+    /// Full text of one item, for the M1 detail pane.
+    pub fn detail(&self, id: &str) -> Result<Option<HistoryDetail>, HistoryError> {
+        let sql = "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
+                          COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0)
+                   FROM clipboard_items WHERE id = ?1 AND deleted = 0";
+        self.connection
+            .query_row(sql, [id], |row| {
+                Ok(HistoryDetail {
+                    title: row.get(0)?,
+                    text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    source_app: row.get(2)?,
+                    created_at_ms: row.get(3)?,
+                    last_used_at_ms: row.get(4)?,
+                })
+            })
+            .optional()
+            .map_err(|error| HistoryError::Query(error.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryDetail {
+    pub title: String,
+    pub text: String,
+    pub source_app: String,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryError {
+    Missing(String),
+    Open(String, String),
+    Query(String),
+}
+
+impl std::fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(path) => write!(f, "no released database at {path}"),
+            Self::Open(path, reason) => write!(f, "cannot open {path}: {reason}"),
+            Self::Query(reason) => write!(f, "history query failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for HistoryError {}
+
+/// Escape LIKE metacharacters so a user query containing `%` or `_` is matched literally.
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(
+        tag: &str,
+        rows: &[(&str, &str, &str, i64, bool)],
+    ) -> (std::path::PathBuf, Connection) {
+        let directory = crate::test_support::scratch(tag);
+        let directory = directory.join("storage").join("database");
+        std::fs::create_dir_all(&directory).expect("create storage dir");
+        let path = directory.join("clipboard.sqlite3");
+        let connection = Connection::open(&path).expect("open fixture");
+        connection
+            .execute_batch(
+                "CREATE TABLE clipboard_items (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT,
+                    text_content TEXT, source_app TEXT, size_bytes INTEGER,
+                    created_at_ms INTEGER, last_used_at_ms INTEGER,
+                    is_favorite INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0
+                 );",
+            )
+            .expect("create fixture table");
+        for (id, title, text, used, favorite) in rows {
+            connection
+                .execute(
+                    "INSERT INTO clipboard_items
+                     (id, kind, title, text_content, source_app, size_bytes, created_at_ms, last_used_at_ms, is_favorite, deleted)
+                     VALUES (?1, 'text', ?2, ?3, 'fixture', 12, ?4, ?4, ?5, 0)",
+                    rusqlite::params![id, title, text, used, i32::from(*favorite)],
+                )
+                .expect("insert fixture row");
+        }
+        (
+            directory
+                .parent()
+                .and_then(|p| p.parent())
+                .expect("data root")
+                .to_path_buf(),
+            connection,
+        )
+    }
+
+    #[test]
+    fn reads_live_rows_newest_first() {
+        let (root, _connection) = fixture(
+            "order",
+            &[
+                ("a", "Alpha", "first", 100, false),
+                ("b", "Beta", "second", 300, false),
+                ("c", "Gamma", "third", 200, true),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        let rows = reader.list(None, false, 100).expect("list");
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a"]);
+        assert_eq!(rows[0].preview, "second");
+        assert!(rows[1].is_favorite);
+    }
+
+    #[test]
+    fn search_matches_title_and_text_but_escapes_like_metacharacters() {
+        let (root, _connection) = fixture(
+            "search",
+            &[
+                ("a", "Alpha report", "plain text", 100, false),
+                ("b", "Other", "100% done", 200, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        let by_title = reader
+            .list(Some("alpha"), false, 100)
+            .expect("search title");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].id, "a");
+
+        let by_text = reader.list(Some("100%"), false, 100).expect("search text");
+        assert_eq!(
+            by_text.len(),
+            1,
+            "a literal percent must not act as a wildcard"
+        );
+        assert_eq!(by_text[0].id, "b");
+    }
+
+    #[test]
+    fn favorite_filter_and_deleted_rows_are_honoured() {
+        let (root, connection) = fixture(
+            "filters",
+            &[
+                ("a", "Alpha", "one", 100, false),
+                ("b", "Beta", "two", 200, true),
+            ],
+        );
+        connection
+            .execute("UPDATE clipboard_items SET deleted = 1 WHERE id = 'a'", [])
+            .expect("mark deleted");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+
+        assert_eq!(reader.list(None, false, 100).expect("list").len(), 1);
+        assert_eq!(reader.list(None, true, 100).expect("favorites").len(), 1);
+        assert_eq!(
+            reader
+                .list(Some("Alpha"), false, 100)
+                .expect("deleted search")
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn detail_is_bounded_to_one_live_item() {
+        let (root, connection) = fixture("detail", &[("a", "Alpha", "full body", 100, false)]);
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        let found = reader.detail("a").expect("detail").expect("item exists");
+        assert_eq!(found.text, "full body");
+        assert_eq!(found.source_app, "fixture");
+
+        connection
+            .execute("UPDATE clipboard_items SET deleted = 1 WHERE id = 'a'", [])
+            .expect("mark deleted");
+        let reader = HistoryReader::open(&root).expect("reopen read-only");
+        assert!(
+            reader.detail("a").expect("detail").is_none(),
+            "deleted rows are not readable"
+        );
+    }
+
+    #[test]
+    fn null_timestamps_in_an_older_database_are_tolerated() {
+        let (root, connection) = fixture("null-times", &[("a", "Old row", "legacy", 100, false)]);
+        connection
+            .execute(
+                "UPDATE clipboard_items SET created_at_ms = NULL, last_used_at_ms = NULL, title = NULL",
+                [],
+            )
+            .expect("simulate legacy row");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+
+        let rows = reader
+            .list(None, false, 100)
+            .expect("list tolerates NULL timestamps");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "");
+        assert_eq!(rows[0].last_used_at_ms, 0);
+        assert_eq!(rows[0].created_at_ms, 0);
+        let detail = reader.detail("a").expect("detail").expect("row exists");
+        assert_eq!(detail.title, "");
+        assert_eq!(detail.last_used_at_ms, 0);
+    }
+
+    #[test]
+    fn a_missing_database_is_not_created() {
+        let directory = crate::test_support::scratch("missing-db");
+        let error = HistoryReader::open(&directory).expect_err("no db");
+        assert!(matches!(error, HistoryError::Missing(_)));
+        assert!(
+            !directory.join(DATABASE_RELATIVE_PATH).exists(),
+            "read-only open must not create a file"
+        );
+    }
+
+    #[test]
+    fn query_only_actually_rejects_writes() {
+        let (root, _connection) = fixture("readonly", &[("a", "Alpha", "one", 100, false)]);
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        // The connection is private, so prove the flag by attempting a write through it.
+        let result = reader
+            .connection
+            .execute("UPDATE clipboard_items SET title = 'changed'", []);
+        assert!(result.is_err(), "query_only must reject a write");
+    }
+}

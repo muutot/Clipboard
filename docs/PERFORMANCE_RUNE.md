@@ -5,6 +5,28 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M1 read-only main path
+
+Same machine/toolchain as the M0 entry above.
+
+- Build: `cargo build --release -p clipboard-app`, 32 s incremental, 30,842,880-byte binary.
+- `cargo test --workspace`: 27 tests pass; `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo fmt --all -- --check` are clean.
+- Real-data smoke: the released app's `storage/` directory was copied into a disposable portable
+  profile (`rune/target/release/storage/`). The preview logged `history rows=1 error=None`, i.e. it
+  read the live record from the released SQLite file without writing to it. A first run failed
+  with `Invalid column type Null at index: 7` because an older real row has NULL timestamps;
+  the reader now COALESCEs nullable text/int columns, and a regression test covers it.
+- Memory at 12 s, isolated data dir, one process: **43.0 MiB private working set**, 105.6 MiB
+  working set, 72.6 MiB commit — still inside the M1 ≤140 MiB total and ≤60 MiB private targets.
+- 10,000 synthetic rows: headless `Runtime` frame after three warmup frames took <16 ms
+  (`ten_thousand_rows_stay_within_a_frame_budget`), confirming `virtual_rows` does not build the
+  whole list. This is a frame-budget check, not a GPU-specific benchmark.
+- Not verified here: IME composition in the search field. Rune's `TextEdit` has native IMM32
+  composition support in the pinned revision, but a sandboxed session cannot type into a window;
+  the M1 kill criterion needs a normal desktop to confirm with a real IME. Tray remains blocked by
+  `Shell_NotifyIconW` error 5 in the sandbox, as in M0.
+
 ## 2026-12-05 — M0 skeleton
 
 Environment: Windows 11 build 29712, Intel UHD Graphics 770 (integrated, shared GPU memory),
