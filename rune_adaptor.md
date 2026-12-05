@@ -2,7 +2,7 @@
 
 - 分支：`rune`（自 `v1.8.6` 切出）
 - 基线版本：1.8.6
-- 文档状态：草案 v0.2 —— 用于对齐范围、顺序与验收口径；范围决策已按 2026-12 评审结论写入第 18 章
+- 文档状态：草案 v0.3 —— 范围与发布决策已全部收敛到第 18 章（ADR-01…ADR-12）
 - 上游：`anomalyco/rune`，实测 rev `10feeb1f400a778e59e28cee93051bdd126b814b`，许可证 **MIT**（与项目 AGPL-3.0-only 兼容）
 - 依据：本文件收敛了「能否用 Rune 替代 Svelte/Tauri 前端」的实测评测，所有数字均为同机实测，方法见第 10 章
 
@@ -305,7 +305,7 @@ rune/
 - 持久化：`general.themeOverrides`（JSON）+ `general.themePack`；校验失败保留旧值
 - 兼容：旧 `general.customCss` 不清空、不再应用；首次进入给出一次性提示
 - 明确不做：`@import`、任意选择器、动画关键帧、字体面
-- 主题包（ADR-08）：token 预设的导入/导出 JSON，可整体切换；内置若干预设
+- 主题包（ADR-08/09）：token 预设的导入/导出 JSON，可整体切换；设置面板提供导入/导出入口与内置预设
 
 ### 6.9 迁移校验
 
@@ -376,16 +376,25 @@ rune/
 - Toast、确认对话框、输入对话框、进度（后台操作）
 - 统一到 `rune::message_dialog` + 自建 toast 队列
 
-### 7.9 更新
+### 7.9 更新（**ADR-10：2.0 纳入自动安装**）
 
-- 现状（已核实）：`commands/update.rs` 用 `reqwest` 直连 GitHub / GitCode 的 release API，`semver` 比较版本，返回 `UpdateInfo`；**只有检查，没有下载/静默安装**，UI 打开 release 页面
-- **ADR-03：复用现有 Rust 侧逻辑**，只去掉 `#[tauri::command]` 包装；不引入 Tauri updater
-- 应用内下载安装（NSIS/dmg/AppImage）不在本次范围，单独立项（见 Q10）
+- 现状（已核实）：`commands/update.rs` 用 `reqwest` 直连 GitHub / GitCode 的 release API，`semver` 比较版本，返回 `UpdateInfo`；目前**只有检查**，UI 打开 release 页面
+- **ADR-03：复用现有 Rust 检查逻辑**，只去掉 `#[tauri::command]` 包装；不引入 Tauri updater
+- **ADR-10：2.0 做应用内下载与安装**，流程：
+  1. 检查：沿用现有 API，用户在设置里选 GitHub / GitCode 源
+  2. 下载：流式写入临时目录，按 manifest 校验 **SHA-256**（现有 release 已按平台发布 `checksums-*.txt`）
+  3. 安装：Windows 静默执行 NSIS（`/S`）；macOS 挂载 dmg → 替换 `.app` → 重启；Linux 替换 AppImage 或调用 deb/rpm 包管理器
+  4. 重启：安装完成后拉起新版本；失败保留旧版本并提示
+- 安全：仅接受 https、校验和匹配、版本严格递增；拒绝降级与跨源混用
+- 需新增：`latest.json` 或等价 manifest（版本、平台、URL、SHA-256、发布说明）
+- 已知限制：macOS 按现有策略不公证（ADR-11），自动安装后首次启动可能被 Gatekeeper 拦截，需引导页说明
 
 ### 7.10 CLI / HTTP API
 
 - 已有独立解析入口，迁移后直接调用 core crate
 - 输出格式、退出码、`--help` 文本保持一致
+- 新增「复制数据」命令（ADR-12），供预览构建与测试使用
+- HTTP API 的端口、鉴权、CSRF/来源校验保持现状
 
 ### 7.11 同步 / 备份 / 导出
 
@@ -595,12 +604,13 @@ rune/
 - 图片/文件预览、富文本、Markdown、代码高亮、OCR 入口
 - **验收**：10 类内容类型逐项对照（文本/链接/HTML/RTF/图片/多文件/文件夹/颜色/代码/Markdown）
 
-### M6 打包与更新（12–22 人日）
+### M6 打包与自动更新（17–32 人日）
 
-- Windows NSIS、macOS dmg + 公证、Linux deb/AppImage；签名、便携版、卸载清理
-- 复用现有更新检查（ADR-03），只做 UI 与版本号展示
-- CI：三平台矩阵构建 + 产物上传
-- **验收**：三平台各自「全新安装→运行→卸载」全链路
+- 三平台打包沿用现有矩阵（ADR-11）：Windows NSIS、macOS arm64 dmg、Linux deb/rpm/AppImage
+- 签名策略沿用现状：Windows 走 SignPath（token 存在时生效），macOS 不公证
+- 复用现有更新检查；新增 manifest + 下载 + SHA-256 校验 + 静默安装 + 重启（ADR-10）
+- CI：三平台矩阵构建 + 产物 + checksums 上传
+- **验收**：三平台各自「旧版 → 检查 → 下载 → 安装 → 重启到新版」全链路
 
 ### M7 平台与候选发布（25–40 人日）
 
@@ -610,7 +620,7 @@ rune/
 
 ### 汇总
 
-- 合计 **约 103–164 人日**，加 30% 缓冲 ≈ **134–213 人日**（6–9.5 个月单人）
+- 合计 **约 108–174 人日**，加 30% 缓冲 ≈ **140–226 人日**（6.5–10 个月单人）
 
 ---
 
@@ -632,7 +642,8 @@ rune/
 
 ### 12.4 平台
 
-- Windows 10/11、macOS（Intel + Apple Silicon）、Linux（X11 + Wayland）均为一等公民（ADR-02）
+- Windows 10/11、macOS（Apple Silicon）、Linux（X11 + Wayland）均为一等公民（ADR-02）
+- Intel macOS 不在矩阵内（`ort-sys` 无预编译 ONNX Runtime），与现有 release 一致（ADR-11）
 - 每个平台的托盘/快捷键/剪贴板/窗口特效必须在该平台 CI 或真机上验收，编译通过不算完成
 
 ### 12.5 数据安全
@@ -686,7 +697,7 @@ rune/
 | R01 | Rune pre-release 频繁破坏性变更             | 高   | 高   | pin rev + 季度升级窗口 + 隔离 fork | 一个月内 3 次无法构建       |
 | R02 | Rune 在 Windows 成熟度不足（IME/托盘/材质） | 中   | 高   | M1/M4 前置闸门                     | M1 闸门失败                 |
 | R03 | token 覆盖无法满足 CSS 用户                 | 中   | 中   | 主题包 + 迁移提示（ADR-01/08）     | 用户强烈要求选择器能力      |
-| R04 | 三平台打包/签名/公证链路                    | 确定 | 中   | M6 逐平台补齐                      | 公证或签名不可行            |
+| R04 | 三平台打包/签名 + 自动安装链路              | 确定 | 高   | 沿用现有矩阵（ADR-11）；逐平台验证 | Gatekeeper/杀软拦截安装     |
 | R05 | `[patch.crates-io]` 维护成本                | 高   | 中   | 记录 vendor 脚本与升级步骤         | 每次上游 bump 需改 5+ crate |
 | R06 | 中文 IME 边缘场景                           | 中   | 高   | M1 专项验收                        | 候选窗错位/组合期丢字       |
 | R07 | 无障碍退化                                  | 中   | 中   | AccessKit + Narrator 测试          | 主路径不可键盘完成          |
@@ -744,7 +755,7 @@ rune/
 | 列表 + 搜索 + 详情  | 20–30 |
 | 设置 28 面板        | 20–30 |
 | 编辑器 + 富内容     | 15–25 |
-| 打包/更新/CI        | 12–22 |
+| 打包/更新/CI        | 17–32 |
 | 平台/无障碍/打磨    | 25–40 |
 
 ### 16.2 并行边界
@@ -787,6 +798,10 @@ rune/
 | ADR-06 | 预览构建        | **本分支独立构建**，独立 identifier/数据目录/单实例锁 | 避免两个前端同写 SQLite/WAL                                       |
 | ADR-07 | UI 只读查询接口 | **不新增**，UI 直接调用现有仓储层                     | 少一层维护；Q7 已确认                                             |
 | ADR-08 | 主题包          | **接受 JSON 主题包**（token 预设导入/导出）           | 与 ADR-01 同一机制                                                |
+| ADR-09 | 主题包 UI       | **做导入/导出界面** + 内置预设                        | Q9 已确认                                                         |
+| ADR-10 | 应用内自动安装  | **纳入 2.0**：下载 + 校验 + 静默安装 + 重启           | Q10 已确认；release 已按平台发布 `checksums-*.txt`                |
+| ADR-11 | 发布矩阵/签名   | **沿用现有方案**                                      | Win NSIS+SignPath；mac arm64 不公证；Linux deb/rpm/AppImage       |
+| ADR-12 | 预览数据 CLI    | **提供**独立「复制数据」命令                          | Q12 已确认；供测试与用户迁移                                      |
 
 ### 18.2 决策细节与回退条件
 
@@ -794,7 +809,31 @@ rune/
 
 - 现状已核实：`check_for_update` / `get_release` 用 `reqwest` 请求 GitHub / GitCode release API，`semver` 比较版本，返回 `UpdateInfo`；**没有下载/静默安装**，UI 只是打开 release 页面
 - 迁移动作：删除 `#[tauri::command]` 包装，逻辑整体保留
-- 未来若做应用内下载安装，单独立项（Windows NSIS / macOS dmg / Linux AppImage），不阻塞本次迁移
+- 自动安装按 ADR-10 在 2.0 实现，检查逻辑仍是同一份代码
+
+**ADR-10 自动安装（三平台）**
+
+- **manifest**：发布时生成 `latest.json`（或按平台分文件），字段含版本、平台、下载 URL、SHA-256、大小、发布说明；由 release 工作流在草稿转正前写入
+- **校验**：下载完成后比对 SHA-256（现有 `checksums-<platform>.txt` 是同一来源），不匹配则删除临时文件并报错
+- **Windows**：`*-setup.exe /S` 静默安装，安装器负责关闭并重启应用；失败回滚不适用，保留旧安装包供手动重试
+- **macOS**：挂载 dmg → 校验 `.app` 签名/结构 → 替换 `/Applications` 内副本 → `open -n` 重启；未公证时首次启动会被 Gatekeeper 拦截，需引导页
+- **Linux**：AppImage 直接替换自身文件后 `exec` 重启；deb/rpm 交由系统包管理器（需要提权，默认不做，只提示）
+- **回退**：任何一步失败都保持旧版本可运行；不删除旧版本备份直到新版首次成功启动
+- 工作量：+5–10 人日（已计入 M6 17–32）
+
+**ADR-11 发布矩阵与签名**
+
+- Windows x64：NSIS，SignPath Authenticode（`SIGNPATH_API_TOKEN` 存在时生效，否则保持未签名且流程为绿）
+- macOS arm64：dmg，**不签名、不公证**（与现状一致）
+- Linux x64：deb/rpm/AppImage（`targets: "all"`）
+- **Intel macOS 排除**：`ort-sys` 无预编译 ONNX Runtime，OCR 依赖无法构建
+- Rune 版沿用同一矩阵，不新增签名要求；迁移期间 release 工作流只改构建命令与产物路径
+
+**ADR-12 预览构建的数据复制**
+
+- 新增 CLI 子命令（建议 `clipboard-desktop --copy-data-from <dir>` 或独立 `rune-copy-data`），只读源目录、目标为预览数据目录
+- 供 Q12 的自动化测试与用户首次迁移使用
+- 复制前检查源库是否被占用；复制后校验 schema 版本
 
 **ADR-04 托盘与快捷键**
 
@@ -811,10 +850,9 @@ rune/
 
 ### 18.3 遗留问题
 
-- Q9 主题包是否提供导入/导出 UI，还是只做内置预设？
-- Q10 应用内下载安装是否进入 2.0 范围？
-- Q11 macOS 签名/公证与 Linux 分发格式（deb/AppImage/Flatpak）由谁维护？
-- Q12 预览构建是否需要一个独立的「复制数据」命令行入口（便于自动化测试）？
+- Q13 自动安装 manifest 放 GitHub release 资产，还是独立 CDN（GitCode 镜像同步）？
+- Q14 macOS 未公证前提下，自动安装后的首次启动引导要做到什么程度？
+- Q15 2.0 的版本号起点是 `2.0.0`，还是继续 `1.9.0` 再跳到 `2.0.0`？
 
 ---
 
