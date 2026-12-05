@@ -1,0 +1,73 @@
+# Rune preview performance evidence
+
+Point-in-time evidence for the Rune preview (`rune/` workspace). The released Tauri build keeps
+its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the first entry for
+the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
+reading a merge gate for the `rune` branch.
+
+## 2026-12-05 — M0 skeleton
+
+Environment: Windows 11 build 29712, Intel UHD Graphics 770 (integrated, shared GPU memory),
+28 logical processors, 32 GiB RAM. Toolchain 1.99.1. Upstream `anomalyco/rune` pinned to
+`10feeb1f400a778e59e28cee93051bdd126b814b`; all nine `[patch.crates-io]` entries resolve to the
+same git source (no "patch was not used" warning).
+
+Build: `cargo build --release -p clipboard-app` in `rune/`, 2 m 37 s, producing a 29,095,936-byte
+`clipboard-rune.exe`. The workspace profile uses `codegen-units = 16` and incremental compilation;
+the extreme release profile is still a GitHub-Actions concern only (AGENTS.md).
+
+Measurement: the process was started with `CLIPBOARD_RUNE_DATA_DIR` pointed at a disposable
+directory under `rune/target/`, sampled after 18 s with `Win32_PerfFormattedData_PerfProc_Process`
+and `Get-Process`. One process, no WebView children.
+
+| Property            | M0 skeleton | M0 limit | Result |
+| ------------------- | ----------: | -------: | :----: |
+| Private working set |    45.1 MiB | ≤ 60 MiB |  pass  |
+| Total working set   |    99.0 MiB |        — |   —    |
+| Private commit      |    75.2 MiB |        — |   —    |
+| Process count       |           1 |        — |   —    |
+
+The 60 MiB limit in `rune_adaptor.md` §11 is applied to **private** working set, the same basis the
+upstream Rune examples were measured on in the migration survey (38.3–49.9 MiB). Total working
+set is recorded alongside it because §10.2 names `WorkingSet` as the primary metric; the two must
+not be compared with the released Tauri figure (423 MiB total, 53 MiB private) without saying
+which is meant. The preview is below the released build on both.
+
+### What was and was not verified
+
+- Verified: clean release build; one process stays alive at 18 s and responds to Windows;
+  a log file is created under the preview data directory; read-only config loading logs a warning
+  and falls back to defaults when the released config is absent; 17 unit tests pass;
+  `cargo clippy --workspace --all-targets -- -D warnings` is clean.
+- Not verified in this environment: the tray icon. `Shell_NotifyIconW` returned Win32 error 5
+  (access denied) under the agent's sandbox, so the app logged `tray unavailable` and kept running.
+  The view's Hide/Quit buttons remain available; tray activation needs a normal desktop session.
+- Not applicable yet: 1,000-record scrolling, IME input, settings panels, multi-window behavior.
+  Those are M1–M4 gates.
+
+### Reproduce
+
+```powershell
+cd B:\Program\Project\Open\Clipboard\rune
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release -p clipboard-app
+$env:CLIPBOARD_RUNE_DATA_DIR = 'B:\Program\Project\Open\Clipboard\rune\target\measure'
+Start-Process '.\target\release\clipboard-rune.exe'
+# after 18 s:
+$p = Get-Process -Name clipboard-rune | Select-Object -First 1
+$perf = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess=$($p.Id)"
+[pscustomobject]@{
+  PrivateWS_MiB = [math]::Round($perf.WorkingSetPrivate / 1MB, 1)
+  WorkingSet_MiB = [math]::Round($p.WorkingSet64 / 1MB, 1)
+  Commit_MiB = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
+}
+Stop-Process -Id $p.Id -Force
+Remove-Item Env:CLIPBOARD_RUNE_DATA_DIR
+```
+
+### Build note
+
+`stacker`, a transitive Rune dependency for stack growth, compiles one C helper. MSVC's `cl.exe`
+fails with D8050 when Cargo enables debug info, so this workspace sets `[profile.dev] debug = false`.
+Release builds were unaffected. If a future Rune revision drops the C helper, remove that setting.

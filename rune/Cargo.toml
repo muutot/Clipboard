@@ -1,0 +1,53 @@
+# Clipboard Desktop — Rune preview workspace
+#
+# Independent from `src-tauri/` on purpose (rune_adaptor.md §4.6/§15.1): the Tauri app keeps
+# building and shipping while this skeleton proves the Rune path. Nothing here is wired into
+# `npm run verify`, the release workflow, or the Tauri bundle.
+#
+# Rune is published on a `dev` branch only, so the dependency is pinned to a revision and every
+# `[patch.crates-io]` entry Rune's own root manifest declares is repeated here: Cargo does not
+# inherit patches from a git dependency, and a missing one silently builds a second copy of
+# winit/wgpu-hal/naga instead of the patched one (crates/rune/README.md, "Depending on Rune").
+[workspace]
+resolver = "3"
+members = ["crates/clipboard-app", "crates/clipboard-core"]
+
+[workspace.package]
+version = "2.0.0-rune.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+clipboard-core = { path = "crates/clipboard-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+
+# Rune's dev revision, byte for byte. Every entry must name the same URL and `rev` as the
+# `rune` dependency above, or Cargo skips the patch with "was not used in the crate graph".
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400a778e59e28cee93051bdd126b814b" }
+
+# Local builds stay fast, as the Tauri manifest does: no LTO, no single codegen unit. The
+# extreme profile is a release-workflow concern, not a developer one (AGENTS.md).
+[profile.release]
+codegen-units = 16
+incremental = true
+
+# Rune itself sets `[profile.dev.package."*"] debug = false`. We go one step further and drop
+# debug info for our own crates too: `stacker` compiles one C helper through `cc-rs`, which adds
+# `-Z7` when debug info is on, and MSVC's `cl.exe` fails with D8050 on that flag in this
+# environment. Release builds never had the problem; this keeps `cargo test`/`cargo check` working
+# in the default profile as well.
+[profile.dev]
+debug = false

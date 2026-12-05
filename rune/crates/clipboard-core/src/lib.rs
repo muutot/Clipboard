@@ -1,0 +1,14 @@
+//! UI-independent foundation for the Rune preview build.
+//!
+//! Deliberately small: M0 needs the data directory, a read-only view of the settings the Tauri
+//! build already persists, and a log file. Storage, search, OCR and sync move here in later
+//! milestones (`rune_adaptor.md` §4.2, §11).
+
+pub mod config;
+pub mod logging;
+pub mod paths;
+#[cfg(test)]
+mod test_support;
+
+pub use config::PreviewConfig;
+pub use paths::Paths;

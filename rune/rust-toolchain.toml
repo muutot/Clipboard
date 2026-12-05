@@ -1,0 +1,5 @@
+# Rune pins `1.99.1` in its own `rust-toolchain.toml`; matching it here keeps this workspace
+# building with the same compiler the upstream dev branch is tested against.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

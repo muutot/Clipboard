@@ -79,6 +79,26 @@ API tokens request no inheritance and private directories pass their grant to
 descendants. Portable backups use the directory helper for spooled records,
 archive copies and extracted resources. Existing entries are never reused.
 
+## Rune preview workspace (branch `rune`)
+
+`rune/` is a separate Cargo workspace on the `rune` branch. It is an experiment, not a second
+shipping surface: the Tauri app in `src/` + `src-tauri/` remains the released build, and nothing
+in `rune/` is wired into `npm run verify` or the release workflow. `rune_adaptor.md` owns its
+scope and ADRs; this map records the entry points only.
+
+| Path                          | Ownership                                                                                                                                                                                                                                                                                                        |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rune/Cargo.toml`             | Workspace root. Pins `anomalyco/rune` to a `dev` revision and repeats every `[patch.crates-io]` entry from that repository at the same URL and `rev`; Cargo does not inherit patches. Local `[profile.dev] debug = false` avoids an MSVC D8050 failure in `stacker`'s C helper (see `docs/PERFORMANCE_RUNE.md`). |
+| `rune/crates/clipboard-core/` | UI-independent foundation: preview vs. released data-root resolution, a read-only view of the released `conf/conf.json`, and a file logger under the preview root. The released config is never written by this workspace.                                                                                       |
+| `rune/crates/clipboard-app/`  | `clipboard-rune` binary: `main.rs` (single instance, tray, window options), `view.rs` (M0 skeleton), `palette.rs` (the first slice of the ADR-01 token set).                                                                                                                                                     |
+| `rune/.cargo/config.toml`     | Windows `rust-lld` linker (as in Rune's own repo) and `git-fetch-with-cli` for the flaky upstream fetch.                                                                                                                                                                                                         |
+
+Verification for this workspace is separate: `cargo test --workspace`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build --release -p clipboard-app`
+from `rune/`. Memory evidence goes to `docs/PERFORMANCE_RUNE.md`. Because the workspace is outside
+`src/` and `src-tauri/`, the repository's doc-currency hook does not map its paths automatically —
+this section is the routing entry for future changes.
+
 ## Persistent layout
 
 ```text

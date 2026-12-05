@@ -23,6 +23,8 @@ node_modules
 # Output
 /.svelte-kit
 src-tauri/target-platform-validation
+# The Rune preview is its own Cargo workspace; its target/ is generated locally.
+rune/target/
 /export
 /build
 

@@ -1,0 +1,15 @@
+[package]
+name = "clipboard-app"
+description = "Rune preview build of Clipboard Desktop (M0 skeleton)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "clipboard-rune"
+path = "src/main.rs"
+
+[dependencies]
+clipboard-core.workspace = true
+rune.workspace = true

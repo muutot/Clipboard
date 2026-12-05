@@ -1,0 +1,16 @@
+# Rune's own `.cargo/config.toml` links Windows MSVC builds with rustc's bundled `rust-lld`
+# instead of link.exe, so no Visual Studio linker install is required. Same setting, same reason.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"
+
+# Cargo treats each `(git URL, rev)` pair as its own source. Fetching through the git CLI is the
+# documented workaround for the flaky HTTPS transfers this dependency's clone hits on Windows
+# (crates/rune/README.md, "From a mirror or without network").
+[net]
+git-fetch-with-cli = true
+
+# `stacker` (pulled in by Rune's text/layout stack) compiles one tiny C helper for stack growth,
+# so a Windows C toolchain is still required here even though Rune itself links with rust-lld.
