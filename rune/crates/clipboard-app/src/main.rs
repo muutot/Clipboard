@@ -100,6 +100,9 @@ struct State {
     image_status: Option<String>,
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
+    /// Parsed once on selection; both classification and the detail file list read this instead
+    /// of parsing metadata_json on every rendered frame.
+    pub selected_files: Vec<clipboard_core::file_entries::FileEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +205,7 @@ impl State {
             preview_image: None,
             image_status: None,
             active_filter: HistoryFilterKind::All,
+            selected_files: Vec::new(),
         };
         state.refresh();
         state
@@ -219,6 +223,7 @@ impl State {
             Err(error) => {
                 self.rows.clear();
                 self.detail = None;
+                self.selected_files.clear();
                 self.selected = None;
                 self.history_error = Some(error.to_string());
             }
@@ -240,12 +245,14 @@ impl State {
                         {
                             self.selected = None;
                             self.detail = None;
+                            self.selected_files.clear();
                         }
                     }
                     Err(error) => {
                         self.history_error = Some(error.to_string());
                         self.rows.clear();
                         self.detail = None;
+                        self.selected_files.clear();
                     }
                 }
             }
@@ -330,6 +337,13 @@ impl State {
                 None
             }
         };
+        self.selected_files = self
+            .detail
+            .as_ref()
+            .map(|detail| {
+                clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref())
+            })
+            .unwrap_or_default();
     }
 
     /// Switches between the released read-only view (M1) and the preview's own writable store
@@ -341,6 +355,7 @@ impl State {
         self.use_preview = !self.use_preview;
         self.selected = None;
         self.detail = None;
+        self.selected_files.clear();
         self.last_action = Some(if self.use_preview {
             "preview database (writable)".into()
         } else {
@@ -400,6 +415,7 @@ impl State {
         self.last_action = Some(format!("moved {id} to recycle bin"));
         self.selected = None;
         self.detail = None;
+        self.selected_files.clear();
         self.refresh();
         Ok(())
     }
@@ -461,9 +477,8 @@ impl State {
         let Some(detail) = &self.detail else {
             return ContentSignals::default();
         };
-        let files =
-            clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref());
-        let kind = clipboard_core::file_entries::FileSetKind::classify(&files, &detail.title);
+        let files = &self.selected_files;
+        let kind = clipboard_core::file_entries::FileSetKind::classify(files, &detail.title);
         ContentSignals {
             storage_kind: match detail.kind.as_str() {
                 "link" => "link",
@@ -486,6 +501,7 @@ impl State {
         self.active_filter = filter;
         self.selected = None;
         self.detail = None;
+        self.selected_files.clear();
         self.refresh();
     }
 
@@ -978,6 +994,9 @@ mod tests {
             has_rtf: false,
             metadata_json: Some(r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#.into()),
         });
+        state.selected_files = clipboard_core::file_entries::parse_file_entries(Some(
+            r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#,
+        ));
         let signals = state.content_signals();
         assert_eq!(signals.file_count, 1);
         assert!(

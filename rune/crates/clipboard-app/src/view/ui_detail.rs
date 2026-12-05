@@ -6,7 +6,6 @@
 //! values are deliberately never rendered.
 
 use clipboard_core::content::{ContentSignals, ContentType};
-use clipboard_core::file_entries::parse_file_entries;
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
 use rune::{El, ScrollSpec, col, el, row, text};
@@ -102,7 +101,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
 }
 
 /// Classification uses the metadata signals gathered by `State::content_signals` (which include a
-/// parsed file count); the full file list is parsed again only when the detail pane renders it.
+/// parsed file count); the full file list is read from the selection cache.
 fn classify(signals: ContentSignals, detail: &HistoryDetail) -> ContentType {
     ContentType::from_signals(signals, &detail.text)
 }
@@ -148,7 +147,7 @@ fn presentation(
                     .color(palette.text_faint)
                     .wrap(),
             ),
-        ContentType::MultiFile | ContentType::Folder => file_list(detail, palette),
+        ContentType::MultiFile | ContentType::Folder => file_list(&state.selected_files, palette),
         ContentType::Color => color_value(&detail.text, palette),
         ContentType::Link => col()
             .key("m5-link")
@@ -166,7 +165,7 @@ fn presentation(
             if detail.kind == "file" {
                 // A single captured file classifies as plain text (content.rs), but the row still
                 // carries file metadata: render the name/size instead of a meaningless body.
-                file_list(detail, palette)
+                file_list(&state.selected_files, palette)
             } else {
                 plain_text(&detail.text, palette, "m1-detail-text")
             }
@@ -213,8 +212,7 @@ fn color_value(body: &str, palette: Palette) -> El {
     line
 }
 
-fn file_list(detail: &HistoryDetail, palette: Palette) -> El {
-    let entries = parse_file_entries(detail.metadata_json.as_deref());
+fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palette) -> El {
     if entries.is_empty() {
         return text("No file metadata available")
             .key("m5-files-empty")

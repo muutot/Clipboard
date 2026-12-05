@@ -172,6 +172,8 @@ covers it.
   hand-written heuristic. Row text flattening (the overflow fix) now returns `Cow<str>`: the common
   single-line case borrows with zero allocation, and the flatten path writes one `String` instead of
   collecting a `Vec<&str>` first — this runs for every visible virtual row on every frame.
+  `metadata_json` is parsed once on selection into `State::selected_files`; classification and the
+  detail file list read that cache instead of re-parsing JSON on every rendered frame.
 
 **Unverified.** IME composition in the search field: Rune's `TextEdit` has native IMM32 composition
 support in the pinned revision, but a sandboxed session cannot type into a window; the M1 kill
