@@ -279,6 +279,211 @@ fn is_phone(value: &str) -> bool {
     (min_digits..=15).contains(&total_digits) && (groups >= 2 || total_digits >= 10)
 }
 
+/// Date/currency shapes recognised by the released content extractor
+/// (`src-tauri/src/content/detector.rs:160-185` currency regex and
+/// `src/lib/utils/content/patterns.ts:36-113` date parsing). Like `ContactKind`, this is a
+/// *separate* classifier: it does not extend the ten `ContentType` variants, so no downstream
+/// `match` on those variants is affected. The view layer can layer a quick-action (e.g. "view
+/// date" / "copy amount") on top; this core crate only provides recognition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    Date,
+    Currency,
+}
+
+impl ValueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::Currency => "currency",
+        }
+    }
+}
+
+/// Detects a single, standalone date or currency value.
+///
+/// The whole (trimmed) input must be one value -- ordinary prose that merely mentions a date or
+/// a price returns `None`, matching `detect_contact_kind`'s conservative stance. Parsing is
+/// hand-rolled and uses only `core`/`std`; no new dependency or regex engine is added.
+///
+/// Date formats mirror `patterns.ts:67-81` / `detector.rs:70-75`:
+/// - ISO `YYYY-MM-DD` or `YYYY/MM/DD` (year first, unambiguous);
+/// - Chinese `YYYY年M月D日` (year first, unambiguous);
+/// - trailing-year `M-D-YYYY` / `M/D/YYYY` with a day/month ambiguity guard: when both readings
+///   are valid and different (e.g. `03/04/2024`) the candidate is skipped, matching the released
+///   conservative policy (`patterns.ts:73-81`, `detector.rs:266-277`).
+///
+/// All dates are calendar-validated, including leap years (`detector.rs:280-297`).
+///
+/// Currency mirrors `detector.rs:160-185`: prefix symbols (`¥ $ € £ USD CNY EUR GBP JPY`) or
+/// suffix labels (`元 美元 欧元 英镑 日元 円`) around an amount of the form `\d+(?:[,.]\d+)*`.
+pub fn detect_date_or_currency(text: &str) -> Option<ValueKind> {
+    let value = text.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if parse_iso_or_cn_date(value).is_some() {
+        return Some(ValueKind::Date);
+    }
+    if parse_trailing_year_date(value).is_some() {
+        return Some(ValueKind::Date);
+    }
+    if is_currency(value) {
+        return Some(ValueKind::Currency);
+    }
+    None
+}
+
+/// Parses `YYYY-MM-DD`, `YYYY/MM/DD` and `YYYY年M月D日` into a normalised `YYYY-MM-DD` string.
+/// Returns `None` for malformed or calendar-invalid values (compare `patterns.ts:36-59,67-72`).
+fn parse_iso_or_cn_date(value: &str) -> Option<String> {
+    // `get(..4)` (not `split_at(4)`) keeps this panic-free on values whose first bytes are
+    // multi-byte, e.g. a CJK-led currency label such as `日元100`.
+    let year_part = value.get(..4)?;
+    let rest = &value[4..];
+    if !year_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: u32 = year_part.parse().ok()?;
+    if year == 0 {
+        return None;
+    }
+
+    let (month_part, day_part) =
+        if rest.as_bytes().first() == Some(&b'-') || rest.as_bytes().first() == Some(&b'/') {
+            let sep = rest.as_bytes()[0];
+            rest[1..].split_once(sep as char)?
+        } else if rest.starts_with('年') {
+            let without_year = &rest['年'.len_utf8()..];
+            let (month, tail) = without_year.split_once('月')?;
+            (month, tail.strip_suffix('日')?)
+        } else {
+            return None;
+        };
+
+    if month_part.is_empty()
+        || month_part.len() > 2
+        || !month_part.bytes().all(|b| b.is_ascii_digit())
+        || day_part.is_empty()
+        || day_part.len() > 2
+        || !day_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let month: u32 = month_part.parse().ok()?;
+    let day: u32 = day_part.parse().ok()?;
+    if !is_valid_date(year, month, day) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Parses a trailing-year date `M-D-YYYY` or `M/D/YYYY` (both separator chars may differ, as in
+/// `patterns.ts:67`/`detector.rs:71`). When both the day-first and month-first readings are valid
+/// and different (`03/04/2024`), the released code skips the ambiguous candidate; we return
+/// `None` to mirror that conservative policy (`patterns.ts:73-81`, `detector.rs:266-277`).
+fn parse_trailing_year_date(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let first_sep = bytes.iter().position(|b| matches!(b, b'-' | b'/'))?;
+    let first = &value[..first_sep];
+    let after_first = &value[first_sep + 1..];
+    let second_sep = after_first.bytes().position(|b| matches!(b, b'-' | b'/'))?;
+    let second = &after_first[..second_sep];
+    let year_part = &after_first[second_sep + 1..];
+
+    if first.is_empty()
+        || first.len() > 2
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || second.is_empty()
+        || second.len() > 2
+        || !second.bytes().all(|b| b.is_ascii_digit())
+        || year_part.len() != 4
+        || !year_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let a: u32 = first.parse().ok()?;
+    let b: u32 = second.parse().ok()?;
+    let year: u32 = year_part.parse().ok()?;
+    if year == 0 {
+        return None;
+    }
+    let day_first = is_valid_date(year, b, a);
+    let month_first = is_valid_date(year, a, b);
+    match (day_first, month_first) {
+        (true, false) => Some(format!("{year:04}-{b:02}-{a:02}")),
+        (false, true) => Some(format!("{year:04}-{a:02}-{b:02}")),
+        (true, true) if a == b => Some(format!("{year:04}-{a:02}-{b:02}")),
+        // Both readings valid but different -> day/month ambiguous -> skip (released policy).
+        (true, true) | (false, false) => None,
+    }
+}
+
+/// Calendar validation with leap years, mirroring `detector.rs:280-297`.
+fn is_valid_date(year: u32, month: u32, day: u32) -> bool {
+    if year == 0 || day == 0 {
+        return false;
+    }
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= days_in_month
+}
+
+fn is_leap_year(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+/// Recognises the whole input as one currency amount, mirroring `detector.rs:160-185`:
+/// a prefix symbol/label or a suffix label adjacent to an amount `\d+(?:[,.]\d+)*`.
+fn is_currency(value: &str) -> bool {
+    const PREFIX_SYMBOLS: &[&str] = &["¥", "$", "€", "£", "USD", "CNY", "EUR", "GBP", "JPY"];
+    const SUFFIX_LABELS: &[&str] = &["元", "美元", "欧元", "英镑", "日元", "円"];
+
+    for symbol in PREFIX_SYMBOLS {
+        if let Some(rest) = value.strip_prefix(symbol)
+            && is_amount(rest.trim_start())
+        {
+            return true;
+        }
+    }
+    for label in SUFFIX_LABELS {
+        if let Some(head) = value.strip_suffix(label)
+            && is_amount(head.trim_end())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mirrors the released amount token `\d+(?:[,.]\d+)*`: digits with optional `.`/`,` digit groups.
+/// Kept deliberately loose on grouping conventions, matching `detector.rs:163-165`.
+fn is_amount(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let mut i = 0;
+    let mut expect_digit = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_digit() {
+            expect_digit = false;
+        } else if matches!(byte, b'.' | b',') && !expect_digit {
+            expect_digit = true; // a separator must be followed by more digits
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    !expect_digit // no trailing separator
+}
+
 fn is_color(text: &str) -> bool {
     let value = text.trim();
     let hex = value
@@ -570,5 +775,105 @@ mod tests {
         assert_eq!(detect_contact_kind("1234"), None);
         assert_eq!(detect_contact_kind("+1 2 34"), None);
         assert_eq!(detect_contact_kind("1234567890123456"), None);
+    }
+
+    // --- detect_date_or_currency ------------------------------------------------------------
+
+    #[test]
+    fn detects_iso_and_chinese_dates() {
+        assert_eq!(detect_date_or_currency("2024-01-15"), Some(ValueKind::Date));
+        assert_eq!(detect_date_or_currency("2024/1/5"), Some(ValueKind::Date));
+        assert_eq!(
+            detect_date_or_currency("2024年01月05日"),
+            Some(ValueKind::Date)
+        );
+        assert_eq!(ValueKind::Date.as_str(), "date");
+    }
+
+    #[test]
+    fn detects_unambiguous_trailing_year_dates() {
+        // 31 cannot be a month -> day-first is the only valid reading.
+        assert_eq!(detect_date_or_currency("31/01/2024"), Some(ValueKind::Date));
+        assert_eq!(detect_date_or_currency("01/31/2024"), Some(ValueKind::Date));
+        assert_eq!(
+            detect_date_or_currency("5/5/2024"),
+            Some(ValueKind::Date),
+            "both readings valid and identical"
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_trailing_year_date() {
+        // 03/04/2024 reads as both 3 Apr and 4 Mar; released policy skips it (patterns.ts:73-81).
+        assert_eq!(detect_date_or_currency("03/04/2024"), None);
+        assert_eq!(detect_date_or_currency("03-04-2024"), None);
+        assert_eq!(detect_date_or_currency("1-5-2024"), None);
+    }
+
+    #[test]
+    fn detects_currency_prefix_and_suffix() {
+        for value in [
+            "¥100",
+            "$99.99",
+            "€1,234.56",
+            "£50",
+            "USD 12.5",
+            "CNY100",
+            "99.99美元",
+            "100元",
+            "100円",
+        ] {
+            assert_eq!(
+                detect_date_or_currency(value),
+                Some(ValueKind::Currency),
+                "currency: {value}"
+            );
+        }
+        assert_eq!(ValueKind::Currency.as_str(), "currency");
+    }
+
+    #[test]
+    fn ordinary_text_and_empty_input_do_not_match() {
+        assert_eq!(detect_date_or_currency("Meeting notes for tomorrow"), None);
+        assert_eq!(detect_date_or_currency("the price is $99.99 today"), None);
+        assert_eq!(detect_date_or_currency("deadline is 2024-01-15 soon"), None);
+        assert_eq!(detect_date_or_currency(""), None);
+        assert_eq!(detect_date_or_currency("   "), None);
+    }
+
+    #[test]
+    fn value_kind_does_not_change_content_type() {
+        // Bare dates/currency are not among the ten presentation types: they stay plain text,
+        // proving the new classifier is additive and leaves downstream matches untouched.
+        assert_eq!(
+            ContentType::detect("text", "2024-01-15"),
+            ContentType::PlainText
+        );
+        assert_eq!(
+            ContentType::detect("text", "$99.99"),
+            ContentType::PlainText
+        );
+    }
+
+    #[test]
+    fn date_and_currency_boundaries_reject_malformed_values() {
+        // Invalid calendars.
+        assert_eq!(detect_date_or_currency("2023-02-29"), None);
+        assert_eq!(detect_date_or_currency("2024-04-31"), None);
+        assert_eq!(detect_date_or_currency("2024-13-01"), None);
+        assert_eq!(detect_date_or_currency("2024-00-10"), None);
+        assert_eq!(detect_date_or_currency("0000-01-01"), None);
+        // Leap years are validated.
+        assert_eq!(detect_date_or_currency("2024-02-29"), Some(ValueKind::Date));
+        assert_eq!(detect_date_or_currency("2023-02-29"), None);
+        // Trailing garbage / wrong shapes.
+        assert_eq!(detect_date_or_currency("2024-1"), None);
+        assert_eq!(detect_date_or_currency("2024-01-15T00:00"), None);
+        assert_eq!(detect_date_or_currency("31/31/2024"), None);
+        // Currency: a symbol with no amount, or an amount with no label.
+        assert_eq!(detect_date_or_currency("$"), None);
+        assert_eq!(detect_date_or_currency("123.45"), None);
+        assert_eq!(detect_date_or_currency("12..34元"), None);
+        assert_eq!(detect_date_or_currency("100.元"), None);
     }
 }
