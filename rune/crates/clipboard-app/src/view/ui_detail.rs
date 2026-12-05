@@ -8,7 +8,7 @@
 use clipboard_core::content::{ContentSignals, ContentType};
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
 
 use crate::State;
 use crate::palette::Palette;
@@ -64,6 +64,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                 .color(palette.text_primary)
                 .wrap(),
         )
+        .child(detail_editor(state, palette))
         .child(presentation(state, detail, kind, palette, dark))
         .child(
             row()
@@ -119,6 +120,65 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         } else {
             el().key("m5-image-empty")
         })
+}
+
+/// F28: inline detail editor. The `TextEdit` lives on `State` because Rune's `text_input` binds
+/// through `on_edit(|state| &mut state.detail_edit)`. Only the preview (writable) store offers
+/// Edit; the released DB stays read-only per ADR-06.
+fn detail_editor(state: &State, palette: Palette) -> El {
+    if state.detail_edit_id.is_some() {
+        col()
+            .key("m5-detail-editor")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text_input(&state.detail_edit, type_::BODY)
+                    .key("m5-detail-editor-input")
+                    .label("Edit clipboard text")
+                    .w_full()
+                    .h(96.0)
+                    .on_edit(edit_access(|state: &mut State| &mut state.detail_edit)),
+            )
+            .child(
+                row()
+                    .key("m5-detail-editor-actions")
+                    .w_full()
+                    .gap(6.0)
+                    .child(action_button(
+                        "m5-detail-editor-save",
+                        "Save",
+                        palette,
+                        |state: &mut State, _tx| {
+                            if let Err(error) = state.save_detail_edit() {
+                                state.last_action = Some(format!("edit failed: {error}"));
+                            }
+                        },
+                    ))
+                    .child(action_button(
+                        "m5-detail-editor-cancel",
+                        "Cancel",
+                        palette,
+                        |state: &mut State, _tx| state.cancel_detail_edit(),
+                    )),
+            )
+    } else if state.use_preview && state.detail.is_some() {
+        row()
+            .key("m5-detail-edit-bar")
+            .w_full()
+            .justify_end()
+            .child(action_button(
+                "m5-detail-edit",
+                "Edit",
+                palette,
+                |state: &mut State, _tx| {
+                    if let Err(error) = state.begin_detail_edit() {
+                        state.last_action = Some(format!("edit failed: {error}"));
+                    }
+                },
+            ))
+    } else {
+        el().key("m5-detail-edit-hidden")
+    }
 }
 
 /// F24: detail-side tag chips, mirroring `ClipboardCard.svelte`'s `tag-chips` snippet. Tags live in

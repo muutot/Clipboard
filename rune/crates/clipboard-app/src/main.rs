@@ -102,6 +102,10 @@ struct State {
     media: MediaState,
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
+    /// F28 detail editor: Rune's `text_input` needs a State-owned `TextEdit` to bind `on_edit`.
+    /// Kept separate from settings' editor so the two windows never share draft text.
+    pub detail_edit: TextEdit,
+    pub detail_edit_id: Option<String>,
 }
 
 /// Selection-derived media state: the image decoder handle, its waker, and the parsed file list.
@@ -205,6 +209,8 @@ impl State {
             shortcut_status: None,
             settings_window: None,
             float_window: None,
+            detail_edit: TextEdit::new(""),
+            detail_edit_id: None,
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),
@@ -407,6 +413,41 @@ impl State {
         self.store
             .as_ref()
             .ok_or_else(|| "preview store unavailable".into())
+    }
+
+    /// F28: open the detail editor on the selected row. Reads the full body from the read-only
+    /// detail (not the bounded list preview), and refuses cleanly when the row is not writable.
+    pub fn begin_detail_edit(&mut self) -> Result<(), String> {
+        let id = self.selected_id()?;
+        let text = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.text.clone())
+            .unwrap_or_default();
+        // Fail early on a read-only profile so the UI never offers an editor that cannot save.
+        self.ensure_writable()?;
+        self.detail_edit_id = Some(id);
+        self.detail_edit = TextEdit::new(text);
+        Ok(())
+    }
+
+    pub fn cancel_detail_edit(&mut self) {
+        self.detail_edit_id = None;
+        self.detail_edit.clear();
+    }
+
+    /// Persists the draft through the same write funnel as the other actions, then refreshes the
+    /// list/detail so the new title and body are visible immediately.
+    pub fn save_detail_edit(&mut self) -> Result<(), String> {
+        let Some(id) = self.detail_edit_id.clone() else {
+            return Err("no detail being edited".into());
+        };
+        let text = self.detail_edit.text.clone();
+        let result = self.ensure_writable()?.edit_text(&id, &text).map_err(|error| error.to_string());
+        self.report(result);
+        self.cancel_detail_edit();
+        self.refresh();
+        Ok(())
     }
 
     fn capture_test(&mut self) -> Result<(), String> {

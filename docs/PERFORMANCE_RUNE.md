@@ -232,7 +232,10 @@ invalid input and missing/deleted rows are errors. UI actions: Switch DB, Captur
 Delete, Restore — all refresh the list and report the outcome in the action bar. `export_all()`
 produces a read-only `version/schema_version/format/items/tags` JSON snapshot (2 UT, soft-deleted
 rows excluded); `stats()` returns total/deleted/favorite counts and total bytes (i64). Neither is
-wired to a UI command yet.
+wired to a Tauri command, but the preview exposes a headless `CLIPBOARD_RUNE_EXPORT=<path>` entry
+that writes the snapshot plus a sibling `<stem>.stats.json` with no GUI side effects and a non-zero
+exit on failure; it resolves the same `Paths::for_current_executable()` root as a normal launch, so
+`CLIPBOARD_RUNE_DATA_DIR` isolation is honoured.
 
 **Unverified / out of scope.** Real clipboard listening and self-trigger suppression (platform
 capture thread), HTML/RTF/image/file payload writes, and end-to-end A/B comparison against the
@@ -310,7 +313,9 @@ exists (see M7).
 
 **Capability.** Three windows in one process sharing `State`: main, `settings` (720×560, min
 520×400) and `float` (320×180, always-on-top, borderless), both opened hidden and live-synced;
-tray `Settings` / `Quick panel` items call each retained `WindowHandle::open()`.
+tray `Settings` / `Quick panel` items call each retained `WindowHandle::open()`, and the main
+toolbar has `Settings` / `Quick` buttons using the same handles (no tray needed). The float panel
+shows the 100 most-recent rows in a scrollable list with click-to-copy.
 
 **Key evidence.**
 
