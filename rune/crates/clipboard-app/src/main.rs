@@ -127,9 +127,18 @@ impl State {
         data_root: PathBuf,
         paths: &Paths,
     ) -> Self {
-        let database_path = paths
-            .existing_data_root()
-            .join("storage/database/clipboard.sqlite3");
+        // Headless verification needs to inject a fixture database with all ten content types.
+        // An explicit override is accepted only alongside the headless switch, so a normal launch
+        // can never be tricked into reading a different user's history.
+        let database_path = if std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_some()
+            && let Some(fixture) = std::env::var_os("CLIPBOARD_RUNE_FIXTURE_DB")
+        {
+            PathBuf::from(fixture)
+        } else {
+            paths
+                .existing_data_root()
+                .join("storage/database/clipboard.sqlite3")
+        };
         let preview_database_path = paths.data_root().join("storage/database/clipboard.sqlite3");
         let store = WriteStore::open(paths.data_root()).ok();
         let mut state = Self {

@@ -78,6 +78,18 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M5 headless fixture gate
+
+- Added `CLIPBOARD_RUNE_FIXTURE_DB` (honoured only with `CLIPBOARD_RUNE_HEADLESS=1`) and
+  `rune/scripts/make_fixture_db.py`, which writes 10 rows covering all ten presentation types.
+  This closes the G3 headless gap: the preview can now render a deterministic fixture instead of
+  the user's history, and a normal launch can never be redirected to another database.
+- **Verified**: headless `--snap`/`--tree` with the fixture logged `history rows=10 error=None`;
+  the tree contains all ten fixture labels (plain text, URL, HTML, RTF, Markdown, code, color,
+  image, three files, folder). Evidence: `rune/target/fixture/detail2.png` + `detail2.json`.
+  This is structural evidence, not human visual review (the harness model cannot view PNGs).
+- 90 tests pass; clippy/fmt clean; release build succeeds.
+
 ## 2026-12-05 — Ten-type detail rendering wired in
 
 - UI agent wired the real Toolbar filter tabs (`State::set_filter`) and the detail pane by
