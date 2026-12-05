@@ -126,10 +126,7 @@ mod tests {
 
     #[test]
     fn empty_bodies_are_skipped_and_the_header_stays_lazy() {
-        assert_eq!(
-            render_plain_text(&[("skip".to_owned(), "".to_owned())]),
-            ""
-        );
+        assert_eq!(render_plain_text(&[("skip".to_owned(), "".to_owned())]), "");
         let entries = vec![
             ("skip".to_owned(), "".to_owned()),
             ("keep".to_owned(), "body".to_owned()),
