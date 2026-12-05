@@ -85,6 +85,26 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                         .color(palette.text_muted)
                         .truncate(),
                 )
+                .child(text("·").font(type_::LABEL).color(palette.text_faint))
+                .child(
+                    text(format_size(detail.size_bytes.max(0) as u64))
+                        .key("m1-detail-size")
+                        .font(type_::LABEL)
+                        .color(palette.text_muted),
+                )
+                .child(text("·").font(type_::LABEL).color(palette.text_faint))
+                .child(
+                    text(format_relative_time(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0),
+                        detail.last_used_at_ms.max(detail.created_at_ms),
+                    ))
+                    .key("m1-detail-relative-time")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted),
+                )
                 .child(el().key("m1-detail-meta-spacer").grow(1.0))
                 .child(
                     text("Enter copies")
@@ -313,9 +333,49 @@ fn truncate(name: &str, limit: usize) -> String {
     format!("{head}…")
 }
 
+/// Compact relative time for the detail meta row (matches the released card's "2h ago" style).
+fn format_relative_time(now_ms: i64, then_ms: i64) -> String {
+    // Legacy rows can carry 0 for a missing timestamp (COALESCE of NULL); showing "19751d ago"
+    // would be misleading, so present it as unknown instead.
+    if then_ms <= 0 {
+        return "unknown".into();
+    }
+    let elapsed = (now_ms - then_ms).max(0);
+    let minutes = elapsed / 60_000;
+    if minutes < 1 {
+        "just now".into()
+    } else if minutes < 60 {
+        format!("{minutes}m ago")
+    } else if minutes < 1440 {
+        format!("{}h ago", minutes / 60)
+    } else {
+        format!("{}d ago", minutes / 1440)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_time_is_compact_and_clamped() {
+        let now = 1_700_000_000_000i64;
+        assert_eq!(format_relative_time(now, now), "just now");
+        assert_eq!(format_relative_time(now, now - 30_000), "just now");
+        assert_eq!(format_relative_time(now, now - 5 * 60_000), "5m ago");
+        assert_eq!(format_relative_time(now, now - 3 * 3_600_000), "3h ago");
+        assert_eq!(format_relative_time(now, now - 2 * 86_400_000), "2d ago");
+        assert_eq!(
+            format_relative_time(now, now + 10_000),
+            "just now",
+            "future is clamped"
+        );
+        assert_eq!(
+            format_relative_time(now, 0),
+            "unknown",
+            "legacy NULL timestamp"
+        );
+    }
 
     #[test]
     fn file_sizes_are_human_readable() {

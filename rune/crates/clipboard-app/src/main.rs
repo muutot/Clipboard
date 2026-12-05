@@ -1031,6 +1031,7 @@ mod tests {
             has_html: false,
             has_rtf: false,
             metadata_json: Some(r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#.into()),
+            size_bytes: 0,
         });
         state.media.files = clipboard_core::file_entries::parse_file_entries(Some(
             r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#,

@@ -187,11 +187,18 @@ impl HistoryReader {
         } else {
             "NULL"
         };
+        // `size_bytes` is in the released base schema, but guard like the other optional columns
+        // so a hand-edited/legacy copy without it still opens instead of failing at prepare time.
+        let size_expr = if columns.contains("size_bytes") {
+            "COALESCE(size_bytes, 0)"
+        } else {
+            "0"
+        };
         let sql = format!(
             "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
                     COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0),
                     COALESCE(kind, 'text'), COALESCE(resource_path, ''),
-                    {html_expr}, {rtf_expr}, {metadata_expr}
+                    {html_expr}, {rtf_expr}, {metadata_expr}, {size_expr}
              FROM clipboard_items WHERE id = ?1 AND deleted = 0"
         );
         self.connection
@@ -207,6 +214,7 @@ impl HistoryReader {
                     has_html: row.get::<_, i32>(7)? != 0,
                     has_rtf: row.get::<_, i32>(8)? != 0,
                     metadata_json: row.get::<_, Option<String>>(9)?,
+                    size_bytes: row.get::<_, i64>(10)?,
                 })
             })
             .optional()
@@ -249,6 +257,8 @@ pub struct HistoryDetail {
     pub has_rtf: bool,
     /// Raw metadata blob; parsed into file entries by `crate::file_entries`.
     pub metadata_json: Option<String>,
+    /// Byte size of the stored payload (0 on legacy rows without the column).
+    pub size_bytes: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
