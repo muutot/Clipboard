@@ -445,6 +445,16 @@ preview binary self-reports which platform gates it can possibly cover.
 - Self-report is honest by construction: a compile-time capability is explicitly **not** runtime
   proof. Only Windows was compiled and smoke-tested locally.
 
+- §12.2 partial structural evidence (agent-78): 10 headless combinations (main window dark/light
+  at 730×700 / 520×400 / 1280×900; settings dark/light at 520×400 / 720×560) all produced a tree
+  and snap with exact viewport, `warnings=[]` and no pollution keys. Four main-window combinations
+  at 730×700 and 1280×900 had zero horizontal/vertical overflow; four settings combinations had
+  zero horizontal overflow (vertical nodes are sidebar scroll content). The 520×400 main window
+  exposed a status-bar horizontal overflow (`m2-action` right 696 > 520) — handed to a fix agent —
+  and headless does **not** enforce `min_size` (a 520×400 request yields a 520×400 viewport despite
+  `MIN_WIDTH=730`). This is structural only: no pixel diff, no golden baseline, no float window,
+  and the theme was injected indirectly via config; it is **not** §12.2 visual sign-off.
+
 **Unverified.** Do not let headless green stand in for any of these:
 
 - **Packaging / distribution**: NSIS, dmg bundle, deb, rpm, AppImage, GitCode sync and CDN publish.
