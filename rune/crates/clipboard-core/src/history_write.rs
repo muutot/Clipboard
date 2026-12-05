@@ -8,6 +8,8 @@
 //! - text/link captures dedup on `(kind, content_hash)`; a re-capture revives a soft-deleted row,
 //!   freezes `created_at_ms` and records the reuse as `last_used_at_ms`, and keeps a custom title;
 //! - deletion is soft (`deleted = 1`), restoration clears it, and neither destroys content;
+//!   [`WriteStore::delete_permanently`] and [`WriteStore::empty_recycle_bin`] are the explicit
+//!   hard-delete escapes (发布版"直接删除"/"彻底删除"/"清空回收站"), cascading `item_tags`;
 //! - favorites are monotonic on dedup (`MAX`), and explicit un-favorite still works;
 //! - tags live in `item_tags` and in `metadata_json`, kept in sync;
 //! - retention/capacity cleanup mirrors the release and **hard-deletes** active non-favorite
@@ -236,6 +238,47 @@ impl WriteStore {
         Ok(())
     }
 
+    /// Hard-deletes a row by id, cascading its `item_tags` (the schema declares
+    /// `ON DELETE CASCADE` and [`Self::open`] enables `foreign_keys`). This is the explicit
+    /// destructive escape that mirrors the release's two hard-delete paths: "直接删除"
+    /// (`delete_item`, skips the recycle bin) and 回收站"彻底删除" (`permanently_delete`,
+    /// restricted there to `deleted = 1`). Here the id is enough: both a live row and a
+    /// soft-deleted row are accepted, so one method serves either UI action. Unlike
+    /// [`Self::soft_delete`] and [`Self::restore`] this destroys the content permanently.
+    pub fn delete_permanently(&self, id: &str) -> Result<(), WriteError> {
+        // `exists()` is intentionally not used: it rejects soft-deleted rows, which are exactly
+        // what the recycle-bin "彻底删除" action targets. Accept any row, reject only a missing id.
+        let present: Option<i32> = self
+            .conn()
+            .query_row(
+                "SELECT deleted FROM clipboard_items WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        if present.is_none() {
+            return Err(WriteError::Missing(id.into()));
+        }
+        self.conn()
+            .execute("DELETE FROM clipboard_items WHERE id = ?1", [id])
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Hard-deletes every soft-deleted (`deleted = 1`) row and returns the number removed.
+    /// Mirrors the release's "清空回收站": the recycled rows are gone for good and their
+    /// `item_tags` cascade away with them (no orphan tags). Live rows — favorites included —
+    /// are never touched; only recycle-bin rows are eligible. An empty bin is a successful
+    /// no-op returning `0`.
+    pub fn empty_recycle_bin(&self) -> Result<u32, WriteError> {
+        let deleted = self
+            .conn()
+            .execute("DELETE FROM clipboard_items WHERE deleted = 1", [])
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
+    }
+
     /// Replaces the text of a live item. The released build treats this as a rename of fields;
     /// content identity (`content_hash`) is intentionally unchanged here, matching its rename
     /// write set where only title/text/metadata are updated.
@@ -333,6 +376,24 @@ impl WriteStore {
             .map_err(|error| WriteError::Query(error.to_string()))
     }
 
+    /// Lists every distinct tag in use across all items, ordered by name.
+    ///
+    /// Unlike [`Self::tags`], which is scoped to one item, this is the global tag inventory the
+    /// released app's `listAllTags` panel shows: a single tag attached to many items appears once.
+    /// The list is derived from live `item_tags` associations, so a tag vanishes only when no
+    /// item carries it any more; soft-deleting a row does not by itself remove its tags.
+    pub fn all_tags(&self) -> Result<Vec<String>, WriteError> {
+        let connection = self.conn();
+        let mut statement = connection
+            .prepare("SELECT DISTINCT tag FROM item_tags ORDER BY tag")
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| row.get(0))
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| WriteError::Query(error.to_string()))
+    }
+
     /// Exports all non-deleted rows together with their tags as a JSON value.
     ///
     /// The result is a read-only snapshot shaped as:
@@ -341,19 +402,37 @@ impl WriteStore {
     /// schema generation, so a future importer can reject or migrate older payloads.
     /// Soft-deleted rows are intentionally excluded; only active history is exported.
     pub fn export_all(&self) -> Result<Value, WriteError> {
+        self.export_all_with_filter(None, false)
+    }
+
+    /// Filtered variant of [`Self::export_all`].
+    ///
+    /// `kind` restricts rows to that exact `kind` value (e.g. `text`, `link`, `image`, `file`);
+    /// `favorite_only` keeps only live rows with `is_favorite = 1`. Both filters combine with
+    /// AND. Passing `None`/`false` reproduces the unfiltered export byte-for-byte.
+    pub fn export_all_with_filter(
+        &self,
+        kind: Option<&str>,
+        favorite_only: bool,
+    ) -> Result<Value, WriteError> {
         let connection = self.conn();
+        // Always bind both placeholders so the unfiltered path binds exactly as many values as
+        // the statement has parameters. A NULL kind/favorite makes its clause a no-op.
+        let favorite_param: Option<i32> = if favorite_only { Some(1) } else { None };
+        let sql = "SELECT id, kind, title, text_content, html_content, rtf_content, resource_path,
+                    preview_path, content_hash, source_app, icon_path, size_bytes,
+                    created_at_ms, last_used_at_ms, is_favorite, deleted, deleted_at_ms,
+                    modified_at_ms, metadata_json
+               FROM clipboard_items
+              WHERE deleted = 0
+                AND (?1 IS NULL OR kind = ?1)
+                AND (?2 IS NULL OR is_favorite = 1)
+              ORDER BY last_used_at_ms DESC, id DESC";
         let mut statement = connection
-            .prepare(
-                "SELECT id, kind, title, text_content, html_content, rtf_content, resource_path,
-                        preview_path, content_hash, source_app, icon_path, size_bytes,
-                        created_at_ms, last_used_at_ms, is_favorite, deleted, deleted_at_ms,
-                        modified_at_ms, metadata_json
-                   FROM clipboard_items WHERE deleted = 0
-                  ORDER BY last_used_at_ms DESC, id DESC",
-            )
+            .prepare(sql)
             .map_err(|error| WriteError::Query(error.to_string()))?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![kind, favorite_param], |row| {
                 Ok(json!({
                     "id": row.get::<_, String>(0)?,
                     "kind": row.get::<_, String>(1)?,
@@ -382,17 +461,21 @@ impl WriteStore {
             items.push(row.map_err(|error| WriteError::Query(error.to_string()))?);
         }
 
-        // Tags for exactly the exported (live) ids, in a single ordered query.
+        // Tags for exactly the exported (live, filtered) ids, in a single ordered query.
         let mut tags = Map::new();
+        let tag_sql = "SELECT item_id, tag FROM item_tags
+             WHERE item_id IN (
+                 SELECT id FROM clipboard_items
+                 WHERE deleted = 0
+                   AND (?1 IS NULL OR kind = ?1)
+                   AND (?2 IS NULL OR is_favorite = 1)
+             )
+             ORDER BY item_id, tag";
         let mut tag_statement = connection
-            .prepare(
-                "SELECT item_id, tag FROM item_tags
-                 WHERE item_id IN (SELECT id FROM clipboard_items WHERE deleted = 0)
-                 ORDER BY item_id, tag",
-            )
+            .prepare(tag_sql)
             .map_err(|error| WriteError::Query(error.to_string()))?;
         let tag_rows = tag_statement
-            .query_map([], |row| {
+            .query_map(params![kind, favorite_param], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|error| WriteError::Query(error.to_string()))?;
@@ -421,19 +504,33 @@ impl WriteStore {
     /// field is escaped by [`csv_field`]. Rows use the same order as [`Self::export_all`]; soft-deleted
     /// rows are excluded so only active history is exported. Records end with `\n`.
     pub fn export_csv(&self) -> Result<String, WriteError> {
+        self.export_csv_with_filter(None, false)
+    }
+
+    /// Filtered variant of [`Self::export_csv`]. `kind` and `favorite_only` have the same
+    /// meaning as in [`Self::export_all_with_filter`]; `None`/`false` reproduces the unfiltered
+    /// CSV byte-for-byte (same header, escaping and order).
+    pub fn export_csv_with_filter(
+        &self,
+        kind: Option<&str>,
+        favorite_only: bool,
+    ) -> Result<String, WriteError> {
         use std::fmt::Write as _;
 
         let connection = self.conn();
+        let favorite_param: Option<i32> = if favorite_only { Some(1) } else { None };
+        let sql = "SELECT id, kind, title, text_content, source_app, is_favorite,
+                    created_at_ms, size_bytes
+               FROM clipboard_items
+              WHERE deleted = 0
+                AND (?1 IS NULL OR kind = ?1)
+                AND (?2 IS NULL OR is_favorite = 1)
+              ORDER BY last_used_at_ms DESC, id DESC";
         let mut statement = connection
-            .prepare(
-                "SELECT id, kind, title, text_content, source_app, is_favorite,
-                        created_at_ms, size_bytes
-                   FROM clipboard_items WHERE deleted = 0
-                  ORDER BY last_used_at_ms DESC, id DESC",
-            )
+            .prepare(sql)
             .map_err(|error| WriteError::Query(error.to_string()))?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![kind, favorite_param], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -780,6 +877,95 @@ mod tests {
     }
 
     #[test]
+    fn delete_permanently_hard_deletes_a_live_row_and_rejects_a_missing_id() {
+        let (_root, store) = store("perm-live");
+        let live = store
+            .capture("gone-for-good", "test", false)
+            .expect("capture");
+        store
+            .delete_permanently(&live.id)
+            .expect("hard delete the live row");
+        // A hard delete removes the row entirely — it is not moved into the recycle bin.
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.total_items, 0, "row must be gone, not soft-deleted");
+        assert!(store.list_live().expect("live").is_empty());
+        assert!(store.list_deleted().expect("deleted").is_empty());
+        assert!(
+            matches!(
+                store.delete_permanently(&live.id),
+                Err(WriteError::Missing(_))
+            ),
+            "a second permanent delete has no row to remove"
+        );
+        assert!(matches!(
+            store.delete_permanently("no-such-id"),
+            Err(WriteError::Missing(_))
+        ));
+    }
+
+    #[test]
+    fn delete_permanently_removes_a_soft_deleted_row_and_cascades_its_tags() {
+        let (_root, store) = store("perm-deleted");
+        let recycled = store.capture("trashed", "test", false).expect("capture");
+        store.add_tag(&recycled.id, "work").expect("tag");
+        store.add_tag(&recycled.id, "secret").expect("tag");
+        assert_eq!(store.tags(&recycled.id).expect("tags").len(), 2);
+        store.soft_delete(&recycled.id).expect("soft delete");
+
+        // "彻底删除" from the recycle bin: the soft-deleted row is eligible.
+        store
+            .delete_permanently(&recycled.id)
+            .expect("hard delete the recycled row");
+        assert_eq!(store.stats().expect("stats").total_items, 0);
+        assert!(store.list_deleted().expect("deleted").is_empty());
+        let item_tag_count: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM item_tags WHERE item_id = ?1",
+                [&recycled.id],
+                |row| row.get(0),
+            )
+            .expect("count cascaded tags");
+        assert_eq!(item_tag_count, 0, "item_tags must cascade on hard delete");
+    }
+
+    #[test]
+    fn empty_recycle_bin_deletes_only_deleted_rows_and_returns_the_count() {
+        let (_root, store) = store("empty-bin");
+        let keep = store.capture("keep-me", "test", false).expect("capture");
+        store.add_tag(&keep.id, "work").expect("tag on live row");
+        let first = store.capture("trash-one", "test", false).expect("capture");
+        let second = store.capture("trash-two", "test", false).expect("capture");
+        store
+            .add_tag(&first.id, "hidden")
+            .expect("tag on recycled row");
+        store.soft_delete(&first.id).expect("delete first");
+        store.soft_delete(&second.id).expect("delete second");
+
+        assert_eq!(store.empty_recycle_bin().expect("empty bin"), 2);
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.total_items, 1, "only the live row survives");
+        assert_eq!(stats.deleted_items, 0);
+        assert_eq!(store.list_live().expect("live"), vec![keep.id.clone()]);
+        assert_eq!(store.tags(&keep.id).expect("live tags"), vec!["work"]);
+        let orphan: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM item_tags", [], |row| row.get(0))
+            .expect("count all tags");
+        assert_eq!(orphan, 1, "recycled row's tags must cascade away");
+
+        // Emptying an already-empty bin is a successful no-op.
+        assert_eq!(store.empty_recycle_bin().expect("empty again"), 0);
+    }
+
+    #[test]
+    fn empty_recycle_bin_on_an_empty_store_returns_zero() {
+        let (_root, store) = store("empty-bin-empty-store");
+        assert_eq!(store.empty_recycle_bin().expect("empty"), 0);
+        assert_eq!(store.stats().expect("stats").total_items, 0);
+    }
+
+    #[test]
     fn recapture_revives_a_soft_deleted_row() {
         let (_root, store) = store("revive");
         let outcome = store.capture("again", "test", false).expect("capture");
@@ -838,6 +1024,35 @@ mod tests {
         assert_eq!(store.tags(&outcome.id).expect("tags"), vec!["work"]);
         store.remove_tag(&outcome.id, "work").expect("remove tag");
         assert!(store.tags(&outcome.id).expect("tags").is_empty());
+    }
+
+    #[test]
+    fn all_tags_lists_distinct_tags_across_items_in_name_order() {
+        let (_root, store) = store("all-tags");
+        // Empty inventory is a valid read, not an error.
+        assert!(store.all_tags().expect("empty all_tags").is_empty());
+
+        let first = store.capture("alpha", "test", false).expect("capture");
+        let second = store.capture("beta", "test", false).expect("capture");
+        store.add_tag(&first.id, "zebra").expect("tag");
+        store.add_tag(&first.id, "work").expect("tag");
+        store.add_tag(&second.id, "work").expect("tag"); // duplicate across items
+        store.add_tag(&second.id, "alpha").expect("tag");
+
+        // "work" is attached to two items but must appear once; order is by tag name.
+        assert_eq!(
+            store.all_tags().expect("all_tags"),
+            vec!["alpha", "work", "zebra"]
+        );
+
+        // Removing one item's association keeps the tag while any other item still carries it.
+        store.remove_tag(&first.id, "work").expect("remove tag");
+        assert_eq!(
+            store.all_tags().expect("all_tags"),
+            vec!["alpha", "work", "zebra"]
+        );
+        store.remove_tag(&second.id, "work").expect("remove tag");
+        assert_eq!(store.all_tags().expect("all_tags"), vec!["alpha", "zebra"]);
     }
 
     #[test]
@@ -1032,6 +1247,119 @@ mod tests {
             !csv.contains("deleted,secret"),
             "soft-deleted row must be excluded"
         );
+    }
+
+    /// Seeds an active row with an explicit kind, favorite flag and activity time. The caller
+    /// supplies a unique hash to avoid the `(kind, content_hash)` uniqueness constraint.
+    fn seed_kind(
+        store: &WriteStore,
+        hash: &str,
+        kind: &str,
+        favorite: bool,
+        last_used_at_ms: i64,
+    ) -> String {
+        let id = format!("{kind}-{hash}");
+        store
+            .conn()
+            .execute(
+                "INSERT INTO clipboard_items
+                    (id, kind, title, text_content, content_hash, size_bytes,
+                     created_at_ms, last_used_at_ms, is_favorite, deleted, metadata_json)
+                 VALUES (?1, ?2, ?2, ?2, ?3, 0, 1000, ?4, ?5, 0, '{}')",
+                params![id, kind, hash, last_used_at_ms, i32::from(favorite)],
+            )
+            .expect("seed kind row");
+        id
+    }
+
+    #[test]
+    fn export_all_with_filter_applies_kind_and_favorite_and_keeps_tags_aligned() {
+        let (_root, store) = store("export-filter-json");
+        let fav_text = seed_kind(&store, "fav-text", "text", true, 300);
+        let plain_text = seed_kind(&store, "plain-text", "text", false, 200);
+        let fav_link = seed_kind(&store, "fav-link", "link", true, 100);
+        store.add_tag(&fav_text, "work").expect("tag fav text");
+        store.add_tag(&plain_text, "work").expect("tag plain text");
+        store.add_tag(&fav_link, "work").expect("tag fav link");
+
+        // Unfiltered path is unchanged: all three live rows and their tags.
+        let all = store.export_all().expect("all");
+        assert_eq!(all["items"].as_array().expect("items").len(), 3);
+        assert_eq!(all["tags"].as_object().expect("tags").len(), 3);
+
+        // favorite_only keeps just favorites, and drops the non-favorite row's tags.
+        let favorites = store
+            .export_all_with_filter(None, true)
+            .expect("favorite filter");
+        let items = favorites["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["id"].as_str().expect("id"))
+            .collect();
+        assert!(ids.contains(&fav_text.as_str()));
+        assert!(ids.contains(&fav_link.as_str()));
+        assert!(!ids.contains(&plain_text.as_str()));
+        let tags = favorites["tags"].as_object().expect("tags");
+        assert_eq!(tags.len(), 2);
+        assert!(tags.contains_key(&fav_text));
+        assert!(tags.contains_key(&fav_link));
+
+        // kind filter keeps only that kind regardless of favorite state.
+        let texts = store
+            .export_all_with_filter(Some("text"), false)
+            .expect("kind filter");
+        let items = texts["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item["kind"] == "text"));
+
+        // Combined filters: favorite text only.
+        let fav_texts = store
+            .export_all_with_filter(Some("text"), true)
+            .expect("combined filter");
+        let items = fav_texts["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], fav_text);
+    }
+
+    #[test]
+    fn export_csv_with_filter_applies_kind_and_favorite() {
+        let (_root, store) = store("export-filter-csv");
+        let fav_text = seed_kind(&store, "fav-text", "text", true, 300);
+        let plain_text = seed_kind(&store, "plain-text", "text", false, 200);
+        let fav_link = seed_kind(&store, "fav-link", "link", true, 100);
+
+        let all = store.export_csv().expect("all csv");
+        assert_eq!(all.lines().count(), 4, "header + three live rows");
+
+        let favorites = store
+            .export_csv_with_filter(None, true)
+            .expect("favorite csv");
+        let lines: Vec<&str> = favorites.lines().collect();
+        assert_eq!(lines.len(), 3, "header + two favorites");
+        assert!(favorites.contains(&fav_text));
+        assert!(favorites.contains(&fav_link));
+        assert!(!favorites.contains(&plain_text));
+
+        let texts = store
+            .export_csv_with_filter(Some("text"), false)
+            .expect("kind csv");
+        assert_eq!(texts.lines().count(), 3, "header + two text rows");
+        assert!(texts.contains(&fav_text));
+        assert!(texts.contains(&plain_text));
+        assert!(!texts.contains(&fav_link));
+
+        let combined = store
+            .export_csv_with_filter(Some("text"), true)
+            .expect("combined csv");
+        assert_eq!(
+            combined.lines().count(),
+            2,
+            "header + one favorite text row"
+        );
+        assert!(combined.contains(&fav_text));
+        assert!(!combined.contains(&plain_text));
+        assert!(!combined.contains(&fav_link));
     }
 
     #[test]

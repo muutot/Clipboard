@@ -50,6 +50,12 @@ pub struct GeneralSettings {
     pub always_on_top: bool,
     pub use_system_title_bar: bool,
     pub log_level: String,
+    /// F58: persisted first-run onboarding flag. Mirrors the released build's
+    /// `general.onboardingCompleted` (camelCase in `conf/conf.json`). A dedicated key — never
+    /// `general.replay-onboarding`, which is an inventory `custom`/read-only field that
+    /// `validate_store` would drop on the next `load()`. Defaults to `false` so a first run shows
+    /// the welcome overlay.
+    pub onboarding_completed: bool,
 }
 
 impl Default for PreviewConfig {
@@ -73,6 +79,7 @@ impl Default for PreviewConfig {
                 always_on_top: false,
                 use_system_title_bar: false,
                 log_level: "info".to_owned(),
+                onboarding_completed: false,
             },
         }
     }
@@ -143,6 +150,7 @@ impl PreviewConfig {
                 always_on_top: file.general.always_on_top,
                 use_system_title_bar: file.general.use_system_title_bar,
                 log_level: file.general.log_level,
+                onboarding_completed: file.general.onboarding_completed,
             },
         }
         .or_defaults(defaults)
@@ -169,6 +177,7 @@ impl PreviewConfig {
                 always_on_top: self.general.always_on_top,
                 use_system_title_bar: self.general.use_system_title_bar,
                 log_level: pick(self.general.log_level, defaults.general.log_level),
+                onboarding_completed: self.general.onboarding_completed,
             },
         }
     }
@@ -201,6 +210,7 @@ impl PreviewConfig {
                 always_on_top: self.general.always_on_top,
                 use_system_title_bar: self.general.use_system_title_bar,
                 log_level: self.general.log_level.clone(),
+                onboarding_completed: self.general.onboarding_completed,
             },
         };
         let bytes =
@@ -378,6 +388,7 @@ struct GeneralFile {
     always_on_top: bool,
     use_system_title_bar: bool,
     log_level: String,
+    onboarding_completed: bool,
 }
 
 impl Default for GeneralFile {
@@ -392,6 +403,7 @@ impl Default for GeneralFile {
             always_on_top: defaults.general.always_on_top,
             use_system_title_bar: defaults.general.use_system_title_bar,
             log_level: defaults.general.log_level,
+            onboarding_completed: defaults.general.onboarding_completed,
         }
     }
 }
@@ -454,6 +466,23 @@ mod tests {
         assert_eq!(config.general.theme, "light");
         assert_eq!(config.general.language, defaults.general.language);
         assert_eq!(config.window, defaults.window);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn onboarding_completed_reads_the_camel_case_key_and_defaults_to_false() {
+        let directory = temp_dir("onboarding-read");
+        let path = directory.join("conf.json");
+        std::fs::write(&path, r#"{ "general": { "onboardingCompleted": true } }"#)
+            .expect("write fixture");
+        let seen = PreviewConfig::read(&path).expect("parse fixture");
+        assert!(seen.general.onboarding_completed);
+
+        // A config written before F58 has no such key: first run must show the welcome overlay.
+        std::fs::write(&path, r#"{ "general": { "theme": "dark" } }"#).expect("write fixture");
+        let fresh = PreviewConfig::read(&path).expect("parse fixture");
+        assert!(!fresh.general.onboarding_completed);
+        assert!(!PreviewConfig::default().general.onboarding_completed);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -525,12 +554,17 @@ mod tests {
         config.general.theme = "dark".into();
         config.general.window_transparency = 70;
         config.window.close_to_tray = false;
+        config.general.onboarding_completed = true;
         config.save_atomic(&path).expect("save");
 
         let loaded = PreviewConfig::read(&path).expect("read back");
         assert_eq!(loaded.general.theme, "dark");
         assert_eq!(loaded.general.window_transparency, 70);
         assert!(!loaded.window.close_to_tray);
+        assert!(loaded.general.onboarding_completed);
+        // The persisted key is camelCase, matching the released build's conf.json.
+        let raw = std::fs::read_to_string(&path).expect("read raw json");
+        assert!(raw.contains("\"onboardingCompleted\""));
 
         // No temp file is left behind by a successful atomic write.
         assert!(!directory.join("conf.json.tmp").exists());
