@@ -11,16 +11,23 @@ pub mod file_entries;
 pub mod geometry;
 pub mod history;
 pub mod history_write;
+pub mod ignored_apps;
 pub mod logging;
+pub mod ocr;
+pub mod ocr_queue;
 pub mod paths;
 pub mod platform;
+pub mod repair;
 pub mod search_suggestions;
 pub mod settings;
 pub mod settings_inventory;
 pub mod settings_registry;
 pub mod settings_search;
+pub mod source_map;
+pub mod sync_crypto;
 #[cfg(test)]
 mod test_support;
+pub mod tokenize;
 pub mod update;
 
 pub use config::PreviewConfig;
