@@ -95,7 +95,9 @@ struct State {
     // M3 settings window: route, search, values, theme pack and inventory.
     settings: SettingsState,
     // M5 image preview: ImageCache reads/decodes on its worker; the UI only holds a handle.
+    // Created lazily on the first image row, so a text-only session pays no cache/worker cost.
     image_cache: Option<ImageCache>,
+    image_waker: Option<Waker>,
     preview_image: Option<Image>,
     image_status: Option<String>,
     /// M5/Tauri Toolbar parity: the active history group filter.
@@ -201,6 +203,7 @@ impl State {
                 text_field_id: None,
             },
             image_cache: None,
+            image_waker: None,
             preview_image: None,
             image_status: None,
             active_filter: HistoryFilterKind::All,
@@ -259,10 +262,10 @@ impl State {
         self.applied_query = self.search.text.clone();
     }
 
-    /// Called once with the event-loop waker; ImageCache uses it to wake the view when a worker
-    /// finishes decoding. No file I/O happens on the UI thread (M5).
+    /// Called once with the event-loop waker. Keep it until an image row is actually selected;
+    /// building `ImageCache` here would spawn its worker even for a text-only session.
     fn setup(&mut self, waker: Waker) {
-        self.image_cache = Some(ImageCache::new(waker));
+        self.image_waker = Some(waker);
     }
 
     fn load_image_preview(&mut self, path: &str, scale: f32) {
@@ -270,6 +273,13 @@ impl State {
         if path.is_empty() {
             self.image_status = Some("image has no resource path".into());
             return;
+        }
+        if self.image_cache.is_none() {
+            let Some(waker) = self.image_waker.clone() else {
+                self.image_status = Some("image cache unavailable".into());
+                return;
+            };
+            self.image_cache = Some(ImageCache::new(waker));
         }
         let Some(cache) = &self.image_cache else {
             self.image_status = Some("image cache unavailable".into());

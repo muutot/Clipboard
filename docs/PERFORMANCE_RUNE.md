@@ -231,7 +231,8 @@ import/export and live token application. No CSS engine, no selector support (AD
   are preserved for forward compatibility. The 29-route table is built once behind a `OnceLock` and
   shared per frame instead of being reallocated on every settings search keystroke. The embedded
   inventory JSON is parsed once at startup and shared by the search index and the field schema
-  instead of being deserialized twice. Selects with no declared options (backend-owned enums)
+  instead of being deserialized twice. `ImageCache` is created on the first image selection rather
+  than at startup, so a text-only session pays no decoder-worker or cache residency. Selects with no declared options (backend-owned enums)
   accept any non-empty string so a future value is not silently reset. Under headless gates both secondary
   windows are visible so their controls can be addressed by `--script`; normal launches still start
   with only the main window.
