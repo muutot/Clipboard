@@ -7,9 +7,9 @@
 use rune::Color;
 use rune::color::hex;
 
-// `src/app.css` defines 21 colour custom properties in `:root` (plus the dark block). The first
-// 17 fields below are the original painted subset; the remaining ones are the colours the
-// skeleton would need as the view migration widens. Names keep the original snake_case so the
+// `src/app.css` defines 22 colour custom properties in `:root` (plus the dark block). The first
+// 17 fields below are the original painted subset; the remaining five are the colours the
+// skeleton needs as the view migration widens. Names keep the original snake_case so the
 // existing view/secondary/ui_detail call sites do not change.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]

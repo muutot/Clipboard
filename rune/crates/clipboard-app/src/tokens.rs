@@ -12,6 +12,14 @@
 //! M3 lands the full token set and theme-pack API ahead of the view migration: the rendering
 //! path still consumes `palette::Palette`, so these items are exercised by unit tests until the
 //! view switches over. Keep the allow scoped to this module rather than the whole crate.
+//!
+//! Contract-parity note (2026-12-06): of the eight `NumberTokens` fields, four
+//! (`font_size_base`, `font_size_tiny`, `font_size_small`, `radius_panel`) are defined but not
+//! consumed by the Rune render path as of 2026-12-06. They are kept for contract parity with
+//! `src/app.css`: removing them would drop the documented CSS-variable contract and break
+//! theme-pack compatibility. No synthetic render consumption is added for them; F50's real
+//! bindings cover `font_size_secondary`, `font_size_card_title`, `font_size_card_preview` and
+//! `density`.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -209,15 +217,24 @@ impl ColorTokens {
 /// introduced by ADR-01. Values are points, not CSS pixels; the view converts with its scale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NumberTokens {
+    /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
+    /// parity with `src/app.css` (`--font-size-base`).
     pub font_size_base: f32,
     pub font_size_secondary: f32,
+    /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
+    /// parity with `src/app.css` (`--font-size-tiny`).
     pub font_size_tiny: f32,
     pub font_size_card_title: f32,
     pub font_size_card_preview: f32,
+    /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
+    /// parity with `src/app.css` (`--font-size-small`).
     pub font_size_small: f32,
     /// Extra padding multiplier applied to cards/rows; 1.0 is the released default.
     pub density: f32,
-    /// Panel corner radius in points.
+    /// Panel corner radius in points. Defined but not consumed by the Rune render path as of
+    /// 2026-12-06; kept for contract parity with `src/app.css`. Default is 7.0 to match the
+    /// already-fixed Tauri `--cbr: 7px` card radius (see dsh/rune-style-gaps.md); the old 8.0
+    /// would introduce a 1px deviation when this field is eventually wired up.
     pub radius_panel: f32,
 }
 
@@ -231,7 +248,7 @@ impl Default for NumberTokens {
             font_size_card_preview: 11.0,
             font_size_small: 12.0,
             density: 1.0,
-            radius_panel: 8.0,
+            radius_panel: 7.0,
         }
     }
 }
@@ -428,6 +445,13 @@ mod tests {
             numbers.apply(&overrides),
             Err(TokenError::InvalidNumber(_))
         ));
+    }
+
+    #[test]
+    fn radius_panel_default_matches_tauri_7px_card_radius() {
+        // Locked at 7.0 so the (currently unconsumed) contract field agrees with the already
+        // fixed Tauri `--cbr: 7px` card radius; the old 8.0 caused a 1px deviation.
+        assert_eq!(NumberTokens::default().radius_panel, 7.0);
     }
 
     #[test]
