@@ -5,7 +5,7 @@
 //! is the Rune equivalent of the released app's three WebviewWindows, without a WebView.
 
 use rune::tok::type_;
-use rune::{Cx, El, Key, KeyEvent, Tx, col, edit_access, row, text, text_input};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, edit_access, el, row, text, text_input};
 
 use crate::State;
 use crate::palette::Palette;
@@ -142,6 +142,71 @@ fn detail_pane(
                 .color(palette.text_faint),
         )
         .children(settings.iter().map(|setting| setting_row(state, setting, palette)))
+        .child(if entry.id == "custom_css" {
+            col()
+                .key("theme-pack-editor")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Theme pack (JSON) — no CSS selectors, only token names")
+                        .font(type_::LABEL)
+                        .color(palette.text_muted),
+                )
+                .child(
+                    text_input(&state.theme_json, type_::BODY)
+                        .key("theme-json")
+                        .label("Theme pack JSON")
+                        .w_full()
+                        .h(120.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(palette.input_bg)
+                        .color(palette.text_primary)
+                        .on_edit(edit_access(|state: &mut crate::State| &mut state.theme_json)),
+                )
+                .child(
+                    row()
+                        .key("theme-actions")
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .key("theme-apply")
+                                .role("button")
+                                .label("Apply pack")
+                                .h(26.0)
+                                .px(10.0)
+                                .center()
+                                .radius(5.0)
+                                .fill(palette.accent)
+                                .on_press(|state: &mut crate::State| state.apply_theme_json())
+                                .child(text("Apply").font(type_::LABEL).color(palette.text_primary)),
+                        )
+                        .child(
+                            row()
+                                .key("theme-export")
+                                .role("button")
+                                .label("Export pack")
+                                .h(26.0)
+                                .px(10.0)
+                                .center()
+                                .radius(5.0)
+                                .fill(palette.surface_bg)
+                                .border(1.0, palette.border_color)
+                                .on_press_tx(|state: &mut crate::State, tx: &mut Tx| state.export_theme_json(tx))
+                                .child(text("Export").font(type_::LABEL).color(palette.text_primary)),
+                        ),
+                )
+                .child(
+                    text(state.theme_status.as_deref().unwrap_or(""))
+                        .key("theme-status")
+                        .font(type_::LABEL)
+                        .color(palette.text_muted)
+                        .wrap(),
+                )
+        } else {
+            el().key("theme-editor-hidden")
+        })
         .child(
             text(if settings.is_empty() {
                 "This section has no typed settings in the preview yet."

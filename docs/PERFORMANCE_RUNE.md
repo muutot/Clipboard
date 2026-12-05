@@ -5,6 +5,17 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M3 theme-pack import/export UI
+
+- The `custom_css` settings route (renamed "Theme tokens" per ADR-01) now hosts a JSON editor for
+  `ThemePack` with Apply/Export actions. Apply validates JSON, rejects selector-like values, and
+  installs the pack without changing the previous one on failure; Export serializes the active
+  pack into the editor and copies it to the clipboard.
+- This is an ADR-08/09 theme pack, not a CSS engine: only enumerated colour/number token names are
+  accepted; any selector-shaped value is rejected. Live token application to the rendered views
+  is still pending — the editor currently validates and stores the pack.
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M3 editable settings values
 
 - Settings rows now render type-appropriate editors: toggles, cycling selects and bounded numeric

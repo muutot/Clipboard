@@ -16,6 +16,8 @@ mod test_support;
 mod tokens;
 mod view;
 
+use tokens::ThemePack;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -68,6 +70,10 @@ struct State {
     settings_query: TextEdit,
     settings_values: SettingsStore,
     settings_path: PathBuf,
+    // M3 ADR-09: theme-pack JSON editing, validation and preview state.
+    theme_json: TextEdit,
+    theme_pack: ThemePack,
+    theme_status: Option<String>,
 }
 
 impl State {
@@ -103,6 +109,9 @@ impl State {
             settings_query: TextEdit::new(""),
             settings_values: SettingsStore::default(),
             settings_path: paths.data_root().join("conf").join("settings.json"),
+            theme_json: TextEdit::new("{}"),
+            theme_pack: ThemePack::default(),
+            theme_status: None,
         };
         state.refresh();
         state
@@ -537,6 +546,29 @@ impl State {
         let temp = self.settings_path.with_extension("json.tmp");
         std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
         std::fs::rename(&temp, &self.settings_path).map_err(|error| error.to_string())
+    }
+
+    /// Validates the JSON in the theme editor and installs it as the active preview pack.
+    /// A malformed pack is rejected without changing the current one.
+    fn apply_theme_json(&mut self) {
+        match serde_json::from_str::<ThemePack>(&self.theme_json.text) {
+            Ok(pack) => {
+                if pack.colors.values().any(|value| value.starts_with(".")) {
+                    self.theme_status = Some("rejected: selector-like value".into());
+                    return;
+                }
+                self.theme_pack = pack;
+                self.theme_status = Some(format!("applied {}", self.theme_pack.name));
+            }
+            Err(error) => self.theme_status = Some(format!("invalid JSON: {error}")),
+        }
+    }
+
+    fn export_theme_json(&mut self, tx: &mut rune::Tx) {
+        let json = serde_json::to_string_pretty(&self.theme_pack).unwrap_or_else(|_| "{}".into());
+        self.theme_json = TextEdit::new(json.clone());
+        tx.copy_then(json, |_: &mut State, _, _| {});
+        self.theme_status = Some("exported to clipboard".into());
     }
 
     fn query_changed(&self) -> bool {
