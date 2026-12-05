@@ -84,10 +84,13 @@ fn is_prefix(key: &str, query_lower: &str) -> bool {
 ///
 /// Matching is case-insensitive `contains` (a prefix match is therefore a
 /// matching candidate too). Candidates are ranked: history before apps before
-/// tags, prefix matches before mid-string matches, then shorter values before
-/// longer ones, with a lowercase-key tiebreak for determinism. Dedup uses the
-/// same lowercase key, so `Rust` and `rust` collapse to the first occurrence,
-/// and a candidate equal to the query is dropped.
+/// tags, then prefix matches before mid-string matches. Within the same pool
+/// and prefix class the original insertion order is preserved (the sort is
+/// stable), mirroring the released app which lists candidates in source order.
+/// Prefix ranking only applies when the query is non-empty; an empty query
+/// yields history in insertion order. Dedup uses the same lowercase key, so
+/// `Rust` and `rust` collapse to the first occurrence, and a candidate equal to
+/// the query is dropped.
 ///
 /// An empty query yields only history, mirroring the released
 /// `matchingSearchSuggestions` early return (`+page.svelte:2357`). `limit`
@@ -108,11 +111,11 @@ pub fn suggest(
     // (suggestion, lowercase key, pool rank, prefix flag)
     let mut candidates: Vec<(Suggestion, String, u8, bool)> = Vec::new();
 
-    let mut push = |raw: &str,
-                    kind: SuggestionKind,
-                    rank: u8,
-                    seen: &mut BTreeSet<String>,
-                    candidates: &mut Vec<(Suggestion, String, u8, bool)>| {
+    let push = |raw: &str,
+                kind: SuggestionKind,
+                rank: u8,
+                seen: &mut BTreeSet<String>,
+                candidates: &mut Vec<(Suggestion, String, u8, bool)>| {
         let value = normalize(raw);
         if value.chars().count() < MIN_CANDIDATE_CHARS {
             return;
@@ -135,20 +138,22 @@ pub fn suggest(
     for term in history {
         push(term, SuggestionKind::History, 0, &mut seen, &mut candidates);
     }
-    for app in apps {
-        push(app, SuggestionKind::App, 1, &mut seen, &mut candidates);
-    }
-    for tag in tags {
-        push(tag, SuggestionKind::Tag, 2, &mut seen, &mut candidates);
+    // An empty query yields history only, mirroring the released app's
+    // `matchingSearchSuggestions` early return (`+page.svelte:2357`); otherwise
+    // every app/tag would pass the skipped `contains` filter and flood the panel.
+    if !query_lower.is_empty() {
+        for app in apps {
+            push(app, SuggestionKind::App, 1, &mut seen, &mut candidates);
+        }
+        for tag in tags {
+            push(tag, SuggestionKind::Tag, 2, &mut seen, &mut candidates);
+        }
     }
 
-    // `sort_by` is stable, so equal keys keep their source order.
-    candidates.sort_by(|a, b| {
-        a.2.cmp(&b.2)
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| a.0.value.chars().count().cmp(&b.0.value.chars().count()))
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    // `sort_by` is stable, so candidates with the same (pool rank, prefix flag)
+    // keep their insertion order. The released app lists matching history in
+    // source order and does not re-order same-pool candidates by length.
+    candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
 
     candidates
         .into_iter()

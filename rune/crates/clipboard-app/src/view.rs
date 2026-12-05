@@ -11,9 +11,16 @@
 mod ui_detail;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
+use clipboard_core::history::HistoryRow;
+use clipboard_core::search_suggestions::{
+    DEFAULT_SUGGESTION_LIMIT, Suggestion, SuggestionKind, suggest,
+};
 use rune::tok::type_;
-use rune::{Cx, El, GrowthSpec, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
+use rune::{
+    Align, Cx, El, GrowthSpec, ScrollSpec, Side, Tx, col, edit_access, el, row, text, text_input,
+};
 
 use crate::HistoryFilterKind;
 use crate::State;
@@ -21,17 +28,39 @@ use crate::palette::Palette;
 
 const ROW_HEIGHT: f32 = 60.0;
 
+// View-local dismissal memory for the search suggestion panel. Rune keeps no UI state outside
+// `State`, and `main.rs` is not owned by this module, so a thread-local is the smallest way to
+// make "click a suggestion / press Esc closes the panel" work without adding a State field.
+// It stores the query text at dismissal time: any further edit changes the text and reopens the
+// panel, so the flag self-clears on the next keystroke.
+thread_local! {
+    static SUGGESTIONS_DISMISSED_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn dismiss_suggestions(state: &State) {
+    SUGGESTIONS_DISMISSED_FOR.with(|slot| {
+        *slot.borrow_mut() = Some(state.search.text.clone());
+    });
+}
+
+fn suggestions_visible(state: &State, suggestions: &[Suggestion]) -> bool {
+    !suggestions.is_empty()
+        && SUGGESTIONS_DISMISSED_FOR
+            .with(|slot| slot.borrow().as_deref() != Some(state.search.text.as_str()))
+}
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let alpha = state.config.general.window_transparency as f32 / 100.0;
+    let (window_w, _) = cx.window_size();
 
     col()
         .key("m1-root")
         .w_full()
         .h_full()
         .fill(palette.bg_app.alpha(alpha))
-        .child(search_header(state, palette))
-        .child(filter_toolbar(state, palette))
+        .child(search_header(state, palette, window_w))
+        .child(filter_toolbar(state, palette, cx.system_dark()))
         .child(
             row()
                 .key("m1-main")
@@ -59,10 +88,139 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         })
 }
 
+/// Source applications already present in the loaded history rows. The released app's
+/// suggestion model also blends recent search terms and item tags; the Rune `State` has no field
+/// for either, so this wrapper deliberately passes an empty history/tag slice instead of
+/// inventing data. Wiring those pools needs a State field and belongs to `main.rs`'s owner.
+fn suggestion_pools(rows: &[HistoryRow]) -> (Vec<String>, Vec<String>) {
+    let mut apps = Vec::new();
+    for row in rows {
+        let app = row.source_app.trim();
+        if app.is_empty() {
+            continue;
+        }
+        if !apps
+            .iter()
+            .any(|seen: &String| seen.eq_ignore_ascii_case(app))
+        {
+            apps.push(app.to_owned());
+        }
+    }
+    (apps, Vec::new())
+}
+
+/// One suggestion row: value text plus a small kind badge. Badges use the accent as a quiet tint
+/// so the panel reads as one accent-washed surface, matching the released dropdown's chip row.
+fn suggestion_row(suggestion: &Suggestion, palette: Palette) -> El {
+    let (badge, badge_color) = match suggestion.kind {
+        SuggestionKind::History => ("recent", palette.text_secondary),
+        SuggestionKind::App => ("app", palette.accent),
+        SuggestionKind::Tag => ("tag", palette.warning),
+    };
+    let value = suggestion.value.clone();
+    // Separate owned clone for the `'static` press handler; `value` stays for the visible label.
+    let applied = value.clone();
+    row()
+        .key(format!("m1-suggestion-{}", suggestion.value))
+        .role("button")
+        .label(format!("{value}, {badge}"))
+        .w_full()
+        .min_w(0.0)
+        .h(28.0)
+        .px(9.0)
+        .gap(7.0)
+        .center_y()
+        .radius(6.0)
+        .hover_fill(palette.hover_bg)
+        .press_fill(palette.hover_bg)
+        .on_press(move |state: &mut State| {
+            state.search.replace_text(applied.clone());
+            // Dismiss against the replacement text: the next frame must keep the panel closed
+            // even though `suggest(value, …)` can still find other apps containing that value.
+            dismiss_suggestions(state);
+        })
+        .child(
+            text(value)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(el().key("m1-suggestion-spacer").grow(1.0).min_w(0.0))
+        .child(
+            text(badge)
+                .font(type_::SECTION)
+                .color(badge_color)
+                .shrink_by(0.0),
+        )
+}
+
+/// Width of the search input in points, derived from the header's layout (`.w_full()`, 14pt
+/// horizontal padding, 10pt gaps, 22pt clear control while searching, 26pt brand). Rune's
+/// anchored overlays have no "match anchor width" modifier, so the panel uses this computed width
+/// and `anchored_fit` clamps it further at narrow windows; the input itself is `.truncate()`d by
+/// the same arithmetic. No State field is needed.
+fn search_input_width(window_w: f32, searching: bool) -> f32 {
+    // Base: 14*2 padding + 26 brand + one 10pt gap between input and brand.
+    let fixed = 14.0 * 2.0 + 26.0 + 10.0;
+    // While searching there is a 22pt clear button plus one more 10pt gap.
+    let fixed = fixed + if searching { 22.0 + 10.0 } else { 0.0 };
+    (window_w - fixed).max(0.0)
+}
+
+/// Search suggestion dropdown. Mounted as an out-of-flow, window-clamped overlay so it can paint
+/// over the toolbar/list below the drag band; `anchored_fit` keeps it inside the window at 520px
+/// and flips above the field if there is not enough room below. `on_escape` mirrors the released
+/// `handleSearchInputKeydown` light-dismiss behaviour without stealing focus from the text field.
+fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
+    let query = state.search.text.trim();
+    // Guard the empty query ourselves. `suggest`'s code emits every pool on an empty query (its
+    // doc claims history-only, but the `!query_lower.is_empty()` test inside `push` makes an empty
+    // query accept all candidates); the released app shows no content suggestions until there is
+    // text (`+page.svelte:2357`). With our empty history pool this would otherwise list 8 apps.
+    if query.is_empty() {
+        // Clear the dismissal memory so retyping a previously chosen term shows suggestions again.
+        SUGGESTIONS_DISMISSED_FOR.with(|slot| *slot.borrow_mut() = None);
+        return el().key("m1-search-suggestions-hidden");
+    }
+    let (apps, tags) = suggestion_pools(&state.rows);
+    // History/tag pools stay empty: State exposes no search-history or tag slice. See
+    // `suggestion_pools` and the handoff report.
+    let suggestions = suggest(query, &[], &apps, &tags, DEFAULT_SUGGESTION_LIMIT);
+    let visible = suggestions_visible(state, &suggestions);
+    if !visible {
+        return el().key("m1-search-suggestions-hidden");
+    }
+    col()
+        .key("m1-search-suggestions")
+        .role("listbox")
+        .label("Search suggestions")
+        .w(width)
+        .max_w(width)
+        .min_w(0.0)
+        .py(4.0)
+        .gap(1.0)
+        .radius(6.0)
+        // Accent-tinted surface, echoing the released dropdown's soft accent background.
+        .fill(palette.accent.alpha(0.12))
+        .border(1.0, palette.accent.alpha(0.35))
+        .shadow(1.0, 10.0, palette.bg_app.alpha(0.45))
+        .clip_rounded(6.0)
+        .anchored_fit("m1-search", Side::Bottom, Align::Start, 4.0)
+        .raise()
+        .on_escape(|state: &mut State, _: &mut Tx| dismiss_suggestions(state))
+        .children(
+            suggestions
+                .iter()
+                .map(|suggestion| suggestion_row(suggestion, palette)),
+        )
+}
+
 /// Top drag band: one large, borderless search input plus the window brand, matching
 /// `SearchHeader.svelte` (input on the left, app icon on the right, no visible border).
-fn search_header(state: &State, palette: Palette) -> El {
+fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
     let searching = !state.search.text.is_empty();
+    let input_width = search_input_width(window_w, searching);
     let mut children = vec![
         text_input(&state.search, type_::TITLE)
             .key("m1-search")
@@ -99,21 +257,30 @@ fn search_header(state: &State, palette: Palette) -> El {
             .fill(palette.accent)
             .shadow(1.0, 4.0, palette.accent.alpha(0.35)),
     );
-    row()
-        .key("m1-search-header")
-        .window_drag()
+    col()
+        .key("m1-search-header-wrap")
         .w_full()
-        .h(48.0)
-        .px(14.0)
-        .gap(10.0)
-        .center_y()
-        .children(children)
+        // Relative: the search row is the containing block for nothing here, but the anchored
+        // overlay is mounted at the root and resolved by key, so it can escape this subtree's
+        // bounds and still paint above every later sibling.
+        .child(suggestion_panel(state, palette, input_width))
+        .child(
+            row()
+                .key("m1-search-header")
+                .window_drag()
+                .w_full()
+                .h(48.0)
+                .px(14.0)
+                .gap(10.0)
+                .center_y()
+                .children(children),
+        )
 }
 
 /// Compact group tabs plus window actions, matching `Toolbar.svelte`: a tab strip on the left,
 /// dropdown/action buttons on the right. In the preview the history groups are surfaced as a
 /// filter row; the active group is highlighted with the selection colour.
-fn filter_toolbar(state: &State, palette: Palette) -> El {
+fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
     let count = state.rows.len();
     let source = if state.use_preview {
         "preview"
@@ -207,6 +374,7 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
                 }
             },
         ))
+        .child(theme_toggle_button(state, palette, system_dark))
         .child(
             button("m1-hide", "Hide", palette, |_, tx| tx.close_window())
                 .h(24.0)
@@ -458,8 +626,7 @@ fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
 fn detail_overlay(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
     let (window_w, _) = cx.window_size();
     let panel_w = window_w * 0.75;
-    el()
-        .key("m1-detail-overlay")
+    el().key("m1-detail-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -524,11 +691,7 @@ fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
                         .press_fill(palette.border_color)
                         .on_press(|state: &mut State| state.close_detail())
                         .focusable(true)
-                        .child(
-                            text("×")
-                                .font(type_::TITLE)
-                                .color(palette.text_secondary),
-                        ),
+                        .child(text("×").font(type_::TITLE).color(palette.text_secondary)),
                 )
                 .child(
                     el().key("m1-detail-accent")
@@ -737,7 +900,7 @@ fn secondary_button(
     key: &'static str,
     label: &str,
     palette: Palette,
-    action: fn(&mut State, &mut Tx),
+    action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     row()
         .key(key)
@@ -764,9 +927,50 @@ fn secondary_button(
         )
 }
 
+/// Toolbar quick switch between the two built-in themes. Mirrors the released app's theme
+/// control but is intentionally runtime-only: it writes `config.general.theme` in memory so
+/// `State::palette()` repaints the next frame, and never calls the settings store's `save()`.
+/// Persistence stays owned by the settings window (see `SettingsState::save`); restarting the
+/// preview restores the theme the config file held at startup. The settings-window theme field reads a separate
+/// `SettingsStore`, so this write cannot desynchronise it — the two sources were never linked.
+/// `system`/`custom` resolve through the same `Palette::resolve` rules as the main view, so the
+/// label and the flip target always agree with what is actually painted.
+fn theme_toggle_button(state: &State, palette: Palette, system_dark: bool) -> El {
+    let label = theme_label(&state.config.general.theme, system_dark);
+    let next = if theme_is_dark(&state.config.general.theme, system_dark) {
+        "light"
+    } else {
+        "dark"
+    };
+    secondary_button("m1-theme-toggle", label, palette, move |state, _| {
+        state.config.general.theme = next.to_owned();
+    })
+}
+
+/// Short toolbar caption for the effective theme. `dark`/`custom` paint dark and `light` paints
+/// light; `system` (and unknown values) follow the OS — all via `Palette::resolve`'s rules.
+fn theme_label(theme: &str, system_dark: bool) -> &'static str {
+    if theme_is_dark(theme, system_dark) {
+        "Dark"
+    } else {
+        "Light"
+    }
+}
+
+fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" | "custom" => true,
+        "light" => false,
+        _ => system_dark,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{row_text_line, short_data_root};
+    use super::{
+        row_text_line, search_input_width, short_data_root, suggestion_pools, theme_is_dark,
+        theme_label,
+    };
 
     #[test]
     fn row_text_is_single_line_even_with_embedded_newlines() {
@@ -785,6 +989,77 @@ mod tests {
         ));
         assert!(matches!(row_text_line("a\nb"), std::borrow::Cow::Owned(_)));
         assert_eq!(row_text_line("a  b"), "a b", "double spaces collapse too");
+    }
+
+    #[test]
+    fn theme_toggle_label_and_flip_match_palette_resolution() {
+        // Explicit themes mirror `Palette::resolve`: dark/custom are dark, light is light.
+        assert_eq!(theme_label("dark", false), "Dark");
+        assert_eq!(theme_label("custom", false), "Dark");
+        assert_eq!(theme_label("LIGHT", true), "Light");
+        // system and unknown values follow the OS, so the caption matches what is painted.
+        assert_eq!(theme_label("system", true), "Dark");
+        assert_eq!(theme_label("system", false), "Light");
+        assert_eq!(theme_label("", true), "Dark");
+        // The flip target is always the opposite of the effective theme.
+        assert!(theme_is_dark("dark", false));
+        assert!(!theme_is_dark("light", true));
+        assert!(theme_is_dark("system", true));
+        assert!(!theme_is_dark("system", false));
+    }
+
+    #[test]
+    fn suggestion_apps_are_unique_and_tags_stay_empty() {
+        // State has no tag or search-history field: the app pool comes from loaded rows and the
+        // other pools stay empty rather than inventing data.
+        let rows = [
+            clipboard_core::history::HistoryRow {
+                id: "1".into(),
+                kind: "text".into(),
+                title: "a".into(),
+                preview: "".into(),
+                source_app: "VS Code".into(),
+                is_favorite: false,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                size_bytes: 0,
+            },
+            clipboard_core::history::HistoryRow {
+                id: "2".into(),
+                kind: "text".into(),
+                title: "b".into(),
+                preview: "".into(),
+                source_app: "vs code ".into(),
+                is_favorite: false,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                size_bytes: 0,
+            },
+            clipboard_core::history::HistoryRow {
+                id: "3".into(),
+                kind: "text".into(),
+                title: "c".into(),
+                preview: "".into(),
+                source_app: "  ".into(),
+                is_favorite: false,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                size_bytes: 0,
+            },
+        ];
+        let (apps, tags) = suggestion_pools(&rows);
+        assert_eq!(apps, ["VS Code"]);
+        assert!(tags.is_empty());
+    }
+
+    #[test]
+    fn search_input_width_matches_header_layout_and_never_goes_negative() {
+        // 730pt header: 14*2 pad + 26 brand + one 10pt gap (+22 clear +10 gap while searching).
+        assert_eq!(search_input_width(730.0, true), 730.0 - 96.0);
+        assert_eq!(search_input_width(730.0, false), 730.0 - 64.0);
+        // 520pt detail/fixture breakpoint still leaves a positive, clamped panel width.
+        assert!(search_input_width(520.0, true) > 0.0);
+        assert_eq!(search_input_width(50.0, true), 0.0);
     }
 
     #[test]
