@@ -142,20 +142,48 @@ impl HistoryReader {
         let rows = statement
             .query_map(
                 rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
-                |row| {
-                    Ok(HistoryRow {
-                        id: row.get(0)?,
-                        kind: row.get(1)?,
-                        title: row.get(2)?,
-                        preview: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        source_app: row.get(4)?,
-                        is_favorite: row.get::<_, i32>(5)? != 0,
-                        created_at_ms: row.get(6)?,
-                        last_used_at_ms: row.get(7)?,
-                        size_bytes: row.get(8)?,
-                    })
-                },
+                map_history_row,
             )
+            .map_err(|error| HistoryError::Query(error.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| HistoryError::Query(error.to_string()))
+    }
+
+    /// Soft-deleted rows, newest deletion first — the preview's "recycle bin" view (F27).
+    pub fn list_deleted(
+        &self,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
+        let limit = limit.clamp(1, 500);
+        let like = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("%{}%", escape_like(value)));
+        // The released write layer orders the recycle bin by deletion time; fall back to the
+        // last-use/creation time when an older or fixture schema has no `deleted_at_ms` column.
+        let deleted_order = if self.column_names().contains("deleted_at_ms") {
+            "COALESCE(deleted_at_ms, last_used_at_ms, created_at_ms)"
+        } else {
+            "COALESCE(last_used_at_ms, created_at_ms)"
+        };
+        let sql = format!(
+            "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
+                    COALESCE(substr(text_content, 1, 2048), ''),
+                    COALESCE(source_app, ''), COALESCE(is_favorite, 0),
+                    COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)
+             FROM clipboard_items
+             WHERE deleted = 1
+               AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\')
+             ORDER BY {deleted_order} DESC, id DESC
+             LIMIT ?2"
+        );
+        let mut statement = self
+            .connection
+            .prepare(&sql)
+            .map_err(|error| HistoryError::Query(error.to_string()))?;
+        let rows = statement
+            .query_map(rusqlite::params![like, i64::from(limit)], map_history_row)
             .map_err(|error| HistoryError::Query(error.to_string()))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| HistoryError::Query(error.to_string()))
@@ -280,6 +308,22 @@ impl std::fmt::Display for HistoryError {
 
 impl std::error::Error for HistoryError {}
 
+/// Shared SELECT row mapping for live and deleted history queries. Uses the same column order as
+/// both `list_filtered` and `list_deleted`.
+fn map_history_row(row: &rusqlite::Row<'_>) -> Result<HistoryRow, rusqlite::Error> {
+    Ok(HistoryRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        preview: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        source_app: row.get(4)?,
+        is_favorite: row.get::<_, i32>(5)? != 0,
+        created_at_ms: row.get(6)?,
+        last_used_at_ms: row.get(7)?,
+        size_bytes: row.get(8)?,
+    })
+}
+
 /// Escape LIKE metacharacters so a user query containing `%` or `_` is matched literally.
 fn escape_like(value: &str) -> String {
     value
@@ -397,6 +441,40 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn deleted_rows_form_a_recycle_bin_view() {
+        let (root, connection) =
+            fixture("recycle-bin", &[("live", "live row", "body", 300, false)]);
+        connection
+            .execute(
+                "INSERT INTO clipboard_items
+                 (id, kind, title, text_content, source_app, size_bytes, created_at_ms, last_used_at_ms, deleted)
+                 VALUES ('gone', 'text', 'deleted row', 'old body', 'fixture', 8, 200, 200, 1)",
+                [],
+            )
+            .expect("insert deleted fixture row");
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        let live: Vec<String> = reader
+            .list(None, false, 100)
+            .expect("live")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(live, vec!["live"], "live list excludes deleted rows");
+        let deleted = reader.list_deleted(None, 100).expect("deleted");
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, "gone");
+        assert_eq!(deleted[0].title, "deleted row");
+        assert_eq!(
+            reader
+                .list_deleted(Some("live"), 100)
+                .expect("filtered")
+                .len(),
+            0
+        );
+        drop(connection);
     }
 
     #[test]

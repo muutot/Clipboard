@@ -118,6 +118,8 @@ pub enum HistoryFilterKind {
     Links,
     Images,
     Files,
+    /// Soft-deleted rows (recycle bin view, F27).
+    Recycle,
 }
 
 impl HistoryFilterKind {
@@ -128,6 +130,7 @@ impl HistoryFilterKind {
             Self::Links => "Links",
             Self::Images => "Images",
             Self::Files => "Files",
+            Self::Recycle => "Recycle",
         }
     }
 
@@ -137,8 +140,13 @@ impl HistoryFilterKind {
             Self::Links => Some("link"),
             Self::Images => Some("image"),
             Self::Files => Some("file"),
-            Self::All => None,
+            Self::All | Self::Recycle => None,
         }
+    }
+
+    /// Whether this filter shows soft-deleted rows instead of live ones (F27).
+    pub fn include_deleted(self) -> bool {
+        matches!(self, Self::Recycle)
     }
 }
 
@@ -239,12 +247,12 @@ impl State {
             Ok(reader) => {
                 let query = self.search.text.trim();
                 let query = if query.is_empty() { None } else { Some(query) };
-                match reader.list_filtered(
-                    query,
-                    false,
-                    self.active_filter.storage_kind(),
-                    PAGE_SIZE,
-                ) {
+                let result = if self.active_filter.include_deleted() {
+                    reader.list_deleted(query, PAGE_SIZE)
+                } else {
+                    reader.list_filtered(query, false, self.active_filter.storage_kind(), PAGE_SIZE)
+                };
+                match result {
                     Ok(rows) => {
                         self.history_error = None;
                         self.rows = rows;

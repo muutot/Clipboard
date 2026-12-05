@@ -125,6 +125,13 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
                 .label("History groups")
                 .gap(3.0)
                 .center_y()
+                // The 6-tab strip must give way to the right-side Hide/Quit controls when the
+                // window narrows (e.g. the 520px detail/fixture breakpoint). Without elastic
+                // shrink the strip keeps its ~330pt natural width and pushes Quit 14px out of
+                // the viewport. `min_w(0)` + `shrink()` lets it compress; each tab keeps its
+                // role/label and its text truncates, so all six remain reachable.
+                .min_w(0.0)
+                .shrink()
                 .child(filter_tab(
                     "All",
                     state.active_filter == HistoryFilterKind::All,
@@ -154,6 +161,12 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
                     state.active_filter == HistoryFilterKind::Files,
                     palette,
                     |state: &mut State| state.set_filter(HistoryFilterKind::Files),
+                ))
+                .child(filter_tab(
+                    "Recycle",
+                    state.active_filter == HistoryFilterKind::Recycle,
+                    palette,
+                    |state: &mut State| state.set_filter(HistoryFilterKind::Recycle),
                 )),
         )
         .child(el().key("m1-toolbar-spacer").grow(1.0))
@@ -161,17 +174,20 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
             text(format!("{count} · {source}"))
                 .key("m1-toolbar-count")
                 .font(type_::LABEL)
-                .color(palette.text_faint),
+                .color(palette.text_faint)
+                .shrink_by(0.0),
         )
         .child(
             button("m1-hide", "Hide", palette, |_, tx| tx.close_window())
                 .h(24.0)
-                .px(8.0),
+                .px(8.0)
+                .shrink_by(0.0),
         )
         .child(
             button("m1-quit", "Quit", palette, |_, tx| tx.quit())
                 .h(24.0)
-                .px(8.0),
+                .px(8.0)
+                .shrink_by(0.0),
         )
 }
 
@@ -196,11 +212,20 @@ fn filter_tab(label: &'static str, active: bool, palette: Palette, on_press: fn(
         .press_fill(palette.hover_bg)
         .on_press(on_press)
         .focusable(true)
-        .child(text(label).font(type_::LABEL).color(if active {
-            palette.accent
-        } else {
-            palette.text_secondary
-        }))
+        // Shrink with the strip at narrow widths; the text truncates rather than hiding the tab.
+        .min_w(0.0)
+        .shrink()
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(if active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                })
+                .min_w(0.0)
+                .truncate(),
+        )
 }
 
 fn history_list(state: &State, palette: Palette) -> El {
