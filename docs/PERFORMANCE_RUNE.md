@@ -113,6 +113,23 @@ a plain release build still cannot serve `--snap`/`--tree` by design.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — Refactor: unify settings model and split SettingsState
+
+- Removed the duplicate hand-written settings model: `settings.rs` now holds only ten top-level
+  sections + `SettingsStore`; `settings_registry.rs` is a pure 29-route table; the generated
+  `settings_inventory.rs` (163 fields, min/max/step, `validate()`) is the single field schema.
+  `SearchIndex::from_sections` now indexes route ids and a new test asserts every route exists in
+  the inventory. Net −268 lines; 97 tests pass (24 app + 73 core — the two removed tests were the
+  deleted `SettingDef` model's own validation tests).
+- `main.rs`'s three scattered `impl State` blocks were merged into one, then the nine settings/theme
+  fields were extracted into `SettingsState` (`section/query/values/path/index/inventory/theme_*`).
+  `State.settings` is now one field; `secondary.rs` has 21 call-site updates, no `Deref` magic.
+- `project-structure.md` routing updated in the same commit (documentation currency gate).
+- An independent read-only verifier re-ran all five gates plus a headless long-path fixture run on
+  the pre-refactor baseline: 99 tests, zero overflow nodes, ten content types present. Its results
+  predate these concurrent edits; this section records the post-refactor re-run instead.
+- `cargo fmt/clippy -- -D warnings/test --workspace/release/headless-tooling release` all green.
+
 ## 2026-12-05 — Refactor: remove settings dead code, honest comments, headless feature
 
 - A dedicated fix agent removed ~180 lines of unreachable settings code: `setting_row` plus four

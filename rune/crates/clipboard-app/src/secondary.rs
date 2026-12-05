@@ -26,7 +26,7 @@ const NAV_GROUP_HEIGHT: f32 = 22.0;
 pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let entries = clipboard_core::settings_registry::sections();
-    let selected = state.settings_section.min(entries.len().saturating_sub(1));
+    let selected = state.settings.section.min(entries.len().saturating_sub(1));
     let current = &entries[selected];
 
     col()
@@ -51,7 +51,7 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
 /// Top drag band: a small brand tile and a wide search field, mirroring the released settings
 /// window's brand + sidebar search but kept in one window-wide drag header.
 fn top_bar(state: &State, palette: Palette) -> El {
-    let searching = !state.settings_query.text.is_empty();
+    let searching = !state.settings.query.text.is_empty();
     row()
         .key("settings-title")
         .window_drag()
@@ -87,7 +87,7 @@ fn top_bar(state: &State, palette: Palette) -> El {
         )
         .child(el().key("settings-title-spacer").grow(1.0))
         .child(
-            text_input(&state.settings_query, type_::LABEL)
+            text_input(&state.settings.query, type_::LABEL)
                 .key("settings-search")
                 .label("Search settings")
                 .w(220.0)
@@ -97,7 +97,7 @@ fn top_bar(state: &State, palette: Palette) -> El {
                 .fill(palette.input_bg)
                 .color(palette.text_primary)
                 .on_edit(edit_access(|state: &mut crate::State| {
-                    &mut state.settings_query
+                    &mut state.settings.query
                 })),
         )
         .child(if searching {
@@ -109,7 +109,7 @@ fn top_bar(state: &State, palette: Palette) -> El {
                 .center()
                 .radius(10.0)
                 .fill(palette.hover_bg)
-                .on_press(|state: &mut crate::State| state.settings_query.clear())
+                .on_press(|state: &mut crate::State| state.settings.query.clear())
                 .child(text("×").font(type_::LABEL).color(palette.text_muted))
         } else {
             el().key("settings-search-clear-hidden")
@@ -117,12 +117,12 @@ fn top_bar(state: &State, palette: Palette) -> El {
 }
 
 fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: Palette) -> El {
-    let query = state.settings_query.text.trim();
+    let query = state.settings.query.text.trim();
     let lower = query.to_ascii_lowercase();
     let hits = if query.is_empty() {
         None
     } else {
-        Some(state.settings_index.matching_sections(query))
+        Some(state.settings.index.matching_sections(query))
     };
     // Promote hits so a searched section that is a member of a group still appears under the
     // right group heading; unknown-section hits (the index carries richer ids) are ignored here.
@@ -174,7 +174,7 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
                 } else {
                     palette.card_bg
                 })
-                .on_press(move |state: &mut State| state.settings_section = index)
+                .on_press(move |state: &mut State| state.settings.section = index)
                 .child(text(entry.label).font(type_::LABEL).color(if active {
                     palette.accent
                 } else {
@@ -228,12 +228,13 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
     // source of truth for the detail pane. An empty section is intentional (info only), not a
     // signal to fall back to the small hand-written registry.
     let fields = state
+        .settings
         .inventory
         .section(entry.id)
         .map(|section| section.settings.clone())
         .unwrap_or_default();
     debug_assert!(
-        !fields.is_empty() || entry.panel.settings.is_empty(),
+        !fields.is_empty(),
         "registry id '{}' has no matching inventory section",
         entry.id
     );
@@ -314,7 +315,7 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                                     .color(palette.text_muted),
                             )
                             .child(
-                                text_input(&state.theme_json, type_::BODY)
+                                text_input(&state.settings.theme_json, type_::BODY)
                                     .key("theme-json")
                                     .label("Theme pack JSON")
                                     .w_full()
@@ -324,7 +325,7 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                                     .fill(palette.input_bg)
                                     .color(palette.text_primary)
                                     .on_edit(edit_access(|state: &mut crate::State| {
-                                        &mut state.theme_json
+                                        &mut state.settings.theme_json
                                     })),
                             )
                             .child(
@@ -336,7 +337,9 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                                         "theme-apply",
                                         "Apply",
                                         palette,
-                                        |state: &mut crate::State| state.apply_theme_json(),
+                                        |state: &mut crate::State| {
+                                            state.settings.apply_theme_json()
+                                        },
                                         true,
                                     ))
                                     .child(small_button_tx(
@@ -344,13 +347,13 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                                         "Export",
                                         palette,
                                         |state: &mut crate::State, tx: &mut Tx| {
-                                            state.export_theme_json(tx)
+                                            state.settings.export_theme_json(tx)
                                         },
                                         false,
                                     )),
                             )
                             .child(
-                                text(state.theme_status.as_deref().unwrap_or(""))
+                                text(state.settings.theme_status.as_deref().unwrap_or(""))
                                     .key("theme-status")
                                     .font(type_::LABEL)
                                     .color(palette.text_muted)
@@ -376,7 +379,7 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
 }
 
 fn settings_status_bar(state: &State, palette: Palette) -> El {
-    let total = state.inventory.sections.len();
+    let total = state.settings.inventory.sections.len();
     row()
         .key("settings-status")
         .w_full()
@@ -400,7 +403,7 @@ fn settings_status_bar(state: &State, palette: Palette) -> El {
         )
         .child(el().key("settings-status-spacer").grow(1.0))
         .child(
-            text(state.theme_status.as_deref().unwrap_or(""))
+            text(state.settings.theme_status.as_deref().unwrap_or(""))
                 .key("settings-status-message")
                 .font(type_::LABEL)
                 .color(palette.text_muted),
@@ -550,14 +553,14 @@ fn commit_value(
     let value = match field.validate(&candidate) {
         Ok(value) => value,
         Err(error) => {
-            state.theme_status = Some(error);
+            state.settings.theme_status = Some(error);
             return;
         }
     };
-    state.settings_values.set(field.id.clone(), value);
-    match state.save_settings() {
-        Ok(()) => state.theme_status = None,
-        Err(error) => state.theme_status = Some(format!("save failed: {error}")),
+    state.settings.values.set(field.id.clone(), value);
+    match state.settings.save() {
+        Ok(()) => state.settings.theme_status = None,
+        Err(error) => state.settings.theme_status = Some(format!("save failed: {error}")),
     }
 }
 
@@ -595,7 +598,7 @@ fn field_row(
     }
 
     let default = field.default.clone().unwrap_or(serde_json::json!(null));
-    let value = state.settings_values.get(&field.id, &default);
+    let value = state.settings.values.get(&field.id, &default);
     let id = field.id.clone();
     let label = field.label.clone();
     let schema = field.clone();
@@ -620,7 +623,8 @@ fn field_row(
                 })
                 .on_press_tx(move |state: &mut State, _| {
                     let next = !state
-                        .settings_values
+                        .settings
+                        .values
                         .get(&id, &serde_json::json!(false))
                         .as_bool()
                         .unwrap_or(false);
@@ -652,7 +656,8 @@ fn field_row(
                         return;
                     }
                     let current = state
-                        .settings_values
+                        .settings
+                        .values
                         .get(&id, &serde_json::json!(options[0].clone()))
                         .as_str()
                         .unwrap_or("")
@@ -697,7 +702,8 @@ fn field_row(
                         .border(1.0, palette.border_color)
                         .on_press_tx(move |state: &mut State, _| {
                             let current = state
-                                .settings_values
+                                .settings
+                                .values
                                 .get(&id_minus, &serde_json::json!(min))
                                 .as_f64()
                                 .unwrap_or(min);
@@ -724,7 +730,8 @@ fn field_row(
                         .border(1.0, palette.border_color)
                         .on_press_tx(move |state: &mut State, _| {
                             let current = state
-                                .settings_values
+                                .settings
+                                .values
                                 .get(&id_plus, &serde_json::json!(min))
                                 .as_f64()
                                 .unwrap_or(min);
@@ -752,7 +759,8 @@ fn field_row(
                 .border(1.0, palette.border_color)
                 .on_press_tx(move |state: &mut State, _| {
                     let current = state
-                        .settings_values
+                        .settings
+                        .values
                         .get(&action_id, &serde_json::json!(""))
                         .as_str()
                         .unwrap_or("")

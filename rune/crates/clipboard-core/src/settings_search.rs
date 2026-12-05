@@ -76,24 +76,18 @@ impl SearchIndex {
         serde_json::from_slice(bytes).map_err(|error| error.to_string())
     }
 
-    /// Builds an index directly from the section inventory for tests and as a fallback when the
-    /// generated file is unavailable.
+    /// Builds an index from the route table, using each section's label as a keyword. This is a
+    /// deliberately small fallback: the generated inventory is the real source of 163 entries.
     pub fn from_sections(sections: &[crate::settings_registry::SectionEntry]) -> Self {
         Self {
             entries: sections
                 .iter()
-                .flat_map(|section| {
-                    section
-                        .panel
-                        .settings
-                        .iter()
-                        .map(move |setting| SearchEntry {
-                            id: setting.key.to_owned(),
-                            section: section.id.to_owned(),
-                            label: setting.label.to_owned(),
-                            description: String::new(),
-                            keywords: vec![section.label.to_owned(), section.id.to_owned()],
-                        })
+                .map(|section| SearchEntry {
+                    id: section.id.to_owned(),
+                    section: section.id.to_owned(),
+                    label: section.label.to_owned(),
+                    description: String::new(),
+                    keywords: vec![section.id.to_owned()],
                 })
                 .collect(),
         }
@@ -168,7 +162,7 @@ mod tests {
             index
                 .entries
                 .iter()
-                .any(|entry| entry.id == "general.language")
+                .any(|entry| entry.id == "general_general")
         );
         assert!(
             index

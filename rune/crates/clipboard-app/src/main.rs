@@ -43,7 +43,28 @@ const MIN_HEIGHT: f32 = 500.0;
 /// The released build's `pageSizeLimit` default; M1 keeps one page in memory.
 const PAGE_SIZE: u32 = 500;
 
-/// State of the M1 window.
+/// M3 settings-window state: registry route, search filter, edited values and theme pack.
+/// Kept separate from `State` so the settings subsystem owns its own fields and methods instead
+/// of scattering nine loosely related fields through the shared window state.
+pub struct SettingsState {
+    // Selected registry route, search filter and edited values.
+    section: usize,
+    query: TextEdit,
+    values: SettingsStore,
+    path: PathBuf,
+    // ADR-09: theme-pack JSON editing, validation and preview state.
+    theme_json: TextEdit,
+    theme_pack: ThemePack,
+    theme_status: Option<String>,
+    /// Generated 163-entry search index, with a registry-derived fallback.
+    index: SearchIndex,
+    /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
+    inventory: SettingsInventory,
+}
+
+/// Shared state of the Rune preview: M0–M5 capabilities live in one `App` because Rune's
+/// `SharedWindowSpec` keeps the main, settings and float windows in sync through this value.
+/// Grouped by concern below; `impl State` methods are ordered to match these groups.
 struct State {
     // M0 facts, still rendered in the header/status line.
     config: PreviewConfig,
@@ -67,23 +88,12 @@ struct State {
     // M4: AppHandle is stored so a global shortcut (a plain fn handler) can show/focus the window.
     handle: Option<AppHandle<State>>,
     shortcut_status: Option<String>,
-    // M3 settings window: selected registry route, search filter and edited values.
-    settings_section: usize,
-    settings_query: TextEdit,
-    settings_values: SettingsStore,
-    settings_path: PathBuf,
-    // M3 ADR-09: theme-pack JSON editing, validation and preview state.
-    theme_json: TextEdit,
-    theme_pack: ThemePack,
-    theme_status: Option<String>,
-    /// M3 settings search: generated 163-entry index, with a registry-derived fallback.
-    settings_index: SearchIndex,
+    // M3 settings window: route, search, values, theme pack and inventory.
+    settings: SettingsState,
     // M5 image preview: ImageCache reads/decodes on its worker; the UI only holds a handle.
     image_cache: Option<ImageCache>,
     preview_image: Option<Image>,
     image_status: Option<String>,
-    /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
-    inventory: SettingsInventory,
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
 }
@@ -157,32 +167,34 @@ impl State {
             last_action: None,
             handle: None,
             shortcut_status: None,
-            settings_section: 0,
-            settings_query: TextEdit::new(""),
-            settings_values: SettingsStore::default(),
-            settings_path: paths.data_root().join("conf").join("settings.json"),
-            theme_json: TextEdit::new("{}"),
-            theme_pack: ThemePack::default(),
-            theme_status: None,
-            // 163 entries extracted from the released Svelte settings system (29 sections,
-            // 135 search templates). Embedded at compile time: no runtime file dependency.
-            settings_index: SearchIndex::new(
-                SettingsInventory::from_json(
+            settings: SettingsState {
+                section: 0,
+                query: TextEdit::new(""),
+                values: SettingsStore::default(),
+                path: paths.data_root().join("conf").join("settings.json"),
+                theme_json: TextEdit::new("{}"),
+                theme_pack: ThemePack::default(),
+                theme_status: None,
+                // 163 entries extracted from the released Svelte settings system (29 sections,
+                // 135 search templates). Embedded at compile time: no runtime file dependency.
+                index: SearchIndex::new(
+                    SettingsInventory::from_json(
+                        include_str!("../../../assets/settings-inventory.json").as_bytes(),
+                    )
+                    .map(|inventory| inventory.search_entries())
+                    .unwrap_or_else(|_| {
+                        SearchIndex::from_sections(&clipboard_core::settings_registry::sections())
+                            .entries
+                    }),
+                ),
+                inventory: SettingsInventory::from_json(
                     include_str!("../../../assets/settings-inventory.json").as_bytes(),
                 )
-                .map(|inventory| inventory.search_entries())
-                .unwrap_or_else(|_| {
-                    SearchIndex::from_sections(&clipboard_core::settings_registry::sections())
-                        .entries
-                }),
-            ),
+                .unwrap_or_default(),
+            },
             image_cache: None,
             preview_image: None,
             image_status: None,
-            inventory: SettingsInventory::from_json(
-                include_str!("../../../assets/settings-inventory.json").as_bytes(),
-            )
-            .unwrap_or_default(),
             active_filter: HistoryFilterKind::All,
         };
         state.refresh();
@@ -419,6 +431,116 @@ impl State {
         let next = (current + delta).clamp(0, self.rows.len() as isize - 1) as usize;
         self.select(next);
     }
+
+    fn placeholder_init() -> Self {
+        Self::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        )
+    }
+
+    /// Resolves the painted palette from the config theme + the active validated theme pack.
+    /// The pack lives in `SettingsState`; the base theme comes from the shared config.
+    fn palette(&self, system_dark: bool) -> palette::Palette {
+        let mut palette = palette::Palette::resolve(&self.config.general.theme, system_dark);
+        palette.apply_pack(&self.settings.theme_pack);
+        palette
+    }
+
+    /// Classification signals for the selected row, for the detail pane's ten-type rendering.
+    pub fn content_signals(&self) -> clipboard_core::content::ContentSignals {
+        use clipboard_core::content::ContentSignals;
+        let Some(detail) = &self.detail else {
+            return ContentSignals::default();
+        };
+        let files =
+            clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref());
+        ContentSignals {
+            storage_kind: match detail.kind.as_str() {
+                "link" => "link",
+                "image" => "image",
+                "file" => "file",
+                _ => "text",
+            },
+            has_html: detail.has_html,
+            has_rtf: detail.has_rtf,
+            file_count: files.len(),
+            is_folder: files.len() == 1
+                && files[0].extension.is_empty()
+                && (detail.title.ends_with('/') || detail.title.ends_with('\\')),
+        }
+    }
+
+    /// Changes the Toolbar group filter and refreshes the list. No-op when unchanged.
+    pub fn set_filter(&mut self, filter: HistoryFilterKind) {
+        if self.active_filter == filter {
+            return;
+        }
+        self.active_filter = filter;
+        self.selected = None;
+        self.detail = None;
+        self.refresh();
+    }
+
+    fn query_changed(&self) -> bool {
+        self.applied_query != self.search.text
+    }
+}
+
+impl SettingsState {
+    /// Loads the preview's own settings overrides. A missing file is normal and yields defaults.
+    fn load(&mut self) {
+        if let Ok(bytes) = std::fs::read(&self.path)
+            && let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes)
+        {
+            self.values = store;
+        }
+        // The generated inventory is a build-time artifact in the repo; the preview reads it
+        // from beside its own settings file if present, otherwise the registry fallback stays.
+        let index_path = self.path.with_file_name("search-index.json");
+        if let Ok(bytes) = std::fs::read(&index_path)
+            && let Ok(index) = SearchIndex::load_from_json(&bytes)
+            && !index.entries.is_empty()
+        {
+            self.index = index;
+        }
+    }
+
+    /// Persists settings overrides under the preview data root (ADR-06: never the released dir).
+    fn save(&self) -> Result<(), String> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(&self.values).map_err(|error| error.to_string())?;
+        let temp = self.path.with_extension("json.tmp");
+        std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+        std::fs::rename(&temp, &self.path).map_err(|error| error.to_string())
+    }
+
+    /// Validates the JSON in the theme editor and installs it as the active preview pack.
+    /// A malformed pack is rejected without changing the current one.
+    fn apply_theme_json(&mut self) {
+        match serde_json::from_str::<ThemePack>(&self.theme_json.text) {
+            Ok(pack) => {
+                if pack.colors.values().any(|value| value.starts_with(".")) {
+                    self.theme_status = Some("rejected: selector-like value".into());
+                    return;
+                }
+                self.theme_pack = pack;
+                self.theme_status = Some(format!("applied {}", self.theme_pack.name));
+            }
+            Err(error) => self.theme_status = Some(format!("invalid JSON: {error}")),
+        }
+    }
+
+    fn export_theme_json(&mut self, tx: &mut rune::Tx) {
+        let json = serde_json::to_string_pretty(&self.theme_pack).unwrap_or_else(|_| "{}".into());
+        self.theme_json = TextEdit::new(json.clone());
+        tx.copy_then(json, |_: &mut State, _, _| {});
+        self.theme_status = Some("exported to clipboard".into());
+    }
 }
 
 fn main() {
@@ -561,7 +683,7 @@ fn main() {
         paths.data_root().to_path_buf(),
         &paths,
     );
-    state.load_settings();
+    state.settings.load();
     // Evidence that M1's read-only path actually reached the released database; a missing
     // database is recorded as an error on the status bar, not silently rendered as "no rows".
     logger.info(&format!(
@@ -615,17 +737,6 @@ fn main() {
     rune::release_instance();
 }
 
-impl State {
-    fn placeholder_init() -> Self {
-        Self::new(
-            PreviewConfig::default(),
-            String::new(),
-            PathBuf::new(),
-            &Paths::resolve(None, None),
-        )
-    }
-}
-
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -650,107 +761,6 @@ fn poll(state: &mut State, _seconds: f64, _tx: &mut rune::Tx) -> bool {
         return true;
     }
     false
-}
-
-impl State {
-    /// Loads the preview's own settings overrides. A missing file is normal and yields defaults.
-    fn load_settings(&mut self) {
-        if let Ok(bytes) = std::fs::read(&self.settings_path)
-            && let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes)
-        {
-            self.settings_values = store;
-        }
-        // The generated inventory is a build-time artifact in the repo; the preview reads it
-        // from beside its own settings file if present, otherwise the registry fallback stays.
-        let index_path = self.settings_path.with_file_name("search-index.json");
-        if let Ok(bytes) = std::fs::read(&index_path)
-            && let Ok(index) = SearchIndex::load_from_json(&bytes)
-            && !index.entries.is_empty()
-        {
-            self.settings_index = index;
-        }
-    }
-
-    /// Persists settings overrides under the preview data root (ADR-06: never the released dir).
-    fn save_settings(&self) -> Result<(), String> {
-        if let Some(parent) = self.settings_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let bytes =
-            serde_json::to_vec_pretty(&self.settings_values).map_err(|error| error.to_string())?;
-        let temp = self.settings_path.with_extension("json.tmp");
-        std::fs::write(&temp, bytes).map_err(|error| error.to_string())?;
-        std::fs::rename(&temp, &self.settings_path).map_err(|error| error.to_string())
-    }
-
-    /// Validates the JSON in the theme editor and installs it as the active preview pack.
-    /// A malformed pack is rejected without changing the current one.
-    fn apply_theme_json(&mut self) {
-        match serde_json::from_str::<ThemePack>(&self.theme_json.text) {
-            Ok(pack) => {
-                if pack.colors.values().any(|value| value.starts_with(".")) {
-                    self.theme_status = Some("rejected: selector-like value".into());
-                    return;
-                }
-                self.theme_pack = pack;
-                self.theme_status = Some(format!("applied {}", self.theme_pack.name));
-            }
-            Err(error) => self.theme_status = Some(format!("invalid JSON: {error}")),
-        }
-    }
-
-    fn export_theme_json(&mut self, tx: &mut rune::Tx) {
-        let json = serde_json::to_string_pretty(&self.theme_pack).unwrap_or_else(|_| "{}".into());
-        self.theme_json = TextEdit::new(json.clone());
-        tx.copy_then(json, |_: &mut State, _, _| {});
-        self.theme_status = Some("exported to clipboard".into());
-    }
-
-    /// Resolves the painted palette from config theme + the active validated theme pack.
-    fn palette(&self, system_dark: bool) -> palette::Palette {
-        let mut palette = palette::Palette::resolve(&self.config.general.theme, system_dark);
-        palette.apply_pack(&self.theme_pack);
-        palette
-    }
-
-    /// Classification signals for the selected row, for the detail pane's ten-type rendering.
-    pub fn content_signals(&self) -> clipboard_core::content::ContentSignals {
-        use clipboard_core::content::ContentSignals;
-        let Some(detail) = &self.detail else {
-            return ContentSignals::default();
-        };
-        let files =
-            clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref());
-        ContentSignals {
-            storage_kind: match detail.kind.as_str() {
-                "link" => "link",
-                "image" => "image",
-                "file" => "file",
-                _ => "text",
-            },
-            has_html: detail.has_html,
-            has_rtf: detail.has_rtf,
-            file_count: files.len(),
-            is_folder: files.len() == 1
-                && files[0].extension.is_empty()
-                && (detail.title.ends_with('/') || detail.title.ends_with('\\')),
-        }
-    }
-
-    /// Changes the Toolbar group filter and refreshes the list. No-op when unchanged.
-    pub fn set_filter(&mut self, filter: HistoryFilterKind) {
-        if self.active_filter == filter {
-            return;
-        }
-        self.active_filter = filter;
-        self.selected = None;
-        self.detail = None;
-        self.refresh();
-    }
-
-    fn query_changed(&self) -> bool {
-        self.applied_query != self.search.text
-    }
 }
 
 fn make_tray(

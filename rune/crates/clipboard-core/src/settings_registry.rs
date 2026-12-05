@@ -1,12 +1,11 @@
-//! The 29-section settings registry (M3), derived from the Svelte navigation/search index.
+//! The 29-section settings route table (M3), derived from `src/lib/settings-navigation.ts`.
 //!
-//! Source of truth for the ids is `src/lib/settings-navigation.ts` (28 navigable sections plus
-//! the search-only `capture_source`); the batch split follows `dsh/rune-m3-ui-design.md` §1.2.
-//! Keeping ids stable matters: they are the route keys for the Rune settings window and the keys
-//! used by settings search. Panel *content* is filled in incrementally; a section with no typed
-//! settings yet is still a real route, not a stub that pretends to be implemented.
+//! This file owns only routing: stable section ids, their top-level group and the migration
+//! batch. Field-level schema comes from the generated `settings_inventory` (163 fields) — keeping
+//! the two apart avoids the duplicate, hand-written setting definitions the first draft had.
+//! An inventory of section ids is checked against this table in tests so the two never drift.
 
-use crate::settings::{Panel, Section, SettingDef};
+use crate::settings::Section;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Batch {
@@ -25,30 +24,24 @@ impl Batch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionEntry {
     pub id: &'static str,
     pub section: Section,
     pub label: &'static str,
     pub batch: Batch,
-    pub panel: Panel,
 }
 
-/// All 29 sections, in the order used by the Svelte settings navigation.
+/// All 29 sections in the order used by the Svelte settings navigation: 28 navigable plus the
+/// search-only `capture_source`.
 pub fn sections() -> Vec<SectionEntry> {
     let mut entries = Vec::new();
-    let mut add = |id, section, label, batch, settings: Vec<SettingDef>| {
+    let mut add = |id, section, label, batch| {
         entries.push(SectionEntry {
             id,
             section,
             label,
             batch,
-            panel: Panel {
-                id,
-                section,
-                label,
-                settings,
-            },
         });
     };
 
@@ -58,121 +51,54 @@ pub fn sections() -> Vec<SectionEntry> {
         Section::General,
         "General",
         Batch::GeneralAppearance,
-        vec![
-            SettingDef::select(
-                "general.language",
-                "Language",
-                "system",
-                &["system", "en", "zh-CN"],
-            ),
-            SettingDef::toggle("general.pinCopiedToTop", "Pin copied to top", true),
-            SettingDef::toggle("general.useRecycleBin", "Use recycle bin", true),
-        ],
     );
     add(
         "general_window",
         Section::General,
         "Window",
         Batch::GeneralAppearance,
-        vec![
-            SettingDef::slider("general.windowTransparency", "Opacity", 95.0, 60.0, 100.0),
-            SettingDef::select(
-                "general.windowEffect",
-                "Effect",
-                "off",
-                &["off", "acrylic", "mica"],
-            ),
-            SettingDef::toggle("general.alwaysOnTop", "Always on top", false),
-            SettingDef::toggle("window.closeToTray", "Close to tray", true),
-        ],
     );
     add(
         "general_search",
         Section::General,
         "Search",
         Batch::GeneralAppearance,
-        vec![
-            SettingDef::select(
-                "general.searchSuggestionMode",
-                "Suggestions",
-                "off",
-                &["off", "history"],
-            ),
-            SettingDef::toggle("general.searchHistoryEnabled", "Remember searches", false),
-            SettingDef::slider(
-                "general.searchPageSizeLimit",
-                "Page size",
-                500.0,
-                10.0,
-                1000.0,
-            ),
-        ],
     );
     add(
         "general_items",
         Section::General,
         "Items",
         Batch::GeneralAppearance,
-        vec![
-            SettingDef::slider("general.pageSizeLimit", "Page size", 500.0, 10.0, 1000.0),
-            SettingDef::toggle(
-                "general.showToastNotifications",
-                "Toast notifications",
-                true,
-            ),
-        ],
     );
     add(
         "theme",
         Section::Appearance,
         "Theme",
         Batch::GeneralAppearance,
-        vec![SettingDef::select(
-            "general.theme",
-            "Theme",
-            "system",
-            &["system", "light", "dark", "custom"],
-        )],
     );
     add(
         "font",
         Section::Appearance,
         "Font",
         Batch::GeneralAppearance,
-        vec![SettingDef::select(
-            "general.uiFontFamily",
-            "UI font",
-            "mono",
-            &["mono", "system"],
-        )],
     );
     add(
         "layout",
         Section::Appearance,
         "Layout",
         Batch::GeneralAppearance,
-        vec![
-            SettingDef::toggle("general.useSystemTitleBar", "System title bar", false),
-            SettingDef::toggle("general.rememberWindowPosition", "Remember position", false),
-        ],
     );
     add(
         "icons",
         Section::Appearance,
         "Icons",
         Batch::GeneralAppearance,
-        vec![],
     );
     add(
         "custom_css",
         Section::Appearance,
         "Theme tokens",
         Batch::GeneralAppearance,
-        vec![SettingDef::toggle(
-            "general.customCssEnabled",
-            "Legacy custom CSS",
-            false,
-        )],
     );
 
     // Batch 2: storage / content (9).
@@ -181,63 +107,49 @@ pub fn sections() -> Vec<SectionEntry> {
         Section::Storage,
         "Storage paths",
         Batch::StorageContent,
-        vec![],
     );
     add(
         "storage_limits",
         Section::Storage,
         "Limits",
         Batch::StorageContent,
-        vec![SettingDef::slider(
-            "general.maxTextCaptureBytes",
-            "Max text bytes",
-            500000.0,
-            1000.0,
-            5000000.0,
-        )],
     );
     add(
         "storage_tools",
         Section::Storage,
         "Tools",
         Batch::StorageContent,
-        vec![],
     );
     add(
         "capture",
         Section::Capture,
         "Capture",
         Batch::StorageContent,
-        vec![],
     );
     add(
         "capture_privacy",
         Section::Capture,
         "Privacy",
         Batch::StorageContent,
-        vec![],
     );
     add(
         "capture_icons",
         Section::Capture,
         "Icon cache",
         Batch::StorageContent,
-        vec![],
     );
     add(
         "capture_source",
         Section::Capture,
         "Source mapping",
         Batch::StorageContent,
-        vec![],
     );
-    add("tags", Section::Tags, "Tags", Batch::StorageContent, vec![]);
+    add("tags", Section::Tags, "Tags", Batch::StorageContent);
     add(
         "tags_rules",
         Section::Tags,
         "Auto tags",
         Batch::StorageContent,
-        vec![],
     );
 
     // Batch 3: capability / info (11).
@@ -246,72 +158,52 @@ pub fn sections() -> Vec<SectionEntry> {
         Section::Sync,
         "Cloud sync",
         Batch::CapabilityInfo,
-        vec![],
     );
     add(
         "sync_advanced",
         Section::Sync,
         "Sync advanced",
         Batch::CapabilityInfo,
-        vec![],
     );
-    add(
-        "sync_s3",
-        Section::Sync,
-        "S3",
-        Batch::CapabilityInfo,
-        vec![],
-    );
+    add("sync_s3", Section::Sync, "S3", Batch::CapabilityInfo);
     add(
         "keyboard_system",
         Section::Keyboard,
         "System shortcuts",
         Batch::CapabilityInfo,
-        vec![],
     );
     add(
         "keyboard_item",
         Section::Keyboard,
         "Item shortcuts",
         Batch::CapabilityInfo,
-        vec![],
     );
     add(
         "keyboard_quick",
         Section::Keyboard,
         "Quick copy",
         Batch::CapabilityInfo,
-        vec![],
     );
     add(
         "keyboard_switch",
         Section::Keyboard,
         "Switch filters",
         Batch::CapabilityInfo,
-        vec![],
     );
     add(
         "keyboard_float",
         Section::Keyboard,
         "Float panel",
         Batch::CapabilityInfo,
-        vec![],
     );
-    add("ocr", Section::Ocr, "OCR", Batch::CapabilityInfo, vec![]);
+    add("ocr", Section::Ocr, "OCR", Batch::CapabilityInfo);
     add(
         "statistics",
         Section::Statistics,
         "Statistics",
         Batch::CapabilityInfo,
-        vec![],
     );
-    add(
-        "about",
-        Section::About,
-        "About",
-        Batch::CapabilityInfo,
-        vec![],
-    );
+    add("about", Section::About, "About", Batch::CapabilityInfo);
 
     entries
 }
@@ -351,10 +243,19 @@ mod tests {
     }
 
     #[test]
-    fn each_section_route_exposes_a_panel() {
+    fn every_route_has_a_generated_inventory_section() {
+        // The hand-written route table and the generated inventory must stay in lockstep; a new
+        // navigation section without fields would otherwise render as an empty detail pane.
+        let inventory = crate::settings_inventory::SettingsInventory::from_json(include_bytes!(
+            "../../../assets/settings-inventory.json"
+        ))
+        .expect("embedded inventory");
         for entry in sections() {
-            assert_eq!(entry.panel.id, entry.id);
-            assert_eq!(entry.panel.section, entry.section);
+            assert!(
+                inventory.section(entry.id).is_some(),
+                "section {} has no generated fields",
+                entry.id
+            );
         }
     }
 }
