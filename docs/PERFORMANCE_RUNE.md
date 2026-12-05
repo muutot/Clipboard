@@ -437,6 +437,11 @@ preview binary self-reports which platform gates it can possibly cover.
   with the greatest overlap. The old first-miss clamp dragged a window living on a second monitor
   back to the first; two regression tests cover second-monitor placement (order-independent) and
   offscreen recovery into the closest monitor.
+- Performance gates against `rune_adaptor.md` §10.1 (working set, main metric): idle/headless
+  ~52 MiB sits in the 50–70 MiB target (cap 90); main-window visible ~108 MiB sits in the
+  90–110 MiB target (cap 140); selecting an image peaks ~69 MiB, far under the 250 MiB large-image
+  cap. **Not measured**: tray-hidden resident after 15 s, 1,000-row + thumbnails scenario, the
+  settings-window delta (+15–25 MiB target). These remain `unverified`, not passes.
 - Self-report is honest by construction: a compile-time capability is explicitly **not** runtime
   proof. Only Windows was compiled and smoke-tested locally.
 
