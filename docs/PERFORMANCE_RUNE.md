@@ -78,6 +78,15 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M5 ten-type content classification
+
+- `ContentType` now covers the exact ten types in `rune_adaptor.md:606` (text/link/html/rtf/image/
+  multi-file/folder/color/code/markdown), with `ContentSignals` carrying storage kind, html/rtf
+  presence, file count and folder flag. Classification prefers stored signals over text-shape
+  heuristics so a Markdown-looking file list is still classified by what it is.
+- The earlier six-type `detect()` remains as a text-only convenience used by the detail badge.
+  6 tests cover signals and the stable ten names; 76 tests pass total, clippy/fmt clean.
+
 ## 2026-12-05 — M3 full settings inventory wired in
 
 - Generated (via subagent, from Svelte source with per-field line evidence) and embedded the full

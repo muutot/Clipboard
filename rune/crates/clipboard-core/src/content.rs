@@ -6,16 +6,31 @@
 //! should use. Rendering rich previews (image decode, syntax highlighting) is the app crate's job
 //! and lands incrementally; classification is testable here without a GPU.
 
-/// Presentation type for the M1 detail pane and the M5 rich-content work.
+/// The ten presentation types the released detail pane distinguishes
+/// (`rune_adaptor.md:606`: 文本/链接/HTML/RTF/图片/多文件/文件夹/颜色/代码/Markdown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentType {
     PlainText,
     Link,
-    Markdown,
-    Code,
+    Html,
+    Rtf,
+    Image,
+    MultiFile,
+    Folder,
     Color,
-    /// A storage kind that has no text body (image/file) and needs a resource preview.
-    Resource,
+    Code,
+    Markdown,
+}
+
+/// Signals from one stored row used to pick among the ten types. Keeping this as a plain struct
+/// makes classification testable without a database or GPU.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContentSignals {
+    pub storage_kind: &'static str,
+    pub has_html: bool,
+    pub has_rtf: bool,
+    pub file_count: usize,
+    pub is_folder: bool,
 }
 
 impl ContentType {
@@ -23,21 +38,55 @@ impl ContentType {
         match self {
             Self::PlainText => "text",
             Self::Link => "link",
-            Self::Markdown => "markdown",
-            Self::Code => "code",
+            Self::Html => "html",
+            Self::Rtf => "rtf",
+            Self::Image => "image",
+            Self::MultiFile => "multi-file",
+            Self::Folder => "folder",
             Self::Color => "color",
-            Self::Resource => "resource",
+            Self::Code => "code",
+            Self::Markdown => "markdown",
         }
+    }
+
+    /// Classifies using stored metadata signals first, then text-shape detection.
+    pub fn from_signals(signals: ContentSignals, text: &str) -> Self {
+        if signals.is_folder {
+            return Self::Folder;
+        }
+        match signals.storage_kind {
+            "image" => return Self::Image,
+            "file" => {
+                return if signals.file_count > 1 {
+                    Self::MultiFile
+                } else {
+                    Self::PlainText
+                };
+            }
+            _ => {}
+        }
+        if signals.has_html {
+            return Self::Html;
+        }
+        if signals.has_rtf {
+            return Self::Rtf;
+        }
+        Self::detect_text(text)
     }
 
     /// Classifies by storage kind first. `image`/`file` never have a usable text body for these
     /// detectors, so they go straight to the resource path.
     pub fn detect(storage_kind: &str, text: &str) -> Self {
         match storage_kind {
-            "image" | "file" => return Self::Resource,
+            "image" => return Self::Image,
+            "file" => return Self::MultiFile,
             "link" => return Self::Link,
             _ => {}
         }
+        Self::detect_text(text)
+    }
+
+    fn detect_text(text: &str) -> Self {
         let trimmed = text.trim();
         if is_color(trimmed) {
             return Self::Color;
@@ -110,16 +159,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_kinds_never_look_at_text() {
+    fn storage_kinds_map_to_their_presentation_types() {
         assert_eq!(
             ContentType::detect("image", "https://example.com/x.png"),
-            ContentType::Resource
+            ContentType::Image
         );
         assert_eq!(
             ContentType::detect("file", "# heading"),
-            ContentType::Resource
+            ContentType::MultiFile
         );
         assert_eq!(ContentType::detect("link", "plain text"), ContentType::Link);
+    }
+
+    #[test]
+    fn signals_distinguish_html_rtf_multifile_and_folder() {
+        let signals = ContentSignals {
+            storage_kind: "text",
+            has_html: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ContentType::from_signals(signals, "plain"),
+            ContentType::Html
+        );
+        let signals = ContentSignals {
+            storage_kind: "text",
+            has_rtf: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ContentType::from_signals(signals, "plain"),
+            ContentType::Rtf
+        );
+        let signals = ContentSignals {
+            storage_kind: "file",
+            file_count: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            ContentType::from_signals(signals, ""),
+            ContentType::MultiFile
+        );
+        let signals = ContentSignals {
+            storage_kind: "file",
+            is_folder: true,
+            ..Default::default()
+        };
+        assert_eq!(ContentType::from_signals(signals, ""), ContentType::Folder);
     }
 
     #[test]
@@ -160,17 +246,32 @@ mod tests {
         let names: Vec<_> = [
             ContentType::PlainText,
             ContentType::Link,
-            ContentType::Markdown,
-            ContentType::Code,
+            ContentType::Html,
+            ContentType::Rtf,
+            ContentType::Image,
+            ContentType::MultiFile,
+            ContentType::Folder,
             ContentType::Color,
-            ContentType::Resource,
+            ContentType::Code,
+            ContentType::Markdown,
         ]
         .into_iter()
         .map(ContentType::as_str)
         .collect();
         assert_eq!(
             names,
-            vec!["text", "link", "markdown", "code", "color", "resource"]
+            vec![
+                "text",
+                "link",
+                "html",
+                "rtf",
+                "image",
+                "multi-file",
+                "folder",
+                "color",
+                "code",
+                "markdown"
+            ]
         );
     }
 }
