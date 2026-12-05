@@ -118,8 +118,9 @@ same git source (no "patch was not used" warning). Tray shell + read-only config
 28 logical processors, 32 GiB RAM; toolchain 1.99.1.
 
 - Build: `cargo build --release -p clipboard-app` in `rune/`, 2 m 37 s, 29,095,936-byte
-  `clipboard-rune.exe`. Workspace uses `codegen-units = 16` + incremental; the extreme release
-  profile stays a GitHub-Actions-only concern (AGENTS.md).
+  `clipboard-rune.exe`. Workspace uses `codegen-units = 16` with `incremental = true` in release;
+  a controlled A/B (agent-68) showed disabling it made the binary 186,880 B larger, so it stays on.
+  The extreme release profile remains a GitHub-Actions-only concern (AGENTS.md).
 - Measurement: `CLIPBOARD_RUNE_DATA_DIR` pointed at a disposable dir under `rune/target/`, sampled
   after 18 s with `Win32_PerfFormattedData_PerfProc_Process` + `Get-Process`; one process, no
   WebView children. Private working set **45.1 MiB** (≤ 60 MiB limit, pass), total working set

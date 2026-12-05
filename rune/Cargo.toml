@@ -44,6 +44,8 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "10feeb1f400
 
 # Local builds stay fast, as the Tauri manifest does: no LTO, no single codegen unit. The
 # extreme profile is a release-workflow concern, not a developer one (AGENTS.md).
+# `incremental = true` is intentional: a controlled A/B on Windows/rustc 1.99.1 showed turning it
+# off made the release binary 186,880 B LARGER, so the default stays faster to build and smaller.
 [profile.release]
 codegen-units = 16
 incremental = true
