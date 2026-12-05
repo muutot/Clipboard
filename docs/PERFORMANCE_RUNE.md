@@ -38,7 +38,8 @@ cargo build --release -p clipboard-app --features headless-tooling
 Results, latest first:
 
 - **Round-9 final verification (agents 28–32, current tree)**: `cargo test --workspace`
-  **115 tests pass (27 app + 88 core)**, zero failures; `fmt` 0. Headless gates were previously
+  **115 tests pass (27 app + 88 core)**, zero failures; `fmt` 0 and `clippy -D warnings` 0.
+  Headless gates were previously
   verified on the round-8 tree (109 tests); round 9 added pure-logic tests (update decisions,
   multi-monitor geometry, colour detection, signals de-duplication) plus an app test, with no UI
   or window-visibility changes after that headless run.
@@ -243,10 +244,10 @@ import/export and live token application. No CSS engine, no selector support (AD
   key→range maps); comments falsely claiming validation/persistence/deferred work corrected;
   `rich.rs`'s stale `allow(dead_code)` removed; status-bar data-path overflow fixed (see baseline).
 
-**Unverified.** Full cross-setting search over all 135 entries (only nav filtering is wired);
-cross-window broadcast of settings/theme changes to other open windows; text/path field editing
-(no native file dialog); human-visual review of theme application (only numeric palette sampling
-exists — see M7).
+**Unverified.** Cross-window broadcast of settings/theme changes to other open windows needs a
+normal desktop session (headless `--tree` dumps one window at a time); runtime verification of the
+path/text editors is limited by the harness (no native folder dialog, no IME input). Human-visual
+review of theme application: only numeric palette sampling exists (see M7).
 
 ## M4 — multi-window and shortcuts
 
@@ -261,8 +262,8 @@ tray `Settings` / `Quick panel` items call each retained `WindowHandle::open()`.
   (both hidden); process stayed alive at 86.4 MiB working set — direct evidence, not inference.
 - Geometry: `clipboard_core::geometry` restores window rects with the released build's 730×500
   minimum and work-area clamping; saved bounds come from `conf.json` and are clamped to current
-  displays so a window saved on a large monitor cannot reopen off-screen (5 unit tests cover
-  partial/undersized/offscreen cases).
+  displays so a window saved on a large monitor cannot reopen off-screen (unit tests cover
+  partial, undersized, offscreen, second-monitor and closest-monitor cases).
 - Shortcut: startup global shortcut with a stable portal id (`com.clipboard.desktop.rune.show`);
   its handler shows/focuses the main window via stored `AppHandle`; registration errors (e.g.
   `ShortcutError::Conflict`) are read in `on_ready`, logged, and surfaced in the status bar as
