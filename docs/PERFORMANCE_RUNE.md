@@ -278,8 +278,9 @@ normal desktop session (headless `--tree` dumps one window at a time); the OS-le
 dialog and IME typing are intercepted by headless tooling. Runtime _reachability_ of the editors
 was verified: agent-54 tapped `nav-storage_paths` and a path Browse button (file-dialog event
 intercepted, written value checked in `settings.json`), and a text Edit/Save/Cancel flow (write-back
-and cancel verified). Human-visual review of theme application: only numeric palette sampling exists
-(see M7).
+and cancel verified), and all 29 sections were swept at both 520×400 and 720×560 with zero
+horizontal overflow nodes. Human-visual review of theme application: only numeric palette sampling
+exists (see M7).
 
 ## M4 — multi-window and shortcuts
 
