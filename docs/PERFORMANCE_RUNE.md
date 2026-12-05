@@ -189,7 +189,7 @@ covers it.
   hand-written heuristic. Row text flattening (the overflow fix) now returns `Cow<str>`: the common
   single-line case borrows with zero allocation, and the flatten path writes one `String` instead of
   collecting a `Vec<&str>` first — this runs for every visible virtual row on every frame.
-  `metadata_json` is parsed once on selection into `State::selected_files`; classification and the
+  `metadata_json` is parsed once on selection into `MediaState::files`; classification and the
   detail file list read that cache instead of re-parsing JSON on every rendered frame. These media
   fields now live in a dedicated `MediaState` alongside the earlier `SettingsState`, keeping the
   shared window state from drifting back into a single God object.
@@ -393,6 +393,10 @@ version comparison, and a cross-language generator↔validator check.
   the manifest, compare versions, resolve the selected mirror's manifest URL and pick **only the
   running platform's** asset — it never offers another platform's installer. `download_url()` is
   `None` when no update applies, so the client cannot leak a stale download link.
+- M6 data-layer end-to-end (agent-64): staging one built binary three times with the same
+  `--base-url` produced three byte-identical `latest.json` (SHA `702fb241…`) and three identical
+  zips (SHA `3ad95a27…`, 15,726,793 B); `verify_hashes.py --assets-dir` over the three copies
+  returned PASS. This closes the local part of ADR-13; actual three-channel upload remains CI.
 - `rune/scripts/verify_hashes.py` is the local ADR-13 gate: given two or more `latest.json` copies
   (local files or https URLs) it checks byte identity, preview-version/schema rules and, with
   `--assets-dir`, every asset's SHA-256 and size — fail-closed with a precise diff report.
