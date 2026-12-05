@@ -68,11 +68,21 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn nav_pane(
-    _state: &State,
+    state: &State,
     entries: &[clipboard_core::settings_registry::SectionEntry],
     selected: usize,
     palette: Palette,
 ) -> El {
+    let query = state.settings_query.text.trim().to_ascii_lowercase();
+    let visible: Vec<(usize, &clipboard_core::settings_registry::SectionEntry)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            query.is_empty()
+                || entry.id.contains(&query)
+                || entry.label.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
     col()
         .key("settings-nav")
         .w(168.0)
@@ -83,7 +93,7 @@ fn nav_pane(
         .radius(8.0)
         .fill(palette.card_bg)
         .border(1.0, palette.border_subtle)
-        .children(entries.iter().enumerate().map(|(index, entry)| {
+        .children(visible.into_iter().map(|(index, entry)| {
             let active = index == selected;
             row()
                 .key(format!("nav-{}", entry.id))

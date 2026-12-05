@@ -5,6 +5,13 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M3 settings search filtering
+
+- The settings title-bar search now filters the 29-section nav tree by section id or label
+  (case-insensitive); clearing it restores all routes. This is the first slice of the 135-entry
+  search index described in `dsh/rune-m3-ui-design.md`; full cross-setting search is still pending.
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M3 live token application
 
 - A validated theme pack now feeds the painted palette: `State::palette()` resolves the config
