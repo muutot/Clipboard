@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
 
@@ -172,6 +172,44 @@ impl PreviewConfig {
             },
         }
     }
+
+    /// Writes this config to the preview's own `conf/conf.json` atomically.
+    ///
+    /// ADR-06: this is the preview data root, never the released app's directory. The write uses
+    /// a temp file + rename so a crash cannot leave a half-written JSON that would be quarantined
+    /// on the next launch. Values are clamped/validated the same way as on read.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), SaveError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| SaveError::Io(error.to_string()))?;
+        }
+        let file = ConfigFile {
+            window: WindowFile {
+                launch_at_startup: self.window.launch_at_startup,
+                close_to_tray: self.window.close_to_tray,
+                single_instance: self.window.single_instance,
+                x: self.window.x,
+                y: self.window.y,
+                width: self.window.width,
+                height: self.window.height,
+            },
+            general: GeneralFile {
+                theme: self.general.theme.clone(),
+                language: self.general.language.clone(),
+                ui_font_family: self.general.ui_font_family.clone(),
+                window_transparency: self.general.window_transparency.clamp(60, 100),
+                window_effect: self.general.window_effect.clone(),
+                always_on_top: self.general.always_on_top,
+                use_system_title_bar: self.general.use_system_title_bar,
+                log_level: self.general.log_level.clone(),
+            },
+        };
+        let bytes =
+            serde_json::to_vec_pretty(&file).map_err(|error| SaveError::Io(error.to_string()))?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, &bytes).map_err(|error| SaveError::Io(error.to_string()))?;
+        std::fs::rename(&temp, path).map_err(|error| SaveError::Io(error.to_string()))?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,15 +231,30 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    Io(String),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(reason) => write!(f, "config write failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
 // The persisted shape. Only the fields M0 reads; `serde` ignores the rest.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ConfigFile {
     window: WindowFile,
     general: GeneralFile,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct WindowFile {
     launch_at_startup: bool,
@@ -227,7 +280,7 @@ impl Default for WindowFile {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct GeneralFile {
     theme: String,
@@ -374,6 +427,26 @@ mod tests {
         let defaults = PreviewConfig::default();
         assert_eq!(config.general.theme, defaults.general.theme);
         assert_eq!(config.general.language, defaults.general.language);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn save_atomic_round_trips_into_the_preview_root() {
+        let directory = temp_dir("save");
+        let path = directory.join("conf.json");
+        let mut config = PreviewConfig::default();
+        config.general.theme = "dark".into();
+        config.general.window_transparency = 70;
+        config.window.close_to_tray = false;
+        config.save_atomic(&path).expect("save");
+
+        let loaded = PreviewConfig::read(&path).expect("read back");
+        assert_eq!(loaded.general.theme, "dark");
+        assert_eq!(loaded.general.window_transparency, 70);
+        assert!(!loaded.window.close_to_tray);
+
+        // No temp file is left behind by a successful atomic write.
+        assert!(!directory.join("conf.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&directory);
     }
 

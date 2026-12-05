@@ -5,6 +5,25 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M3 foundation (tokens + settings schema)
+
+- Added `tokens.rs`: the full `app.css` colour-token set (36 colours) as overridable data, with a
+  `ThemePack` JSON import/export (ADR-08/09) and a consistency test that fails if `app.css` gains
+  or loses a variable. Added `NumberTokens` for the font-size/density tokens M3 requires; the
+  verification subagent flagged their absence as a gate defect, and the fix is in this commit.
+- Added `clipboard_core::settings`: 10 sections (matching `settings-navigation.ts`), a typed
+  `SettingDef`/`Panel` schema with controls (toggle/select/slider/text/number/path/color/info) and
+  value validation, plus `SettingsStore` with stable dotted keys. This is the data model the
+  settings window will render; the 29-section/135-item inventory comes from the design doc
+  `dsh/rune-m3-ui-design.md`.
+- `PreviewConfig::save_atomic` writes the preview's own `conf/conf.json` via temp-file + rename,
+  so a crash cannot leave a half-written file (ADR-06: never the released directory).
+- `cargo test --workspace`: 45 tests pass (11 app + 34 core); clippy and rustfmt clean.
+- Not yet done: the settings window UI, token application in the main view, and cross-window
+  broadcast. The design/verification plans are in `dsh/rune-m3-ui-design.md` and
+  `dsh/rune-m3-verification.md`; they list the exact gates and the sandbox limits (IME, tray,
+  real multi-window).
+
 ## 2026-12-05 — M2 write path
 
 - Added a **preview-owned** writable SQLite store (`clipboard_core::history_write`), separate

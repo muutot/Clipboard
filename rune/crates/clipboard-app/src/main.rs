@@ -10,6 +10,9 @@
 #![forbid(unsafe_code)]
 
 mod palette;
+#[cfg(test)]
+mod test_support;
+mod tokens;
 mod view;
 
 use std::path::PathBuf;

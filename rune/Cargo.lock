@@ -601,6 +601,8 @@ version = "2.0.0-rune.0"
 dependencies = [
  "clipboard-core",
  "rune",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

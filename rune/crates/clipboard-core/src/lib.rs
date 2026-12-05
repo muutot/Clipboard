@@ -9,6 +9,7 @@ pub mod history;
 pub mod history_write;
 pub mod logging;
 pub mod paths;
+pub mod settings;
 #[cfg(test)]
 mod test_support;
 
