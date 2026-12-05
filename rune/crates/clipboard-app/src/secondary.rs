@@ -32,6 +32,10 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
     let entries = clipboard_core::settings_registry::sections();
     let selected = state.settings.section.min(entries.len().saturating_sub(1));
     let current = &entries[selected];
+    // One filtered list drives both the nav and the detail pane's empty state, so the two can
+    // never disagree about whether the current query matched anything.
+    let visible = matching_nav_entries(state, entries);
+    let search_empty = !state.settings.query.text.trim().is_empty() && visible.is_empty();
 
     col()
         .key("settings-root")
@@ -46,10 +50,37 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(0.0)
-                .child(nav_pane(state, entries, selected, palette))
-                .child(detail_pane(state, current, palette)),
+                .child(nav_pane(state, &visible, selected, palette))
+                .child(detail_pane(state, current, palette, search_empty)),
         )
         .child(settings_status_bar(state, palette))
+}
+
+/// Registry sections visible for the current query. The predicate is the pre-existing nav filter
+/// (hit section ids from the search index, then literal id/label fallback); it is only moved here
+/// so the nav and the empty state share one result. With an empty query every section is visible.
+fn matching_nav_entries<'a>(
+    state: &State,
+    entries: &'a [SectionEntry],
+) -> Vec<(usize, &'a SectionEntry)> {
+    let query = state.settings.query.text.trim();
+    let lower = query.to_ascii_lowercase();
+    let hits = if query.is_empty() {
+        None
+    } else {
+        Some(state.settings.index.matching_sections(query))
+    };
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            hits.as_ref().is_none_or(|ids| {
+                ids.iter().any(|id| id == entry.id)
+                    || entry.id.contains(&lower)
+                    || entry.label.to_ascii_lowercase().contains(&lower)
+            })
+        })
+        .collect()
 }
 
 /// Top drag band: a small brand tile and a wide search field, mirroring the released settings
@@ -94,6 +125,10 @@ fn top_bar(state: &State, palette: Palette) -> El {
             text_input(&state.settings.query, type_::LABEL)
                 .key("settings-search")
                 .label("Search settings")
+                // Tauri `StorageSettingsDialog.svelte:363` passes a placeholder via
+                // `SearchField.svelte:53`; en.ts:563 is "Search every setting".
+                // `text_input` sets the input cold state, so `El::placeholder` paints.
+                .placeholder("Search every setting", palette.text_faint)
                 .w(220.0)
                 .h(28.0)
                 .px(10.0)
@@ -123,32 +158,23 @@ fn top_bar(state: &State, palette: Palette) -> El {
         })
 }
 
-fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: Palette) -> El {
-    let query = state.settings.query.text.trim();
-    let lower = query.to_ascii_lowercase();
-    let hits = if query.is_empty() {
-        None
-    } else {
-        Some(state.settings.index.matching_sections(query))
-    };
-    // Promote hits so a searched section that is a member of a group still appears under the
-    // right group heading; unknown-section hits (the index carries richer ids) are ignored here.
-    let visible: Vec<(usize, &SectionEntry)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            hits.as_ref().is_none_or(|ids| {
-                ids.iter().any(|id| id == entry.id)
-                    || entry.id.contains(&lower)
-                    || entry.label.to_ascii_lowercase().contains(&lower)
-            })
-        })
-        .collect();
-
+fn nav_pane(
+    state: &State,
+    visible: &[(usize, &SectionEntry)],
+    selected: usize,
+    palette: Palette,
+) -> El {
+    // `visible` is the filtered list from `matching_nav_entries`, already promoted under the
+    // right group headings. Searching only narrows the tree — it never opens a section (Tauri
+    // `StorageSettingsDialog.svelte:501-523` shows a separate result list and keeps nav state).
     let mut children: Vec<El> = Vec::new();
     let mut last_section: Option<clipboard_core::settings::Section> = None;
-    for (index, entry) in visible {
+    let searching = !state.settings.query.text.trim().is_empty();
+    for &(index, entry) in visible {
         if last_section != Some(entry.section) {
+            // A group heading that survived filtering is a hit group. Promote its colour from
+            // text-faint to text-muted while searching, mirroring the way Tauri's sidebar keeps
+            // matching groups visible under their heading (StorageSettingsDialog.svelte:377-386).
             children.push(
                 row()
                     .key(format!("nav-group-{}", entry.section.as_str()))
@@ -159,7 +185,11 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
                     .child(
                         text(entry.section.as_str().to_ascii_uppercase())
                             .font(type_::LABEL)
-                            .color(palette.text_faint),
+                            .color(if searching {
+                                palette.text_muted
+                            } else {
+                                palette.text_faint
+                            }),
                     ),
             );
             last_section = Some(entry.section);
@@ -235,7 +265,7 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
         )
 }
 
-fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
+fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_empty: bool) -> El {
     // Every registry id has an inventory section; the generated 163-field inventory is the single
     // source of truth for the detail pane. An empty section is intentional (info only), not a
     // signal to fall back to the small hand-written registry.
@@ -284,10 +314,14 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                         )
                         .child(el().key("settings-breadcrumb-spacer").grow(1.0))
                         .child(
-                            text(format!("{field_count} settings"))
-                                .key("settings-count")
-                                .font(type_::LABEL)
-                                .color(palette.text_faint),
+                            text(if search_empty {
+                                "No settings matched".into()
+                            } else {
+                                format!("{field_count} settings")
+                            })
+                            .key("settings-count")
+                            .font(type_::LABEL)
+                            .color(palette.text_faint),
                         ),
                 )
                 .child(
@@ -312,13 +346,54 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                // Tauri `StorageSettingsDialog.svelte:518-522` shows `.settings-search-empty`
+                // with the query when the result list is empty; the Rune tree has a single detail
+                // pane, so the equivalent empty state replaces the section's cards here.
+                .child(if search_empty {
+                    col()
+                        .key("settings-search-empty")
+                        .w_full()
+                        .gap(6.0)
+                        .px(10.0)
+                        .py(14.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(palette.card_bg)
+                        .border(1.0, palette.border_color)
+                        .border_dash(4.0, 3.0)
+                        .child(
+                            // Tauri en.ts:569 `settingsSearchNoResults` = "No settings match
+                            // “{query}”"; interpolate the trimmed query the same way.
+                            text(format!(
+                                "No settings match \"{}\"",
+                                state.settings.query.text.trim()
+                            ))
+                            .key("settings-search-empty-title")
+                            .font(type_::LABEL)
+                            .color(palette.text_muted)
+                            .wrap(),
+                        )
+                        .child(
+                            text("Try a shorter term or clear the search box.")
+                                .key("settings-search-empty-hint")
+                                .font(type_::LABEL)
+                                .color(palette.text_faint)
+                                .wrap(),
+                        )
+                } else {
+                    el().key("settings-search-empty-hidden")
+                })
                 .children(
-                    fields
-                        .iter()
-                        .map(|field| field_row(state, field, palette))
-                        .collect::<Vec<El>>(),
+                    if search_empty {
+                        Vec::new()
+                    } else {
+                        fields
+                            .iter()
+                            .map(|field| field_row(state, field, palette))
+                            .collect::<Vec<El>>()
+                    },
                 )
-                .child(if entry.id == "custom_css" {
+                .child(if !search_empty && entry.id == "custom_css" {
                     setting_card_with(
                         "theme-pack-editor",
                         col()
@@ -380,12 +455,14 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                 } else {
                     el().key("theme-editor-hidden")
                 })
-                .child(if entry.id == "general_general" {
+                .child(if !search_empty && entry.id == "general_general" {
                     autostart_info_card(state, palette)
                 } else {
                     el().key("autostart-card-hidden")
                 })
-                .child(
+                .child(if search_empty {
+                    el().key("settings-note-hidden")
+                } else {
                     text(if field_count == 0 {
                         "This section has no editable settings in the preview."
                     } else {
@@ -394,8 +471,8 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                     .key("settings-note")
                     .font(type_::LABEL)
                     .color(palette.text_muted)
-                    .wrap(),
-                ),
+                    .wrap()
+                }),
         )
 }
 
