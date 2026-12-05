@@ -22,23 +22,33 @@ test result.
 
 This is the single authoritative validation statement for the preview; it supersedes every
 per-commit "tests ok / clippy clean" line in the former dated log. The authoritative verification
-is **ROUND35_FINAL** (agent-219, report `rune/target/unified-style-check/out/ROUND35_FINAL_REPORT.md`,
-gitignored) at committed **HEAD `cfed9726`** (**114 commits** past `v1.8.6`,
-`git rev-list --count v1.8.6..HEAD`): **273 tests pass (70 app + 203 core)**, three gates green
-(`fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0), one tooling release build,
-19 combinations all exit 0 with 21 per-tree assertions PASS (exact viewport, zero horizontal
-overflow, `warnings=[]`), and CLI `stats`/`list` output assertions 4/4 PASS. This is explicitly
-the _authoritative verdict as of `cfed9726`_, **not** a claim that the live working tree is green.
+is **ROUND36_FINAL** (agent-241, report `rune/target/unified-style-check/out/ROUND36_FINAL_REPORT.md`,
+gitignored) at committed **HEAD `97f7ba45`** (**120 commits** past `v1.8.6`,
+`git rev-list --count v1.8.6..97f7ba45`): **307 tests pass (96 app + 211 core)**, three gates green
+(`fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0), one tooling release build
+(8.91 s), 22 combinations all exit 0 from one exe with 22 structural assertions PASS, and CLI
+`stats`/`list` output assertions 4/4 PASS. The default-token 10k-row frame budget was PASS
+(<16 ms); density + font-size ThemePack override on 10k rows and the F58 onboarding overlay
+were explicitly recorded as **not covered** (not FAIL) — see the report §§4–5. This is the
+_authoritative verdict as of `97f7ba45`_, **not** a claim that the live working tree is green.
 
-> **Uncommitted round-36 work — pending re-verification.** After `cfed9726` the working tree
-> carries seven modified source files (`api.rs`, `cli.rs`, `main.rs`, `palette.rs`, `secondary.rs`,
-> `view.rs`, `clipboard-core/src/history_write.rs`) adding F27 hard-delete, F64 Bearer token,
-> F66 palette token completion, F23 global tag inventory and export filters. These changes are
-> **not committed and not covered by the 273-test verdict**; they must be re-verified when the
-> round-36 merge closes. No "current HEAD all green" claim is made here.
+> **After ROUND36_FINAL:** commit `25267271` (agent-242) added **one** 10k frame-budget variant
+> test (`ten_thousand_rows_stay_within_a_frame_budget_with_number_overrides`,
+> `main.rs:2904-2909`), so the current HEAD `25267271` actually carries **308 tests**. That single
+> test was **not** given a full headless/gate re-verification — the 307-test ROUND36_FINAL verdict
+> above remains the last complete run. Do not read "308" as a re-verified count.
 
-Older totals (173 FINAL3 at `3865cd23`/`4831af34`, 128, 118, 115, 109, 97, 99, ...) below are
-retained only as historical evidence.
+> **Uncommitted round-37 work — pending re-verification.** The working tree (tracked diffs;
+> `git status`) carries new capabilities not covered by the 307-test verdict: F60 CLI/API import
+> (`clipboard-core/src/history_write.rs` `import_json`/`import_csv`), F61 metadata-only backup
+> (`clipboard-core/src/backup.rs`, new file; `--cli backup-create`/`backup-inspect`), F28
+> `save_as_new` (`history_write.rs:356`) and F05 source-rule CRUD (`main.rs:541-641`), plus the
+> new `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` wiring in `main.rs` (committed at `5d009641`, but the
+> runtime GUI path is in the round-37 set). Source + unit tests only; no runtime/headless
+> verification is claimed for these. No "current HEAD all green" claim is made here.
+
+Older totals (ROUND35_FINAL 273 at `cfed9726`, 173 FINAL3 at `3865cd23`/`4831af34`, 128, 118,
+115, 109, 97, 99, ...) below are retained only as historical evidence.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -53,7 +63,18 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **ROUND35_FINAL unified verification (agent-219, HEAD `cfed9726`; authoritative)**: all three
+- **ROUND36_FINAL unified verification (agent-241, HEAD `97f7ba45`; authoritative)**: all three
+  gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **307 passed
+  (96 app + 211 core)** — one tooling release build (exit 0, 8.91 s), 22 combinations reused from
+  one exe all exit 0 with 22 structural assertions PASS (viewport, `warnings=[]`, zero overflow,
+  12 rows / 7 tabs / 29 nav / 12 colour markers / overlay state), CLI `stats`/`list` output
+  assertions 4/4 PASS, and the default-token 10k-row frame budget PASS (<16 ms; all batches p99
+  <16 ms, over budget 0). **Not covered (not FAIL):** density + font-size ThemePack on 10k rows
+  (§4) and F58 onboarding overlay display/Dismiss (§5, headless-shielded). This verdict covers
+  committed HEAD `97f7ba45` **only**; the subsequent single frame-budget variant test at
+  `25267271` and the uncommitted round-37 source files above are not included. Evidence:
+  `rune/target/unified-style-check/out/ROUND36_FINAL_REPORT.md`.
+- **ROUND35_FINAL unified verification (agent-219, HEAD `cfed9726`; historical)**: all three
   gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **273 passed
   (70 app + 203 core)** — one tooling release build (exit 0), 19 combinations reused from one exe
   (main 730×700 dark/light, settings 720×560, float 320×180, detail overlay/close/Esc, favorite
@@ -124,9 +145,11 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 
 Latest runtime / fixture facts worth retaining:
 
-- **Authoritative full run: 273 tests (70 app + 203 core)** (agent-219 ROUND35_FINAL, HEAD
-  `cfed9726`), three gates green. Older totals (173, 144, 128, 118, 115, 109, 97, 94, 90, 83,
-  79, 76, 75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
+- **Authoritative full run: 307 tests (96 app + 211 core)** (agent-241 ROUND36_FINAL, HEAD
+  `97f7ba45`), three gates green; current HEAD `25267271` is 308 with one added frame-budget
+  variant test that has not had a full headless re-verification. Older totals (ROUND35_FINAL 273,
+  173, 144, 128, 118, 115, 109, 97, 94, 90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical
+  and intentionally omitted.
 - **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
   absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
   regression test; `rune/target/agent12-longpath/` holds the post-fix snap + tree.
@@ -290,7 +313,15 @@ json|csv|text [--favorite] [--kind <kind>]` routed through `WriteStore::export_a
   `:849-880`); the UI draft editor is `State::begin/cancel/save_title_edit()` (`main.rs:485-520`)
   with the `m5-title-rename` / `m5-title-editor` controls (`view/ui_detail.rs:127-155,159-194`), offered
   only on the writable preview store — the released DB stays read-only per ADR-06. Save-as-new is
-  still missing, so F28 remains `degraded`.
+  still missing as of the authoritative ROUND36_FINAL verdict, so F28 remains `degraded` there.
+- **Round-37 in-flight write-path capabilities (uncommitted working tree; no runtime verification).**
+  `git status` shows these as uncommitted tracked/untracked changes; they are **not** in the
+  307-test ROUND36_FINAL verdict: **F60 import** (`WriteStore::import_json`/`import_csv`,
+  `history_write.rs:853-861`, UTs `:2123-2240`), **F61 metadata-only backup** (new
+  `clipboard-core/src/backup.rs`, `create_metadata_snapshot`/`validate_metadata_snapshot` at
+  `:31-58`), **F28 save-as-new** (`WriteStore::save_as_new`, `history_write.rs:356`, UTs
+  `:1956-2116`, bare `m5-detail-save-as-new` at `view/ui_detail.rs:495`), and **F05 source-rule
+  CRUD** (`main.rs:541-641`, UTs `:3318-3401`). Source + unit tests only; do not claim verified.
 - **Round-36 uncommitted write-path work (F27/F08/F23; pending re-verification).** In the working
   tree only, `WriteStore::delete_permanently` / `empty_recycle_bin` (`history_write.rs:248,274`)
   add the real hard-delete escapes (live row, recycle row and empty-bin, cascading `item_tags`,
@@ -407,7 +438,7 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   normal desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
 - **F63/F64 headless side doors (degraded, not equivalent).** Both run **before** GUI/window/tray/
   shortcut/single-instance setup and are documented in `rune/README.md` §§3/5. At the authoritative
-  HEAD `cfed9726` the `--cli` subset prints the **release-aligned** format: `list`/`search` produce
+  HEAD `97f7ba45` the `--cli` subset prints the **release-aligned** format: `list`/`search` produce
   `[id] title - text` (text truncated to 80 chars, `cli.rs:261-305`) and `stats` produces
   `total clipboard items: N` via `HistoryReader::item_count` (`cli.rs:279-291`); ROUND35_FINAL ran
   both against an isolated fixture and asserted 4/4 output checks (`ROUND35_FINAL_REPORT.md` §5).
@@ -420,9 +451,18 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   `CLIPBOARD_RUNE_API_TOKEN` (`api.rs:12-14,25,85`): when set, non-`/health` endpoints require
   `Authorization: Bearer <token>` with constant-time comparison (401/403), and `/health` stays
   token-exempt; UTs at `api.rs:223-245`. Source + UTs only, **not committed, not in the 273-test verdict**.
-  **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite`
-  (`main.rs:199-226,341-346`, `view.rs:40,894-902`) narrows the list across all storage kinds;
-  ROUND35_FINAL verified the tab and favorite-row star keys structurally (19-combination batch).
+  **Round-37 in-flight CLI/API additions (uncommitted working tree; no runtime verification).**
+  `git status` shows these as uncommitted; they are **not** in the 307-test ROUND36_FINAL verdict:
+  `import <path> [--format json|csv]` (`cli.rs:69-86,301-318,625-651`, UTs `:909-960`) and
+  `backup-create` / `backup-inspect` (`cli.rs:320-353,653-674`, UTs `:962-997`). `backup-create`
+  writes only an **F61 metadata-only snapshot** (`clipboard-core/src/backup.rs:31-58`) — no image/file
+  resource bytes and **not restorable**; `backup-inspect` only validates metadata. Both are source
+  - UTs only, do not claim verified. The `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` env (committed at
+    `5d009641`) is wired into date-phrase search (`main.rs:410-422`) but got no dedicated headless
+    runtime check.
+    **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite`
+    (`main.rs:199-226,341-346`, `view.rs:40,894-902`) narrows the list across all storage kinds;
+    ROUND35_FINAL verified the tab and favorite-row star keys structurally (19-combination batch).
 
 **Unverified.** Tray icon activation: `Shell_NotifyIconW` error 5 under the sandbox; windows are
 opened via tray menu in code, but that click path needs a normal desktop session. Login item is
