@@ -5,6 +5,17 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M5 content classification entry
+
+- Added `clipboard_core::content::ContentType`: pure classification of the ten content types the
+  released UI shows (`text/link/markdown/code/color` plus storage `image/file` → `resource`).
+  `HistoryReader::detail` now returns `kind` and `resource_path`; the detail pane shows the
+  detected type badge and resource path. 4 unit tests cover detection rules.
+- Deliberately not done: image decode/preview, rich-text/HTML rendering, Markdown rendering,
+  syntax highlighting, and an OCR entry. Those need real image/font/OCR deps and are M5's later
+  phases; this commit is the classification entry point, not a claim that rich content works.
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M4 multi-window and shortcut coexistence
 
 - Registered two `SharedWindowSpec<State>` windows at startup: `settings` (720×560, min 520×400)

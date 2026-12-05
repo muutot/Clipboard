@@ -116,7 +116,8 @@ impl HistoryReader {
     /// Full text of one item, for the M1 detail pane.
     pub fn detail(&self, id: &str) -> Result<Option<HistoryDetail>, HistoryError> {
         let sql = "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
-                          COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0)
+                          COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0),
+                          COALESCE(kind, 'text'), COALESCE(resource_path, '')
                    FROM clipboard_items WHERE id = ?1 AND deleted = 0";
         self.connection
             .query_row(sql, [id], |row| {
@@ -126,6 +127,8 @@ impl HistoryReader {
                     source_app: row.get(2)?,
                     created_at_ms: row.get(3)?,
                     last_used_at_ms: row.get(4)?,
+                    kind: row.get(5)?,
+                    resource_path: row.get(6)?,
                 })
             })
             .optional()
@@ -140,6 +143,10 @@ pub struct HistoryDetail {
     pub source_app: String,
     pub created_at_ms: i64,
     pub last_used_at_ms: i64,
+    /// Storage kind (`text`/`link`/`image`/`file`), used by M5 to pick a rich presentation.
+    pub kind: String,
+    /// Path to the stored resource for image/file items; empty for text/link.
+    pub resource_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +193,7 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE clipboard_items (
                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT,
-                    text_content TEXT, source_app TEXT, size_bytes INTEGER,
+                    text_content TEXT, resource_path TEXT, source_app TEXT, size_bytes INTEGER,
                     created_at_ms INTEGER, last_used_at_ms INTEGER,
                     is_favorite INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0
                  );",

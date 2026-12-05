@@ -297,10 +297,25 @@ fn detail_pane(state: &State, palette: Palette) -> El {
                         .selectable(true),
                 )
                 .child(
-                    text(format!("From {} · Enter copies", detail.source_app))
-                        .key("m1-detail-meta")
-                        .font(type_::LABEL)
-                        .color(palette.text_muted),
+                    text(format!(
+                        "{} · {} · Enter copies",
+                        content_type_label(detail),
+                        detail.source_app
+                    ))
+                    .key("m1-detail-meta")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted),
+                )
+                .child(
+                    text(if detail.resource_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Resource: {}", detail.resource_path)
+                    })
+                    .key("m5-resource")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .wrap(),
                 ),
             None => text("Select a row to preview its full text.")
                 .key("m1-detail-empty")
@@ -308,6 +323,12 @@ fn detail_pane(state: &State, palette: Palette) -> El {
                 .color(palette.text_muted)
                 .wrap(),
         })
+}
+
+/// M5: text payloads are classified into one of the ten content types the released app shows.
+/// Image/file resources are previewed by M5's later phases; this badge is the honest entry point.
+fn content_type_label(detail: &clipboard_core::history::HistoryDetail) -> &'static str {
+    clipboard_core::content::ContentType::detect(&detail.kind, &detail.text).as_str()
 }
 
 fn status_bar(state: &State, palette: Palette) -> El {
