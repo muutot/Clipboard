@@ -937,10 +937,39 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             state.move_selection(-1);
             true
         }
+        // Enter copies the selected item's detail text (USER_GUIDE:93); Ctrl+Shift+C is the
+        // equivalent explicit "copy current detail" chord (USER_GUIDE:94's Ctrl+C is claimed by
+        // Rune's focused-text copy command, so Shift makes this an app-level chord).
         Key::Enter => {
             if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
                 tx.copy_then(text, |_: &mut State, _, _| {});
             }
+            true
+        }
+        // Ctrl/Cmd+Shift+C: copy the selected detail explicitly, reusing Enter's copy_then path.
+        _ if event.is_command('c') && event.mods.shift => {
+            if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
+                tx.copy_then(text, |_: &mut State, _, _| {});
+            }
+            true
+        }
+        // Delete / Backspace move the selected row to the recycle bin (USER_GUIDE:95); both bare
+        // keys reuse the existing soft-delete method. USER_GUIDE:102's Backspace only clears a
+        // multi-selection, which this preview has no UI state for.
+        Key::Delete | Key::Backspace => {
+            let result = state.delete_selected();
+            state.report(result);
+            true
+        }
+        // Ctrl/Cmd+Home / Ctrl/Cmd+End jump to the first / last loaded row by reusing
+        // move_selection's clamp: a delta larger than the page lands on the boundary.
+        Key::Home | Key::End if event.mods.cmd => {
+            let delta = if event.key == Key::Home {
+                -(PAGE_SIZE as isize)
+            } else {
+                PAGE_SIZE as isize
+            };
+            state.move_selection(delta);
             true
         }
         _ if event.is_command('g') => {
@@ -948,6 +977,22 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             if let Err(error) = state.toggle_favorite_selected() {
                 state.last_action = Some(format!("favorite failed: {error}"));
             }
+            true
+        }
+        // Ctrl/Cmd+1..5 switch the first five toolbar filters (USER_GUIDE:92,110: All / Text /
+        // Links / Images / Files); the released app binds Alt+1..7, Alt is not used here.
+        Key::Command(digit)
+            if event.mods.cmd && !event.mods.shift && ('1'..='5').contains(&digit) =>
+        {
+            let filter = match digit {
+                '1' => HistoryFilterKind::All,
+                '2' => HistoryFilterKind::Text,
+                '3' => HistoryFilterKind::Links,
+                '4' => HistoryFilterKind::Images,
+                '5' => HistoryFilterKind::Files,
+                _ => HistoryFilterKind::All, // guarded by the match arm above
+            };
+            state.set_filter(filter);
             true
         }
         _ => false,
@@ -1094,6 +1139,135 @@ mod tests {
         // Setting the same filter again is a no-op.
         state.set_filter(HistoryFilterKind::Images);
         assert_eq!(state.active_filter, HistoryFilterKind::Images);
+    }
+
+    /// Builds a KeyEvent the way Rune's input layer does: `Command(c)` carries the Ctrl/Cmd
+    /// modifier in `mods` as well, so shortcut guards that check `event.mods` see it.
+    fn command_key(character: char, shift: bool) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command(character),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: cfg!(not(target_os = "macos")),
+                shift,
+                ..rune::Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn on_key_routes_navigation_and_filter_chords() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.rows = vec![
+            HistoryRow {
+                id: "a".into(),
+                kind: "text".into(),
+                title: "A".into(),
+                preview: "a".into(),
+                source_app: "test".into(),
+                is_favorite: false,
+                created_at_ms: 1,
+                last_used_at_ms: 1,
+                size_bytes: 1,
+            },
+            HistoryRow {
+                id: "b".into(),
+                kind: "text".into(),
+                title: "B".into(),
+                preview: "b".into(),
+                source_app: "test".into(),
+                is_favorite: false,
+                created_at_ms: 2,
+                last_used_at_ms: 2,
+                size_bytes: 1,
+            },
+        ];
+        let mut tx = rune::Tx::default();
+
+        // Ctrl+End jumps to the last loaded row; Ctrl+Home returns to the first.
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::End,
+                mods: rune::Mods {
+                    cmd: true,
+                    ctrl: cfg!(not(target_os = "macos")),
+                    ..rune::Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(state.selected, Some(1));
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Home,
+                mods: rune::Mods {
+                    cmd: true,
+                    ctrl: cfg!(not(target_os = "macos")),
+                    ..rune::Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(state.selected, Some(0));
+
+        // Ctrl+1..5 switch the first five filters in order.
+        for (digit, expected) in [
+            ('1', HistoryFilterKind::All),
+            ('2', HistoryFilterKind::Text),
+            ('3', HistoryFilterKind::Links),
+            ('4', HistoryFilterKind::Images),
+            ('5', HistoryFilterKind::Files),
+        ] {
+            assert!(on_key(&mut state, &command_key(digit, false), &mut tx));
+            assert_eq!(state.active_filter, expected, "Ctrl+{digit}");
+        }
+        // Ctrl+Shift+1 is a different chord and must not change the filter.
+        assert!(!on_key(&mut state, &command_key('1', true), &mut tx));
+
+        // Unknown chords remain unclaimed so Rune's own handlers can use them.
+        assert!(!on_key(&mut state, &command_key('z', false), &mut tx));
+    }
+
+    #[test]
+    fn on_key_routes_copy_and_delete() {
+        let scratch = test_support::scratch("on-key-copy-delete");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        // Give the state a selected row and a detail body to copy through the preview store.
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        assert!(!state.rows.is_empty(), "capture produced a row");
+        state.select(0);
+        assert!(state.detail.is_some(), "detail loaded for the captured row");
+        let mut tx = rune::Tx::default();
+
+        // Ctrl+Shift+C and Enter both claim the key and schedule the same detail copy.
+        assert!(on_key(&mut state, &command_key('c', true), &mut tx));
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Enter), &mut tx));
+        // Bare Ctrl+C is not our chord (Rune's focused-text copy owns it).
+        assert!(!on_key(&mut state, &command_key('c', false), &mut tx));
+
+        // Delete / Backspace soft-delete the selected row.
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("recycle bin")),
+            "delete reported: {:?}",
+            state.last_action
+        );
+        assert!(state.selected.is_none());
+        assert!(state.detail.is_none());
     }
 
     #[test]
