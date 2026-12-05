@@ -5,7 +5,7 @@
 //! two types are shown as plain text with an explicit downgrade note. Absolute `originalPath`
 //! values are deliberately never rendered.
 
-use clipboard_core::content::{ContentSignals, ContentType};
+use clipboard_core::content::{ContactKind, ContentSignals, ContentType, detect_contact_kind};
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
 use rune::{El, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
@@ -295,7 +295,13 @@ fn presentation(
                 // carries file metadata: render the name/size instead of a meaningless body.
                 file_list(&state.media.files, palette)
             } else {
-                plain_text(&detail.text, palette, "m1-detail-text")
+                // A bare contact value stays PlainText in the ten-type classifier (content.rs).
+                // Layer a quick-action underneath it without touching ContentType itself, the same
+                // way the released app layers detectQuickActions over its plain text detail.
+                match detect_contact_kind(&detail.text) {
+                    Some(kind) => contact_value(kind, &detail.text, palette),
+                    None => plain_text(&detail.text, palette, "m1-detail-text"),
+                }
             }
         }
     }
@@ -377,13 +383,15 @@ fn link_value(url: &str, palette: Palette) -> El {
                     palette,
                     move |state: &mut State, tx: &mut Tx| {
                         let url = open_url.clone();
-                        if let Err(error) = tx.open_url_then(&url, |state: &mut State, result, _| {
-                            if let Err(error) = result {
-                                state.last_action = Some(format!("error: {error}"));
-                            } else {
-                                state.last_action = Some("opened link".into());
-                            }
-                        }) {
+                        if let Err(error) =
+                            tx.open_url_then(&url, |state: &mut State, result, _| {
+                                if let Err(error) = result {
+                                    state.last_action = Some(format!("error: {error}"));
+                                } else {
+                                    state.last_action = Some("opened link".into());
+                                }
+                            })
+                        {
                             state.last_action = Some(format!("error: {error}"));
                         }
                     },
@@ -403,6 +411,82 @@ fn link_value(url: &str, palette: Palette) -> El {
                     },
                 )),
         )
+}
+
+/// Quick-action row for a bare contact value detected inside a plain-text detail. Email gets both
+/// "Copy email" and "Open mail" (mailto: is one of Rune's allowed schemes); phone/IPv4/IPv6 get a
+/// single copy action. `tel:` is deliberately not offered: Rune rejects it with
+/// `OpenUrlError::UnsupportedScheme` (pinned `open_url.rs:174-189`).
+fn contact_value(kind: ContactKind, body: &str, palette: Palette) -> El {
+    let value = body.trim().to_owned();
+    let copy_value = value.clone();
+    let label = copy_label(kind);
+    let feedback = copy_feedback(kind);
+    let mut actions = row()
+        .key("m5-contact-actions")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(action_button(
+            "m5-contact-copy",
+            label,
+            palette,
+            move |_state: &mut State, tx: &mut Tx| {
+                tx.copy_then(copy_value.clone(), move |state: &mut State, result, _| {
+                    if result.is_err() {
+                        state.last_action = Some("error: clipboard copy failed".into());
+                    } else {
+                        state.last_action = Some(feedback.into());
+                    }
+                });
+            },
+        ));
+
+    // mailto: is allowed by Rune (open_url.rs:3,174-189); tel: is rejected, so phone is copy-only.
+    if kind == ContactKind::Email {
+        let mail_url = format!("mailto:{value}");
+        actions = actions.child(action_button(
+            "m5-contact-open-mail",
+            "Open mail",
+            palette,
+            move |state: &mut State, tx: &mut Tx| {
+                if let Err(error) = tx.open_url_then(&mail_url, |state: &mut State, result, _| {
+                    if let Err(error) = result {
+                        state.last_action = Some(format!("error: {error}"));
+                    } else {
+                        state.last_action = Some("opened mail".into());
+                    }
+                }) {
+                    state.last_action = Some(format!("error: {error}"));
+                }
+            },
+        ));
+    }
+
+    col()
+        .key("m5-contact")
+        .w_full()
+        .gap(6.0)
+        .child(plain_text(body, palette, "m1-detail-text"))
+        .child(actions)
+}
+
+/// Copy-action label for a detected contact kind, mirroring the released quick-action labels.
+fn copy_label(kind: ContactKind) -> &'static str {
+    match kind {
+        ContactKind::Email => "Copy email",
+        ContactKind::Phone => "Copy phone",
+        ContactKind::Ipv4 | ContactKind::Ipv6 => "Copy IP",
+    }
+}
+
+/// last_action feedback after a successful copy, matching the existing copy-action wording.
+fn copy_feedback(kind: ContactKind) -> &'static str {
+    match kind {
+        ContactKind::Email => "copied email",
+        ContactKind::Phone => "copied phone",
+        ContactKind::Ipv4 | ContactKind::Ipv6 => "copied IP",
+    }
 }
 
 /// Compact accent-tinted action button, sharing the chip visual language (6pt radius, faint
@@ -631,5 +715,32 @@ mod tests {
     fn detail_tags_skips_empty_names() {
         let detail = detail_with_metadata(Some(r#"{"tags":["","work"]}"#));
         assert_eq!(detail_tags(&detail), vec!["work"]);
+    }
+
+    #[test]
+    fn contact_quick_actions_cover_each_detected_kind() {
+        // The detail pane layers a quick-action over plain text; assert the detector drives the
+        // right label for every kind (content.rs UTs cover the detector's pattern boundaries).
+        assert_eq!(copy_label(ContactKind::Email), "Copy email");
+        assert_eq!(copy_label(ContactKind::Phone), "Copy phone");
+        assert_eq!(copy_label(ContactKind::Ipv4), "Copy IP");
+        assert_eq!(copy_label(ContactKind::Ipv6), "Copy IP");
+
+        assert_eq!(
+            detect_contact_kind("user@example.com"),
+            Some(ContactKind::Email)
+        );
+        assert_eq!(detect_contact_kind("13812345678"), Some(ContactKind::Phone));
+        assert_eq!(detect_contact_kind("192.168.1.1"), Some(ContactKind::Ipv4));
+        assert_eq!(
+            detect_contact_kind("2001:0db8:0000:0000:0000:0000:0000:0001"),
+            Some(ContactKind::Ipv6)
+        );
+    }
+
+    #[test]
+    fn ordinary_text_has_no_contact_quick_action() {
+        assert_eq!(detect_contact_kind("Meeting notes for tomorrow"), None);
+        assert_eq!(detect_contact_kind("Email me at user@example.com"), None);
     }
 }
