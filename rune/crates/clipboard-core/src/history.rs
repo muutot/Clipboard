@@ -10,6 +10,7 @@
 //! and `rtf_content`. Rich content is M5's problem; M1 renders text summaries.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -82,21 +83,60 @@ impl HistoryReader {
         kind: Option<&str>,
         limit: u32,
     ) -> Result<Vec<HistoryRow>, HistoryError> {
+        // The one impure boundary: capture a single instant so every phrase in this query shares
+        // the same "now". `parse_relative_date` itself stays pure and receives this value.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
+        self.list_filtered_at(query, favorite_only, kind, limit, now_ms)
+    }
+
+    /// Same query as [`Self::list_filtered`] with `now_ms` injected, so relative-date tests can use
+    /// a fixed instant instead of the wall clock.
+    fn list_filtered_at(
+        &self,
+        query: Option<&str>,
+        favorite_only: bool,
+        kind: Option<&str>,
+        limit: u32,
+        now_ms: i64,
+    ) -> Result<Vec<HistoryRow>, HistoryError> {
         let limit = limit.clamp(1, 500);
         // Whitespace-separated terms are ANDed (F10); each term matches title, text or source app
-        // (F12). A `tag:name` term instead filters by tag (F22). Only escaped user input goes into
-        // params, never concatenated into SQL text.
+        // (F12). A `tag:name` term instead filters by tag (F22). A relative-date phrase (F11)
+        // becomes a created_at_ms window and is NOT also used as a LIKE term. Only escaped user
+        // input goes into params, never concatenated into SQL text.
+        let tokens: Vec<&str> = query
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.split_whitespace().collect())
+            .unwrap_or_default();
+        // Find every date phrase up front so its tokens can be removed from the LIKE list; the
+        // first phrase supplies the single window applied by the query.
+        let mut date_spans: Vec<(usize, usize, (i64, i64))> = Vec::new();
+        let mut cursor = 0;
+        while let Some((offset, count, window)) = find_date_phrase(&tokens[cursor..], now_ms) {
+            let start = cursor + offset;
+            date_spans.push((start, count, window));
+            cursor = start + count;
+        }
+        let date_window = date_spans.first().map(|(_, _, window)| *window);
         let mut terms: Vec<String> = Vec::new();
         let mut tag_terms: Vec<String> = Vec::new();
-        if let Some(value) = query.map(str::trim).filter(|value| !value.is_empty()) {
-            for word in value.split_whitespace() {
-                if let Some(tag) = word.strip_prefix("tag:").filter(|tag| !tag.is_empty()) {
-                    // Tags are compared with `=` (exact), not LIKE: escaping would rewrite the
-                    // literal name and make tags containing `%`, `_` or `\` unfindable.
-                    tag_terms.push(tag.to_owned());
-                } else {
-                    terms.push(format!("%{}%", escape_like(word)));
-                }
+        for (index, word) in tokens.iter().enumerate() {
+            if date_spans
+                .iter()
+                .any(|(start, count, _)| index >= *start && index < *start + *count)
+            {
+                continue; // consumed by the date window, not a LIKE term
+            }
+            if let Some(tag) = word.strip_prefix("tag:").filter(|tag| !tag.is_empty()) {
+                // Tags are compared with `=` (exact), not LIKE: escaping would rewrite the
+                // literal name and make tags containing `%`, `_` or `\` unfindable.
+                tag_terms.push(tag.to_owned());
+            } else {
+                terms.push(format!("%{}%", escape_like(word)));
             }
         }
         // An older profile may have no item_tags table; in that case tag filters are ignored
@@ -144,6 +184,17 @@ impl HistoryReader {
         } else {
             format!("AND ({tag_sql})")
         };
+        // A relative-date phrase becomes a half-open [start, end) window on created_at_ms. Its
+        // two placeholders continue AFTER text and tag terms, so params are pushed in the same
+        // order below.
+        let date_param_start = 4 + terms.len() + tag_terms.len();
+        let date_clause = match date_window {
+            Some((start, end)) => format!(
+                "AND (created_at_ms >= ?{date_param_start} AND created_at_ms < ?{})",
+                date_param_start + 1
+            ),
+            None => String::new(),
+        };
 
         let sql = format!(
             "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
@@ -156,6 +207,7 @@ impl HistoryReader {
                AND (?3 IS NULL OR kind = ?3)
                {term_clause}
                {tag_clause}
+               {date_clause}
              ORDER BY last_used_at_ms DESC, id DESC
              LIMIT ?2"
         );
@@ -173,6 +225,10 @@ impl HistoryReader {
         }
         for tag in &tag_terms {
             params.push(Box::new(tag.clone())); // continue after text terms
+        }
+        if let Some((start, end)) = date_window {
+            params.push(Box::new(start)); // date range start, after text + tag params
+            params.push(Box::new(end)); // date range end
         }
         let rows = statement
             .query_map(
@@ -367,6 +423,62 @@ fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Recognize one whitespace-delimited date phrase, returning its token span and a half-open
+/// `[start_ms, end_ms)` window. `now_ms` is injected so this is a pure calculation: no system
+/// clock and no timezone database are consulted here. The semantics follow the released build's
+/// `src/lib/utils/search/date-query.ts`, interpreted in the caller's UTC/local frame.
+///
+/// The minimal set covers day and week phrases; month phrases are intentionally left out (see the
+/// report). `end_ms` is the start of the first excluded calendar unit, which keeps the window
+/// half-open and avoids the millisecond rounding of the released `endOfDay`.
+pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
+    const DAY_MS: i64 = 86_400_000;
+    let token = query.trim().to_ascii_lowercase();
+    let today_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+
+    match token.as_str() {
+        "今天" | "today" => Some((today_start, today_start + DAY_MS)),
+        "昨天" | "yesterday" => Some((today_start - DAY_MS, today_start)),
+        "本周" | "这周" | "this week" => {
+            // 1970-01-01 was a Thursday. Shifting the epoch day by 3 makes weekday 0 = Monday, so
+            // `rem_euclid(7)` is the number of whole days since this week's Monday.
+            let days_since_monday = (now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
+            let week_start = today_start - days_since_monday * DAY_MS;
+            Some((week_start, today_start + DAY_MS))
+        }
+        "上周" | "last week" => {
+            let days_since_monday = (now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
+            let last_week_start = today_start - (days_since_monday + 7) * DAY_MS;
+            Some((last_week_start, last_week_start + 7 * DAY_MS))
+        }
+        _ => None,
+    }
+}
+
+/// Locate the first date phrase in `tokens`, if any. `parse_relative_date` handles a single
+/// token; multi-word phrases such as "last week" are matched here directly.
+fn find_date_phrase(tokens: &[&str], now_ms: i64) -> Option<(usize, usize, (i64, i64))> {
+    for (index, first) in tokens.iter().enumerate() {
+        let first_lower = first.to_ascii_lowercase();
+        let two_word = matches!(first_lower.as_str(), "this" | "last");
+        if two_word
+            && tokens
+                .get(index + 1)
+                .map(|word| word.eq_ignore_ascii_case("week"))
+                .unwrap_or(false)
+        {
+            let phrase = format!("{first_lower} week");
+            if let Some(window) = parse_relative_date(&phrase, now_ms) {
+                return Some((index, 2, window));
+            }
+        }
+        if let Some(window) = parse_relative_date(first, now_ms) {
+            return Some((index, 1, window));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +524,96 @@ mod tests {
                 .to_path_buf(),
             connection,
         )
+    }
+
+    #[test]
+    fn parse_relative_date_yesterday_window_boundaries() {
+        const DAY_MS: i64 = 86_400_000;
+        // 2026-08-25T00:00:00Z is a Tuesday. Fixing an exact UTC midnight keeps the expected
+        // window free of DST/offset ambiguity (the injected frame is the caller's choice).
+        let now_ms = 1_787_616_000_000;
+        assert_eq!(
+            parse_relative_date("昨天", now_ms),
+            Some((now_ms - DAY_MS, now_ms))
+        );
+        assert_eq!(
+            parse_relative_date("yesterday", now_ms),
+            Some((now_ms - DAY_MS, now_ms))
+        );
+        let (start, end) = parse_relative_date("yesterday", now_ms).expect("yesterday window");
+        assert_eq!(end - start, DAY_MS);
+        // The upper bound is exclusive.
+        assert_eq!(end, now_ms);
+    }
+
+    #[test]
+    fn parse_relative_date_today_and_last_week() {
+        const DAY_MS: i64 = 86_400_000;
+        // Midday keeps the window independent of whether `today_start` rounds down from midnight.
+        let now_ms = 1_787_616_000_000 + 12 * 3_600_000; // 2026-08-25 12:00Z, Tuesday
+        let today_start = now_ms - 12 * 3_600_000;
+        assert_eq!(
+            parse_relative_date("今天", now_ms),
+            Some((today_start, today_start + DAY_MS))
+        );
+        assert_eq!(
+            parse_relative_date("TODAY", now_ms),
+            Some((today_start, today_start + DAY_MS))
+        );
+        // Tuesday: "this week" is Mon 2026-08-24 .. Tue 2026-08-26 (exclusive); last week is the
+        // seven days before it, Mon 2026-08-17 .. Mon 2026-08-24 (exclusive).
+        let (this_start, this_end) = parse_relative_date("本周", now_ms).expect("this week");
+        assert_eq!(this_start, today_start - DAY_MS);
+        assert_eq!(this_end, today_start + DAY_MS);
+        let (last_start, last_end) = parse_relative_date("上周", now_ms).expect("last week");
+        assert_eq!(last_start, today_start - 8 * DAY_MS);
+        assert_eq!(last_end, this_start);
+        assert_eq!(parse_relative_date("last week", now_ms), Some((last_start, last_end)));
+        assert_eq!(parse_relative_date("unknown", now_ms), None);
+    }
+
+    #[test]
+    fn date_phrase_filters_created_at_and_keeps_text_terms() {
+        const DAY_MS: i64 = 86_400_000;
+        let now_ms = 1_787_616_000_000; // 2026-08-25 00:00Z
+        let (root, connection) = fixture(
+            "date-filter",
+            &[
+                ("today", "alpha note", "body", now_ms, false),
+                ("yesterday", "alpha note", "body", now_ms - DAY_MS, false),
+                ("older", "alpha note", "body", now_ms - 2 * DAY_MS, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+
+        // A plain query does not trigger any date window.
+        let ids: Vec<String> = reader
+            .list_filtered_at(Some("alpha"), false, None, 100, now_ms)
+            .expect("plain query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["today", "yesterday", "older"]);
+
+        // "yesterday" alone: only the row in [start, end) survives. The phrase is not treated as a
+        // LIKE term, so it need not appear in any row text.
+        let ids: Vec<String> = reader
+            .list_filtered_at(Some("yesterday"), false, None, 100, now_ms)
+            .expect("date query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["yesterday"], "date phrase filters created_at_ms");
+
+        // Date phrase plus an ordinary word: both conditions are ANDed.
+        let ids: Vec<String> = reader
+            .list_filtered_at(Some("yesterday alpha"), false, None, 100, now_ms)
+            .expect("combined query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["yesterday"], "date + text terms are ANDed");
+        drop(connection);
     }
 
     #[test]
