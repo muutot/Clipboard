@@ -496,12 +496,14 @@ confirmation flag is in `dsh/rune-equivalence-matrix.md` (research output, not c
 
 | Status     | Count | Meaning                                                                                                      |
 | ---------- | ----- | ------------------------------------------------------------------------------------------------------------ |
-| equivalent | 9     | implementation + UT/headless/documented evidence                                                             |
-| degraded   | 34    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)                             |
-| missing    | 32    | no implementation (OCR pipeline, platform clipboard FFI, installers, auto-update, CLI/HTTP API, backup/sync) |
+| equivalent | 10    | implementation + UT/headless/documented evidence                                                             |
+| degraded   | 37    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)                             |
+| missing    | 28    | no implementation (OCR pipeline, platform clipboard FFI, installers, auto-update, CLI/HTTP API, backup/sync) |
 | unverified | 6     | code exists but no real-hardware/CI/visual evidence                                                          |
 
-Only a handful of degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS
-notarisation). The remaining ~70 need explicit user confirmation. **Conclusion: the Rune preview is
+This audit was refreshed after the parallel replication rounds (agent-109): F10/F33/F59 moved to
+degraded, F12 to equivalent; F21/F22/F26/F27 remain degraded with stronger evidence. Only a handful
+of degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS notarisation). The
+remaining 69 need explicit user confirmation. **Conclusion: the Rune preview is
 a spike, not a shipping replacement** — "full rune_adaptor" is far from complete, and this matrix is
 the honest basis for deciding whether to continue or archive.
