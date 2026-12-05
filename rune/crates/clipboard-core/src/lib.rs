@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod content;
+pub mod export_text;
 pub mod file_entries;
 pub mod geometry;
 pub mod history;
@@ -13,6 +14,7 @@ pub mod history_write;
 pub mod logging;
 pub mod paths;
 pub mod platform;
+pub mod search_suggestions;
 pub mod settings;
 pub mod settings_inventory;
 pub mod settings_registry;
