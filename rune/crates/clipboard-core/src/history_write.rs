@@ -16,7 +16,27 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+/// Format version of the `export_all` JSON document. Bump when the top-level shape changes.
+pub const EXPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Human-readable product marker stored in the export document.
+const EXPORT_FORMAT: &str = "clipboard-rune-preview";
+
+/// Read-only snapshot counts for the preview database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreStats {
+    /// All rows, including soft-deleted ones.
+    pub total_items: i64,
+    /// Rows with `deleted = 1` (recycle bin).
+    pub deleted_items: i64,
+    /// Live rows flagged as favorite.
+    pub favorite_items: i64,
+    /// Sum of `size_bytes` over all rows.
+    pub total_bytes: i64,
+}
 
 /// Database path under the preview data root.
 const DATABASE_RELATIVE_PATH: &str = "storage/database/clipboard.sqlite3";
@@ -278,6 +298,110 @@ impl WriteStore {
             .map_err(|error| WriteError::Query(error.to_string()))
     }
 
+    /// Exports all non-deleted rows together with their tags as a JSON value.
+    ///
+    /// The result is a read-only snapshot shaped as:
+    /// `{ version, schema_version, format, items: [...], tags: { <id>: [...] } }`.
+    /// `version` is the document format version and `schema_version` records the database
+    /// schema generation, so a future importer can reject or migrate older payloads.
+    /// Soft-deleted rows are intentionally excluded; only active history is exported.
+    pub fn export_all(&self) -> Result<Value, WriteError> {
+        let connection = self.conn();
+        let mut statement = connection
+            .prepare(
+                "SELECT id, kind, title, text_content, html_content, rtf_content, resource_path,
+                        preview_path, content_hash, source_app, icon_path, size_bytes,
+                        created_at_ms, last_used_at_ms, is_favorite, deleted, deleted_at_ms,
+                        modified_at_ms, metadata_json
+                   FROM clipboard_items WHERE deleted = 0
+                  ORDER BY last_used_at_ms DESC, id DESC",
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?,
+                    "kind": row.get::<_, String>(1)?,
+                    "title": row.get::<_, String>(2)?,
+                    "text_content": row.get::<_, Option<String>>(3)?,
+                    "html_content": row.get::<_, Option<String>>(4)?,
+                    "rtf_content": row.get::<_, Option<String>>(5)?,
+                    "resource_path": row.get::<_, Option<String>>(6)?,
+                    "preview_path": row.get::<_, Option<String>>(7)?,
+                    "content_hash": row.get::<_, String>(8)?,
+                    "source_app": row.get::<_, Option<String>>(9)?,
+                    "icon_path": row.get::<_, Option<String>>(10)?,
+                    "size_bytes": row.get::<_, i64>(11)?,
+                    "created_at_ms": row.get::<_, i64>(12)?,
+                    "last_used_at_ms": row.get::<_, Option<i64>>(13)?,
+                    "is_favorite": row.get::<_, i32>(14)? != 0,
+                    "deleted": row.get::<_, i32>(15)? != 0,
+                    "deleted_at_ms": row.get::<_, Option<i64>>(16)?,
+                    "modified_at_ms": row.get::<_, Option<i64>>(17)?,
+                    "metadata_json": row.get::<_, Option<String>>(18)?,
+                }))
+            })
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|error| WriteError::Query(error.to_string()))?);
+        }
+
+        // Tags for exactly the exported (live) ids, in a single ordered query.
+        let mut tags = Map::new();
+        let mut tag_statement = connection
+            .prepare(
+                "SELECT item_id, tag FROM item_tags
+                 WHERE item_id IN (SELECT id FROM clipboard_items WHERE deleted = 0)
+                 ORDER BY item_id, tag",
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let tag_rows = tag_statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        for pair in tag_rows {
+            let (id, tag) = pair.map_err(|error| WriteError::Query(error.to_string()))?;
+            tags.entry(id)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .expect("tag map values are always arrays")
+                .push(Value::String(tag));
+        }
+
+        Ok(json!({
+            "version": EXPORT_SCHEMA_VERSION,
+            "schema_version": EXPORT_SCHEMA_VERSION,
+            "format": EXPORT_FORMAT,
+            "items": items,
+            "tags": tags,
+        }))
+    }
+
+    /// Returns read-only counts and total stored bytes from the SQLite table.
+    pub fn stats(&self) -> Result<StoreStats, WriteError> {
+        self.conn()
+            .query_row(
+                "SELECT
+                    COUNT(*) AS total_items,
+                    COALESCE(SUM(CASE WHEN deleted = 1 THEN 1 ELSE 0 END), 0) AS deleted_items,
+                    COALESCE(SUM(CASE WHEN deleted = 0 AND is_favorite = 1 THEN 1 ELSE 0 END), 0) AS favorite_items,
+                    COALESCE(SUM(size_bytes), 0) AS total_bytes
+                 FROM clipboard_items",
+                [],
+                |row| {
+                    Ok(StoreStats {
+                        total_items: row.get(0)?,
+                        deleted_items: row.get(1)?,
+                        favorite_items: row.get(2)?,
+                        total_bytes: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))
+    }
+
     pub fn list_live(&self) -> Result<Vec<String>, WriteError> {
         let connection = self.conn();
         let mut statement = connection
@@ -524,5 +648,60 @@ mod tests {
             store.edit_text(&outcome.id, "x"),
             Err(WriteError::Missing(_))
         ));
+    }
+
+    #[test]
+    fn empty_database_has_zero_stats_and_empty_export() {
+        let (_root, store) = store("export-empty");
+        assert_eq!(
+            store.stats().expect("empty stats"),
+            StoreStats {
+                total_items: 0,
+                deleted_items: 0,
+                favorite_items: 0,
+                total_bytes: 0,
+            }
+        );
+        let export = store.export_all().expect("empty export");
+        assert_eq!(export["version"], EXPORT_SCHEMA_VERSION);
+        assert_eq!(export["schema_version"], EXPORT_SCHEMA_VERSION);
+        assert_eq!(export["format"], EXPORT_FORMAT);
+        assert_eq!(export["items"].as_array().expect("items array").len(), 0);
+        assert_eq!(export["tags"].as_object().expect("tags object").len(), 0);
+    }
+
+    #[test]
+    fn stats_and_export_reflect_rows_soft_delete_favorites_and_tags() {
+        let (_root, store) = store("export-populated");
+        let live = store.capture("alpha", "test", false).expect("capture");
+        store.add_tag(&live.id, "work").expect("tag");
+        store.add_tag(&live.id, "zebra").expect("tag");
+        store.set_favorite(&live.id, true).expect("favorite");
+        let deleted = store.capture("beta", "test", false).expect("capture");
+        store
+            .add_tag(&deleted.id, "hidden")
+            .expect("tag on deleted");
+        store.soft_delete(&deleted.id).expect("delete");
+
+        let stats = store.stats().expect("stats");
+        assert_eq!(stats.total_items, 2);
+        assert_eq!(stats.deleted_items, 1);
+        assert_eq!(stats.favorite_items, 1);
+        assert_eq!(
+            stats.total_bytes,
+            "alpha".len() as i64 + "beta".len() as i64
+        );
+
+        let export = store.export_all().expect("export");
+        let items = export["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1, "soft-deleted rows must be excluded");
+        assert_eq!(items[0]["id"], live.id);
+        assert_eq!(items[0]["text_content"], "alpha");
+        assert_eq!(items[0]["is_favorite"], true);
+
+        let tags = export["tags"].as_object().expect("tags object");
+        assert_eq!(tags.len(), 1, "deleted row's tags must be excluded");
+        let live_tags = tags[&live.id].as_array().expect("live tags");
+        assert_eq!(live_tags, &[json!("work"), json!("zebra")]);
     }
 }
