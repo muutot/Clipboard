@@ -239,6 +239,20 @@ mod tests {
     }
 
     #[test]
+    fn python_generated_manifest_satisfies_the_rust_contract() {
+        // The release workflow generates latest.json with scripts/make_manifest.py (Python);
+        // the client validates it here (Rust). A checked-in sample proves the two agree.
+        let bytes = include_bytes!("../../../assets/sample-latest.json");
+        let manifest = Manifest::load_from_bytes(bytes).expect("python manifest is valid");
+        assert_eq!(manifest.version, "2.0.0-rune.1");
+        assert!(manifest.prerelease);
+        assert_eq!(manifest.assets.len(), 1);
+        let asset = manifest.asset_for("windows-x86_64").expect("asset");
+        assert!(asset.url.starts_with("https://"));
+        assert_eq!(asset.sha256.len(), 64);
+    }
+
+    #[test]
     fn generated_manifest_bytes_round_trip_and_validate() {
         let manifest = Manifest {
             version: "2.0.0-rune.1".into(),

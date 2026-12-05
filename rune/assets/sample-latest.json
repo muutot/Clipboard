@@ -1,0 +1,13 @@
+{
+  "version": "2.0.0-rune.1",
+  "prerelease": true,
+  "notes": "Rune preview build",
+  "assets": [
+    {
+      "target": "windows-x86_64",
+      "url": "https://example.com/clipboard-rune-2.0.0-rune.1-windows.zip",
+      "sha256": "b4cbc92a9f2a090979d2e263d223120101167d8b4b740f78f1f53d530c5dc0a8",
+      "size_bytes": 20
+    }
+  ]
+}
