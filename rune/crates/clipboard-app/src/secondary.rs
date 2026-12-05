@@ -14,7 +14,7 @@ use crate::palette::Palette;
 /// controls on the right. This is the Rune equivalent of the Svelte nav tree + detail pane.
 /// Sections with no typed settings yet still have a route; their panel says so honestly.
 pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
-    let palette = Palette::resolve(&state.config.general.theme, cx.system_dark());
+    let palette = state.palette(cx.system_dark());
     let entries = clipboard_core::settings_registry::sections();
     let selected = state.settings_section.min(entries.len().saturating_sub(1));
     let current = &entries[selected];
@@ -222,7 +222,7 @@ fn detail_pane(
 
 /// Float panel: a narrow always-on-top window showing the most recently used live row.
 pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
-    let palette = Palette::resolve(&state.config.general.theme, cx.system_dark());
+    let palette = state.palette(cx.system_dark());
     let latest = state.rows.first();
     col()
         .key("float-root")

@@ -91,6 +91,32 @@ impl Palette {
             }
         }
     }
+
+    /// Applies a validated ADR-08 theme pack to this palette. Unknown token names are ignored, so
+    /// a pack written for a newer build cannot break rendering in an older preview.
+    pub fn apply_pack(&mut self, pack: &crate::tokens::ThemePack) {
+        let set = |target: &mut rune::Color, name: &str| {
+            if let Some(value) = pack.colors.get(name)
+                && let Some(color) = rune::color::hex(value)
+            {
+                *target = color;
+            }
+        };
+        set(&mut self.accent, "accent");
+        set(&mut self.bg_app, "bg-app");
+        set(&mut self.bg_settings, "bg-settings");
+        set(&mut self.card_bg, "card-bg");
+        set(&mut self.surface_bg, "surface-bg");
+        set(&mut self.statusbar_bg, "statusbar-bg");
+        set(&mut self.input_bg, "input-bg");
+        set(&mut self.hover_bg, "hover-bg");
+        set(&mut self.border_color, "border-color");
+        set(&mut self.border_subtle, "border-subtle");
+        set(&mut self.text_primary, "text-primary");
+        set(&mut self.text_secondary, "text-secondary");
+        set(&mut self.text_muted, "text-muted");
+        set(&mut self.text_faint, "text-faint");
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +144,23 @@ mod tests {
         assert_eq!(
             Palette::resolve("unexpected", true).bg_app,
             Palette::dark().bg_app
+        );
+    }
+
+    #[test]
+    fn a_theme_pack_overrides_painted_colours() {
+        let mut pack = crate::tokens::ThemePack::default();
+        pack.colors.insert("accent".into(), "#ff0000".into());
+        let mut palette = Palette::light();
+        palette.apply_pack(&pack);
+        assert_eq!(
+            palette.accent,
+            rune::color::hex("#ff0000").expect("literal")
+        );
+        assert_eq!(
+            palette.bg_app,
+            Palette::light().bg_app,
+            "unlisted token unchanged"
         );
     }
 

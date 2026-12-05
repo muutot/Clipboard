@@ -571,6 +571,13 @@ impl State {
         self.theme_status = Some("exported to clipboard".into());
     }
 
+    /// Resolves the painted palette from config theme + the active validated theme pack.
+    fn palette(&self, system_dark: bool) -> palette::Palette {
+        let mut palette = palette::Palette::resolve(&self.config.general.theme, system_dark);
+        palette.apply_pack(&self.theme_pack);
+        palette
+    }
+
     fn query_changed(&self) -> bool {
         self.applied_query != self.search.text
     }

@@ -5,6 +5,16 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M3 live token application
+
+- A validated theme pack now feeds the painted palette: `State::palette()` resolves the config
+  theme and applies `ThemePack.colors` overrides before both the main view and the settings/float
+  views build their trees. Unknown token names are ignored; a unit test proves an applied `accent`
+  override changes the actual palette while unlisted tokens stay unchanged.
+- This closes the ADR-01 loop: token JSON → validated pack → real rendered colours, with no CSS
+  engine and no selector support (ADR-08/09).
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M3 theme-pack import/export UI
 
 - The `custom_css` settings route (renamed "Theme tokens" per ADR-01) now hosts a JSON editor for

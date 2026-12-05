@@ -14,7 +14,7 @@ use crate::palette::Palette;
 const ROW_HEIGHT: f32 = 56.0;
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
-    let palette = Palette::resolve(&state.config.general.theme, cx.system_dark());
+    let palette = state.palette(cx.system_dark());
     let alpha = state.config.general.window_transparency as f32 / 100.0;
 
     col()
