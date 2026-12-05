@@ -3,16 +3,26 @@
 //! Both are `SharedWindowSpec<State>`: Rune keeps their state in sync with the main window and
 //! closing one does not close the app (see `SharedWindowSpec` docs in the pinned revision). This
 //! is the Rune equivalent of the released app's three WebviewWindows, without a WebView.
+//!
+//! Settings layout mirrors `StorageSettingsDialog.svelte`: a 168 px left navigation tree with a
+//! search field and section groups, a parent-owned right detail header (breadcrumb, count,
+//! section tabs, description) over a scrolling card list, and a status bar. All M3 typed editors
+//! and handlers are preserved.
 
+use clipboard_core::settings_registry::SectionEntry;
 use rune::tok::type_;
-use rune::{Cx, El, Key, KeyEvent, Tx, col, edit_access, el, row, text, text_input};
+use rune::{Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
 
 use crate::State;
 use crate::palette::Palette;
 
+const NAV_WIDTH: f32 = 168.0;
+const NAV_ROW_HEIGHT: f32 = 26.0;
+const NAV_GROUP_HEIGHT: f32 = 22.0;
+
 /// Settings window view: the 29-section registry on the left, the selected panel's typed
-/// controls on the right. This is the Rune equivalent of the Svelte nav tree + detail pane.
-/// Sections with no typed settings yet still have a route; their panel says so honestly.
+/// controls on the right. Sections with no typed settings yet still have a route; their panel
+/// says so honestly.
 pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let entries = clipboard_core::settings_registry::sections();
@@ -24,55 +34,89 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(palette.bg_settings)
-        .child(
-            row()
-                .key("settings-title")
-                .window_drag()
-                .w_full()
-                .h(34.0)
-                .px(12.0)
-                .center_y()
-                .fill(palette.statusbar_bg)
-                .child(
-                    text("Clipboard — Settings")
-                        .key("settings-heading")
-                        .font(type_::TITLE)
-                        .color(palette.text_primary),
-                )
-                .child(
-                    text_input(&state.settings_query, type_::LABEL)
-                        .key("settings-search")
-                        .label("Search settings")
-                        .w(220.0)
-                        .h(26.0)
-                        .px(8.0)
-                        .radius(5.0)
-                        .fill(palette.input_bg)
-                        .color(palette.text_primary)
-                        .on_edit(edit_access(|state: &mut crate::State| {
-                            &mut state.settings_query
-                        })),
-                ),
-        )
+        .child(top_bar(state, palette))
         .child(
             row()
                 .key("settings-main")
                 .w_full()
                 .grow(1.0)
-                .gap(10.0)
-                .px(12.0)
-                .py(12.0)
+                .min_h(0.0)
+                .gap(0.0)
                 .child(nav_pane(state, &entries, selected, palette))
                 .child(detail_pane(state, current, palette)),
         )
+        .child(settings_status_bar(state, palette))
 }
 
-fn nav_pane(
-    state: &State,
-    entries: &[clipboard_core::settings_registry::SectionEntry],
-    selected: usize,
-    palette: Palette,
-) -> El {
+/// Top drag band: a small brand tile and a wide search field, mirroring the released settings
+/// window's brand + sidebar search but kept in one window-wide drag header.
+fn top_bar(state: &State, palette: Palette) -> El {
+    let searching = !state.settings_query.text.is_empty();
+    row()
+        .key("settings-title")
+        .window_drag()
+        .w_full()
+        .h(48.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .fill(palette.statusbar_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], palette.border_subtle)
+        .child(
+            el().key("settings-brand")
+                .size(20.0, 20.0)
+                .radius(6.0)
+                .fill(palette.accent),
+        )
+        .child(
+            col()
+                .key("settings-brand-text")
+                .gap(1.0)
+                .child(
+                    text("Clipboard")
+                        .key("settings-heading")
+                        .font(type_::TITLE)
+                        .color(palette.text_primary),
+                )
+                .child(
+                    text("Settings")
+                        .key("settings-subheading")
+                        .font(type_::LABEL)
+                        .color(palette.text_faint),
+                ),
+        )
+        .child(el().key("settings-title-spacer").grow(1.0))
+        .child(
+            text_input(&state.settings_query, type_::LABEL)
+                .key("settings-search")
+                .label("Search settings")
+                .w(220.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(palette.input_bg)
+                .color(palette.text_primary)
+                .on_edit(edit_access(|state: &mut crate::State| {
+                    &mut state.settings_query
+                })),
+        )
+        .child(if searching {
+            row()
+                .key("settings-search-clear")
+                .role("button")
+                .label("Clear settings search")
+                .size(20.0, 20.0)
+                .center()
+                .radius(10.0)
+                .fill(palette.hover_bg)
+                .on_press(|state: &mut crate::State| state.settings_query.clear())
+                .child(text("×").font(type_::LABEL).color(palette.text_muted))
+        } else {
+            el().key("settings-search-clear-hidden")
+        })
+}
+
+fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: Palette) -> El {
     let query = state.settings_query.text.trim();
     let lower = query.to_ascii_lowercase();
     let hits = if query.is_empty() {
@@ -80,7 +124,9 @@ fn nav_pane(
     } else {
         Some(state.settings_index.matching_sections(query))
     };
-    let visible: Vec<(usize, &clipboard_core::settings_registry::SectionEntry)> = entries
+    // Promote hits so a searched section that is a member of a group still appears under the
+    // right group heading; unknown-section hits (the index carries richer ids) are ignored here.
+    let visible: Vec<(usize, &SectionEntry)> = entries
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
@@ -91,25 +137,36 @@ fn nav_pane(
             })
         })
         .collect();
-    col()
-        .key("settings-nav")
-        .w(168.0)
-        .grow(1.0)
-        .gap(2.0)
-        .px(6.0)
-        .py(8.0)
-        .radius(8.0)
-        .fill(palette.card_bg)
-        .border(1.0, palette.border_subtle)
-        .children(visible.into_iter().map(|(index, entry)| {
-            let active = index == selected;
+
+    let mut children: Vec<El> = Vec::new();
+    let mut last_section: Option<clipboard_core::settings::Section> = None;
+    for (index, entry) in visible {
+        if last_section != Some(entry.section) {
+            children.push(
+                row()
+                    .key(format!("nav-group-{}", entry.section.as_str()))
+                    .w_full()
+                    .h(NAV_GROUP_HEIGHT)
+                    .px(8.0)
+                    .center_y()
+                    .child(
+                        text(entry.section.as_str().to_ascii_uppercase())
+                            .font(type_::LABEL)
+                            .color(palette.text_faint),
+                    ),
+            );
+            last_section = Some(entry.section);
+        }
+        let active = index == selected;
+        children.push(
             row()
                 .key(format!("nav-{}", entry.id))
                 .role("button")
                 .label(entry.label)
+                .checked(active)
                 .w_full()
-                .h(26.0)
-                .px(8.0)
+                .h(NAV_ROW_HEIGHT)
+                .px(10.0)
                 .center_y()
                 .radius(5.0)
                 .fill(if active {
@@ -122,15 +179,51 @@ fn nav_pane(
                     palette.accent
                 } else {
                     palette.text_secondary
-                }))
-        }))
+                })),
+        );
+    }
+    if children.is_empty() {
+        children.push(
+            text("No matching sections")
+                .key("nav-empty")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .wrap(),
+        );
+    }
+
+    col()
+        .key("settings-nav")
+        .w(NAV_WIDTH)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(2.0)
+        .px(8.0)
+        .py(10.0)
+        .fill(palette.surface_bg)
+        .border_sides([0.0, 1.0, 0.0, 0.0], palette.border_subtle)
+        .child(
+            col()
+                .key("settings-nav-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(children),
+        )
+        .child(rule(palette))
+        .child(
+            text("↑↓ select · Enter open · Esc close")
+                .key("settings-nav-hint")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .wrap(),
+        )
 }
 
-fn detail_pane(
-    state: &State,
-    entry: &clipboard_core::settings_registry::SectionEntry,
-    palette: Palette,
-) -> El {
+fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
     // Prefer the generated inventory (all 163 fields) over the small hand-written registry.
     let inventory_fields = state
         .inventory
@@ -139,122 +232,253 @@ fn detail_pane(
     let field_count = inventory_fields
         .as_ref()
         .map_or(entry.panel.settings.len(), Vec::len);
+
     col()
         .key("settings-detail")
-        .w_full()
         .grow(1.0)
-        .gap(10.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(8.0)
-        .fill(palette.card_bg)
-        .border(1.0, palette.border_subtle)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(0.0)
         .child(
-            text(format!(
-                "{} / {} · batch {}",
-                entry.section.as_str(),
-                entry.label,
-                entry.batch.as_str()
-            ))
-            .key("settings-breadcrumb")
-            .font(type_::SECTION)
-            .color(palette.text_muted),
-        )
-        .child(
-            text(format!("{field_count} settings"))
-                .key("settings-count")
-                .font(type_::LABEL)
-                .color(palette.text_faint),
-        )
-        .children({
-            let rows: Vec<El> = if let Some(fields) = &inventory_fields {
-                fields.iter().map(|field| field_row(state, field, palette)).collect()
-            } else {
-                entry
-                    .panel
-                    .settings
-                    .iter()
-                    .map(|setting| setting_row(state, setting, palette))
-                    .collect()
-            };
-            rows
-        })
-        .child(if entry.id == "custom_css" {
             col()
-                .key("theme-pack-editor")
+                .key("settings-detail-header")
                 .w_full()
                 .gap(6.0)
-                .child(
-                    text("Theme pack (JSON) — no CSS selectors, only token names")
-                        .font(type_::LABEL)
-                        .color(palette.text_muted),
-                )
-                .child(
-                    text_input(&state.theme_json, type_::BODY)
-                        .key("theme-json")
-                        .label("Theme pack JSON")
-                        .w_full()
-                        .h(120.0)
-                        .px(8.0)
-                        .radius(5.0)
-                        .fill(palette.input_bg)
-                        .color(palette.text_primary)
-                        .on_edit(edit_access(|state: &mut crate::State| &mut state.theme_json)),
-                )
+                .px(18.0)
+                .py(12.0)
                 .child(
                     row()
-                        .key("theme-actions")
+                        .key("settings-breadcrumb-row")
                         .w_full()
-                        .gap(8.0)
+                        .center_y()
                         .child(
-                            row()
-                                .key("theme-apply")
-                                .role("button")
-                                .label("Apply pack")
-                                .h(26.0)
-                                .px(10.0)
-                                .center()
-                                .radius(5.0)
-                                .fill(palette.accent)
-                                .on_press(|state: &mut crate::State| state.apply_theme_json())
-                                .child(text("Apply").font(type_::LABEL).color(palette.text_primary)),
+                            text(format!(
+                                "{} / {}",
+                                entry.section.as_str(),
+                                entry.label
+                            ))
+                            .key("settings-breadcrumb")
+                            .font(type_::SECTION)
+                            .color(palette.text_primary),
                         )
+                        .child(el().key("settings-breadcrumb-spacer").grow(1.0))
                         .child(
-                            row()
-                                .key("theme-export")
-                                .role("button")
-                                .label("Export pack")
-                                .h(26.0)
-                                .px(10.0)
-                                .center()
-                                .radius(5.0)
-                                .fill(palette.surface_bg)
-                                .border(1.0, palette.border_color)
-                                .on_press_tx(|state: &mut crate::State, tx: &mut Tx| state.export_theme_json(tx))
-                                .child(text("Export").font(type_::LABEL).color(palette.text_primary)),
+                            text(format!("{field_count} settings"))
+                                .key("settings-count")
+                                .font(type_::LABEL)
+                                .color(palette.text_faint),
                         ),
                 )
                 .child(
-                    text(state.theme_status.as_deref().unwrap_or(""))
-                        .key("theme-status")
+                    text(format!("Batch · {}", entry.batch.as_str()))
+                        .key("settings-section-subtitle")
                         .font(type_::LABEL)
-                        .color(palette.text_muted)
-                        .wrap(),
-                )
-        } else {
-            el().key("theme-editor-hidden")
-        })
-        .child(
-            text(if field_count == 0 {
-                "This section has no typed settings in the preview yet."
-            } else {
-                "Values are editable through the typed schema; persistence lands with the full panel migration."
-            })
-            .key("settings-note")
-            .font(type_::LABEL)
-            .color(palette.text_muted)
-            .wrap(),
+                        .color(palette.text_muted),
+                ),
         )
+        .child(rule(palette))
+        .child(
+            col()
+                .key("settings-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(8.0)
+                .px(16.0)
+                .py(12.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children({
+                    let rows: Vec<El> = if let Some(fields) = &inventory_fields {
+                        fields.iter().map(|field| field_row(state, field, palette)).collect()
+                    } else {
+                        entry
+                            .panel
+                            .settings
+                            .iter()
+                            .map(|setting| setting_row(state, setting, palette))
+                            .collect()
+                    };
+                    rows
+                })
+                .child(if entry.id == "custom_css" {
+                    setting_card_with(
+                        "theme-pack-editor",
+                        col()
+                            .key("theme-pack-body")
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                text("Theme pack (JSON) — no CSS selectors, only token names")
+                                    .font(type_::LABEL)
+                                    .color(palette.text_muted),
+                            )
+                            .child(
+                                text_input(&state.theme_json, type_::BODY)
+                                    .key("theme-json")
+                                    .label("Theme pack JSON")
+                                    .w_full()
+                                    .h(120.0)
+                                    .px(10.0)
+                                    .radius(5.0)
+                                    .fill(palette.input_bg)
+                                    .color(palette.text_primary)
+                                    .on_edit(edit_access(|state: &mut crate::State| {
+                                        &mut state.theme_json
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .key("theme-actions")
+                                    .w_full()
+                                    .gap(8.0)
+                                    .child(small_button(
+                                        "theme-apply",
+                                        "Apply",
+                                        palette,
+                                        |state: &mut crate::State| state.apply_theme_json(),
+                                        true,
+                                    ))
+                                    .child(small_button_tx(
+                                        "theme-export",
+                                        "Export",
+                                        palette,
+                                        |state: &mut crate::State, tx: &mut Tx| {
+                                            state.export_theme_json(tx)
+                                        },
+                                        false,
+                                    )),
+                            )
+                            .child(
+                                text(state.theme_status.as_deref().unwrap_or(""))
+                                    .key("theme-status")
+                                    .font(type_::LABEL)
+                                    .color(palette.text_muted)
+                                    .wrap(),
+                            ),
+                        palette,
+                    )
+                } else {
+                    el().key("theme-editor-hidden")
+                })
+                .child(
+                    text(if field_count == 0 {
+                        "This section has no typed settings in the preview yet."
+                    } else {
+                        "Values are editable through the typed schema; persistence lands with the full panel migration."
+                    })
+                    .key("settings-note")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .wrap(),
+                ),
+        )
+}
+
+fn settings_status_bar(state: &State, palette: Palette) -> El {
+    let total = state.inventory.sections.len();
+    row()
+        .key("settings-status")
+        .w_full()
+        .h(30.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .fill(palette.statusbar_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_subtle)
+        .child(
+            el().key("settings-status-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(palette.success),
+        )
+        .child(
+            text(format!("{total} sections registered"))
+                .key("settings-status-text")
+                .font(type_::LABEL)
+                .color(palette.text_faint),
+        )
+        .child(el().key("settings-status-spacer").grow(1.0))
+        .child(
+            text("Preview data root")
+                .key("settings-status-root")
+                .font(type_::LABEL)
+                .color(palette.text_faint),
+        )
+}
+
+fn rule(palette: Palette) -> El {
+    el().key("settings-rule")
+        .w_full()
+        .h(1.0)
+        .fill(palette.border_subtle)
+}
+
+fn small_button(
+    key: &'static str,
+    label: &str,
+    palette: Palette,
+    action: fn(&mut crate::State),
+    accent: bool,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(if accent {
+            palette.accent
+        } else {
+            palette.surface_bg
+        })
+        .border(
+            1.0,
+            if accent {
+                palette.accent
+            } else {
+                palette.border_color
+            },
+        )
+        .on_press(action)
+        .focusable(true)
+        .child(text(label).font(type_::LABEL).color(palette.text_primary))
+}
+
+fn small_button_tx(
+    key: &'static str,
+    label: &str,
+    palette: Palette,
+    action: fn(&mut crate::State, &mut Tx),
+    accent: bool,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(if accent {
+            palette.accent
+        } else {
+            palette.surface_bg
+        })
+        .border(
+            1.0,
+            if accent {
+                palette.accent
+            } else {
+                palette.border_color
+            },
+        )
+        .on_press_tx(action)
+        .focusable(true)
+        .child(text(label).font(type_::LABEL).color(palette.text_primary))
 }
 
 /// Float panel: a narrow always-on-top window showing the most recently used live row.
@@ -265,9 +489,9 @@ pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
         .key("float-root")
         .w_full()
         .h_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
         .fill(palette.bg_app)
         .child(
             row()
@@ -281,14 +505,22 @@ pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
                         .key("float-heading")
                         .font(type_::LABEL)
                         .color(palette.text_muted),
+                )
+                .child(el().key("float-title-spacer").grow(1.0))
+                .child(
+                    el().key("float-dot")
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(palette.accent),
                 ),
         )
+        .child(rule(palette))
         .child(match latest {
             Some(row) => col()
                 .key("float-item")
                 .w_full()
                 .grow(1.0)
-                .gap(4.0)
+                .gap(6.0)
                 .child(
                     text(&row.title)
                         .font(type_::BODY)
@@ -316,26 +548,29 @@ fn field_row(
     palette: Palette,
 ) -> El {
     if !field.is_editable() {
-        return row()
-            .key(format!("field-{}", field.id))
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                text(&field.label)
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .min_w(180.0),
-            )
-            .child(
-                text(if field.control == "info" {
-                    "info"
-                } else {
-                    "action"
-                })
-                .font(type_::LABEL)
-                .color(palette.text_faint),
-            );
+        return setting_card_with(
+            &format!("field-{}", field.id),
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text(&field.label)
+                        .font(type_::BODY)
+                        .color(palette.text_primary)
+                        .min_w(180.0),
+                )
+                .child(
+                    text(if field.control == "info" {
+                        "info"
+                    } else {
+                        "action"
+                    })
+                    .font(type_::LABEL)
+                    .color(palette.text_faint),
+                ),
+            palette,
+        );
     }
 
     let default = field.default.clone().unwrap_or(serde_json::json!(null));
@@ -422,18 +657,26 @@ fn field_row(
         ),
     };
 
-    row()
-        .key(format!("field-{id}"))
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            text(label)
-                .font(type_::BODY)
-                .color(palette.text_primary)
-                .min_w(180.0),
-        )
-        .child(editor)
+    setting_card_with(
+        &format!("field-{id}"),
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                col()
+                    .key(format!("{id}-label"))
+                    .gap(2.0)
+                    .child(text(label).font(type_::BODY).color(palette.text_primary))
+                    .child(
+                        text(field.control.clone())
+                            .font(type_::LABEL)
+                            .color(palette.text_faint),
+                    ),
+            )
+            .child(editor),
+        palette,
+    )
 }
 
 /// One setting row with an editor appropriate to its control type. Values are validated by
@@ -542,18 +785,33 @@ fn setting_row(
         ),
     };
 
+    setting_card_with(
+        &format!("setting-{key}"),
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                text(setting.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .min_w(180.0),
+            )
+            .child(editor),
+        palette,
+    )
+}
+
+fn setting_card_with(key: &str, content: El, palette: Palette) -> El {
     row()
-        .key(format!("setting-{key}"))
+        .key(key)
         .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            text(setting.label)
-                .font(type_::BODY)
-                .color(palette.text_primary)
-                .min_w(180.0),
-        )
-        .child(editor)
+        .px(12.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
+        .child(content)
 }
 
 fn setting_options(key: &str) -> Vec<&'static str> {

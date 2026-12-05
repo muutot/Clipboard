@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod palette;
+mod rich;
 mod secondary;
 #[cfg(test)]
 mod test_support;
@@ -375,7 +376,11 @@ impl State {
 
 fn main() {
     rune::set_app_id(APP_ID);
-    if !rune::single_instance(APP_ID) {
+    // Headless verification (`--snap` / `--tree`) must be able to run alongside a real preview or
+    // the released app; claiming the single-instance lock would make those gates fail for the
+    // wrong reason. The env switch is explicit so a normal launch keeps the one-instance rule.
+    let headless = std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_some();
+    if !headless && !rune::single_instance(APP_ID) {
         return;
     }
 
@@ -543,15 +548,20 @@ fn main() {
         });
     });
 
-    let tray = make_tray(
-        handle,
-        Arc::clone(&logger),
-        settings_window.clone(),
-        float_window.clone(),
-    );
-    if tray.is_none() {
-        logger.warn("[m1] no system tray available; window can still be closed from the view");
-    }
+    let tray = if headless {
+        None
+    } else {
+        let tray = make_tray(
+            handle,
+            Arc::clone(&logger),
+            settings_window.clone(),
+            float_window.clone(),
+        );
+        if tray.is_none() {
+            logger.warn("[m1] no system tray available; window can still be closed from the view");
+        }
+        tray
+    };
 
     app.run();
     drop(tray);

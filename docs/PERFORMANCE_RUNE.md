@@ -78,6 +78,18 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — Tauri-like UI layout and headless gate
+
+- Dedicated UI agent restructured the main window into Tauri-equivalent bands: 52px search header,
+  38px filter toolbar, list/detail split, write-action bar, 32px status bar; settings window got a
+  168px grouped nav + detail cards + status bar. M1/M2/M3 functions (virtual list, copy, writes,
+  theme editor, search filter, three windows) all preserved; 10k-row frame test still green.
+- Added `CLIPBOARD_RUNE_HEADLESS=1` to skip the single-instance lock and tray for headless gates.
+  `--snap` now works: `rune/target/headless-snap.png` (98 KB) and `rune/target/ui-snap/main2.json`
+  are real evidence; the tree shows bounds 730×700, 52px header, keyed roles. Human visual review
+  is still pending — the harness model cannot view PNGs.
+- 83 tests pass; clippy/fmt clean; release build succeeds.
+
 ## 2026-12-05 — M5 file-list payload parsing
 
 - Added `clipboard_core::file_entries`: parses the released `metadata_json.files[]` camelCase
