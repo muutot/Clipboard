@@ -17,6 +17,8 @@ pub mod ocr;
 pub mod ocr_queue;
 pub mod paths;
 pub mod platform;
+#[cfg(test)]
+pub mod platform_matrix;
 pub mod repair;
 pub mod search_suggestions;
 pub mod settings;
