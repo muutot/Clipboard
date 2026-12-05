@@ -379,6 +379,62 @@ impl WriteStore {
         }))
     }
 
+    /// Exports all non-deleted rows as an RFC 4180 CSV document.
+    ///
+    /// The first line is the header `id,kind,title,text,source_app,is_favorite,created_at_ms,size_bytes`.
+    /// `text` maps to `text_content` (empty when absent), `is_favorite` is `true`/`false`, and every
+    /// field is escaped by [`csv_field`]. Rows use the same order as [`Self::export_all`]; soft-deleted
+    /// rows are excluded so only active history is exported. Records end with `\n`.
+    pub fn export_csv(&self) -> Result<String, WriteError> {
+        use std::fmt::Write as _;
+
+        let connection = self.conn();
+        let mut statement = connection
+            .prepare(
+                "SELECT id, kind, title, text_content, source_app, is_favorite,
+                        created_at_ms, size_bytes
+                   FROM clipboard_items WHERE deleted = 0
+                  ORDER BY last_used_at_ms DESC, id DESC",
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i32>(5)? != 0,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+
+        let mut output = String::from(
+            "id,kind,title,text,source_app,is_favorite,created_at_ms,size_bytes\n",
+        );
+        for row in rows {
+            let (id, kind, title, text, source_app, is_favorite, created_at_ms, size_bytes) =
+                row.map_err(|error| WriteError::Query(error.to_string()))?;
+            writeln!(
+                output,
+                "{},{},{},{},{},{},{},{}",
+                csv_field(&id),
+                csv_field(&kind),
+                csv_field(&title),
+                csv_field(text.as_deref().unwrap_or("")),
+                csv_field(source_app.as_deref().unwrap_or("")),
+                is_favorite,
+                created_at_ms,
+                size_bytes,
+            )
+            .expect("formatting into a String cannot fail");
+        }
+        Ok(output)
+    }
+
     /// Returns read-only counts and total stored bytes from the SQLite table.
     pub fn stats(&self) -> Result<StoreStats, WriteError> {
         self.conn()
@@ -484,6 +540,22 @@ CREATE TABLE IF NOT EXISTS item_tags (
 );
 CREATE INDEX IF NOT EXISTS preview_item_tags_tag_idx ON item_tags (tag, item_id);
 ";
+
+/// Escapes one field per RFC 4180: a field containing a comma, double quote, CR or LF is wrapped
+/// in double quotes, and embedded quotes are doubled. Fields without those characters are emitted
+/// verbatim. Formula-looking text is intentionally left literal — the Rune export targets generic
+/// CSV interchange, not spreadsheet import.
+fn csv_field(field: &str) -> String {
+    if field.contains(',')
+        || field.contains('"')
+        || field.contains('\r')
+        || field.contains('\n')
+    {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
 
 fn content_hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
@@ -703,5 +775,61 @@ mod tests {
         assert_eq!(tags.len(), 1, "deleted row's tags must be excluded");
         let live_tags = tags[&live.id].as_array().expect("live tags");
         assert_eq!(live_tags, &[json!("work"), json!("zebra")]);
+    }
+
+    #[test]
+    fn csv_field_escapes_commas_quotes_and_newlines_per_rfc_4180() {
+        assert_eq!(csv_field("plain text"), "plain text");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("he said \"hi\""), "\"he said \"\"hi\"\"\"");
+        assert_eq!(csv_field("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(csv_field("line1\r\nline2"), "\"line1\r\nline2\"");
+        assert_eq!(csv_field("a,\"b\"\nc"), "\"a,\"\"b\"\"\nc\"");
+        // No spreadsheet formula mangling and no apostrophe quoting: emitted verbatim.
+        assert_eq!(csv_field("'=SUM(A1)"), "'=SUM(A1)");
+    }
+
+    #[test]
+    fn export_csv_empty_database_emits_only_the_header() {
+        let (_root, store) = store("csv-empty");
+        assert_eq!(
+            store.export_csv().expect("empty csv export"),
+            "id,kind,title,text,source_app,is_favorite,created_at_ms,size_bytes\n"
+        );
+    }
+
+    #[test]
+    fn export_csv_escapes_special_text_and_excludes_soft_deleted_rows() {
+        let (_root, store) = store("csv-special");
+        let special = "comma, quote \" and\nnewline";
+        let live = store.capture(special, "test,app", false).expect("capture");
+        store.set_favorite(&live.id, true).expect("favorite");
+        let deleted = store.capture("deleted,secret", "test", false).expect("capture");
+        store.soft_delete(&deleted.id).expect("delete");
+
+        // Fix the volatile metadata so the expected CSV is fully deterministic.
+        store
+            .conn()
+            .execute(
+                "UPDATE clipboard_items SET created_at_ms = 1000, size_bytes = 7
+                 WHERE id = ?1",
+                [&live.id],
+            )
+            .expect("fix metadata");
+
+        let csv = store.export_csv().expect("csv export");
+        let expected_title: String = special.chars().take(80).collect();
+        let expected = format!(
+            "id,kind,title,text,source_app,is_favorite,created_at_ms,size_bytes\n\
+             {},text,\"{}\",\"{}\",\"test,app\",true,1000,7\n",
+            live.id,
+            expected_title.replace('"', "\"\""),
+            special.replace('"', "\"\""),
+        );
+        assert_eq!(csv, expected);
+        assert!(
+            !csv.contains("deleted,secret"),
+            "soft-deleted row must be excluded"
+        );
     }
 }
