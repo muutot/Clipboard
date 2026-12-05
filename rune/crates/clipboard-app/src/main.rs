@@ -60,6 +60,10 @@ pub struct SettingsState {
     index: SearchIndex,
     /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
     inventory: SettingsInventory,
+    /// One reusable editor for text settings; `text_field_id` says which field it currently holds.
+    /// A single editor avoids one `TextEdit` per field while still using Rune's native IME binding.
+    text_editor: TextEdit,
+    text_field_id: Option<String>,
 }
 
 /// Shared state of the Rune preview: M0–M5 capabilities live in one `App` because Rune's
@@ -191,6 +195,8 @@ impl State {
                     include_str!("../../../assets/settings-inventory.json").as_bytes(),
                 )
                 .unwrap_or_default(),
+                text_editor: TextEdit::new(""),
+                text_field_id: None,
             },
             image_cache: None,
             preview_image: None,
@@ -490,6 +496,22 @@ impl State {
 }
 
 impl SettingsState {
+    /// Opens the shared text editor on one text setting. The inventory default is used when the
+    /// field has never been overridden; the editor is bound to `TextEdit` in the view, so IME
+    /// composition works without a per-field input widget.
+    pub fn begin_text_edit(&mut self, id: &str, current: &str) {
+        if self.text_field_id.as_deref() == Some(id) {
+            return;
+        }
+        self.text_field_id = Some(id.to_owned());
+        self.text_editor = TextEdit::new(current.to_owned());
+    }
+
+    pub fn cancel_text_edit(&mut self) {
+        self.text_field_id = None;
+        self.text_editor.clear();
+    }
+
     /// Loads the preview's own settings overrides. A missing file is normal and yields defaults.
     fn load(&mut self) {
         if let Ok(bytes) = std::fs::read(&self.path)
@@ -654,7 +676,10 @@ fn main() {
     .on_key(secondary::secondary_key)
     .keep_running()
     .options(WindowOptions {
-        visible: false,
+        // Headless gates must be able to reach settings controls by key; Rune's `--script` only
+        // addresses visible windows (`tooling/headless/windows/target.rs:50`). A normal launch
+        // still starts with just the main window.
+        visible: headless,
         borderless: false,
         ..WindowOptions::default()
     });
@@ -669,7 +694,8 @@ fn main() {
     .on_key(secondary::secondary_key)
     .keep_running()
     .options(WindowOptions {
-        visible: false,
+        // Match the settings window: headless gates can address both secondary windows by key.
+        visible: headless,
         borderless: true,
         always_on_top: true,
         min_size: Some((240.0, 120.0)),
@@ -854,6 +880,44 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_editor_is_reused_and_cleared_between_fields() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert!(state.settings.text_field_id.is_none());
+
+        state
+            .settings
+            .begin_text_edit("capture.sensitive-patterns", "first");
+        assert_eq!(
+            state.settings.text_field_id.as_deref(),
+            Some("capture.sensitive-patterns")
+        );
+        assert_eq!(state.settings.text_editor.text, "first");
+
+        // Re-entering the same field must not discard in-progress typing.
+        state.settings.text_editor = TextEdit::new("typing in progress");
+        state
+            .settings
+            .begin_text_edit("capture.sensitive-patterns", "first");
+        assert_eq!(state.settings.text_editor.text, "typing in progress");
+
+        state.settings.begin_text_edit("another.field", "second");
+        assert_eq!(
+            state.settings.text_field_id.as_deref(),
+            Some("another.field")
+        );
+        assert_eq!(state.settings.text_editor.text, "second");
+
+        state.settings.cancel_text_edit();
+        assert!(state.settings.text_field_id.is_none());
+        assert!(state.settings.text_editor.text.is_empty());
+    }
 
     #[test]
     fn embedded_inventory_covers_all_sections_and_fields() {

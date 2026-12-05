@@ -11,7 +11,10 @@
 
 use clipboard_core::settings_registry::SectionEntry;
 use rune::tok::type_;
-use rune::{Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
+use rune::{
+    Cx, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, Tx, col, edit_access, el, row, text,
+    text_input,
+};
 
 use crate::State;
 use crate::palette::Palette;
@@ -418,10 +421,10 @@ fn rule(palette: Palette) -> El {
 }
 
 fn small_button(
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     palette: Palette,
-    action: fn(&mut crate::State),
+    action: impl Fn(&mut crate::State) + 'static,
     accent: bool,
 ) -> El {
     row()
@@ -451,10 +454,10 @@ fn small_button(
 }
 
 fn small_button_tx(
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     palette: Palette,
-    action: fn(&mut crate::State, &mut Tx),
+    action: impl Fn(&mut crate::State, &mut Tx) + 'static,
     accent: bool,
 ) -> El {
     row()
@@ -775,6 +778,124 @@ fn field_row(
                         .fill(parse_color_or(&current, palette.accent)),
                 )
                 .child(text(current).font(type_::LABEL).color(palette.text_primary))
+        }
+        "path" => {
+            let current = value.as_str().unwrap_or("").to_owned();
+            let schema = schema.clone();
+            let display = if current.is_empty() {
+                "Not set".to_owned()
+            } else {
+                current.clone()
+            };
+            row()
+                .key(format!("{id}-path"))
+                .role("button")
+                .label(format!("{label}: {display}"))
+                .h(26.0)
+                .px(10.0)
+                .gap(8.0)
+                .center()
+                .radius(5.0)
+                .fill(palette.surface_bg)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "Select a folder".into(),
+                        ..Default::default()
+                    };
+                    let schema = schema.clone();
+                    tx.open_folder(options, move |state: &mut State, result, _| match result {
+                        Ok(Some(path)) => commit_value(
+                            state,
+                            &schema,
+                            serde_json::Value::String(path.to_string_lossy().into_owned()),
+                        ),
+                        Ok(None) => {}
+                        Err(error) => {
+                            state.settings.theme_status = Some(format!("dialog failed: {error}"))
+                        }
+                    });
+                })
+                .child(
+                    text(display)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .wrap(),
+                )
+                .child(text("Browse…").font(type_::LABEL).color(palette.accent))
+        }
+        "text" => {
+            if state.settings.text_field_id.as_deref() == Some(id.as_str()) {
+                let schema = schema.clone();
+                row()
+                    .key(format!("{id}-text-edit"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text_input(&state.settings.text_editor, type_::BODY)
+                            .key(format!("{id}-text-input"))
+                            .label(&label)
+                            .w(320.0)
+                            .h(28.0)
+                            .on_edit(|state: &mut crate::State| &mut state.settings.text_editor),
+                    )
+                    .child(
+                        small_button_tx(
+                            format!("{id}-text-save"),
+                            "Save",
+                            palette,
+                            move |state: &mut State, _| {
+                                let typed = state.settings.text_editor.text.clone();
+                                commit_value(state, &schema, serde_json::Value::String(typed));
+                                state.settings.cancel_text_edit();
+                            },
+                            true,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+                    .child(
+                        small_button(
+                            format!("{id}-text-cancel"),
+                            "Cancel",
+                            palette,
+                            |state: &mut State| state.settings.cancel_text_edit(),
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+            } else {
+                let id = id.clone();
+                let current = value.as_str().unwrap_or("").to_owned();
+                row()
+                    .key(format!("{id}-text"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(if current.is_empty() {
+                            "Not set"
+                        } else {
+                            &current
+                        })
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .wrap(),
+                    )
+                    .child(
+                        small_button(
+                            format!("{id}-text-edit"),
+                            "Edit",
+                            palette,
+                            move |state: &mut State| state.settings.begin_text_edit(&id, &current),
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+            }
         }
         _ => row().key(format!("{id}-value")).child(
             text(format!("{value}"))
