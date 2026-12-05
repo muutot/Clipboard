@@ -182,6 +182,12 @@ covers it.
 - 10,000 synthetic rows: headless `Runtime` frame after three warmup frames took **<16 ms**
   (`ten_thousand_rows_stay_within_a_frame_budget`), confirming `virtual_rows` does not build the
   whole list. This is a frame-budget check, not a GPU-specific benchmark.
+- Visual alignment (agent-100/101): main-window cards now match `ClipboardCard.svelte:809-822`
+  (transparent at rest, transparent border, radius 7, Tauri padding 6/8/4), and the inline detail
+  panel drops its card border/shadow/radius in favour of a flat `--bg-settings` surface with a
+  single header divider (`DetailPanel.svelte:806-834`). Settings nav is a fixed 168px column with
+  rest-transparent buttons and `text-primary` active labels (`StorageSettingsDialog.svelte:577/655/674`).
+  Colour tokens were already byte-identical to `app.css`; these are layout/hierarchy fixes.
 - Content classification entry: `clipboard_core::content::ContentType` classifies the ten released
   UI types (text/link/markdown/code/color plus storage image/file → resource) from stored signals,
   with unit tests. Colour detection accepts 3/4/6/8-digit hex plus `rgb(`/`hsl(` and rejects invalid
@@ -217,7 +223,10 @@ dedup on `(kind, content_hash)` reuses a row and records reuse as `last_used_at_
 revives a soft-deleted row; a user-authored `customTitle` survives re-capture; favorites are
 monotonic on dedup but can be cleared explicitly; soft delete / restore; text edit; tags add/remove;
 invalid input and missing/deleted rows are errors. UI actions: Switch DB, Capture, Favorite,
-Delete, Restore — all refresh the list and report the outcome in the action bar.
+Delete, Restore — all refresh the list and report the outcome in the action bar. `export_all()`
+produces a read-only `version/schema_version/format/items/tags` JSON snapshot (2 UT, soft-deleted
+rows excluded); `stats()` returns total/deleted/favorite counts and total bytes (i64). Neither is
+wired to a UI command yet.
 
 **Unverified / out of scope.** Real clipboard listening and self-trigger suppression (platform
 capture thread), HTML/RTF/image/file payload writes, and end-to-end A/B comparison against the
@@ -302,6 +311,10 @@ tray `Settings` / `Quick panel` items call each retained `WindowHandle::open()`.
 - Verified three windows coexist: after launching the release binary, Win32 `EnumWindows` found
   top-level HWNDs titled `Clipboard` (visible), `Clipboard — Settings` and `Clipboard — Quick`
   (both hidden); process stayed alive at 86.4 MiB working set — direct evidence, not inference.
+- Shortcut coverage (USER_GUIDE:92-95,110): Enter/Ctrl+Shift+C copy the detail, Delete/Backspace
+  soft-delete, Ctrl+Home/End jump to list boundaries, Ctrl+1..5 pick the first five toolbar filters,
+  Ctrl+G toggles favourite — 2 routing UT, 30/30 app tests. Wide chords (Alt+1..7, Ctrl+F/T/S/A)
+  and F30 "activate previous window" need platform APIs or a new UI state machine and are not bound.
 - Geometry: `clipboard_core::geometry` restores window rects with the released build's 730×500
   minimum and work-area clamping; saved bounds come from `conf.json` and are clamped to current
   displays so a window saved on a large monitor cannot reopen off-screen (unit tests cover
