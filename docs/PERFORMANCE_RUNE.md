@@ -40,15 +40,15 @@ Results, latest first:
 - **Round-12 memory measurement (agent-42, read-only)**: on the same machine/toolchain, a 10-row
   fixture snap with a long isolated data dir reached a steady **~60 MiB private working set**
   (two runs: 60.5 / 59.7 MiB, commit ~87 MiB) versus the M1 baseline 43 MiB private / 72.6 MiB
-  commit. GPU init improved (88–97 ms) and steady first frame returned to ~17.4–17.7 ms. The
+  commit. GPU init improved (88–97 ms) and steady first frame returned to ~17.4–17.7 ms.
   The +17 MiB was subsequently **attributed** by agent-48's controlled experiment (three
   independent processes per scenario): selecting an image row starts ImageCache's four decode
   workers (4 × 8 MiB stacks, ~4 MiB committed each — `rune-core/src/task/pool.rs:21`), giving
   WS 52.1→69.1 MiB and commit +16.6 MiB; an invalid path and a 1×1 PNG give the same increase, so
   it is the worker pool, not bitmap pixels. History (10 rows) and the inventory JSON are <1 MiB;
   the rune-kit syntax tables are **not compiled** (`default-features=false`, only `markdown`
-  enabled). ImageCache is now lazy and dropped when leaving an image row so idle workers can be
-  The cache handle is now dropped on every selection-clear path (select, filter, delete, DB toggle),
+  enabled). The cache handle is now created lazily and dropped on every selection-clear path
+  (select, filter, delete, DB toggle),
   which is correct but **does not itself reclaim the 17 MiB**: Rune's decode threads live in a
   process-global pool (`task/pool.rs`: keep=2 workers permanently, others linger 10 s), independent
   of the `ImageCache` handle. A real reduction requires an upstream Rune change (smaller 8 MiB worker
