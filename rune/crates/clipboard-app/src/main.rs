@@ -935,6 +935,13 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             true
         }
+        _ if event.is_command('g') => {
+            // Ctrl/Cmd+G toggles the favourite on the selected row (USER_GUIDE:59,97,120).
+            if let Err(error) = state.toggle_favorite_selected() {
+                state.last_action = Some(format!("favorite failed: {error}"));
+            }
+            true
+        }
         _ => false,
     }
 }

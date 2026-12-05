@@ -83,29 +83,65 @@ impl HistoryReader {
         limit: u32,
     ) -> Result<Vec<HistoryRow>, HistoryError> {
         let limit = limit.clamp(1, 500);
-        let like = query
+        // Whitespace-separated terms are ANDed (F10); each term matches title, text or source app
+        // (F12). Only escaped user input goes into params, never concatenated into SQL text.
+        let terms: Vec<String> = query
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|value| format!("%{}%", escape_like(value)));
+            .map(|value| {
+                value
+                    .split_whitespace()
+                    .map(|word| format!("%{}%", escape_like(word)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Each term gets its own positional index (?4, ?5, ...); its three columns share that
+        // index. Only fixed SQL text and the index are formatted here, never user input.
+        let term_sql = terms
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let p = 4 + index;
+                format!(
+                    "(title LIKE ?{p} ESCAPE '\\' OR text_content LIKE ?{p} ESCAPE '\\' OR source_app LIKE ?{p} ESCAPE '\\')"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let term_clause = if term_sql.is_empty() {
+            String::new()
+        } else {
+            format!("AND ({term_sql})")
+        };
 
-        let sql = "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
+        let sql = format!(
+            "SELECT id, COALESCE(kind, ''), COALESCE(title, ''),
                     COALESCE(substr(text_content, 1, 2048), ''),
                     COALESCE(source_app, ''), COALESCE(is_favorite, 0),
                     COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)
              FROM clipboard_items
              WHERE deleted = 0
-               AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\')
-               AND (?2 = 0 OR is_favorite = 1)
-               AND (?4 IS NULL OR kind = ?4)
+               AND (?1 = 0 OR is_favorite = 1)
+               AND (?3 IS NULL OR kind = ?3)
+               {term_clause}
              ORDER BY last_used_at_ms DESC, id DESC
-             LIMIT ?3";
+             LIMIT ?2"
+        );
         let mut statement = self
             .connection
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|error| HistoryError::Query(error.to_string()))?;
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
+            Box::new(i32::from(favorite_only)), // ?1
+            Box::new(i64::from(limit)),         // ?2
+            Box::new(kind),                     // ?3
+        ];
+        for term in &terms {
+            params.push(Box::new(term.clone())); // ?4, ?5, ... in term order
+        }
         let rows = statement
             .query_map(
-                rusqlite::params![like, i32::from(favorite_only), i64::from(limit), kind],
+                rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
                 |row| {
                     Ok(HistoryRow {
                         id: row.get(0)?,
@@ -351,6 +387,52 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn multi_term_search_ands_across_title_text_and_source() {
+        let (root, connection) = fixture(
+            "search-terms",
+            &[
+                ("a", "alpha meeting notes", "chrome", 300, false),
+                ("b", "beta meeting notes", "firefox", 200, false),
+                ("c", "alpha report", "edge", 100, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        // Two terms must both match, even when they live in different columns.
+        let ids: Vec<String> = reader
+            .list_filtered(Some("alpha chrome"), false, None, 100)
+            .expect("search")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["a"], "AND across title + source_app");
+
+        let ids: Vec<String> = reader
+            .list_filtered(Some("meeting firefox"), false, None, 100)
+            .expect("search")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["b"], "AND across text + source_app");
+
+        // A single term still matches any of the three columns.
+        assert_eq!(
+            reader
+                .list_filtered(Some("report"), false, None, 100)
+                .expect("search")
+                .len(),
+            1
+        );
+        assert_eq!(
+            reader
+                .list_filtered(Some("chrome"), false, None, 100)
+                .expect("search")
+                .len(),
+            1
+        );
+        drop(connection);
     }
 
     #[test]
