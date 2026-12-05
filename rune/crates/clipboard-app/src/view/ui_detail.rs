@@ -8,7 +8,7 @@
 use clipboard_core::content::{ContentSignals, ContentType};
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
-use rune::{El, ScrollSpec, col, el, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::State;
 use crate::palette::Palette;
@@ -113,11 +113,70 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                         .color(palette.text_faint),
                 ),
         )
+        .child(tag_chips(detail, palette))
         .child(if detail.kind == "image" {
             image_preview(state, palette)
         } else {
             el().key("m5-image-empty")
         })
+}
+
+/// F24: detail-side tag chips, mirroring `ClipboardCard.svelte`'s `tag-chips` snippet. Tags live in
+/// `metadata_json.tags` (kept in sync with `item_tags` by both the released app and the Rune write
+/// store), so they are readable from the already-loaded `HistoryDetail` without a new State field
+/// or a core change. Accent-tinted surface + 6pt radius follows the main-window chip language.
+fn tag_chips(detail: &HistoryDetail, palette: Palette) -> El {
+    let tags = detail_tags(detail);
+    if tags.is_empty() {
+        return el().key("m5-detail-tags-empty");
+    }
+    let mut chips = Vec::with_capacity(tags.len());
+    for (index, tag) in tags.iter().enumerate() {
+        chips.push(
+            row()
+                .key(format!("m5-detail-tag-{index}"))
+                .role("listitem")
+                .label(tag.clone())
+                .h(20.0)
+                .px(7.0)
+                .center()
+                .radius(6.0)
+                .fill(palette.accent.alpha(0.12))
+                .border(1.0, palette.accent.alpha(0.40))
+                .child(
+                    text(truncate(tag, 18))
+                        .font(type_::LABEL)
+                        .color(palette.accent),
+                ),
+        );
+    }
+    row()
+        .key("m5-detail-tags")
+        .role("list")
+        .label("Tags")
+        .w_full()
+        .gap(5.0)
+        .center_y()
+        .children(chips)
+}
+
+/// Reads the tags the released app stores under `metadata_json.tags`. Returns an empty slice for
+/// legacy rows and malformed JSON — never panics on user data.
+fn detail_tags(detail: &HistoryDetail) -> Vec<String> {
+    let Some(raw) = detail.metadata_json.as_deref() else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(tags) = value.get("tags").and_then(|tags| tags.as_array()) else {
+        return Vec::new();
+    };
+    tags.iter()
+        .filter_map(|tag| tag.as_str())
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Classification uses the metadata signals gathered by `State::content_signals` (which include a
@@ -169,18 +228,7 @@ fn presentation(
             ),
         ContentType::MultiFile | ContentType::Folder => file_list(&state.media.files, palette),
         ContentType::Color => color_value(&detail.text, palette),
-        ContentType::Link => col()
-            .key("m5-link")
-            .w_full()
-            .gap(6.0)
-            .child(plain_text(&detail.text, palette, "m1-detail-text"))
-            .child(
-                text("Open the URL in your browser to visit it.")
-                    .key("m5-link-hint")
-                    .font(type_::LABEL)
-                    .color(palette.text_faint)
-                    .wrap(),
-            ),
+        ContentType::Link => link_value(&detail.text, palette),
         ContentType::PlainText => {
             if detail.kind == "file" {
                 // A single captured file classifies as plain text (content.rs), but the row still
@@ -214,6 +262,7 @@ fn degradation_note(which: &str, palette: Palette) -> El {
 
 fn color_value(body: &str, palette: Palette) -> El {
     let value = rune::color::hex(body.trim());
+    let copy_value = body.trim().to_owned();
     let mut line = row()
         .key("m5-color")
         .w_full()
@@ -229,7 +278,96 @@ fn color_value(body: &str, palette: Palette) -> El {
                 .border(1.0, palette.border_color),
         );
     }
-    line
+    // Tauri DetailDetailsTab pairs the colour marker with a copy action; reuse copy_then.
+    line.child(action_button(
+        "m5-color-copy",
+        "Copy",
+        palette,
+        move |_state: &mut State, tx: &mut Tx| {
+            tx.copy_then(copy_value.clone(), |state: &mut State, result, _| {
+                if result.is_err() {
+                    state.last_action = Some("error: clipboard copy failed".into());
+                } else {
+                    state.last_action = Some("copied color".into());
+                }
+            });
+        },
+    ))
+}
+
+/// F21: link detail with a real "Open" action through `Tx::open_url_then` plus the existing
+/// copy-then path, mirroring `DetailDetailsTab.svelte`'s URL row (anchor + copy button).
+fn link_value(url: &str, palette: Palette) -> El {
+    let open_url = url.trim().to_owned();
+    let copy_url = open_url.clone();
+    col()
+        .key("m5-link")
+        .w_full()
+        .gap(6.0)
+        .child(plain_text(url, palette, "m1-detail-text"))
+        .child(
+            row()
+                .key("m5-link-actions")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(action_button(
+                    "m5-link-open",
+                    "Open",
+                    palette,
+                    move |state: &mut State, tx: &mut Tx| {
+                        let url = open_url.clone();
+                        if let Err(error) = tx.open_url_then(&url, |state: &mut State, result, _| {
+                            if let Err(error) = result {
+                                state.last_action = Some(format!("error: {error}"));
+                            } else {
+                                state.last_action = Some("opened link".into());
+                            }
+                        }) {
+                            state.last_action = Some(format!("error: {error}"));
+                        }
+                    },
+                ))
+                .child(action_button(
+                    "m5-link-copy",
+                    "Copy",
+                    palette,
+                    move |_state: &mut State, tx: &mut Tx| {
+                        tx.copy_then(copy_url.clone(), |state: &mut State, result, _| {
+                            if result.is_err() {
+                                state.last_action = Some("error: clipboard copy failed".into());
+                            } else {
+                                state.last_action = Some("copied link".into());
+                            }
+                        });
+                    },
+                )),
+        )
+}
+
+/// Compact accent-tinted action button, sharing the chip visual language (6pt radius, faint
+/// accent fill) but with a plain label and the standard press/hover affordances.
+fn action_button(
+    key: &'static str,
+    label: &'static str,
+    palette: Palette,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .fill(palette.accent.alpha(0.12))
+        .border(1.0, palette.accent.alpha(0.40))
+        .hover_fill(palette.accent.alpha(0.22))
+        .press_fill(palette.accent.alpha(0.28))
+        .focusable(true)
+        .child(text(label).font(type_::LABEL).color(palette.accent))
+        .on_press_tx(action)
 }
 
 fn file_list(entries: &[clipboard_core::file_entries::FileEntry], palette: Palette) -> El {
@@ -398,5 +536,40 @@ mod tests {
         // `rune::color::hex` is the parser the swatch uses; invalid values simply omit the swatch.
         assert!(rune::color::hex("#2576f8").is_some());
         assert!(rune::color::hex("rgb(1, 2, 3)").is_none());
+    }
+
+    fn detail_with_metadata(metadata: Option<&str>) -> HistoryDetail {
+        HistoryDetail {
+            title: "test".into(),
+            text: "test".into(),
+            source_app: "test".into(),
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            kind: "text".into(),
+            resource_path: String::new(),
+            has_html: false,
+            has_rtf: false,
+            metadata_json: metadata.map(str::to_owned),
+            size_bytes: 4,
+        }
+    }
+
+    #[test]
+    fn detail_tags_reads_released_metadata_shape() {
+        let detail = detail_with_metadata(Some(r#"{"tags":["work","urgent"]}"#));
+        assert_eq!(detail_tags(&detail), vec!["work", "urgent"]);
+    }
+
+    #[test]
+    fn detail_tags_is_empty_on_missing_or_malformed_metadata() {
+        assert!(detail_tags(&detail_with_metadata(None)).is_empty());
+        assert!(detail_tags(&detail_with_metadata(Some("not json"))).is_empty());
+        assert!(detail_tags(&detail_with_metadata(Some(r#"{"tags":"work"}"#))).is_empty());
+    }
+
+    #[test]
+    fn detail_tags_skips_empty_names() {
+        let detail = detail_with_metadata(Some(r#"{"tags":["","work"]}"#));
+        assert_eq!(detail_tags(&detail), vec!["work"]);
     }
 }

@@ -461,6 +461,12 @@ preview binary self-reports which platform gates it can possibly cover.
   90–110 MiB target (cap 140); selecting an image peaks ~69 MiB, far under the 250 MiB large-image
   cap. **Not measured**: tray-hidden resident after 15 s, 1,000-row + thumbnails scenario, the
   settings-window delta (+15–25 MiB target). These remain `unverified`, not passes.
+- Round-28 baseline (agent-107, HEAD `2393166e`): steady-state 62-frame run (fixture 10 rows,
+  730×700 dark) measured cpu p50 **0.408 ms** / p95 **0.677 ms**, **0/61 frames over budget**;
+  memory sampled at 5 s: private WS **59.98 MiB**, WS 107.75 MiB, commit 87.02 MiB. Same band as
+  the historical samples; the parallel style/shortcut/export changes show **no regression signal**.
+  No A/B isolation was run, so no "optimisation" is claimed. Evidence:
+  `rune/target/unified-style-check/out/perf-REPORT.md`.
 - Self-report is honest by construction: a compile-time capability is explicitly **not** runtime
   proof. Only Windows was compiled and smoke-tested locally.
 - §12.2 partial structural evidence (agent-78): 10 headless combinations (main window dark/light
