@@ -22,7 +22,8 @@ test result.
 
 This is the single authoritative validation statement for the preview; it supersedes every
 per-commit "tests ok / clippy clean" line in the former dated log. The latest run is the
-**agent-27 final verification** on the full round-8 tree, after all concurrent edits landed.
+**agent-70 verification of HEAD `d32abc9d`** (round 21): five gates green, **118 tests pass
+(27 app + 91 core)**, headless main window clean under a 198-character data path.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -37,6 +38,11 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
+- **Round-21 final verification (agent-70, HEAD `d32abc9d`)**: all five gates green — `fmt` 0,
+  `clippy -D warnings` 0, `cargo test --workspace` **118 passed (27 app + 91 core)**, both release
+  variants build. Headless with a 10-row fixture and 198-character data root: `history rows=10
+error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no settings/float
+  contamination. Evidence: `rune/target/agent70-evidence/`.
 - **Round-12 memory measurement (agent-42, read-only)**: on the same machine/toolchain, a 10-row
   fixture snap with a long isolated data dir reached a steady **~60 MiB private working set**
   (two runs: 60.5 / 59.7 MiB, commit ~87 MiB) versus the M1 baseline 43 MiB private / 72.6 MiB
