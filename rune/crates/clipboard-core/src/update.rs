@@ -353,6 +353,14 @@ mod tests {
     }
 
     #[test]
+    fn preview_channel_upgrades_use_numeric_prerelease_order() {
+        // `2.0.0-rune.10` must beat `2.0.0-rune.9`; string order would invert it.
+        assert!(is_newer("2.0.0-rune.9", "2.0.0-rune.10").expect("numeric prerelease"));
+        assert!(!is_newer("2.0.0-rune.10", "2.0.0-rune.9").expect("numeric prerelease"));
+        assert!(!is_newer("2.0.0-rune.1", "2.0.0-rune.1").expect("same version"));
+    }
+
+    #[test]
     fn preview_user_is_offered_the_stable_release() {
         // Product decision: preview (2.0.0-rune.1) -> stable (2.0.0) is an intentional upgrade.
         // Semver orders a stable release above a prerelease with the same core version.
