@@ -13,6 +13,7 @@ pub mod logging;
 pub mod paths;
 pub mod platform;
 pub mod settings;
+pub mod settings_registry;
 #[cfg(test)]
 mod test_support;
 pub mod update;

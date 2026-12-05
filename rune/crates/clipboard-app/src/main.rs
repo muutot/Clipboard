@@ -22,6 +22,7 @@ use std::sync::Arc;
 use clipboard_core::history::{HistoryDetail, HistoryReader, HistoryRow};
 use clipboard_core::history_write::WriteStore;
 use clipboard_core::logging::{Level, Logger};
+use clipboard_core::settings::SettingsStore;
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
     App, AppHandle, AppSpec, CloseResponse, Key, KeyEvent, SharedWindowSpec, TextEdit, Tray,
@@ -62,6 +63,10 @@ struct State {
     // M4: AppHandle is stored so a global shortcut (a plain fn handler) can show/focus the window.
     handle: Option<AppHandle<State>>,
     shortcut_status: Option<String>,
+    // M3 settings window: selected registry route, search filter and edited values.
+    settings_section: usize,
+    settings_query: TextEdit,
+    settings_values: SettingsStore,
 }
 
 impl State {
@@ -93,6 +98,9 @@ impl State {
             last_action: None,
             handle: None,
             shortcut_status: None,
+            settings_section: 0,
+            settings_query: TextEdit::new(""),
+            settings_values: SettingsStore::default(),
         };
         state.refresh();
         state

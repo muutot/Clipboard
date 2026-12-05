@@ -5,6 +5,19 @@ its own baseline in [PERFORMANCE_V1_8.md](PERFORMANCE_V1_8.md); this file is the
 the preview and is appended to at each milestone because `rune_adaptor.md` §10.4 makes a memory
 reading a merge gate for the `rune` branch.
 
+## 2026-12-05 — M3 settings registry and navigation UI
+
+- Added `clipboard_core::settings_registry`: all 29 sections from `settings-navigation.ts`
+  (28 navigable + search-only `capture_source`), split into the three design batches
+  (9/9/11), each with a stable route id and a typed `Panel`. 4 tests verify uniqueness, batch
+  inventory, the search-only section and route/panel identity.
+- The settings window now renders a real nav tree (29 routes, clickable, with active highlight)
+  and a detail pane showing the selected section's typed settings and values. A search field is
+  present in the title bar; filtering across the 135 search entries remains a later step.
+- Panel controls are currently read-only value displays backed by `SettingsStore`; writable
+  controls and persistence are the next M3 increment. Not claimed as complete settings migration.
+- `cargo test --workspace` / clippy / rustfmt clean; release build succeeds.
+
 ## 2026-12-05 — M7 platform capability matrix
 
 - Added `clipboard_core::platform::Capabilities`: compile-time capability reporting for Windows,

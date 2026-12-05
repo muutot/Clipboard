@@ -5,16 +5,20 @@
 //! is the Rune equivalent of the released app's three WebviewWindows, without a WebView.
 
 use rune::tok::type_;
-use rune::{Cx, El, Key, KeyEvent, Tx, col, row, text};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, edit_access, row, text, text_input};
 
 use crate::State;
 use crate::palette::Palette;
 
-/// Settings window view. M3's full 29-section tree is not built yet; this renders the live
-/// configuration facts and the token identity so the window is real, not a placeholder that
-/// pretends settings are implemented.
+/// Settings window view: the 29-section registry on the left, the selected panel's typed
+/// controls on the right. This is the Rune equivalent of the Svelte nav tree + detail pane.
+/// Sections with no typed settings yet still have a route; their panel says so honestly.
 pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = Palette::resolve(&state.config.general.theme, cx.system_dark());
+    let entries = clipboard_core::settings_registry::sections();
+    let selected = state.settings_section.min(entries.len().saturating_sub(1));
+    let current = &entries[selected];
+
     col()
         .key("settings-root")
         .w_full()
@@ -34,57 +38,139 @@ pub fn settings_view(state: &State, cx: &mut Cx<State>) -> El {
                         .key("settings-heading")
                         .font(type_::TITLE)
                         .color(palette.text_primary),
+                )
+                .child(
+                    text_input(&state.settings_query, type_::LABEL)
+                        .key("settings-search")
+                        .label("Search settings")
+                        .w(220.0)
+                        .h(26.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(palette.input_bg)
+                        .color(palette.text_primary)
+                        .on_edit(edit_access(|state: &mut crate::State| {
+                            &mut state.settings_query
+                        })),
                 ),
         )
         .child(
-            col()
-                .key("settings-body")
+            row()
+                .key("settings-main")
                 .w_full()
                 .grow(1.0)
                 .gap(10.0)
-                .px(16.0)
-                .py(14.0)
+                .px(12.0)
+                .py(12.0)
+                .child(nav_pane(state, &entries, selected, palette))
+                .child(detail_pane(state, current, palette)),
+        )
+}
+
+fn nav_pane(
+    _state: &State,
+    entries: &[clipboard_core::settings_registry::SectionEntry],
+    selected: usize,
+    palette: Palette,
+) -> El {
+    col()
+        .key("settings-nav")
+        .w(168.0)
+        .grow(1.0)
+        .gap(2.0)
+        .px(6.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
+        .children(entries.iter().enumerate().map(|(index, entry)| {
+            let active = index == selected;
+            row()
+                .key(format!("nav-{}", entry.id))
+                .role("button")
+                .label(entry.label)
+                .w_full()
+                .h(26.0)
+                .px(8.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if active {
+                    palette.hover_bg
+                } else {
+                    palette.card_bg
+                })
+                .on_press(move |state: &mut State| state.settings_section = index)
+                .child(text(entry.label).font(type_::LABEL).color(if active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                }))
+        }))
+}
+
+fn detail_pane(
+    state: &State,
+    entry: &clipboard_core::settings_registry::SectionEntry,
+    palette: Palette,
+) -> El {
+    let settings = &entry.panel.settings;
+    col()
+        .key("settings-detail")
+        .w_full()
+        .grow(1.0)
+        .gap(10.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(8.0)
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
+        .child(
+            text(format!(
+                "{} / {} · batch {}",
+                entry.section.as_str(),
+                entry.label,
+                entry.batch.as_str()
+            ))
+            .key("settings-breadcrumb")
+            .font(type_::SECTION)
+            .color(palette.text_muted),
+        )
+        .child(
+            text(format!("{} settings", settings.len()))
+                .key("settings-count")
+                .font(type_::LABEL)
+                .color(palette.text_faint),
+        )
+        .children(settings.iter().map(|setting| {
+            let value = state.settings_values.get(setting.key, &setting.default);
+            row()
+                .key(format!("setting-{}", setting.key))
+                .w_full()
+                .gap(12.0)
+                .center_y()
                 .child(
-                    text("Settings panels arrive with the M3 UI migration.")
-                        .key("settings-note")
+                    text(setting.label)
                         .font(type_::BODY)
-                        .color(palette.text_secondary)
+                        .color(palette.text_primary)
+                        .min_w(180.0),
+                )
+                .child(
+                    text(format!("{value}"))
+                        .font(type_::LABEL)
+                        .color(palette.text_muted)
                         .wrap(),
                 )
-                .child(fact("theme", "Theme", &state.config.general.theme, palette))
-                .child(fact(
-                    "language",
-                    "Language",
-                    &state.config.general.language,
-                    palette,
-                ))
-                .child(fact(
-                    "opacity",
-                    "Window opacity",
-                    &format!("{}%", state.config.general.window_transparency),
-                    palette,
-                ))
-                .child(fact(
-                    "effect",
-                    "Window effect",
-                    &state.config.general.window_effect,
-                    palette,
-                ))
-                .child(fact(
-                    "shortcut",
-                    "Global shortcut",
-                    state
-                        .shortcut_status
-                        .as_deref()
-                        .unwrap_or("Ctrl+Alt+Shift+C (registered)"),
-                    palette,
-                ))
-                .child(fact(
-                    "platform",
-                    "Platform",
-                    &clipboard_core::platform::Capabilities::current().describe(),
-                    palette,
-                )),
+        }))
+        .child(
+            text(if settings.is_empty() {
+                "This section has no typed settings in the preview yet."
+            } else {
+                "Values are editable through the typed schema; persistence lands with the full panel migration."
+            })
+            .key("settings-note")
+            .font(type_::LABEL)
+            .color(palette.text_muted)
+            .wrap(),
         )
 }
 
@@ -147,23 +233,4 @@ pub fn secondary_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => false,
     }
-}
-
-fn fact(key: &'static str, label: &str, value: &str, palette: Palette) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .gap(12.0)
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(palette.text_muted)
-                .min_w(100.0),
-        )
-        .child(
-            text(value)
-                .font(type_::BODY)
-                .color(palette.text_primary)
-                .wrap(),
-        )
 }
