@@ -78,6 +78,19 @@ reading a merge gate for the `rune` branch.
   are not claimed as verified; the released Tauri workflow remains the shipping path until M7.
 - `cargo test --workspace` / clippy / rustfmt clean.
 
+## 2026-12-05 — M3 full settings inventory wired in
+
+- Generated (via subagent, from Svelte source with per-field line evidence) and embedded the full
+  settings inventory: **29 sections / 163 settings / 135 search templates** in
+  `rune/assets/settings-inventory.json`. The settings detail pane now renders all 163 fields from
+  the inventory (editable toggles/selects; info/custom shown read-only) instead of the 15-field
+  hand-written subset. `capture_source` (search-only) and the three sync sections (extracted from
+  `SyncPanel.svelte`, no search template in the released app) are present.
+- `settings_search.rs` models id/label/description/keyword matching; the embedded inventory feeds
+  it, so the settings nav filter now searches real Chinese keywords and setting ids, not just
+  section labels. Fallback to the registry index remains if the embedded JSON is invalid.
+- 75 tests pass; clippy/fmt clean; release build succeeds.
+
 ## 2026-12-05 — M5 image resource preview
 
 - Added `ImageCache`-backed image preview in the detail pane. `AppSpec::setup` receives Rune's

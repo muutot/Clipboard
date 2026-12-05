@@ -25,6 +25,7 @@ use clipboard_core::history::{HistoryDetail, HistoryReader, HistoryRow};
 use clipboard_core::history_write::WriteStore;
 use clipboard_core::logging::{Level, Logger};
 use clipboard_core::settings::SettingsStore;
+use clipboard_core::settings_inventory::SettingsInventory;
 use clipboard_core::settings_search::SearchIndex;
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
@@ -81,6 +82,8 @@ struct State {
     image_cache: Option<ImageCache>,
     preview_image: Option<Image>,
     image_status: Option<String>,
+    /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
+    inventory: SettingsInventory,
 }
 
 impl State {
@@ -119,12 +122,25 @@ impl State {
             theme_json: TextEdit::new("{}"),
             theme_pack: ThemePack::default(),
             theme_status: None,
-            settings_index: SearchIndex::from_sections(
-                &clipboard_core::settings_registry::sections(),
+            // 163 entries extracted from the released Svelte settings system (29 sections,
+            // 135 search templates). Embedded at compile time: no runtime file dependency.
+            settings_index: SearchIndex::new(
+                SettingsInventory::from_json(
+                    include_str!("../../../assets/settings-inventory.json").as_bytes(),
+                )
+                .map(|inventory| inventory.search_entries())
+                .unwrap_or_else(|_| {
+                    SearchIndex::from_sections(&clipboard_core::settings_registry::sections())
+                        .entries
+                }),
             ),
             image_cache: None,
             preview_image: None,
             image_status: None,
+            inventory: SettingsInventory::from_json(
+                include_str!("../../../assets/settings-inventory.json").as_bytes(),
+            )
+            .unwrap_or_default(),
         };
         state.refresh();
         state
@@ -736,6 +752,24 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_inventory_covers_all_sections_and_fields() {
+        let inventory = SettingsInventory::from_json(
+            include_str!("../../../assets/settings-inventory.json").as_bytes(),
+        )
+        .expect("embedded inventory parses");
+        assert_eq!(inventory.sections.len(), 29);
+        assert_eq!(inventory.search_entries().len(), 163);
+        assert!(
+            inventory.section("capture_source").is_some(),
+            "search-only section included"
+        );
+        assert!(
+            inventory.section("sync_s3").is_some(),
+            "panel-extracted sync section included"
+        );
+    }
 
     #[test]
     fn search_changes_are_detected_by_poll() {

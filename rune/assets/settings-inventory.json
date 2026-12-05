@@ -1,0 +1,1722 @@
+{
+  "sections": [
+    {
+      "id": "general_search",
+      "label": "Search",
+      "group": "general",
+      "settings": [
+        {
+          "id": "general.search-suggestion-mode",
+          "label": "Search Suggestions",
+          "description": "Choose how content matches appear in the main search box",
+          "control": "select",
+          "options": ["off", "panel", "inline"],
+          "default": "off",
+          "keywords": ["Off", "Dropdown panel", "Inline hint", "inline"]
+        },
+        {
+          "id": "general.search-history",
+          "label": "Recent Search Terms",
+          "description": "Show and record queries that you submit from the search box",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["搜索历史", "recent search"]
+        },
+        {
+          "id": "general.clear-search-on-blur",
+          "label": "Clear Search on Hide or Blur",
+          "description": "Automatically clear the search box after the main window is hidden or loses focus",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["失焦", "隐藏", "清空搜索", "blur", "auto clear"]
+        },
+        {
+          "id": "general.clear-search-on-blur-seconds",
+          "label": "Clear Delay",
+          "description": "Seconds to wait after the window is hidden or loses focus before clearing the search box",
+          "control": "slider",
+          "options": [],
+          "default": 5,
+          "keywords": ["清空延迟", "延迟", "秒", "delay", "seconds"]
+        },
+        {
+          "id": "general.search-placeholder",
+          "label": "Search Box Hint",
+          "description": "Placeholder text of the main search box; leave empty to use the default",
+          "control": "text",
+          "options": [],
+          "default": "",
+          "keywords": ["提示文案", "占位", "placeholder", "hint"]
+        },
+        {
+          "id": "general.search-debounce-ms",
+          "label": "Search Debounce",
+          "description": "Wait after typing before searching; 0 disables auto-search so Enter triggers the search",
+          "control": "slider",
+          "options": [],
+          "default": 300,
+          "keywords": ["防抖", "延迟", "输入", "debounce", "delay", "latency", "ms"]
+        },
+        {
+          "id": "general.search-index-sync-mode",
+          "label": "Index Sync Mode",
+          "description": "How the search index follows clipboard record changes; changes take effect immediately",
+          "control": "select",
+          "options": ["lazy", "background"],
+          "default": "lazy",
+          "keywords": ["Sync on Search", "Background Sync", "索引同步", "index sync", "outbox"]
+        },
+        {
+          "id": "general.search-sort-rules",
+          "label": "general.search-sort-rules",
+          "description": "",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "general.search-page-size-limit",
+          "label": "general.search-page-size-limit",
+          "description": "",
+          "control": "slider",
+          "options": [],
+          "default": 500,
+          "keywords": []
+        },
+        {
+          "id": "general.search-page-size",
+          "label": "general.search-page-size",
+          "description": "",
+          "control": "slider",
+          "options": [],
+          "default": 100,
+          "keywords": []
+        },
+        {
+          "id": "general.search-cache-size",
+          "label": "general.search-cache-size",
+          "description": "",
+          "control": "slider",
+          "options": [],
+          "default": 500,
+          "keywords": []
+        },
+        {
+          "id": "general.search-cache-eviction",
+          "label": "general.search-cache-eviction",
+          "description": "",
+          "control": "select",
+          "options": [],
+          "default": "fifo",
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "general_items",
+      "label": "Items",
+      "group": "general",
+      "settings": [
+        {
+          "id": "general.card-actions-display",
+          "label": "Item Action Buttons",
+          "description": "Choose when quick action buttons appear on items",
+          "control": "select",
+          "options": ["hover", "always"],
+          "default": "hover",
+          "keywords": ["On hover or selection", "Always visible", "操作按钮", "actions"]
+        },
+        {
+          "id": "general.group-display-mode",
+          "label": "Group Tab Style",
+          "description": "Choose how the group/filter tabs are displayed",
+          "control": "select",
+          "options": ["iconText", "iconOnly", "textOnly"],
+          "default": "iconText",
+          "keywords": ["Icon + Text", "Icon only", "Text only", "分组", "group", "tab", "筛选"]
+        },
+        {
+          "id": "general.quick-copy-badge",
+          "label": "Quick Copy #N Marks",
+          "description": "Always show the #N marks on every item without focusing them first; the first nine items show Ctrl+1-Ctrl+9 quick copy marks",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["#N", "快速复制", "quick copy", "badge"]
+        },
+        {
+          "id": "general.pin-copied-to-top",
+          "label": "Move Copied Items Immediately",
+          "description": "Update history order immediately after a successful copy. Reloads still sort by recent use when disabled; search always follows its sort rules.",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["复制置顶", "move copied item"]
+        },
+        {
+          "id": "general.paste-cleaning",
+          "label": "Clean on Paste",
+          "description": "Trim surrounding whitespace, collapse repeated whitespace, and remove URL tracking parameters before pasting",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["清洗", "clean", "粘贴"]
+        },
+        {
+          "id": "general.double-click-paste",
+          "label": "Double-Click to Paste",
+          "description": "Double-click an item to paste it directly: formatted items paste with formatting, while plain text, images, and files paste as-is. Disable to open the detail panel on double-click instead",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["双击", "粘贴", "double click", "paste", "详情"]
+        },
+        {
+          "id": "general.show-secondary-text",
+          "label": "Show Secondary Text",
+          "description": "Show smaller preview text below list items",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["辅助文字", "preview", "secondary"]
+        },
+        {
+          "id": "general.max-text-lines",
+          "label": "Secondary Text Lines",
+          "description": "Maximum lines of secondary text on card",
+          "control": "slider",
+          "options": [],
+          "default": 3,
+          "keywords": ["行数", "lines", "preview"]
+        },
+        {
+          "id": "general.page-size",
+          "label": "general.page-size",
+          "description": "",
+          "control": "slider",
+          "options": [],
+          "default": 100,
+          "keywords": []
+        },
+        {
+          "id": "general.page-size-limit",
+          "label": "general.page-size-limit",
+          "description": "",
+          "control": "slider",
+          "options": [],
+          "default": 500,
+          "keywords": []
+        },
+        {
+          "id": "general.load-tolerance",
+          "label": "general.load-tolerance",
+          "description": "",
+          "control": "slider",
+          "options": [],
+          "default": 100,
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "general_window",
+      "label": "Window",
+      "group": "general",
+      "settings": [
+        {
+          "id": "general.window-transparency",
+          "label": "Window Opacity",
+          "description": "Applied to the window immediately",
+          "control": "slider",
+          "options": [],
+          "default": 95,
+          "keywords": ["透明", "opacity"]
+        },
+        {
+          "id": "general.window-effect",
+          "label": "Frosted Glass",
+          "description": "Windows: Acrylic/Mica; macOS: native materials. Linux blur depends on the compositor; opacity works independently.",
+          "control": "select",
+          "options": ["off", "acrylic", "mica"],
+          "default": "off",
+          "keywords": ["毛玻璃", "玻璃", "acrylic", "mica", "frosted", "blur"]
+        },
+        {
+          "id": "general.window-opacity-text",
+          "label": "Text Depends on Opacity",
+          "description": "When enabled, text fades together with the window opacity; when disabled, text stays fully opaque",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["文字", "text", "opacity"]
+        },
+        {
+          "id": "general.desktop-fullscreen",
+          "label": "Desktop Fullscreen Preview",
+          "description": "When enabled, uses the Fullscreen API to fill the physical screen. When disabled, preview within the app window only.",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["图片预览", "fullscreen"]
+        },
+        {
+          "id": "general.viewer-backdrop-opacity",
+          "label": "Viewer Backdrop Opacity",
+          "description": "Opacity of the backdrop when previewing images in fullscreen",
+          "control": "slider",
+          "options": [],
+          "default": 92,
+          "keywords": ["蒙版", "backdrop"]
+        },
+        {
+          "id": "general.remember-window-position",
+          "label": "Remember Window Position",
+          "description": "Restore the last window position on reopen",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["窗口位置", "window bounds"]
+        },
+        {
+          "id": "general.float-panel-position",
+          "label": "Float Panel Position",
+          "description": "",
+          "control": "select",
+          "options": ["topLeft", "topRight", "bottomLeft", "bottomRight", "center"],
+          "default": "bottomRight",
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "general_general",
+      "label": "General",
+      "group": "general",
+      "settings": [
+        {
+          "id": "general.language",
+          "label": "Language",
+          "description": "Interface display language; Auto follows the system locale",
+          "control": "select",
+          "options": ["system", "zh-CN", "en"],
+          "default": "system",
+          "keywords": ["Auto", "中文", "English", "locale"]
+        },
+        {
+          "id": "general.launch-at-startup",
+          "label": "Launch at Startup",
+          "description": "Start Clipboard automatically when you sign in",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["自动启动", "boot", "login"]
+        },
+        {
+          "id": "general.close-to-tray",
+          "label": "Close to System Tray",
+          "description": "Keep Clipboard running in the tray when the main window closes",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["托盘", "tray"]
+        },
+        {
+          "id": "general.recycle-bin",
+          "label": "Recycle Bin",
+          "description": "Move deleted items to recycle bin instead of permanent deletion",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["删除", "trash"]
+        },
+        {
+          "id": "general.replay-onboarding",
+          "label": "User Guide",
+          "description": "Replay the first-run onboarding to review core features and shortcuts",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["导引", "新手", "引导", "指南", "onboarding", "guide", "帮助", "help"]
+        },
+        {
+          "id": "general.toast-notifications",
+          "label": "Action Notifications",
+          "description": "Show Toast feedback after copy, favorite, delete, and other actions",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["提示", "toast"]
+        },
+        {
+          "id": "general.system-title-bar",
+          "label": "Use System Title Bar",
+          "description": "Use the operating system's native title bar",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["标题栏", "titlebar"]
+        },
+        {
+          "id": "general.settings-close-button",
+          "label": "Show Settings Close Button",
+          "description": "Show a close button in the settings title bar",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["关闭按钮", "Esc", "settings close"]
+        },
+        {
+          "id": "general.log-level",
+          "label": "Log Level",
+          "description": "Lowest severity written to the diagnostics log; lines below it are discarded",
+          "control": "select",
+          "options": ["error", "warn", "info", "debug"],
+          "default": "info",
+          "keywords": [
+            "Errors",
+            "Warnings",
+            "Info",
+            "Debug",
+            "日志",
+            "log",
+            "diagnostics",
+            "verbose"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "layout",
+      "label": "Layout",
+      "group": "appearance",
+      "settings": [
+        {
+          "id": "general.detail-display-mode",
+          "label": "Detail Display Mode",
+          "description": "Choose how the detail panel is displayed",
+          "control": "select",
+          "options": ["overlay", "split"],
+          "default": "overlay",
+          "keywords": ["Overlay Panel", "Split View", "详情面板", "detail panel"]
+        },
+        {
+          "id": "layout.card-padding-top",
+          "label": "Top Padding",
+          "description": "Whitespace at the top of cards",
+          "control": "slider",
+          "options": [],
+          "default": 3,
+          "keywords": []
+        },
+        {
+          "id": "layout.card-padding-bottom",
+          "label": "Bottom Padding",
+          "description": "Whitespace at the bottom of cards",
+          "control": "slider",
+          "options": [],
+          "default": 3,
+          "keywords": []
+        },
+        {
+          "id": "layout.card-gap",
+          "label": "Card Gap",
+          "description": "Vertical spacing between adjacent items",
+          "control": "slider",
+          "options": [],
+          "default": 2,
+          "keywords": []
+        },
+        {
+          "id": "layout.short-text-height",
+          "label": "Short Text Height",
+          "description": "Content height for single-line or no-preview items (excludes top/bottom padding)",
+          "control": "slider",
+          "options": [],
+          "default": 42,
+          "keywords": []
+        },
+        {
+          "id": "layout.tall-text-height",
+          "label": "Tall Text Height",
+          "description": "Content height for multi-line items with preview (excludes top/bottom padding)",
+          "control": "slider",
+          "options": [],
+          "default": 42,
+          "keywords": []
+        },
+        {
+          "id": "layout.image-height",
+          "label": "Image Height",
+          "description": "Content height for image items (excludes top/bottom padding)",
+          "control": "slider",
+          "options": [],
+          "default": 80,
+          "keywords": []
+        },
+        {
+          "id": "layout.search-height",
+          "label": "Search Box Height",
+          "description": "Height of the search input box",
+          "control": "slider",
+          "options": [],
+          "default": 30,
+          "keywords": []
+        },
+        {
+          "id": "layout.card-border-radius",
+          "label": "Card Border Radius",
+          "description": "Corner radius of cards",
+          "control": "slider",
+          "options": [],
+          "default": 5,
+          "keywords": ["圆角", "radius"]
+        }
+      ]
+    },
+    {
+      "id": "font",
+      "label": "Font",
+      "group": "appearance",
+      "settings": [
+        {
+          "id": "font.family",
+          "label": "Interface Font",
+          "description": "Switch the interface font family; code previews keep their dedicated mono font",
+          "control": "select",
+          "options": ["mono", "system"],
+          "default": "mono",
+          "keywords": ["字体族", "等宽", "系统字体", "font family", "mono", "system ui"]
+        },
+        {
+          "id": "font.base",
+          "label": "Primary Text",
+          "description": "Font size for settings titles, detail panel body text, etc.",
+          "control": "slider",
+          "options": [],
+          "default": 14,
+          "keywords": ["界面基础", "base font", "基础字号"]
+        },
+        {
+          "id": "font.secondary",
+          "label": "Secondary Text",
+          "description": "Font size for timestamps, source names, and other auxiliary info",
+          "control": "slider",
+          "options": [],
+          "default": 11,
+          "keywords": ["描述文字", "secondary font", "描述字号"]
+        },
+        {
+          "id": "font.tiny",
+          "label": "Tiny Text",
+          "description": "Font size for breadcrumbs, save prompts, and other smallest text",
+          "control": "slider",
+          "options": [],
+          "default": 10,
+          "keywords": ["备注文字", "tiny font", "备注字号"]
+        },
+        {
+          "id": "font.search",
+          "label": "Search Font Size",
+          "description": "Font size of the search input box",
+          "control": "slider",
+          "options": [],
+          "default": 20,
+          "keywords": ["搜索框字体", "search font", "搜索字号"]
+        },
+        {
+          "id": "font.card-title",
+          "label": "Title",
+          "description": "Font size for item titles on list cards",
+          "control": "slider",
+          "options": [],
+          "default": 13,
+          "keywords": ["条目标题", "card title font", "标题字号"]
+        },
+        {
+          "id": "font.card-preview",
+          "label": "Preview",
+          "description": "Font size for item preview content on list cards",
+          "control": "slider",
+          "options": [],
+          "default": 11,
+          "keywords": ["条目辅助文字", "card preview font", "辅助字号"]
+        }
+      ]
+    },
+    {
+      "id": "theme",
+      "label": "Theme",
+      "group": "appearance",
+      "settings": [
+        {
+          "id": "general.theme",
+          "label": "Theme",
+          "description": "Only dark theme is supported",
+          "control": "select",
+          "options": ["system", "dark", "light", "custom"],
+          "default": "system",
+          "keywords": ["Follow system", "Dark", "Light", "外观"]
+        },
+        {
+          "id": "theme.code-theme",
+          "label": "Code Highlight Theme",
+          "description": "",
+          "control": "select",
+          "options": ["auto", "vs-dark", "one-dark", "github-light", "solarized-light"],
+          "default": "auto",
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "custom_css",
+      "label": "Custom CSS",
+      "group": "appearance",
+      "settings": [
+        {
+          "id": "appearance.custom-css",
+          "label": "Custom CSS",
+          "description": "Override built-in appearance with your own stylesheet.",
+          "control": "text",
+          "options": [],
+          "default": "",
+          "keywords": ["CSS", "自定义样式", "stylesheet", "覆盖", "override"]
+        }
+      ]
+    },
+    {
+      "id": "icons",
+      "label": "Icons",
+      "group": "appearance",
+      "settings": [
+        {
+          "id": "general.color-icons",
+          "label": "Color Icons",
+          "description": "Render interface icons with per-icon colors instead of monochrome",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["彩色", "彩色图标", "单色", "图标颜色", "icons", "color"]
+        },
+        {
+          "id": "general.icon-colors",
+          "label": "Icon Colors",
+          "description": "Customize the color of every interface icon; empty values fall back to the built-in palette",
+          "control": "color",
+          "options": [],
+          "default": null,
+          "keywords": ["图标颜色", "每图标", "icon colors", "palette", "color"]
+        }
+      ]
+    },
+    {
+      "id": "capture",
+      "label": "Ignored Applications",
+      "group": "capture",
+      "settings": [
+        {
+          "id": "general.max-text-capture-size",
+          "label": "Text Capture Size Limit",
+          "description": "Plain text, HTML, and RTF content larger than this size is not captured",
+          "control": "number",
+          "options": ["byte", "KB", "MB", "GB"],
+          "default": 500000,
+          "keywords": ["捕获", "文本", "纯文本", "上限", "大小", "长度", "capture", "size", "limit"]
+        },
+        {
+          "id": "capture.ignored-applications",
+          "label": "Ignored Applications",
+          "description": "Clipboard content from ignored applications will not enter history, file storage, OCR queue, or search index.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": [
+            "Available to ignore",
+            "Currently ignored",
+            "Add app name manually",
+            "应用过滤"
+          ]
+        },
+        {
+          "id": "storage.max-file-copy-size",
+          "label": "Max File Copy Size",
+          "description": "Files larger than this keep their original path without creating a managed copy",
+          "control": "number",
+          "options": ["byte", "KB", "MB", "GB"],
+          "default": 104857600,
+          "keywords": ["文件大小", "copy limit"]
+        }
+      ]
+    },
+    {
+      "id": "capture_source",
+      "label": "Web source",
+      "group": "capture",
+      "settings": [
+        {
+          "id": "capture.sourceMapping",
+          "label": "Web source mapping",
+          "description": "Map browser page titles and domains to short display names shown on cards and details. Rules are your own; nothing is built in.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["来源", "网页", "域名", "标题", "web", "source", "domain"]
+        }
+      ]
+    },
+    {
+      "id": "capture_privacy",
+      "label": "Sensitive Content Filtering",
+      "group": "capture",
+      "settings": [
+        {
+          "id": "recording.pause",
+          "label": "Clipboard Recording",
+          "description": "No new clipboard content is captured while paused; existing history is unchanged.",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["Pause recording", "Resume recording"]
+        },
+        {
+          "id": "capture.local-only",
+          "label": "Local-only mode",
+          "description": "When enabled the app makes no outbound network requests (such as version checks).",
+          "control": "toggle",
+          "options": [],
+          "default": true,
+          "keywords": ["隐私", "网络", "离线", "privacy"]
+        },
+        {
+          "id": "capture.sensitive-patterns",
+          "label": "Sensitive content patterns",
+          "description": "Clipboard text matching any of these regular expressions is not recorded. One pattern per line; leave empty to disable.",
+          "control": "text",
+          "options": [],
+          "default": null,
+          "keywords": ["敏感内容过滤", "正则", "regex"]
+        }
+      ]
+    },
+    {
+      "id": "capture_icons",
+      "label": "App Icons",
+      "group": "capture",
+      "settings": [
+        {
+          "id": "capture.icon-cache",
+          "label": "App Icons",
+          "description": "Extracted icon files from source applications. Select and delete as needed.",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["Manage Icon Cache", "Replace Icon", "图标缓存", "替换图标"]
+        }
+      ]
+    },
+    {
+      "id": "storage_paths",
+      "label": "Storage Paths",
+      "group": "storage",
+      "settings": [
+        {
+          "id": "storage.config-file",
+          "label": "General Configuration",
+          "description": "General settings (except shortcuts) are written to this JSON. Shortcuts are saved separately in keyboard.json.",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["conf.json", "配置路径"]
+        },
+        {
+          "id": "storage.data-directory",
+          "label": "Data Directory",
+          "description": "A unified storage subdirectory structure is always created under the selected directory.",
+          "control": "path",
+          "options": [],
+          "default": null,
+          "keywords": ["storage path", "自定义目录"]
+        },
+        {
+          "id": "storage.resource-directories",
+          "label": "Independent Resource Directories",
+          "description": "Set separate screenshot and managed-file directories, or leave them empty to use the data-directory defaults. Custom roots must be empty or already marked as Clipboard-owned; unconfirmed roots skip orphan cleanup.",
+          "control": "path",
+          "options": [],
+          "default": null,
+          "keywords": ["Screenshot Storage Directory", "Managed File Directory", "图片目录"]
+        },
+        {
+          "id": "storage.directory-tree",
+          "label": "Directory Structure",
+          "description": "The search index is placed in the same directory as the database as derived data.",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["目录结构", "文件布局"]
+        },
+        {
+          "id": "storage.ownership-marker",
+          "label": "Ownership Marker",
+          "description": "",
+          "control": "toggle",
+          "options": [],
+          "default": null,
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "storage_limits",
+      "label": "Limits & Cleanup",
+      "group": "storage",
+      "settings": [
+        {
+          "id": "storage.retention-period",
+          "label": "Retention Period",
+          "description": "Records older than this will be auto-cleaned",
+          "control": "number",
+          "options": [],
+          "default": 30,
+          "keywords": ["历史保留", "retention"]
+        },
+        {
+          "id": "storage.max-item-count",
+          "label": "Max Item Count",
+          "description": "Old records will be deleted when exceeded",
+          "control": "number",
+          "options": [],
+          "default": 10000,
+          "keywords": ["容量上限", "history limit"]
+        },
+        {
+          "id": "storage.recycle-bin-days",
+          "label": "Recycle Bin Days",
+          "description": "Days deleted records stay in recycle bin",
+          "control": "number",
+          "options": [],
+          "default": 7,
+          "keywords": ["回收站保留", "trash retention"]
+        },
+        {
+          "id": "storage.delete-by-kind",
+          "label": "Permanently Delete by Type",
+          "description": "Remove non-favorite data for one content type. Active items and items in Trash are included.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Text", "Link", "Image", "File", "分类删除", "permanent delete"]
+        }
+      ]
+    },
+    {
+      "id": "storage_tools",
+      "label": "Maintenance",
+      "group": "storage",
+      "settings": [
+        {
+          "id": "storage.search-index",
+          "label": "Full-Text Search Index",
+          "description": "The Chinese N-gram index is derived from SQLite data and can be safely rebuilt at any time.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Rebuild Index", "Tantivy", "索引重建"]
+        },
+        {
+          "id": "storage.database-maintenance",
+          "label": "Database Maintenance",
+          "description": "Check database integrity and attempt repairs",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["修复数据库", "SQLite", "integrity"]
+        },
+        {
+          "id": "storage.import-data",
+          "label": "Import",
+          "description": "Import clipboard records from a backup file.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Import", "Import…", "备份", "backup", "PPaste"]
+        },
+        {
+          "id": "storage.resource-backup",
+          "label": "Portable resource backup",
+          "description": "Includes all active records, rich text, tags and original image/file bytes. Excludes settings, recycle bin and derived previews. Missing resources stop the backup. Restore keeps existing records and skips duplicate content.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["资源备份", "校验", "恢复", "backup", "restore", "checksum"]
+        },
+        {
+          "id": "storage.export-data",
+          "label": "Export",
+          "description": "Export clipboard records.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": [
+            "Export",
+            "Export…",
+            "Include favorites",
+            "Favorites",
+            "Content types",
+            "Date range",
+            "JSON",
+            "CSV",
+            "Plain Text",
+            "plain text",
+            "收藏",
+            "内容类型",
+            "日期范围",
+            "favorites",
+            "content type",
+            "date range"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sync_cloud",
+      "label": "Cloud",
+      "group": "sync",
+      "settings": [
+        {
+          "id": "sync.provider",
+          "label": "Sync",
+          "description": "",
+          "control": "select",
+          "options": [],
+          "default": "off",
+          "keywords": []
+        },
+        {
+          "id": "sync.encryption",
+          "label": "Encryption Password",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "sync.auto-sync",
+          "label": "Auto Sync",
+          "description": "",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": []
+        },
+        {
+          "id": "sync.auto-interval",
+          "label": "Sync Interval",
+          "description": "",
+          "control": "number",
+          "options": [],
+          "default": 300,
+          "keywords": []
+        },
+        {
+          "id": "sync.now",
+          "label": "Sync Now",
+          "description": "",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "sync_advanced",
+      "label": "Advanced",
+      "group": "sync",
+      "settings": [
+        {
+          "id": "sync.resource-gc",
+          "label": "Remote Resource References",
+          "description": "",
+          "control": "select",
+          "options": [],
+          "default": "off",
+          "keywords": []
+        },
+        {
+          "id": "sync.segment-max-entries",
+          "label": "Max Entries per Segment",
+          "description": "",
+          "control": "number",
+          "options": [],
+          "default": 512,
+          "keywords": []
+        },
+        {
+          "id": "sync.max-image-bytes",
+          "label": "Max Image Bytes",
+          "description": "",
+          "control": "size",
+          "options": [],
+          "default": 5242880,
+          "keywords": []
+        },
+        {
+          "id": "sync.max-file-bytes",
+          "label": "Max File Bytes",
+          "description": "",
+          "control": "size",
+          "options": [],
+          "default": 10485760,
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "sync_s3",
+      "label": "S3",
+      "group": "sync",
+      "settings": [
+        {
+          "id": "sync.test-connection",
+          "label": "Test Connection",
+          "description": "",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "sync.s3-endpoint",
+          "label": "Service Endpoint",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "sync.s3-remote-path",
+          "label": "Object Prefix",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": "clipboard-sync",
+          "keywords": []
+        },
+        {
+          "id": "sync.s3-region",
+          "label": "Region",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": "us-east-1",
+          "keywords": []
+        },
+        {
+          "id": "sync.s3-bucket",
+          "label": "Bucket",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "sync.s3-access-key",
+          "label": "Access Key",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "sync.s3-secret-key",
+          "label": "Secret Key",
+          "description": "",
+          "control": "text",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "sync.rotate",
+          "label": "Rotate Sync Password",
+          "description": "",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": []
+        }
+      ]
+    },
+    {
+      "id": "keyboard_item",
+      "label": "Item Actions",
+      "group": "keyboard",
+      "settings": [
+        {
+          "id": "keyboard.copy-item",
+          "label": "Copy Item",
+          "description": "Copy the selected item to clipboard",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+C", "copy"]
+        },
+        {
+          "id": "keyboard.delete-item",
+          "label": "Delete Item",
+          "description": "Delete the selected item",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+D", "delete"]
+        },
+        {
+          "id": "keyboard.favorite-item",
+          "label": "Favorite Item",
+          "description": "Favorite or unfavorite the current item",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+G", "favorite"]
+        },
+        {
+          "id": "keyboard.find-in-detail",
+          "label": "Find in Detail",
+          "description": "Find the current item in the detail panel (Ctrl+F)",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+F", "find", "查找"]
+        },
+        {
+          "id": "keyboard.open-detail",
+          "label": "View Detail",
+          "description": "Preview the details of the current item",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+E", "Space", "view", "详情"]
+        },
+        {
+          "id": "keyboard.select-all",
+          "label": "Select All",
+          "description": "Select all items in the list",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+A", "select"]
+        },
+        {
+          "id": "keyboard.quick-paste",
+          "label": "Quick paste current item",
+          "description": "Quick paste the current item to the last active window",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["quickPaste", "快速粘贴"]
+        }
+      ]
+    },
+    {
+      "id": "keyboard_quick",
+      "label": "Quick Copy",
+      "group": "keyboard",
+      "settings": [
+        {
+          "id": "keyboard.quick-copy",
+          "label": "Quick copy item N",
+          "description": "Set shortcuts that quick-copy the first 9 items; default Ctrl+1~9",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Ctrl+1", "quickCopy", "快速复制"]
+        }
+      ]
+    },
+    {
+      "id": "keyboard_system",
+      "label": "Global",
+      "group": "keyboard",
+      "settings": [
+        {
+          "id": "keyboard.config-file",
+          "label": "Independent Shortcut Configuration",
+          "description": "General settings and shortcuts are saved in separate files and are not migrated when switching data directories.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["keyboard.json", "配置文件"]
+        },
+        {
+          "id": "keyboard.toggle-window",
+          "label": "Toggle or hide main window",
+          "description": "Show or hide the main window",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["toggleWindow", "toggle", "热键"]
+        },
+        {
+          "id": "keyboard.toggle-float-panel",
+          "label": "Toggle or hide float panel",
+          "description": "Show or hide the float panel",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["toggleFloatPanel", "悬浮", "float"]
+        }
+      ]
+    },
+    {
+      "id": "keyboard_switch",
+      "label": "Switch",
+      "group": "keyboard",
+      "settings": [
+        {
+          "id": "keyboard.move-selection-up",
+          "label": "Move Selection Up",
+          "description": "Move the selection up or down",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Arrowup", "up", "上移"]
+        },
+        {
+          "id": "keyboard.move-selection-down",
+          "label": "Move Selection Down",
+          "description": "Move the selection up or down",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Arrowdown", "down", "下移"]
+        },
+        {
+          "id": "keyboard.switch-filter-next",
+          "label": "Switch to Next Filter",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+Arrowright", "next", "下一个"]
+        },
+        {
+          "id": "keyboard.switch-filter-prev",
+          "label": "Switch to Previous Filter",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+Arrowleft", "prev", "上一个"]
+        },
+        {
+          "id": "keyboard.switch-filter-all",
+          "label": "Switch to All",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+1"]
+        },
+        {
+          "id": "keyboard.switch-filter-text",
+          "label": "Switch to Text",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+2"]
+        },
+        {
+          "id": "keyboard.switch-filter-link",
+          "label": "Switch to Link",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+3"]
+        },
+        {
+          "id": "keyboard.switch-filter-image",
+          "label": "Switch to Image",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+4"]
+        },
+        {
+          "id": "keyboard.switch-filter-file",
+          "label": "Switch to File",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+5"]
+        },
+        {
+          "id": "keyboard.switch-filter-favorite",
+          "label": "Switch to Favorite",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+6"]
+        },
+        {
+          "id": "keyboard.switch-filter-deleted",
+          "label": "Switch to Deleted",
+          "description": "Switch to the previous or next category filter",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Alt+7"]
+        }
+      ]
+    },
+    {
+      "id": "keyboard_float",
+      "label": "Float Panel",
+      "group": "keyboard",
+      "settings": [
+        {
+          "id": "keyboard.float-click-left",
+          "label": "Left click item",
+          "description": "Action when left-clicking a float panel item",
+          "control": "select",
+          "options": ["none", "copy", "copyPaste", "favorite", "detail", "delete"],
+          "default": "copy",
+          "keywords": ["左键", "悬浮", "float", "left click"]
+        },
+        {
+          "id": "keyboard.float-click-right",
+          "label": "Right click item",
+          "description": "Action when right-clicking a float panel item",
+          "control": "select",
+          "options": ["none", "copy", "copyPaste", "favorite", "detail", "delete"],
+          "default": "none",
+          "keywords": ["右键", "悬浮", "float", "right click"]
+        },
+        {
+          "id": "keyboard.float-click-middle",
+          "label": "Middle click item",
+          "description": "Action when middle-clicking a float panel item",
+          "control": "select",
+          "options": ["none", "copy", "copyPaste", "favorite", "detail", "delete"],
+          "default": "none",
+          "keywords": ["中键", "悬浮", "float", "middle click"]
+        }
+      ]
+    },
+    {
+      "id": "tags",
+      "label": "Manage tags",
+      "group": "tags",
+      "settings": [
+        {
+          "id": "tags.manage",
+          "label": "Manage all clipboard tags",
+          "description": "Manage every tag across your clipboard items: rename, delete, or recolor in bulk.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["Tags", "Tags", "标签管理", "重命名", "删除", "颜色"]
+        }
+      ]
+    },
+    {
+      "id": "tags_rules",
+      "label": "Auto-tag rules",
+      "group": "tags",
+      "settings": [
+        {
+          "id": "tags.autoTagRules",
+          "label": "Auto-tag rules",
+          "description": "Tag new captures automatically when their text matches a pattern. Rules are your own; nothing is built in.",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": ["自动标签", "规则", "正则", "采集", "打标", "auto tag", "regex", "pattern"]
+        },
+        {
+          "id": "tags.auto-tag-preview",
+          "label": "Test current rules",
+          "description": "Pattern, source and type conditions must all match. Leave a condition blank to ignore it. Media rules match the title.",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["来源", "类型", "预览", "source", "type", "sample"]
+        },
+        {
+          "id": "tags.auto-tag-history",
+          "label": "Apply to history",
+          "description": "Preview current rules, including unsaved edits. Adds tags to active records and keeps existing tags. Counts may change before application.",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["历史标签", "批量", "history", "auto tag"]
+        }
+      ]
+    },
+    {
+      "id": "ocr",
+      "label": "OCR",
+      "group": "ocr",
+      "settings": [
+        {
+          "id": "ocr.engine",
+          "label": "OCR Engine",
+          "description": "Switch the text recognition engine between PP-OCRv6 and Tesseract",
+          "control": "select",
+          "options": ["ppocr", "tesseract"],
+          "default": "ppocr",
+          "keywords": ["ppocr", "tesseract", "文字识别"]
+        },
+        {
+          "id": "ocr.model",
+          "label": "OCR Model",
+          "description": "Download, install, and apply the tiny, small, or medium model",
+          "control": "select",
+          "options": ["tiny", "small", "medium"],
+          "default": "small",
+          "keywords": ["模型规格", "download", "tiny", "small", "medium"]
+        },
+        {
+          "id": "ocr.score-threshold",
+          "label": "Score Threshold (score)",
+          "description": "Tune the text region detection score to control candidate regions",
+          "control": "slider",
+          "options": [],
+          "default": 0.3,
+          "keywords": ["检测参数", "score threshold"]
+        },
+        {
+          "id": "ocr.box-threshold",
+          "label": "Box Threshold (box)",
+          "description": "Tune the text box detection threshold to control candidate regions",
+          "control": "slider",
+          "options": [],
+          "default": 0.6,
+          "keywords": ["检测参数", "box threshold"]
+        },
+        {
+          "id": "ocr.unclip-ratio",
+          "label": "Unclip Ratio (unclip)",
+          "description": "Adjust detection region looseness and space merging",
+          "control": "slider",
+          "options": [],
+          "default": 1.5,
+          "keywords": ["检测参数", "unclip ratio"]
+        },
+        {
+          "id": "ocr.idle-release",
+          "label": "Engine Idle Release",
+          "description": "Free the PP-OCR session memory after this much idle time; rebuilt on the next recognition",
+          "control": "select",
+          "options": ["0", "30", "60", "180", "300", "600", "4294967295"],
+          "default": 600,
+          "keywords": ["空闲卸载", "内存", "释放", "idle release"]
+        },
+        {
+          "id": "ocr.task-status",
+          "label": "Task Status",
+          "description": "Current OCR queue and recognition statistics",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["OCR Tasks", "Pending", "OCR 队列"]
+        }
+      ]
+    },
+    {
+      "id": "statistics",
+      "label": "Statistics",
+      "group": "statistics",
+      "settings": [
+        {
+          "id": "statistics.storage.total-records",
+          "label": "Total Records",
+          "description": "All records in database",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.storage.text",
+          "label": "Text",
+          "description": "Plain text record count",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.storage.links",
+          "label": "Link",
+          "description": "Link record count",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.storage.images",
+          "label": "Image",
+          "description": "Hosted images count and size",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.storage.files",
+          "label": "File",
+          "description": "Hosted files count and size",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.storage.database",
+          "label": "Database",
+          "description": "SQLite database file size",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["Database Size"]
+        },
+        {
+          "id": "statistics.storage.search-index",
+          "label": "Search Index Size",
+          "description": "Size of the index files used for full-text search",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["Search Index Size", "Tantivy"]
+        },
+        {
+          "id": "statistics.performance.startup-total",
+          "label": "Total Startup Time",
+          "description": "Time for app to complete initialization",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["startup", "启动性能"]
+        },
+        {
+          "id": "statistics.performance.database-open",
+          "label": "Database Open",
+          "description": "Time to open local SQLite database",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.performance.search-init",
+          "label": "Search Initialization",
+          "description": "Time to load search index",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.performance.uptime",
+          "label": "Uptime",
+          "description": "How long this app process has been running",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["uptime"]
+        },
+        {
+          "id": "statistics.performance.peak-memory",
+          "label": "Peak Memory",
+          "description": "Highest memory usage during process lifetime",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["peak memory"]
+        },
+        {
+          "id": "statistics.performance.search-input",
+          "label": "Search input to display",
+          "description": "Includes debounce, query and an approximate rendered-frame boundary. Recent 1,000 visible, completed text searches; durations only, kept in memory.",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["input paint latency", "输入 显示 耗时"]
+        },
+        {
+          "id": "statistics.performance.search-count",
+          "label": "Search Count",
+          "description": "Number of searches included in latency stats",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": []
+        },
+        {
+          "id": "statistics.performance.search-average",
+          "label": "Avg Search Time",
+          "description": "Average latency of all recorded searches",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["average latency"]
+        },
+        {
+          "id": "statistics.performance.search-p95",
+          "label": "P95 Search Time",
+          "description": "95% of searches complete within this time",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["p95 latency"]
+        },
+        {
+          "id": "statistics.performance.search-p99",
+          "label": "P99 Search Time",
+          "description": "99% of searches complete within this time",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["p99 latency"]
+        },
+        {
+          "id": "statistics.memory.current-working-set",
+          "label": "Rust Main Process Working Set",
+          "description": "Main process resident memory, including shared pages; not the whole app's physical usage",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["working set", "shared pages", "主进程内存", "共享页"]
+        },
+        {
+          "id": "statistics.memory.current-private-bytes",
+          "label": "Rust Main Process Private Commit",
+          "description": "Private committed memory that is not necessarily resident; useful for tracking growth",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["private bytes", "private commit", "私有提交"]
+        },
+        {
+          "id": "statistics.memory.process-group-private-working-set",
+          "label": "App Process Group Private Resident",
+          "description": "Private resident memory across the main and Settings/WebView child processes, excluding shareable pages",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["private working set", "private resident", "私有驻留", "应用内存"]
+        },
+        {
+          "id": "statistics.memory.process-group-working-set",
+          "label": "App Process Group Working Set (Diagnostic)",
+          "description": "Sum across the main and Settings/WebView child processes; includes shared pages that WebView processes may count more than once",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": [
+            "process group",
+            "WebView",
+            "working set",
+            "shared pages",
+            "共享页",
+            "重复计入"
+          ]
+        },
+        {
+          "id": "statistics.memory.system-available",
+          "label": "System Available Memory",
+          "description": "Physical memory on this machine available for the app to continue using",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["available memory", "物理内存"]
+        },
+        {
+          "id": "statistics.memory.javascript-heap",
+          "label": "Settings WebView JS Heap",
+          "description": "Only this Settings WebView, not the entire app process",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["JavaScript heap", "浏览器内存"]
+        },
+        {
+          "id": "statistics.memory.process-details",
+          "label": "Process Detail",
+          "description": "Private resident and shared-page-inclusive working set side by side for locating a specific child process",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["PID", "process details"]
+        },
+        {
+          "id": "statistics.memory.ocr-model",
+          "label": "OCR Model",
+          "description": "View OCR engine, model size, model file count, and disk usage",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["model memory", "模型占用"]
+        }
+      ]
+    },
+    {
+      "id": "about",
+      "label": "App version and update checks",
+      "group": "about",
+      "settings": [
+        {
+          "id": "about.update",
+          "label": "Check for Updates",
+          "description": "Checks the selected source for a newer version",
+          "control": "custom",
+          "options": [],
+          "default": null,
+          "keywords": [
+            "GitHub",
+            "GitCode",
+            "检查更新",
+            "升级",
+            "版本",
+            "update",
+            "upgrade",
+            "更新来源",
+            "source"
+          ]
+        },
+        {
+          "id": "about.info",
+          "label": "App version and update checks",
+          "description": "App version and update checks",
+          "control": "info",
+          "options": [],
+          "default": null,
+          "keywords": ["版本", "version", "关于", "程序位置", "位置", "location", "executable"]
+        },
+        {
+          "id": "about.devtools",
+          "label": "Developer Tools",
+          "description": "When enabled, press F12 in any window to open the WebView developer console.",
+          "control": "toggle",
+          "options": [],
+          "default": false,
+          "keywords": ["F12", "devtools", "开发者工具", "控制台", "console"]
+        }
+      ]
+    }
+  ]
+}

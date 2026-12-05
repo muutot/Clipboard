@@ -131,7 +131,14 @@ fn detail_pane(
     entry: &clipboard_core::settings_registry::SectionEntry,
     palette: Palette,
 ) -> El {
-    let settings = &entry.panel.settings;
+    // Prefer the generated inventory (all 163 fields) over the small hand-written registry.
+    let inventory_fields = state
+        .inventory
+        .section(entry.id)
+        .map(|section| section.settings.clone());
+    let field_count = inventory_fields
+        .as_ref()
+        .map_or(entry.panel.settings.len(), Vec::len);
     col()
         .key("settings-detail")
         .w_full()
@@ -154,12 +161,24 @@ fn detail_pane(
             .color(palette.text_muted),
         )
         .child(
-            text(format!("{} settings", settings.len()))
+            text(format!("{field_count} settings"))
                 .key("settings-count")
                 .font(type_::LABEL)
                 .color(palette.text_faint),
         )
-        .children(settings.iter().map(|setting| setting_row(state, setting, palette)))
+        .children({
+            let rows: Vec<El> = if let Some(fields) = &inventory_fields {
+                fields.iter().map(|field| field_row(state, field, palette)).collect()
+            } else {
+                entry
+                    .panel
+                    .settings
+                    .iter()
+                    .map(|setting| setting_row(state, setting, palette))
+                    .collect()
+            };
+            rows
+        })
         .child(if entry.id == "custom_css" {
             col()
                 .key("theme-pack-editor")
@@ -226,7 +245,7 @@ fn detail_pane(
             el().key("theme-editor-hidden")
         })
         .child(
-            text(if settings.is_empty() {
+            text(if field_count == 0 {
                 "This section has no typed settings in the preview yet."
             } else {
                 "Values are editable through the typed schema; persistence lands with the full panel migration."
@@ -287,6 +306,134 @@ pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
                 .font(type_::LABEL)
                 .color(palette.text_muted),
         })
+}
+
+/// Renders one field from the generated 163-field inventory. Read-only `info`/`custom` fields are
+/// shown as text; editable fields use the same type-appropriate editors as `setting_row`.
+fn field_row(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    if !field.is_editable() {
+        return row()
+            .key(format!("field-{}", field.id))
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                text(&field.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .min_w(180.0),
+            )
+            .child(
+                text(if field.control == "info" {
+                    "info"
+                } else {
+                    "action"
+                })
+                .font(type_::LABEL)
+                .color(palette.text_faint),
+            );
+    }
+
+    let default = field.default.clone().unwrap_or(serde_json::json!(null));
+    let value = state.settings_values.get(&field.id, &default);
+    let id = field.id.clone();
+    let label = field.label.clone();
+    let editor = match field.control.as_str() {
+        "toggle" => {
+            let on = value.as_bool().unwrap_or(false);
+            let text_value = if on { "On" } else { "Off" };
+            let id = id.clone();
+            row()
+                .key(format!("{id}-toggle"))
+                .role("button")
+                .label(format!("{label}: {text_value}"))
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(if on {
+                    palette.accent
+                } else {
+                    palette.surface_bg
+                })
+                .on_press_tx(move |state: &mut State, _| {
+                    let next = !state
+                        .settings_values
+                        .get(&id, &serde_json::json!(false))
+                        .as_bool()
+                        .unwrap_or(false);
+                    state
+                        .settings_values
+                        .set(id.clone(), serde_json::json!(next));
+                    let _ = state.save_settings();
+                })
+                .child(
+                    text(text_value)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary),
+                )
+        }
+        "select" => {
+            let current = value.as_str().unwrap_or("").to_owned();
+            let options = field.options.clone();
+            let id = id.clone();
+            row()
+                .key(format!("{id}-select"))
+                .role("button")
+                .label(format!("{label}: {current}"))
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(palette.surface_bg)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |state: &mut State, _| {
+                    if options.is_empty() {
+                        return;
+                    }
+                    let current = state
+                        .settings_values
+                        .get(&id, &serde_json::json!(options[0].clone()))
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let next = options
+                        .iter()
+                        .position(|option| *option == current)
+                        .map_or(options[0].clone(), |index| {
+                            options[(index + 1) % options.len()].clone()
+                        });
+                    state
+                        .settings_values
+                        .set(id.clone(), serde_json::json!(next));
+                    let _ = state.save_settings();
+                })
+                .child(text(current).font(type_::LABEL).color(palette.text_primary))
+        }
+        _ => row().key(format!("{id}-value")).child(
+            text(format!("{value}"))
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .wrap(),
+        ),
+    };
+
+    row()
+        .key(format!("field-{id}"))
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            text(label)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .min_w(180.0),
+        )
+        .child(editor)
 }
 
 /// One setting row with an editor appropriate to its control type. Values are validated by
