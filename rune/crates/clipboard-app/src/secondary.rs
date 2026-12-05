@@ -68,7 +68,7 @@ fn top_bar(state: &State, palette: Palette) -> El {
         .child(
             el().key("settings-brand")
                 .size(20.0, 20.0)
-                .radius(6.0)
+                .radius(9.0)
                 .fill(palette.accent),
         )
         .child(
@@ -95,7 +95,7 @@ fn top_bar(state: &State, palette: Palette) -> El {
                 .label("Search settings")
                 .w(220.0)
                 .h(28.0)
-                .px(8.0)
+                .px(10.0)
                 .radius(6.0)
                 .fill(palette.input_bg)
                 .color(palette.text_primary)
@@ -150,7 +150,7 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
                     .key(format!("nav-group-{}", entry.section.as_str()))
                     .w_full()
                     .h(NAV_GROUP_HEIGHT)
-                    .px(8.0)
+                    .px(5.0)
                     .center_y()
                     .child(
                         text(entry.section.as_str().to_ascii_uppercase())
@@ -171,15 +171,18 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
                 .h(NAV_ROW_HEIGHT)
                 .px(10.0)
                 .center_y()
-                .radius(5.0)
+                .radius(6.0)
                 .fill(if active {
                     palette.hover_bg
                 } else {
-                    palette.card_bg
+                    // Tauri: `.settings-primary-nav button { background: transparent }` over the
+                    // `--surface-bg` sidebar, so match the sidebar surface at rest.
+                    palette.surface_bg
                 })
                 .on_press(move |state: &mut State| state.settings.section = index)
                 .child(text(entry.label).font(type_::LABEL).color(if active {
-                    palette.accent
+                    // Tauri active rows use `--text-primary`, not the product accent.
+                    palette.text_primary
                 } else {
                     palette.text_secondary
                 })),
@@ -198,11 +201,13 @@ fn nav_pane(state: &State, entries: &[SectionEntry], selected: usize, palette: P
     col()
         .key("settings-nav")
         .w(NAV_WIDTH)
-        .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .gap(2.0)
-        .px(8.0)
-        .py(10.0)
+        // Tauri `.settings-sidebar`: `padding: 16px 12px 13px`.
+        .px(12.0)
+        .pt(16.0)
+        .pb(13.0)
         .fill(palette.surface_bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], palette.border_subtle)
         .child(
@@ -254,8 +259,10 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                 .key("settings-detail-header")
                 .w_full()
                 .gap(6.0)
+                // Tauri `.settings-section-header`: `padding: 13px 18px 12px`.
                 .px(18.0)
-                .py(12.0)
+                .pt(13.0)
+                .pb(12.0)
                 .child(
                     row()
                         .key("settings-breadcrumb-row")
@@ -294,8 +301,10 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(8.0)
-                .px(16.0)
-                .py(12.0)
+                // Tauri `.settings-scroll`: `padding: 14px 18px 48px`.
+                .px(18.0)
+                .pt(14.0)
+                .pb(48.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -995,9 +1004,10 @@ fn setting_card_with(key: &str, content: El, palette: Palette) -> El {
     row()
         .key(key)
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .radius(8.0)
+        // Tauri `.setting-card`: `padding: 6px 13px`, `--settings-card-radius: 9px`.
+        .px(13.0)
+        .py(6.0)
+        .radius(9.0)
         .fill(palette.card_bg)
         .border(1.0, palette.border_subtle)
         .child(content)
