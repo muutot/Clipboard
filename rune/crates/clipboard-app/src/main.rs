@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+mod api;
+mod cli;
 mod palette;
 mod rich;
 mod secondary;
@@ -110,6 +112,10 @@ struct State {
     /// Kept separate from settings' editor so the two windows never share draft text.
     pub detail_edit: TextEdit,
     pub detail_edit_id: Option<String>,
+    /// Title rename (Tauri `DetailPanel.svelte:515-565`): a dedicated draft so renaming never
+    /// shares the body editor's `TextEdit` (agent-115's per-window binding lesson).
+    pub title_edit: TextEdit,
+    pub title_edit_id: Option<String>,
 }
 
 /// Selection-derived media state: the image decoder handle, its waker, and the parsed file list.
@@ -216,6 +222,8 @@ impl State {
             float_window: None,
             detail_edit: TextEdit::new(""),
             detail_edit_id: None,
+            title_edit: TextEdit::new(""),
+            title_edit_id: None,
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),
@@ -474,6 +482,43 @@ impl State {
         Ok(())
     }
 
+    /// Starts a title rename on the selected row using the dedicated draft editor. The current
+    /// title comes from the full detail, and the read-only released DB refuses early.
+    pub fn begin_title_edit(&mut self) -> Result<(), String> {
+        let id = self.selected_id()?;
+        let title = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.title.clone())
+            .unwrap_or_default();
+        self.ensure_writable()?;
+        self.title_edit_id = Some(id);
+        self.title_edit = TextEdit::new(title);
+        Ok(())
+    }
+
+    pub fn cancel_title_edit(&mut self) {
+        self.title_edit_id = None;
+        self.title_edit.clear();
+    }
+
+    /// Persists the renamed title through `WriteStore::rename_title`, which flags the title as
+    /// custom so a later re-capture keeps it, then refreshes the list/detail like the body editor.
+    pub fn save_title_edit(&mut self) -> Result<(), String> {
+        let Some(id) = self.title_edit_id.clone() else {
+            return Err("no title being edited".into());
+        };
+        let title = self.title_edit.text.clone();
+        let result = self
+            .ensure_writable()?
+            .rename_title(&id, &title)
+            .map_err(|error| error.to_string());
+        self.report(result);
+        self.cancel_title_edit();
+        self.refresh();
+        Ok(())
+    }
+
     fn capture_test(&mut self) -> Result<(), String> {
         let store = self.ensure_writable()?;
         let text = format!("Rune preview capture {}", now_ms());
@@ -718,7 +763,10 @@ impl SettingsState {
 /// `data_root` is passed in so the same logic can be exercised with a temp `Paths` in a unit test;
 /// `main` supplies `Paths::for_current_executable().data_root()`, the same root a normal launch
 /// uses, so the export honours `CLIPBOARD_RUNE_DATA_DIR` for disposable profiles.
-fn run_export(data_root: &std::path::Path, out_path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn run_export(
+    data_root: &std::path::Path,
+    out_path: &std::path::Path,
+) -> Result<(), String> {
     let store = WriteStore::open(data_root).map_err(|error| error.to_string())?;
     let export = store.export_all().map_err(|error| error.to_string())?;
     let stats = store.stats().map_err(|error| error.to_string())?;
@@ -756,6 +804,11 @@ fn run_export(data_root: &std::path::Path, out_path: &std::path::Path) -> Result
 }
 
 fn main() {
+    // Opt-in minimal loopback health API (see api.rs). Runs before every GUI side effect.
+    if std::env::var_os("CLIPBOARD_RUNE_API_HEALTH").is_some() {
+        api::serve_health();
+    }
+
     // A headless export runs before every GUI side effect: no app id, no single-instance claim, no
     // config/logger, no window, no tray and no global shortcut. This makes the capability usable
     // from a script and verifiable on this machine without opening a window.
@@ -766,6 +819,15 @@ fn main() {
         let data_root = Paths::for_current_executable().data_root().to_path_buf();
         if let Err(error) = run_export(&data_root, std::path::Path::new(&out_path)) {
             eprintln!("clipboard-rune export failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // `--cli` runs a read-only command without touching the GUI, config or single-instance lock.
+    if let Some(args) = cli::extract_cli_args() {
+        if let Err(error) = cli::run(&args) {
+            eprintln!("clipboard-rune cli failed: {error}");
             std::process::exit(1);
         }
         return;
