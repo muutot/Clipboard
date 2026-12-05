@@ -177,20 +177,26 @@ fn filter_toolbar(state: &State, palette: Palette) -> El {
                 .color(palette.text_faint)
                 .shrink_by(0.0),
         )
-        .child(
-            secondary_button("m1-open-settings", "Settings", palette, |state, _| {
+        .child(secondary_button(
+            "m1-open-settings",
+            "Settings",
+            palette,
+            |state, _| {
                 if let Some(handle) = &state.settings_window {
                     handle.open();
                 }
-            }),
-        )
-        .child(
-            secondary_button("m1-open-float", "Quick", palette, |state, _| {
+            },
+        ))
+        .child(secondary_button(
+            "m1-open-float",
+            "Quick",
+            palette,
+            |state, _| {
                 if let Some(handle) = &state.float_window {
                     handle.open();
                 }
-            }),
-        )
+            },
+        ))
         .child(
             button("m1-hide", "Hide", palette, |_, tx| tx.close_window())
                 .h(24.0)

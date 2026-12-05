@@ -295,15 +295,11 @@ impl AutostartPlan {
     /// `needs_change` uses the same desired/actual truth table as the released
     /// `decide_autostart_action`: a mismatch requires a write; a match requires
     /// none; an undeterminable actual state conservatively requires no write.
-    pub fn describe(
-        launch_at_startup: bool,
-        status: AutostartStatus,
-        target_os: &str,
-    ) -> Self {
-        let needs_change = match (launch_at_startup, status) {
-            (true, AutostartStatus::NotRegistered) | (false, AutostartStatus::Registered) => true,
-            _ => false,
-        };
+    pub fn describe(launch_at_startup: bool, status: AutostartStatus, target_os: &str) -> Self {
+        let needs_change = matches!(
+            (launch_at_startup, status),
+            (true, AutostartStatus::NotRegistered) | (false, AutostartStatus::Registered)
+        );
         let command_hint = match launch_at_startup {
             true => "register the application to run at login",
             false => "remove the application's login registration",
@@ -328,7 +324,9 @@ impl AutostartPlan {
 /// generic description rather than a lie.
 pub fn autostart_location_description(target_os: &str) -> &'static str {
     match target_os {
-        "windows" => "Windows Registry Run key (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run)",
+        "windows" => {
+            "Windows Registry Run key (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run)"
+        }
         "macos" => "macOS LaunchAgent (~/Library/LaunchAgents)",
         "linux" => "XDG autostart desktop entry (~/.config/autostart)",
         _ => "platform-specific login registration (undetermined OS)",
@@ -544,7 +542,10 @@ mod tests {
         let plan = AutostartPlan::describe(true, AutostartStatus::NotRegistered, "windows");
         assert!(plan.launch_at_startup);
         assert!(plan.needs_change);
-        assert_eq!(plan.command_hint, "register the application to run at login");
+        assert_eq!(
+            plan.command_hint,
+            "register the application to run at login"
+        );
         assert_eq!(plan.target_os, "windows");
 
         let already = AutostartPlan::describe(true, AutostartStatus::Registered, "windows");

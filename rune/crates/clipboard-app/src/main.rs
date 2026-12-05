@@ -443,7 +443,10 @@ impl State {
             return Err("no detail being edited".into());
         };
         let text = self.detail_edit.text.clone();
-        let result = self.ensure_writable()?.edit_text(&id, &text).map_err(|error| error.to_string());
+        let result = self
+            .ensure_writable()?
+            .edit_text(&id, &text)
+            .map_err(|error| error.to_string());
         self.report(result);
         self.cancel_detail_edit();
         self.refresh();

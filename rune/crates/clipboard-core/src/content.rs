@@ -189,10 +189,8 @@ fn is_email(value: &str) -> bool {
 
 /// Mirrors `detector.rs:63`: four decimal octets in `0..=255`, no leading `+`.
 fn is_ipv4(value: &str) -> bool {
-    let mut parts = value.split('.');
     let mut count = 0;
-    loop {
-        let Some(part) = parts.next() else { break };
+    for part in value.split('.') {
         if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
@@ -212,9 +210,7 @@ fn is_ipv6(value: &str) -> bool {
     let groups: Vec<&str> = value.split(':').collect();
     groups.len() == 8
         && groups.iter().all(|group| {
-            !group.is_empty()
-                && group.len() <= 4
-                && group.bytes().all(|b| b.is_ascii_hexdigit())
+            !group.is_empty() && group.len() <= 4 && group.bytes().all(|b| b.is_ascii_hexdigit())
         })
 }
 
@@ -511,7 +507,10 @@ mod tests {
     #[test]
     fn detects_ipv4_and_ipv6() {
         assert_eq!(detect_contact_kind("192.168.1.1"), Some(ContactKind::Ipv4));
-        assert_eq!(detect_contact_kind("255.255.255.255"), Some(ContactKind::Ipv4));
+        assert_eq!(
+            detect_contact_kind("255.255.255.255"),
+            Some(ContactKind::Ipv4)
+        );
         assert_eq!(
             detect_contact_kind("2001:0db8:0000:0000:0000:0000:0000:0001"),
             Some(ContactKind::Ipv6)
@@ -541,10 +540,7 @@ mod tests {
             None
         );
         assert_eq!(detect_contact_kind("call 13812345678 tomorrow"), None);
-        assert_eq!(
-            detect_contact_kind("server at 192.168.1.1 is ready"),
-            None
-        );
+        assert_eq!(detect_contact_kind("server at 192.168.1.1 is ready"), None);
         assert_eq!(detect_contact_kind("Meeting notes for tomorrow"), None);
         assert_eq!(detect_contact_kind(""), None);
     }
@@ -566,7 +562,10 @@ mod tests {
             detect_contact_kind("2001:0db8:0000:0000:0000:0000:0000:0001"),
             Some(ContactKind::Ipv6)
         );
-        assert_eq!(detect_contact_kind("2001:0db8:0000:0000:0000:0000:xyz1"), None);
+        assert_eq!(
+            detect_contact_kind("2001:0db8:0000:0000:0000:0000:xyz1"),
+            None
+        );
         // Phone: a bare 4-digit ID, a too-short `+` number and a 16-digit string are not phones.
         assert_eq!(detect_contact_kind("1234"), None);
         assert_eq!(detect_contact_kind("+1 2 34"), None);
