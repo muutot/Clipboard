@@ -1,16 +1,21 @@
 //! Pure command-line dispatch for the Rune preview (`clipboard-rune --cli <command> [args]`).
 //!
 //! This is a **local, read-only subset** of the released CLI contract documented in
-//! `dsh/rune-cli-contract.md`: `list`, `search`, `export` (json snapshot, reusing the headless
-//! export path) and an explicit gap report for `stats`. `copy`, `paste` and `delete` route to an
-//! "unsupported" diagnostic instead of being faked: `copy`/`paste` need a platform clipboard and
-//! `paste` additionally needs the privacy gate (`dsh/rune-cli-contract.md:56-70`), neither of
-//! which exists in Rune. No GUI, window or event loop is started by anything in this module.
+//! `dsh/rune-cli-contract.md`: `list`, `search`, `stats` (count of live items via
+//! `HistoryReader::item_count`) and `export` (json snapshot, reusing the headless export path).
+//! `copy`, `paste` and `delete` route to an "unsupported" diagnostic instead of being faked:
+//! `copy`/`paste` need a platform clipboard and `paste` additionally needs the privacy gate
+//! (`dsh/rune-cli-contract.md:56-70`), neither of which exists in Rune. No GUI, window or event
+//! loop is started by anything in this module.
 //!
-//! Parsing mirrors the released `src-tauri/src/cli/args.rs:30-212` where it fits, with two
-//! deliberate Rune-specific differences that are called out in the report: `list [limit]` and
-//! `search <query> [limit]` accept a positional limit (the release build only accepts `--limit`),
-//! and rows are printed as JSON Lines instead of `[id] title - text` (`src-tauri/src/cli/mod.rs:188-207`).
+//! Output intentionally matches the release CLI so scripts see the same shape: `list`/`search`
+//! print `[id] title - text` (`src-tauri/src/cli/mod.rs:188-207`) and `stats` prints
+//! `total clipboard items: N` (`src-tauri/src/cli/mod.rs:181-184`). The release format is
+//! ambiguous when a title contains ` - `; if a machine-parseable stream is required, the local
+//! JSON Lines variant can be reintroduced behind an explicit opt-in flag, but the default stays
+//! release-aligned. Parsing mirrors the released `src-tauri/src/cli/args.rs:30-212` where it fits,
+//! with one deliberate Rune difference: `list [limit]` and `search <query> [limit]` accept a
+//! positional limit (the release build only accepts `--limit`).
 
 use std::path::PathBuf;
 
@@ -23,9 +28,6 @@ const DEFAULT_LIST_LIMIT: u32 = 20;
 /// Release CLI default from `src-tauri/src/cli/mod.rs:111`.
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
-const STATS_GAP: &str = "stats unavailable: HistoryReader has no item_count/stats API; Rune core \
-     only exposes WriteStore::stats() for the preview-owned database, not the read-only released \
-     history (dsh/rune-cli-contract.md:85-89,95)";
 const COPY_UNSUPPORTED: &str = "copy unsupported: writing the system clipboard needs a platform \
      adapter that Rune does not have (dsh/rune-cli-contract.md:98)";
 const PASTE_UNSUPPORTED: &str = "paste unsupported: needs platform clipboard read AND the privacy \
@@ -107,7 +109,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     match parse(args)? {
         Command::List { limit } => print_list(limit),
         Command::Search { query, limit } => print_search(&query, limit),
-        Command::Stats => Err(STATS_GAP.to_owned()),
+        Command::Stats => print_stats(),
         Command::Export { path } => {
             let data_root = Paths::for_current_executable().data_root().to_path_buf();
             crate::run_export(&data_root, &path)
@@ -118,19 +120,14 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Print one compact JSON object per row with the requested `id`/`kind`/`title` summary.
-///
-/// JSON Lines is chosen over TSV on evidence: clipboard titles and previews routinely contain
-/// tabs and newlines, which would break a tab-separated line, while the release format
-/// `[id] title - text` (`src-tauri/src/cli/mod.rs:188-207`) is also ambiguous when a title
-/// contains ` - `. JSON Lines keeps the release's one-line-per-item stdout shape and is safely
-/// machine-parseable. `serde_json` is already a direct dependency of this crate (`Cargo.toml:27`).
+/// Print the release CLI's `[id] title - text` summary, one line per row, with preview text
+/// bounded to 80 chars exactly like `format_items` in `src-tauri/src/cli/mod.rs:188-207`.
 fn print_list(limit: u32) -> Result<(), String> {
     let reader = HistoryReader::open_file(&database_path()?).map_err(|error| error.to_string())?;
     let rows = reader
         .list(None, false, limit)
         .map_err(|error| error.to_string())?;
-    print_row_summaries(rows)
+    print_rows(rows)
 }
 
 fn print_search(query: &str, limit: u32) -> Result<(), String> {
@@ -138,20 +135,33 @@ fn print_search(query: &str, limit: u32) -> Result<(), String> {
     let rows = reader
         .list_filtered(Some(query), false, None, limit)
         .map_err(|error| error.to_string())?;
-    print_row_summaries(rows)
+    print_rows(rows)
 }
 
-fn print_row_summaries(rows: Vec<HistoryRow>) -> Result<(), String> {
-    for row in rows {
-        let line = serde_json::json!({
-            "id": row.id,
-            "kind": row.kind,
-            "title": row.title,
-        });
-        println!(
-            "{}",
-            serde_json::to_string(&line).map_err(|error| error.to_string())?
-        );
+/// `total clipboard items: N` with the same query and wording as the release CLI
+/// (`src-tauri/src/cli/mod.rs:181-184`).
+fn print_stats() -> Result<(), String> {
+    let reader = HistoryReader::open_file(&database_path()?).map_err(|error| error.to_string())?;
+    let count = reader.item_count().map_err(|error| error.to_string())?;
+    println!("{}", format_stats(count));
+    Ok(())
+}
+
+/// Pure formatter kept separate from DB/IO so the release-aligned output can be unit-tested.
+fn format_stats(count: u32) -> String {
+    format!("total clipboard items: {count}")
+}
+
+/// Pure row formatter: `[id] title - text` with text truncated to 80 chars by Unicode scalar,
+/// byte-for-byte the released `format_items` shape (`src-tauri/src/cli/mod.rs:188-207`).
+fn format_row(row: &HistoryRow) -> String {
+    let text: String = row.preview.chars().take(80).collect();
+    format!("[{}] {} - {}", row.id, row.title, text)
+}
+
+fn print_rows(rows: Vec<HistoryRow>) -> Result<(), String> {
+    for row in &rows {
+        println!("{}", format_row(row));
     }
     Ok(())
 }
@@ -371,6 +381,44 @@ mod tests {
         assert!(parse(&args(&["search"])).is_err());
         assert!(parse(&args(&["search", "a", "--query", "b"])).is_err());
         assert!(parse(&args(&["search", "a", "1", "2"])).is_err());
+    }
+
+    fn row(id: &str, title: &str, preview: &str) -> HistoryRow {
+        HistoryRow {
+            id: id.to_owned(),
+            kind: "text".to_owned(),
+            title: title.to_owned(),
+            preview: preview.to_owned(),
+            source_app: "fixture".to_owned(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn format_stats_matches_released_wording() {
+        assert_eq!(format_stats(0), "total clipboard items: 0");
+        assert_eq!(format_stats(42), "total clipboard items: 42");
+    }
+
+    #[test]
+    fn format_row_matches_released_id_title_text_shape() {
+        assert_eq!(
+            format_row(&row("abc", "My title", "the body")),
+            "[abc] My title - the body"
+        );
+        // Empty title/text still keeps the two separators, byte-for-byte like `format_items`.
+        assert_eq!(format_row(&row("x", "", "")), "[x]  - ");
+    }
+
+    #[test]
+    fn format_row_truncates_text_to_80_chars() {
+        let long = "界".repeat(81);
+        let line = format_row(&row("x", "title", &long));
+        assert_eq!(line, format!("[x] title - {}", "界".repeat(80)));
+        assert_eq!(line.chars().count(), "[x] title - ".chars().count() + 80);
     }
 
     #[test]
