@@ -189,7 +189,7 @@ impl HistoryReader {
         // order below.
         let date_param_start = 4 + terms.len() + tag_terms.len();
         let date_clause = match date_window {
-            Some((start, end)) => format!(
+            Some((_start, _end)) => format!(
                 "AND (created_at_ms >= ?{date_param_start} AND created_at_ms < ?{})",
                 date_param_start + 1
             ),
@@ -428,13 +428,62 @@ fn escape_like(value: &str) -> String {
 /// clock and no timezone database are consulted here. The semantics follow the released build's
 /// `src/lib/utils/search/date-query.ts`, interpreted in the caller's UTC/local frame.
 ///
-/// The minimal set covers day and week phrases; month phrases are intentionally left out (see the
-/// report). `end_ms` is the start of the first excluded calendar unit, which keeps the window
-/// half-open and avoids the millisecond rounding of the released `endOfDay`.
+/// Covers day, week and month phrases. `end_ms` is the start of the first excluded calendar unit,
+/// which keeps every window half-open and avoids the millisecond rounding of the released
+/// `endOfDay`. Month boundaries use integer civil-calendar arithmetic on the injected `now_ms`
+/// (epoch day 0 = 1970-01-01, a Thursday); no timezone database or chrono dependency is involved.
 pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
     const DAY_MS: i64 = 86_400_000;
     let token = query.trim().to_ascii_lowercase();
     let today_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+
+    // Howard Hinnant's proleptic-Gregorian conversion, integer-only. Kept local to this function
+    // so no other function in the module changes; both directions are exact over the day range
+    // used here.
+    fn civil_from_days(days: i64) -> (i64, i64, i64) {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097; // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+        let mut year = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+        let mp = (5 * doy + 2) / 153; // [0, 11], March-based
+        let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+        let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+        if month <= 2 {
+            year += 1;
+        }
+        (year, month, day)
+    }
+
+    fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400; // [0, 399]
+        let mp = if month > 2 { month - 3 } else { month + 9 }; // [0, 11], March-based
+        let doy = (153 * mp + 2) / 5 + day - 1; // [0, 365]
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+        era * 146_097 + doe - 719_468
+    }
+
+    // First instant of a month in the injected frame. Working on (year, month) pairs makes the
+    // December/January rollover and short months (e.g. March 31 -> February 1) need no special
+    // casing, unlike subtracting a fixed number of days.
+    let first_of_month = |year: i64, month: i64| days_from_civil(year, month, 1) * DAY_MS;
+    let (year, month, _) = civil_from_days(now_ms.div_euclid(DAY_MS));
+    let this_month_start = first_of_month(year, month);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_month_start = first_of_month(next_year, next_month);
+    let (prev_year, prev_month) = if month == 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    };
+    let last_month_start = first_of_month(prev_year, prev_month);
 
     match token.as_str() {
         "今天" | "today" => Some((today_start, today_start + DAY_MS)),
@@ -451,25 +500,29 @@ pub fn parse_relative_date(query: &str, now_ms: i64) -> Option<(i64, i64)> {
             let last_week_start = today_start - (days_since_monday + 7) * DAY_MS;
             Some((last_week_start, last_week_start + 7 * DAY_MS))
         }
+        "本月" | "这个月" | "this month" => Some((this_month_start, next_month_start)),
+        "上月" | "上个月" | "last month" => Some((last_month_start, this_month_start)),
         _ => None,
     }
 }
 
 /// Locate the first date phrase in `tokens`, if any. `parse_relative_date` handles a single
-/// token; multi-word phrases such as "last week" are matched here directly.
+/// token; two-word English phrases ("this week" / "last week" / "this month" / "last month") are
+/// joined here before lookup so their tokens are consumed together. The join is deliberately
+/// narrow: only a known `this`/`last` + `week`/`month` pair is recognized, so ordinary words are
+/// still left for the LIKE terms.
 fn find_date_phrase(tokens: &[&str], now_ms: i64) -> Option<(usize, usize, (i64, i64))> {
     for (index, first) in tokens.iter().enumerate() {
         let first_lower = first.to_ascii_lowercase();
-        let two_word = matches!(first_lower.as_str(), "this" | "last");
-        if two_word
-            && tokens
-                .get(index + 1)
-                .map(|word| word.eq_ignore_ascii_case("week"))
-                .unwrap_or(false)
+        if matches!(first_lower.as_str(), "this" | "last")
+            && let Some(second) = tokens.get(index + 1)
         {
-            let phrase = format!("{first_lower} week");
-            if let Some(window) = parse_relative_date(&phrase, now_ms) {
-                return Some((index, 2, window));
+            let second_lower = second.to_ascii_lowercase();
+            if matches!(second_lower.as_str(), "week" | "month") {
+                let phrase = format!("{first_lower} {second_lower}");
+                if let Some(window) = parse_relative_date(&phrase, now_ms) {
+                    return Some((index, 2, window));
+                }
             }
         }
         if let Some(window) = parse_relative_date(first, now_ms) {
@@ -568,8 +621,153 @@ mod tests {
         let (last_start, last_end) = parse_relative_date("上周", now_ms).expect("last week");
         assert_eq!(last_start, today_start - 8 * DAY_MS);
         assert_eq!(last_end, this_start);
-        assert_eq!(parse_relative_date("last week", now_ms), Some((last_start, last_end)));
+        assert_eq!(
+            parse_relative_date("last week", now_ms),
+            Some((last_start, last_end))
+        );
         assert_eq!(parse_relative_date("unknown", now_ms), None);
+    }
+
+    #[test]
+    fn parse_relative_date_month_windows_are_half_open() {
+        // Freeze 2026-08-25 12:00Z. Month windows are UTC-calendar-aligned in the injected frame:
+        // August = [2026-08-01, 2026-09-01), July = [2026-07-01, 2026-08-01).
+        let now_ms = 1_787_659_200_000;
+        let august = (1_785_542_400_000, 1_788_220_800_000);
+        let july = (1_782_864_000_000, 1_785_542_400_000);
+        for phrase in ["本月", "这个月", "this month", "THIS MONTH"] {
+            assert_eq!(
+                parse_relative_date(phrase, now_ms),
+                Some(august),
+                "phrase {phrase:?} must resolve to this month"
+            );
+        }
+        for phrase in ["上月", "上个月", "last month", "LAST MONTH"] {
+            assert_eq!(
+                parse_relative_date(phrase, now_ms),
+                Some(july),
+                "phrase {phrase:?} must resolve to last month"
+            );
+        }
+        // Half-open boundaries: a window's start equals the previous window's excluded end,
+        // and no phrase has a millisecond-rounded end-of-month tail. "this month" ends at
+        // Sep 1, "last month" ends at Aug 1, so their ends are NOT equal — the shared
+        // boundary is august.0 (Aug 1) == july.1 (Aug 1).
+        assert_eq!(august.0, july.1);
+        assert_eq!(august.1 - august.0, 31 * 86_400_000);
+        assert_eq!(july.1 - july.0, 31 * 86_400_000);
+        // Keep day/week phrases stable alongside the new month ones.
+        let (week_start, week_end) = parse_relative_date("本周", now_ms).expect("this week");
+        assert!(week_start >= august.0 && week_end <= august.1);
+    }
+
+    #[test]
+    fn parse_relative_date_month_rollover_and_short_months() {
+        // March 31 in a 31-day month must not slide last month into March (the released TS code
+        // normalizes with setDate(1) for the same reason).
+        let now_ms = 1_774_958_400_000; // 2026-03-31 12:00Z
+        assert_eq!(
+            parse_relative_date("上月", now_ms),
+            Some((1_769_904_000_000, 1_772_323_200_000))
+        ); // February 1 .. March 1 (28 days)
+        assert_eq!(
+            parse_relative_date("本月", now_ms),
+            Some((1_772_323_200_000, 1_775_001_600_000))
+        ); // March 1 .. April 1
+
+        // December -> January and January -> previous December year rollover.
+        let december = 1_797_292_800_000; // 2026-12-15 00:00Z
+        assert_eq!(
+            parse_relative_date("this month", december),
+            Some((1_796_083_200_000, 1_798_761_600_000))
+        ); // 2026-12-01 .. 2027-01-01
+        let january = 1_768_435_200_000; // 2026-01-15 00:00Z
+        assert_eq!(
+            parse_relative_date("last month", january),
+            Some((1_764_547_200_000, 1_767_225_600_000))
+        ); // 2025-12-01 .. 2026-01-01
+
+        // Leap February: 29 days, and last month is January.
+        let leap = 1_709_208_000_000; // 2024-02-29 12:00Z
+        assert_eq!(
+            parse_relative_date("本月", leap),
+            Some((1_706_745_600_000, 1_709_251_200_000))
+        );
+        assert_eq!(
+            parse_relative_date("上月", leap),
+            Some((1_704_067_200_000, 1_706_745_600_000))
+        );
+    }
+
+    #[test]
+    fn find_date_phrase_consumes_two_word_month_phrases() {
+        let now_ms = 1_787_659_200_000; // 2026-08-25 12:00Z
+        let august = (1_785_542_400_000, 1_788_220_800_000);
+        let july = (1_782_864_000_000, 1_785_542_400_000);
+        // "this month" / "last month" are two tokens: both are consumed as one window so neither
+        // word leaks into the LIKE terms, and existing week behaviour is unchanged.
+        assert_eq!(
+            find_date_phrase(&["this", "month", "notes"], now_ms),
+            Some((0, 2, august))
+        );
+        assert_eq!(
+            find_date_phrase(&["LAST", "MONTH", "notes"], now_ms),
+            Some((0, 2, july))
+        );
+        assert_eq!(
+            find_date_phrase(&["notes", "this", "week"], now_ms),
+            Some((
+                1,
+                2,
+                parse_relative_date("this week", now_ms).expect("week")
+            ))
+        );
+        // One-token Chinese phrases still resolve at span 1.
+        assert_eq!(
+            find_date_phrase(&["本月", "notes"], now_ms),
+            Some((0, 1, august))
+        );
+        // An ordinary two-word pair is not mistaken for a date phrase.
+        assert_eq!(find_date_phrase(&["this", "note"], now_ms), None);
+    }
+
+    #[test]
+    fn month_phrases_filter_created_at_in_sql() {
+        let now_ms = 1_787_659_200_000; // 2026-08-25 12:00Z, inside August
+        let (root, connection) = fixture(
+            "month-filter",
+            &[
+                ("this", "alpha note", "body", now_ms, false),
+                // 2026-08-01 00:00Z inclusive lower bound.
+                ("edge-start", "alpha note", "body", 1_785_542_400_000, false),
+                // 2026-07-31 23:59Z: last month, excluded from "this month".
+                ("last", "alpha note", "body", 1_785_542_399_000, false),
+                // 2026-09-01 00:00Z: exclusive upper bound.
+                ("next", "alpha note", "body", 1_788_220_800_000, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+
+        let ids: Vec<String> = reader
+            .list_filtered_at(Some("this month alpha"), false, None, 100, now_ms)
+            .expect("this month query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["this", "edge-start"],
+            "August window [start, end)"
+        );
+
+        let ids: Vec<String> = reader
+            .list_filtered_at(Some("上月 alpha"), false, None, 100, now_ms)
+            .expect("last month query")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["last"], "July window excludes August start");
+        drop(connection);
     }
 
     #[test]
