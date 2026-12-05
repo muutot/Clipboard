@@ -388,28 +388,28 @@ fn rule(palette: Palette) -> El {
         .fill(palette.border_subtle)
 }
 
-/// The action bar has a fixed 730 px window and no clipping on its label, so show only the last
-/// one or two path components of the data root. The full absolute path stays in the log; a long
-/// path here would push the label's intrinsic width past the window and overflow the layout.
+/// The action bar has a fixed 730 px window and no clipping on its label, so show a bounded tail
+/// of the data root. The full absolute path stays in the log; a long path here would push the
+/// label's intrinsic width past the window and overflow the layout. The cap is deliberately tight
+/// because labels to the left already occupy ~525 px.
 fn short_data_root(data_root: &str) -> String {
+    const MAX_LABEL_CHARS: usize = 20;
     let trimmed = data_root.trim_end_matches(['/', '\\']);
     let parts: Vec<&str> = trimmed
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
         .collect();
-    match parts.as_slice() {
+    let tail = match parts.as_slice() {
         [] => trimmed.to_owned(),
         [last] => (*last).to_owned(),
         [second, last] => format!("{second}/{last}"),
-        _ => {
-            let tail = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-            if tail.chars().count() >= 24 {
-                format!("…/{tail}")
-            } else {
-                tail
-            }
-        }
+        [.., second, last] => format!("{second}/{last}"),
+    };
+    if tail.chars().count() <= MAX_LABEL_CHARS {
+        return tail;
     }
+    let kept: String = tail.chars().rev().take(MAX_LABEL_CHARS - 1).collect();
+    format!("…{}", kept.chars().rev().collect::<String>())
 }
 
 /// Write-action bar, mirroring the released app's BulkBar: it sits directly above the status bar
@@ -547,11 +547,11 @@ mod tests {
         assert_eq!(short_data_root("b:/tmp/rv"), "tmp/rv");
         let long = "C:\\Users\\someone\\a-very-long-project-name\\clipboard\\preview-data";
         let short = short_data_root(long);
-        assert!(short.chars().count() <= 26, "got {short}");
+        assert!(short.chars().count() <= 20, "got {short}");
         assert!(
             !short.contains("Users"),
             "no absolute prefix in the status bar"
         );
-        assert!(short.ends_with("clipboard/preview-data"));
+        assert!(short.ends_with("preview-data"));
     }
 }
