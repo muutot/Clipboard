@@ -29,7 +29,7 @@ ASSET_NAMES = {
 }
 
 
-def stage(version: str, target: str, binary: str, out_dir: str) -> str:
+def stage(version: str, target: str, binary: str, out_dir: str, base_url: str) -> str:
     if target not in ASSET_NAMES:
         raise ValueError(f"unsupported preview target: {target}")
     if not os.path.isfile(binary):
@@ -59,9 +59,11 @@ def stage(version: str, target: str, binary: str, out_dir: str) -> str:
         readme_info.compress_type = zipfile.ZIP_DEFLATED
         bundle.writestr(readme_info, readme)
 
-    # The manifest URL is a placeholder: CI rewrites it to the real release asset URL before
-    # publishing. Bytes and SHA-256 are already final and must survive that rewrite unchanged.
-    url = f"https://example.invalid/clipboard-rune-{version}-{target}.zip"
+    # Default URL is a non-resolvable https placeholder for local verification; CI passes the real
+    # release base URL. Bytes and SHA-256 are final either way and survive a URL-only rewrite.
+    if not base_url.startswith("https://"):
+        raise ValueError(f"asset base URL must be https: {base_url}")
+    url = f"{base_url.rstrip('/')}/clipboard-rune-{version}-{target}.zip"
     manifest = manifest_for(version, "Rune preview build", [(target, url, archive)])
     verify_generated(manifest, [(target, url, archive)])
     manifest_path = os.path.join(out_dir, "latest.json")
@@ -79,8 +81,13 @@ def main() -> None:
     parser.add_argument("target")
     parser.add_argument("binary")
     parser.add_argument("out_dir")
+    parser.add_argument(
+        "--base-url",
+        default="https://example.invalid",
+        help="https base URL for the published asset (CI passes the real release URL)",
+    )
     args = parser.parse_args()
-    path = stage(args.version, args.target, args.binary, args.out_dir)
+    path = stage(args.version, args.target, args.binary, args.out_dir, args.base_url)
     print(f"staged preview bundle and verified manifest: {path}")
 
 

@@ -95,6 +95,10 @@ impl Palette {
     /// Applies a validated ADR-08 theme pack to this palette. Unknown token names are ignored, so
     /// a pack written for a newer build cannot break rendering in an older preview.
     pub fn apply_pack(&mut self, pack: &crate::tokens::ThemePack) {
+        // The default pack has no overrides: skip 14 BTreeMap lookups on every palette build.
+        if pack.colors.is_empty() {
+            return;
+        }
         let set = |target: &mut rune::Color, name: &str| {
             if let Some(value) = pack.colors.get(name)
                 && let Some(color) = rune::color::hex(value)
