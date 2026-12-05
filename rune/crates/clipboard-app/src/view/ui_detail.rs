@@ -57,13 +57,8 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            text(&detail.title)
-                .key("m1-detail-heading")
-                .font(type_::TITLE)
-                .color(palette.text_primary)
-                .wrap(),
-        )
+        .child(title_row(state, detail, palette))
+        .child(title_editor(state, palette))
         .child(detail_editor(state, palette))
         .child(detail_actions(state, detail, palette))
         .child(presentation(state, detail, kind, palette, dark))
@@ -127,6 +122,77 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
         } else {
             el().key("m5-image-empty")
         })
+}
+
+/// Title row with a Rename action, mirroring Tauri `DetailPanel.svelte:515-565`'s double-click
+/// title rename. The button is only offered on the preview (writable) store; the released DB stays
+/// read-only per ADR-06. While a rename is in progress the heading is replaced by `title_editor`.
+fn title_row(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
+    let heading = text(&detail.title)
+        .key("m1-detail-heading")
+        .font(type_::TITLE)
+        .color(palette.text_primary)
+        .wrap();
+    if state.title_edit_id.is_some() || !state.use_preview {
+        return heading;
+    }
+    row()
+        .key("m5-title-row")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(heading.grow(1.0).min_w(0.0))
+        .child(action_button(
+            "m5-title-rename",
+            "Rename",
+            palette,
+            |state: &mut State, _tx| {
+                if let Err(error) = state.begin_title_edit() {
+                    state.last_action = Some(format!("rename failed: {error}"));
+                }
+            },
+        ))
+}
+
+/// Inline title editor bound to the State-owned `title_edit` draft. It never reuses `detail_edit`
+/// (agent-115: Rune's `text_input.on_edit` borrows a specific `TextEdit` from `State`).
+fn title_editor(state: &State, palette: Palette) -> El {
+    if state.title_edit_id.is_none() {
+        return el().key("m5-title-editor-hidden");
+    }
+    col()
+        .key("m5-title-editor")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text_input(&state.title_edit, type_::BODY)
+                .key("m5-title-editor-input")
+                .label("Rename clipboard title")
+                .w_full()
+                .on_edit(edit_access(|state: &mut State| &mut state.title_edit)),
+        )
+        .child(
+            row()
+                .key("m5-title-editor-actions")
+                .w_full()
+                .gap(6.0)
+                .child(action_button(
+                    "m5-title-editor-save",
+                    "Save",
+                    palette,
+                    |state: &mut State, _tx| {
+                        if let Err(error) = state.save_title_edit() {
+                            state.last_action = Some(format!("rename failed: {error}"));
+                        }
+                    },
+                ))
+                .child(action_button(
+                    "m5-title-editor-cancel",
+                    "Cancel",
+                    palette,
+                    |state: &mut State, _tx| state.cancel_title_edit(),
+                )),
+        )
 }
 
 /// F28: inline detail editor. The `TextEdit` lives on `State` because Rune's `text_input` binds

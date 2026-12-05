@@ -250,6 +250,34 @@ impl WriteStore {
         Ok(())
     }
 
+    /// Renames only the title of a live item and marks it as user-defined. The custom-title flag
+    /// makes [`Self::capture`] keep this title on a later re-capture; the body, its hash and every
+    /// other field stay untouched, unlike [`Self::edit_text`]. Existing metadata keys are
+    /// preserved so tags captured by the released app are not lost.
+    pub fn rename_title(&self, id: &str, title: &str) -> Result<(), WriteError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(WriteError::Invalid("empty title".into()));
+        }
+        self.exists(id)?;
+        self.conn()
+            .execute(
+                "UPDATE clipboard_items
+                    SET title = ?2,
+                        metadata_json = json_set(
+                            CASE WHEN json_valid(metadata_json) THEN
+                                CASE WHEN json_type(metadata_json) = 'object'
+                                    THEN metadata_json ELSE '{}' END
+                                ELSE '{}' END,
+                            '$.customTitle', json(1)
+                        )
+                  WHERE id = ?1 AND deleted = 0",
+                params![id, title],
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(())
+    }
+
     pub fn add_tag(&self, id: &str, tag: &str) -> Result<(), WriteError> {
         let tag = tag.trim();
         if tag.is_empty() {
@@ -412,9 +440,8 @@ impl WriteStore {
             })
             .map_err(|error| WriteError::Query(error.to_string()))?;
 
-        let mut output = String::from(
-            "id,kind,title,text,source_app,is_favorite,created_at_ms,size_bytes\n",
-        );
+        let mut output =
+            String::from("id,kind,title,text,source_app,is_favorite,created_at_ms,size_bytes\n");
         for row in rows {
             let (id, kind, title, text, source_app, is_favorite, created_at_ms, size_bytes) =
                 row.map_err(|error| WriteError::Query(error.to_string()))?;
@@ -546,11 +573,7 @@ CREATE INDEX IF NOT EXISTS preview_item_tags_tag_idx ON item_tags (tag, item_id)
 /// verbatim. Formula-looking text is intentionally left literal — the Rune export targets generic
 /// CSV interchange, not spreadsheet import.
 fn csv_field(field: &str) -> String {
-    if field.contains(',')
-        || field.contains('"')
-        || field.contains('\r')
-        || field.contains('\n')
-    {
+    if field.contains(',') || field.contains('"') || field.contains('\r') || field.contains('\n') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_owned()
@@ -695,6 +718,50 @@ mod tests {
     }
 
     #[test]
+    fn rename_title_marks_a_custom_title_that_survives_recapture() {
+        let (_root, store) = store("rename-title");
+        let outcome = store.capture("body", "test", false).expect("capture");
+        store
+            .add_tag(&outcome.id, "work")
+            .expect("tag survives rename");
+        store
+            .rename_title(&outcome.id, "My custom title")
+            .expect("rename");
+
+        let (title, text, hash, metadata): (String, String, String, String) = store
+            .conn()
+            .query_row(
+                "SELECT title, text_content, content_hash, metadata_json
+                   FROM clipboard_items WHERE id = ?1",
+                [&outcome.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read renamed row");
+        assert_eq!(title, "My custom title");
+        assert_eq!(text, "body", "rename must not alter the body");
+        assert_eq!(hash, content_hash("body"), "rename must not alter the hash");
+        let metadata: serde_json::Value =
+            serde_json::from_str(&metadata).expect("metadata is valid JSON");
+        assert_eq!(metadata["customTitle"], json!(1));
+        assert_eq!(store.tags(&outcome.id).expect("tags"), vec!["work"]);
+
+        // Re-capturing identical content must keep the custom title (the exact gap edit_text has).
+        let again = store
+            .capture("body", "test", false)
+            .expect("recapture after rename");
+        assert!(!again.inserted, "same content dedups onto the renamed row");
+        let title: String = store
+            .conn()
+            .query_row(
+                "SELECT title FROM clipboard_items WHERE id = ?1",
+                [&outcome.id],
+                |row| row.get(0),
+            )
+            .expect("read title after recapture");
+        assert_eq!(title, "My custom title");
+    }
+
+    #[test]
     fn invalid_input_and_missing_rows_are_errors() {
         let (_root, store) = store("invalid");
         assert!(matches!(
@@ -708,6 +775,15 @@ mod tests {
         assert!(matches!(
             store.edit_text("missing", "x"),
             Err(WriteError::Missing(_))
+        ));
+        assert!(matches!(
+            store.rename_title("missing", "x"),
+            Err(WriteError::Missing(_))
+        ));
+        let outcome = store.capture("body", "test", false).expect("capture");
+        assert!(matches!(
+            store.rename_title(&outcome.id, "  "),
+            Err(WriteError::Invalid(_))
         ));
     }
 
@@ -804,7 +880,9 @@ mod tests {
         let special = "comma, quote \" and\nnewline";
         let live = store.capture(special, "test,app", false).expect("capture");
         store.set_favorite(&live.id, true).expect("favorite");
-        let deleted = store.capture("deleted,secret", "test", false).expect("capture");
+        let deleted = store
+            .capture("deleted,secret", "test", false)
+            .expect("capture");
         store.soft_delete(&deleted.id).expect("delete");
 
         // Fix the volatile metadata so the expected CSV is fully deterministic.
