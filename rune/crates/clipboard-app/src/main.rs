@@ -1126,10 +1126,14 @@ pub(crate) fn run_export(
     Ok(())
 }
 
-fn main() {
+/// Runs the three env/arg early-exit modes that must precede every GUI side effect, in the same
+/// order as before: health API, headless export, then `--cli`. Returns `true` when the mode
+/// handled the launch and `main` must return; `false` means continue into the normal GUI path.
+/// Failures keep their original stderr message and `process::exit(1)` — they never fall through.
+fn run_pre_gui_exits() -> bool {
     // Opt-in minimal loopback health API (see api.rs). Runs before every GUI side effect.
     if std::env::var_os("CLIPBOARD_RUNE_API_HEALTH").is_some() {
-        api::serve_health();
+        api::serve_health(); // diverges (`-> !`): the health server runs until the process ends
     }
 
     // A headless export runs before every GUI side effect: no app id, no single-instance claim, no
@@ -1144,7 +1148,7 @@ fn main() {
             eprintln!("clipboard-rune export failed: {error}");
             std::process::exit(1);
         }
-        return;
+        return true;
     }
 
     // `--cli` runs a read-only command without touching the GUI, config or single-instance lock.
@@ -1153,6 +1157,14 @@ fn main() {
             eprintln!("clipboard-rune cli failed: {error}");
             std::process::exit(1);
         }
+        return true;
+    }
+
+    false
+}
+
+fn main() {
+    if run_pre_gui_exits() {
         return;
     }
 
@@ -1252,46 +1264,7 @@ fn main() {
             .on_close_request(|_, _| CloseResponse::Close);
     }
 
-    // M4: two secondary windows sharing State. Rune keeps them live-synced with the main window,
-    // and closing either leaves the app and the other windows alive (three windows coexist).
-    // They are opened hidden so the preview still starts with just the main window; the tray/view
-    // can open them by key later when the full settings UI lands.
-    let settings = SharedWindowSpec::new(
-        "settings",
-        "Clipboard — Settings",
-        (720.0, 560.0),
-        secondary::settings_view,
-    )
-    .min_size((520.0, 400.0))
-    .on_key(secondary::secondary_key)
-    .keep_running()
-    .options(WindowOptions {
-        // Headless gates must be able to reach settings controls by key; Rune's `--script` only
-        // addresses visible windows (`tooling/headless/windows/target.rs:50`). A normal launch
-        // still starts with just the main window.
-        visible: headless,
-        borderless: false,
-        ..WindowOptions::default()
-    });
-    let settings_window = app.shared_window(settings);
-
-    let float_panel = SharedWindowSpec::new(
-        "float",
-        "Clipboard — Quick",
-        (320.0, 180.0),
-        secondary::float_view,
-    )
-    .on_key(secondary::secondary_key)
-    .keep_running()
-    .options(WindowOptions {
-        // Match the settings window: headless gates can address both secondary windows by key.
-        visible: headless,
-        borderless: true,
-        always_on_top: true,
-        min_size: Some((240.0, 120.0)),
-        ..WindowOptions::default()
-    });
-    let float_window = app.shared_window(float_panel);
+    let (settings_window, float_window) = build_secondary_windows(&mut app, headless);
 
     let mut state = State::new(
         config.clone(),
@@ -1358,6 +1331,54 @@ fn main() {
     app.run();
     drop(tray);
     rune::release_instance();
+}
+
+/// Registers the two M4 secondary windows that share `State` with the main window. Rune keeps
+/// them live-synced, and closing either leaves the app and the other windows alive (three windows
+/// coexist). Both are hidden on a normal launch; headless gates need them visible so `--script`
+/// can address their controls by key. Returns the settings and float handles in that order.
+fn build_secondary_windows(
+    app: &mut App<State>,
+    headless: bool,
+) -> (rune::WindowHandle, rune::WindowHandle) {
+    let settings = SharedWindowSpec::new(
+        "settings",
+        "Clipboard — Settings",
+        (720.0, 560.0),
+        secondary::settings_view,
+    )
+    .min_size((520.0, 400.0))
+    .on_key(secondary::secondary_key)
+    .keep_running()
+    .options(WindowOptions {
+        // Headless gates must be able to reach settings controls by key; Rune's `--script` only
+        // addresses visible windows (`tooling/headless/windows/target.rs:50`). A normal launch
+        // still starts with just the main window.
+        visible: headless,
+        borderless: false,
+        ..WindowOptions::default()
+    });
+    let settings_window = app.shared_window(settings);
+
+    let float_panel = SharedWindowSpec::new(
+        "float",
+        "Clipboard — Quick",
+        (320.0, 180.0),
+        secondary::float_view,
+    )
+    .on_key(secondary::secondary_key)
+    .keep_running()
+    .options(WindowOptions {
+        // Match the settings window: headless gates can address both secondary windows by key.
+        visible: headless,
+        borderless: true,
+        always_on_top: true,
+        min_size: Some((240.0, 120.0)),
+        ..WindowOptions::default()
+    });
+    let float_window = app.shared_window(float_panel);
+
+    (settings_window, float_window)
 }
 
 fn now_ms() -> u128 {
