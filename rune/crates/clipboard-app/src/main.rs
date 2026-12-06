@@ -1931,20 +1931,28 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             true
         }
-        // Ctrl/Cmd+1..5 switch the first five toolbar filters (USER_GUIDE:92,110: All / Text /
-        // Links / Images / Files). Alt+1..7 for all seven groups is handled in the arm below.
+        // Ctrl/Cmd+1..5 quick-copy row N (USER_GUIDE:104). Filter switching stays on Alt+1..7
+        // (USER_GUIDE:92,110); Ctrl+6..9 follow-up is a documented gap.
         Key::Command(digit)
             if event.mods.cmd && !event.mods.shift && ('1'..='5').contains(&digit) =>
         {
-            let filter = match digit {
-                '1' => HistoryFilterKind::All,
-                '2' => HistoryFilterKind::Text,
-                '3' => HistoryFilterKind::Links,
-                '4' => HistoryFilterKind::Images,
-                '5' => HistoryFilterKind::Files,
-                _ => HistoryFilterKind::All, // guarded by the match arm above
-            };
-            state.set_filter(filter);
+            let index = (digit as usize) - ('1' as usize); // 0-based row index, 0..=4
+            if let Some(row) = state.rows.get(index) {
+                // The release copies the item's text; `preview` is the bounded text shown on the
+                // list row, so that is the payload (not the title).
+                let text = row.preview.clone();
+                tx.copy_then(text, move |state: &mut State, result, _| {
+                    if result.is_err() {
+                        state.last_action = Some("error: clipboard copy failed".into());
+                    } else {
+                        state.last_action = Some(format!("copied row {}", index + 1));
+                    }
+                });
+            } else {
+                // Claim the chord even with no such row so it cannot fall through to another
+                // branch; a silent no-op would look like a dead shortcut.
+                state.last_action = Some(format!("no row {}", index + 1));
+            }
             true
         }
         // Alt+1..7 switch all seven toolbar groups (USER_GUIDE:92,110: All / Text / Links /
@@ -2498,18 +2506,18 @@ mod tests {
         ));
         assert_eq!(state.selected, Some(0));
 
-        // Ctrl+1..5 switch the first five filters in order.
-        for (digit, expected) in [
-            ('1', HistoryFilterKind::All),
-            ('2', HistoryFilterKind::Text),
-            ('3', HistoryFilterKind::Links),
-            ('4', HistoryFilterKind::Images),
-            ('5', HistoryFilterKind::Files),
-        ] {
+        // Ctrl+1..5 quick-copy row N (USER_GUIDE:104); filter stays on Alt+1..7. The copy
+        // callback is deferred to a later frame, so with a bare Tx we assert the chord is claimed
+        // and the filter unchanged; the out-of-range branch is observable via last_action.
+        let filter_before = state.active_filter;
+        for digit in ['1', '2', '3', '4', '5'] {
             assert!(on_key(&mut state, &command_key(digit, false), &mut tx));
-            assert_eq!(state.active_filter, expected, "Ctrl+{digit}");
+            assert_eq!(
+                state.active_filter, filter_before,
+                "Ctrl+{digit} must not change filter"
+            );
         }
-        // Ctrl+Shift+1 is a different chord and must not change the filter.
+        // Ctrl+Shift+1 is a different chord and must not be claimed.
         assert!(!on_key(&mut state, &command_key('1', true), &mut tx));
 
         // Alt+1..7 switch all seven toolbar groups (USER_GUIDE:92,110). Rune delivers Alt+digit
