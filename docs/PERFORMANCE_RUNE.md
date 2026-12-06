@@ -22,33 +22,22 @@ test result.
 
 This is the single authoritative validation statement for the preview; it supersedes every
 per-commit "tests ok / clippy clean" line in the former dated log. The authoritative verification
-is **ROUND36_FINAL** (agent-241, report `rune/target/unified-style-check/out/ROUND36_FINAL_REPORT.md`,
-gitignored) at committed **HEAD `97f7ba45`** (**120 commits** past `v1.8.6`,
-`git rev-list --count v1.8.6..97f7ba45`): **307 tests pass (96 app + 211 core)**, three gates green
-(`fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0), one tooling release build
-(8.91 s), 22 combinations all exit 0 from one exe with 22 structural assertions PASS, and CLI
-`stats`/`list` output assertions 4/4 PASS. The default-token 10k-row frame budget was PASS
-(<16 ms); density + font-size ThemePack override on 10k rows and the F58 onboarding overlay
-were explicitly recorded as **not covered** (not FAIL) — see the report §§4–5. This is the
-_authoritative verdict as of `97f7ba45`_, **not** a claim that the live working tree is green.
+is **ROUND37_FINAL** (agent-266, report
+`rune/target/unified-style-check/out/ROUND37_FINAL_REPORT.md`, gitignored) at committed
+**HEAD `03255ed7`** (**127 commits** past `v1.8.6`): **360 tests pass (119 app + 241 core)**,
+all gates green (`fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0), one tooling
+release build (10.85 s), 24 combinations all exit 0 from one exe with 29 structural assertions
+PASS, and CLI `stats`/`list`/`import` round-trip/`backup-create`/`backup-inspect` all PASS on an
+isolated data root. New UI keys (detail find, save-as-new, auto-tag rules, source-rule manager,
+suggestion history pool), seven filter tabs and Chinese i18n strings were confirmed from tree
+and text payloads. `npm run format:check` exit 1 was attributable only to the untracked
+`pnpm-lock.yaml`, not to HEAD content. Structural evidence is **not** human-visual or real-device
+proof; macOS/Linux, CI packaging, real OS clipboard and IME remain unverified (see Acceptance).
 
-> **After ROUND36_FINAL:** commit `25267271` (agent-242) added **one** 10k frame-budget variant
-> test (`ten_thousand_rows_stay_within_a_frame_budget_with_number_overrides`,
-> `main.rs:2904-2909`), so the current HEAD `25267271` actually carries **308 tests**. That single
-> test was **not** given a full headless/gate re-verification — the 307-test ROUND36_FINAL verdict
-> above remains the last complete run. Do not read "308" as a re-verified count.
-
-> **Uncommitted round-37 work — pending re-verification.** The working tree (tracked diffs;
-> `git status`) carries new capabilities not covered by the 307-test verdict: F60 CLI/API import
-> (`clipboard-core/src/history_write.rs` `import_json`/`import_csv`), F61 metadata-only backup
-> (`clipboard-core/src/backup.rs`, new file; `--cli backup-create`/`backup-inspect`), F28
-> `save_as_new` (`history_write.rs:356`) and F05 source-rule CRUD (`main.rs:541-641`), plus the
-> new `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` wiring in `main.rs` (committed at `5d009641`, but the
-> runtime GUI path is in the round-37 set). Source + unit tests only; no runtime/headless
-> verification is claimed for these. No "current HEAD all green" claim is made here.
-
-Older totals (ROUND35_FINAL 273 at `cfed9726`, 173 FINAL3 at `3865cd23`/`4831af34`, 128, 118,
-115, 109, 97, 99, ...) below are retained only as historical evidence.
+ROUND36_FINAL (agent-241, 307 tests at `97f7ba45`) with its two explicitly-not-covered items
+(density+font-size 10k frame variant, F58 onboarding overlay) and ROUND35_FINAL (273 at
+`cfed9726`), FINAL3 (173 at `3865cd23`), plus older totals (128, 118, 115, 109, 97, 99, ...)
+below are retained only as historical evidence.
 
 Commands (run from `rune/`; the five gate commands are the same ones used by both verifiers):
 
@@ -63,7 +52,15 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **ROUND36_FINAL unified verification (agent-241, HEAD `97f7ba45`; authoritative)**: all three
+- **ROUND37_FINAL unified verification (agent-266, HEAD `03255ed7`; authoritative)**: all three
+  gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **360 passed
+  (119 app + 241 core)** — one tooling release build (exit 0, 10.85 s), 24 combinations reused
+  from one exe all exit 0 with 29 structural assertions PASS (viewport, `warnings=[]`, zero
+  horizontal overflow, ten content types, 7 tabs, 29 nav, overlay/Ctrl+F/save-as-new, Chinese
+  i18n strings), CLI `stats`/`list`/`import` round-trip/`backup-create`/`backup-inspect` all PASS
+  on an isolated data root. `npm format:check` exit 1 was due only to the untracked
+  `pnpm-lock.yaml`, not HEAD content. Structural evidence only — not human-visual or real-device.
+- **ROUND36_FINAL unified verification (agent-241, HEAD `97f7ba45`; historical)**: all three
   gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **307 passed
   (96 app + 211 core)** — one tooling release build (exit 0, 8.91 s), 22 combinations reused from
   one exe all exit 0 with 22 structural assertions PASS (viewport, `warnings=[]`, zero overflow,
@@ -690,3 +687,19 @@ degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS 
 still need explicit user confirmation. **Conclusion: the Rune preview is a spike, not a shipping
 replacement** — "full rune_adaptor" is far from complete, and this matrix is the honest basis for
 deciding whether to continue or archive.
+
+### Freeze decision (2026-12-06)
+
+Per the user's A choice recorded in [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md),
+the Rune preview is **frozen as a spike — not a shipping replacement**; no further work toward 2.0
+delivery is claimed. The authoritative validation remains **ROUND37_FINAL** (agent-266, report
+`rune/target/unified-style-check/out/ROUND37_FINAL_REPORT.md`, gitignored) at committed
+**HEAD `03255ed7`**: **360 tests pass (119 app + 241 core)**, three gates green, one tooling release
+build, one batch of 24 combinations with **29/29 structural tree assertions PASS**; the single
+`npm run format:check` exit 1 was caused by the untracked `pnpm-lock.yaml`, not HEAD code.
+Ctrl+1..5 is being reassigned to the released app's quick-copy semantics in `main.rs` by agent-267 —
+**decided, pending commit** at this HEAD; do not read the freeze baseline as already carrying that
+change. The 10/44/21/6 equivalence split above is unchanged by the freeze: CI/packaging credentials,
+real-hardware platforms, IME, OCR and human-eye visual sign-off remain `unverified`/`missing`, and
+headless structural evidence must not be read as visual or real-device approval. ADR-05/06 keep the
+preview out of the release line.

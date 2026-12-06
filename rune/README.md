@@ -1,5 +1,8 @@
 # Rune preview workspace
 
+> **Rune preview is frozen as a spike per ADR-05/06; not a shipping replacement.** Decision and
+> baseline: [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md).
+
 `rune/` is an independent Cargo workspace: a migration **spike** for the Rune UI path, deliberately
 separate from the shipped Tauri build in `src-tauri/`. It does not touch, replace, or affect the
 released app, and it is not wired into `npm run verify` or the release workflow (`rune/Cargo.toml:1-5`).
