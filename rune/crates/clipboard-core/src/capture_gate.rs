@@ -5,7 +5,8 @@
 //! pure function: given a text snapshot and a [`CapturePolicy`] snapshot,
 //! [`evaluate`] returns a [`CaptureVerdict`]. There is no clipboard access, no
 //! config I/O, no shared lock or atomic, and no thread — the caller supplies
-//! all policy values. Zero I/O, zero dependencies (std only).
+//! all policy values. Zero I/O; `regex-lite` is the sole dependency and is only
+//! used by the opt-in regex mode.
 //!
 //! Short-circuit order is copied verbatim from `state.rs:175-188`:
 //! `Paused` → `TooLarge` → `Sensitive` → `Allow`. The ceiling uses `text.len()`
@@ -29,8 +30,10 @@
 //! - an empty pattern matches every text under substring semantics (an empty
 //!   regex also matches everywhere in the release).
 //!
-//! Full regex parity requires the caller / release build, or adding
-//! `regex-lite` to the workspace. This module does not claim equivalence.
+//! Full regex parity is available opt-in via [`SensitiveMatchMode::Regex`],
+//! which compiles the patterns with `regex_lite` exactly like the release.
+//! The default stays [`SensitiveMatchMode::Literal`] so existing callers keep
+//! the behavior documented below.
 //!
 //! ## Boundary: decision rule, not capture control
 //!
@@ -43,6 +46,19 @@
 //! empty ignore list (`state.rs:182-186`), and source filtering stays F44's
 //! separate job in `ignored_apps::is_ignored`.
 
+/// How a policy's `sensitive_patterns` are matched against captured text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SensitiveMatchMode {
+    /// Case-insensitive literal substring (the original preview behavior).
+    /// Kept as the default so existing callers are unchanged.
+    #[default]
+    Literal,
+    /// Full `regex_lite` regex semantics, case-sensitive, matching the release
+    /// build's `regex_lite::Regex::new` (`state.rs:25,33,61`). Invalid patterns
+    /// are skipped (fail-closed): they never match.
+    Regex,
+}
+
 /// Snapshot of the privacy policy inputs consumed by [`evaluate`].
 ///
 /// Plain caller-owned data: this module never reads config, settings, locks or
@@ -53,9 +69,11 @@ pub struct CapturePolicy {
     pub paused: bool,
     /// Maximum accepted text size in **UTF-8 bytes** (release default 500_000).
     pub max_text_bytes: usize,
-    /// Sensitive patterns, matched as case-insensitive literal substrings in
-    /// declaration order; the first hit is reported.
+    /// Sensitive patterns, matched in declaration order; the first hit is
+    /// reported. Matching follows `sensitive_mode`.
     pub sensitive_patterns: Vec<String>,
+    /// Selects literal (default) or regex matching for `sensitive_patterns`.
+    pub sensitive_mode: SensitiveMatchMode,
 }
 
 impl Default for CapturePolicy {
@@ -64,6 +82,7 @@ impl Default for CapturePolicy {
             paused: false,
             max_text_bytes: 500_000,
             sensitive_patterns: Vec::new(),
+            sensitive_mode: SensitiveMatchMode::Literal,
         }
     }
 }
@@ -84,8 +103,9 @@ pub enum CaptureVerdict {
 /// Evaluate `text` against a policy snapshot, short-circuiting in the release
 /// order: paused → too large → sensitive → allow.
 ///
-/// Zero I/O and zero dependencies: no logging, no config access, no locks, no
-/// capture. Callers needing full regex semantics must supply their own matcher.
+/// Zero I/O: no logging, no config access, no locks, no capture. In
+/// [`SensitiveMatchMode::Literal`] mode (the default) no regex is compiled;
+/// [`SensitiveMatchMode::Regex`] uses `regex-lite` with case-insensitivity off.
 pub fn evaluate(text: &str, policy: &CapturePolicy) -> CaptureVerdict {
     if policy.paused {
         return CaptureVerdict::Paused;
@@ -98,7 +118,17 @@ pub fn evaluate(text: &str, policy: &CapturePolicy) -> CaptureVerdict {
 
     let lowered = text.to_lowercase();
     for pattern in &policy.sensitive_patterns {
-        if lowered.contains(&pattern.to_lowercase()) {
+        let matched = match policy.sensitive_mode {
+            SensitiveMatchMode::Literal => lowered.contains(&pattern.to_lowercase()),
+            SensitiveMatchMode::Regex => match regex_lite::RegexBuilder::new(pattern)
+                .case_insensitive(false)
+                .build()
+            {
+                Ok(regex) => regex.is_match(text),
+                Err(_) => false, // fail-closed: an invalid pattern never rejects
+            },
+        };
+        if matched {
             return CaptureVerdict::Sensitive {
                 pattern: pattern.clone(),
             };
@@ -117,6 +147,14 @@ mod tests {
             paused,
             max_text_bytes: max,
             sensitive_patterns: patterns.iter().map(|s| (*s).to_owned()).collect(),
+            sensitive_mode: SensitiveMatchMode::Literal,
+        }
+    }
+
+    fn regex_policy(patterns: &[&str]) -> CapturePolicy {
+        CapturePolicy {
+            sensitive_mode: SensitiveMatchMode::Regex,
+            ..policy(false, 500_000, patterns)
         }
     }
 
@@ -230,5 +268,59 @@ mod tests {
                 pattern: String::new()
             }
         );
+    }
+
+    #[test]
+    fn regex_mode_uses_full_regex_semantics() {
+        let p = regex_policy(&[r"\d{3}-\d{2}-\d{4}", r"TODO|FIXME"]);
+        // Regex metacharacters are active in Regex mode (the Literal mode test
+        // above proves they are not in the default mode).
+        assert_eq!(
+            evaluate("SSN 123-45-6789", &p),
+            CaptureVerdict::Sensitive {
+                pattern: r"\d{3}-\d{2}-\d{4}".to_owned()
+            }
+        );
+        assert_eq!(
+            evaluate("FIXME later", &p),
+            CaptureVerdict::Sensitive {
+                pattern: r"TODO|FIXME".to_owned()
+            }
+        );
+        assert_eq!(evaluate("nothing relevant", &p), CaptureVerdict::Allow);
+    }
+
+    #[test]
+    fn regex_mode_is_case_sensitive() {
+        let p = regex_policy(&["SECRET"]);
+        assert_eq!(
+            evaluate("my SECRET is hidden", &p),
+            CaptureVerdict::Sensitive {
+                pattern: "SECRET".to_owned()
+            }
+        );
+        assert_eq!(evaluate("my secret is hidden", &p), CaptureVerdict::Allow);
+        // Inline (?i) restores case-insensitivity, exactly like the release.
+        let p = regex_policy(&["(?i)SECRET"]);
+        assert_eq!(
+            evaluate("my secret is hidden", &p),
+            CaptureVerdict::Sensitive {
+                pattern: "(?i)SECRET".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn regex_mode_skips_invalid_patterns_fail_closed() {
+        let p = regex_policy(&[r"([", r"valid"]);
+        // The broken pattern never panics and never rejects; the valid one after it still fires.
+        assert_eq!(
+            evaluate("this is valid text", &p),
+            CaptureVerdict::Sensitive {
+                pattern: "valid".to_owned()
+            }
+        );
+        let all_bad = regex_policy(&[r"[", r"("]);
+        assert_eq!(evaluate("anything", &all_bad), CaptureVerdict::Allow);
     }
 }

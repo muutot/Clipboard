@@ -1,6 +1,6 @@
 //! Tag association write path and global tag inventory.
 
-use rusqlite::params;
+use rusqlite::{Transaction, params};
 
 use super::WriteError;
 use crate::history_write::WriteStore;
@@ -30,6 +30,93 @@ fn validate_tag_color(color: &str) -> Option<&str> {
     PREDEFINED_TAG_COLORS
         .contains(&lowered.as_str())
         .then_some(trimmed)
+}
+
+/// Trims and validates a tag name. Shared by every single-tag writer and the bulk wrappers so a
+/// blank name is refused before any SQL is issued.
+fn tag_name(tag: &str) -> Result<&str, WriteError> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Err(WriteError::Invalid("empty tag name".into()));
+    }
+    Ok(tag)
+}
+
+/// Validates one `(from, to)` rename pair against the single-tag contract.
+fn rename_pair<'a>(from: &'a str, to: &'a str) -> Result<(&'a str, &'a str), WriteError> {
+    Ok((tag_name(from)?, tag_name(to)?))
+}
+
+/// Rename SQL for one pair, run against a caller-owned transaction so several pairs can commit or
+/// roll back together. This is the same statement sequence as [`WriteStore::rename_tag`].
+fn rename_tag_in_tx(tx: &Transaction<'_>, from: &str, to: &str) -> Result<u32, WriteError> {
+    if from == to {
+        return Ok(0);
+    }
+    // Preserve any colour already registered for the target; INSERT OR IGNORE keeps an existing
+    // `tags` row authoritative over a fresh default one.
+    tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [to])
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    // Materialize the affected item ids first: an `INSERT ... SELECT` that reads the same
+    // table it writes can skip rows as REPLACE deletes conflicts, so never combine the two
+    // in one statement.
+    let mut statement = tx
+        .prepare("SELECT item_id FROM item_tags WHERE tag = ?1 ORDER BY item_id")
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    let rows = statement
+        .query_map([from], |row| row.get::<_, String>(0))
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    let mut item_ids = Vec::new();
+    for row in rows {
+        item_ids.push(row.map_err(|error| WriteError::Query(error.to_string()))?);
+    }
+    drop(statement);
+
+    let removed = tx
+        .execute("DELETE FROM item_tags WHERE tag = ?1", [from])
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    for item_id in &item_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO item_tags (item_id, tag) VALUES (?1, ?2)",
+            params![item_id, to],
+        )
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    }
+    let changed = removed as u32;
+    tx.execute("DELETE FROM tags WHERE name = ?1", [from])
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    Ok(changed)
+}
+
+/// Delete SQL for one tag, run against a caller-owned transaction.
+fn delete_tag_in_tx(tx: &Transaction<'_>, tag: &str) -> Result<u32, WriteError> {
+    let changed = tx
+        .execute("DELETE FROM item_tags WHERE tag = ?1", [tag])
+        .map_err(|error| WriteError::Query(error.to_string()))? as u32;
+    tx.execute("DELETE FROM tags WHERE name = ?1", [tag])
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    Ok(changed)
+}
+
+/// Colour SQL for one tag, run against a caller-owned transaction. Colour validation lives here
+/// so the single-tag and bulk paths reject exactly the same values.
+fn set_tag_color_in_tx(
+    tx: &Transaction<'_>,
+    tag: &str,
+    color: Option<&str>,
+) -> Result<u32, WriteError> {
+    let stored = match color {
+        None => "",
+        Some(value) => validate_tag_color(value)
+            .ok_or_else(|| WriteError::Invalid(format!("invalid tag colour: {value}")))?,
+    };
+    let changed = tx
+        .execute(
+            "UPDATE tags SET color = ?1 WHERE name = ?2",
+            params![stored, tag],
+        )
+        .map_err(|error| WriteError::Query(error.to_string()))?;
+    Ok(changed as u32)
 }
 
 impl WriteStore {
@@ -106,56 +193,12 @@ impl WriteStore {
     /// idempotent: a second call finds no `from` rows and returns 0. Blank inputs are rejected and
     /// `from == to` is a no-op returning 0, so a typo cannot wipe associations.
     pub fn rename_tag(&self, from: &str, to: &str) -> Result<u32, WriteError> {
-        let from = from.trim();
-        let to = to.trim();
-        if from.is_empty() || to.is_empty() {
-            return Err(WriteError::Invalid("empty tag name".into()));
-        }
-        if from == to {
-            return Ok(0);
-        }
+        let (from, to) = rename_pair(from, to)?;
         let mut connection = self.conn();
         let transaction = connection
             .transaction()
             .map_err(|error| WriteError::Query(error.to_string()))?;
-        // Preserve any colour already registered for the target; INSERT OR IGNORE keeps an
-        // existing `tags` row authoritative over a fresh default one.
-        transaction
-            .execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [to])
-            .map_err(|error| WriteError::Query(error.to_string()))?;
-        // Materialize the affected item ids first: an `INSERT ... SELECT` that reads the same
-        // table it writes can skip rows as REPLACE deletes conflicts, so never combine the two
-        // in one statement.
-        let mut statement = transaction
-            .prepare("SELECT item_id FROM item_tags WHERE tag = ?1 ORDER BY item_id")
-            .map_err(|error| WriteError::Query(error.to_string()))?;
-        let rows = statement
-            .query_map([from], |row| row.get::<_, String>(0))
-            .map_err(|error| WriteError::Query(error.to_string()))?;
-        let mut item_ids = Vec::new();
-        for row in rows {
-            item_ids.push(row.map_err(|error| WriteError::Query(error.to_string()))?);
-        }
-        drop(statement);
-
-        // Remove every old association, then insert one new association per affected item.
-        // `INSERT OR IGNORE` collapses duplicates when the target already existed on an item.
-        let removed = transaction
-            .execute("DELETE FROM item_tags WHERE tag = ?1", [from])
-            .map_err(|error| WriteError::Query(error.to_string()))?;
-        for item_id in &item_ids {
-            transaction
-                .execute(
-                    "INSERT OR IGNORE INTO item_tags (item_id, tag) VALUES (?1, ?2)",
-                    params![item_id, to],
-                )
-                .map_err(|error| WriteError::Query(error.to_string()))?;
-        }
-        let changed = removed as u32;
-        // Drop the stale registry row so colour metadata does not survive under the old name.
-        transaction
-            .execute("DELETE FROM tags WHERE name = ?1", [from])
-            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let changed = rename_tag_in_tx(&transaction, from, to)?;
         transaction
             .commit()
             .map_err(|error| WriteError::Query(error.to_string()))?;
@@ -168,20 +211,12 @@ impl WriteStore {
     /// attached to any item returns 0 even if a stale `tags` registry row exists — harmless
     /// because the inventory never reads that table.
     pub fn delete_tag(&self, tag: &str) -> Result<u32, WriteError> {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            return Err(WriteError::Invalid("empty tag name".into()));
-        }
+        let tag = tag_name(tag)?;
         let mut connection = self.conn();
         let transaction = connection
             .transaction()
             .map_err(|error| WriteError::Query(error.to_string()))?;
-        let changed = transaction
-            .execute("DELETE FROM item_tags WHERE tag = ?1", [tag])
-            .map_err(|error| WriteError::Query(error.to_string()))? as u32;
-        transaction
-            .execute("DELETE FROM tags WHERE name = ?1", [tag])
-            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let changed = delete_tag_in_tx(&transaction, tag)?;
         transaction
             .commit()
             .map_err(|error| WriteError::Query(error.to_string()))?;
@@ -192,29 +227,109 @@ impl WriteStore {
     /// registry rows changed — `0` when the tag is not registered. `None` (or a blank string)
     /// clears the colour back to the column's `''` default; `Some` values are checked by
     /// [`validate_tag_color`] and malformed formats are rejected with [`WriteError::Invalid`]
-    /// before any SQL runs.
+    /// before any row write is issued.
     ///
     /// `tags.color` is the released build's per-tag colour metadata. This preview keeps it in the
     /// local `tags` registry that [`Self::add_tag`] populates; the tag inventory is still derived
     /// from live `item_tags`, so a colour change never adds or removes a tag from the list.
     pub fn set_tag_color(&self, tag: &str, color: Option<&str>) -> Result<u32, WriteError> {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            return Err(WriteError::Invalid("empty tag name".into()));
-        }
-        let stored = match color {
-            None => "",
-            Some(value) => validate_tag_color(value)
-                .ok_or_else(|| WriteError::Invalid(format!("invalid tag colour: {value}")))?,
-        };
-        let changed = self
-            .conn()
-            .execute(
-                "UPDATE tags SET color = ?1 WHERE name = ?2",
-                params![stored, tag],
-            )
+        let tag = tag_name(tag)?;
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
             .map_err(|error| WriteError::Query(error.to_string()))?;
-        Ok(changed as u32)
+        let changed = set_tag_color_in_tx(&transaction, tag, color)?;
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(changed)
+    }
+
+    /// Applies every `(from, to)` rename in one transaction. All pairs are validated up front;
+    /// any failure (invalid input or SQL error) drops the transaction and rolls back **all**
+    /// earlier pairs. Returns the summed `item_tags` row count (cross-item rows, not items).
+    /// An empty batch is a successful no-op returning 0.
+    pub fn bulk_rename_tags(&self, pairs: &[(String, String)]) -> Result<u32, WriteError> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let validated = pairs
+            .iter()
+            .map(|(from, to)| rename_pair(from, to))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let mut total = 0u32;
+        for (from, to) in validated {
+            total = total.saturating_add(rename_tag_in_tx(&transaction, from, to)?);
+        }
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(total)
+    }
+
+    /// Sets (or clears) every tag colour in one transaction, reusing the same validation and SQL
+    /// as [`Self::set_tag_color`]. A malformed colour in any pair rolls the whole batch back.
+    /// Returns the summed changed-row count (SQLite counts matched rows even when the stored value
+    /// is unchanged). An empty batch is a successful no-op returning 0.
+    pub fn bulk_set_tag_colors(
+        &self,
+        pairs: &[(String, Option<String>)],
+    ) -> Result<u32, WriteError> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let validated = pairs
+            .iter()
+            .map(|(tag, color)| {
+                let tag = tag_name(tag)?;
+                match color.as_deref() {
+                    None => Ok((tag, None)),
+                    Some(value) => validate_tag_color(value)
+                        .map(|stored| (tag, Some(stored)))
+                        .ok_or_else(|| WriteError::Invalid(format!("invalid tag colour: {value}"))),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let mut total = 0u32;
+        for (tag, color) in validated {
+            total = total.saturating_add(set_tag_color_in_tx(&transaction, tag, color)?);
+        }
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(total)
+    }
+
+    /// Deletes every global tag in one transaction with the same all-or-nothing guarantee as the
+    /// other bulk writers. Returns the summed `item_tags` row count; an empty batch returns 0.
+    pub fn bulk_delete_tags(&self, tags: &[String]) -> Result<u32, WriteError> {
+        if tags.is_empty() {
+            return Ok(0);
+        }
+        let validated = tags
+            .iter()
+            .map(|tag| tag_name(tag))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let mut total = 0u32;
+        for tag in validated {
+            total = total.saturating_add(delete_tag_in_tx(&transaction, tag)?);
+        }
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(total)
     }
 }
 
@@ -426,5 +541,126 @@ mod tests {
             );
         }
         assert_eq!(read_color("work"), "", "rejected writes never persist");
+    }
+
+    /// F23 round 4: bulk_rename_tags applies every pair, returns the cross-item row count and is
+    /// idempotent for pairs whose source no longer exists.
+    #[test]
+    fn bulk_rename_tags_applies_all_pairs_and_is_idempotent() {
+        let (_root, store) = store("bulk-rename");
+        let a = store.capture("alpha", "test", false).expect("a").id;
+        let b = store.capture("beta", "test", false).expect("b").id;
+        store.add_tag(&a, "work").expect("tag");
+        store.add_tag(&b, "work").expect("tag");
+        store.add_tag(&b, "keep").expect("tag");
+
+        let pairs = vec![
+            ("work".to_owned(), "job".to_owned()),
+            ("keep".to_owned(), "saved".to_owned()),
+        ];
+        assert_eq!(store.bulk_rename_tags(&pairs).expect("bulk"), 3);
+        assert_eq!(store.tags(&a).expect("tags"), vec!["job"]);
+        assert_eq!(store.tags(&b).expect("tags"), vec!["job", "saved"]);
+        assert_eq!(store.all_tags().expect("all"), vec!["job", "saved"]);
+
+        // Re-applying the same pairs finds no sources: idempotent, no new rows.
+        assert_eq!(store.bulk_rename_tags(&pairs).expect("idempotent"), 0);
+        assert_eq!(store.all_tags().expect("all"), vec!["job", "saved"]);
+    }
+
+    /// F23 round 4: a bad second pair rolls the first (already successful) pair back entirely.
+    #[test]
+    fn bulk_rename_tags_rolls_back_every_pair_on_invalid_input() {
+        let (_root, store) = store("bulk-rename-rollback");
+        let a = store.capture("alpha", "test", false).expect("a").id;
+        let b = store.capture("beta", "test", false).expect("b").id;
+        store.add_tag(&a, "work").expect("tag");
+        store.add_tag(&b, "job").expect("tag");
+
+        let bad = vec![
+            ("work".to_owned(), "job".to_owned()),
+            ("job".to_owned(), "  ".to_owned()),
+        ];
+        assert!(matches!(
+            store.bulk_rename_tags(&bad),
+            Err(WriteError::Invalid(_))
+        ));
+        assert_eq!(store.tags(&a).expect("tags a"), vec!["work"]);
+        assert_eq!(store.tags(&b).expect("tags b"), vec!["job"]);
+        assert_eq!(store.all_tags().expect("all"), vec!["job", "work"]);
+    }
+
+    /// F23 round 4: bulk_set_tag_colors applies all pairs, and a malformed colour in the second
+    /// pair must not leave the first pair's write behind.
+    #[test]
+    fn bulk_set_tag_colors_applies_all_and_rolls_back_on_bad_colour() {
+        let (_root, store) = store("bulk-colour");
+        let a = store.capture("alpha", "test", false).expect("a").id;
+        store.add_tag(&a, "work").expect("tag");
+        store.add_tag(&a, "keep").expect("tag");
+        let read_color = |name: &str| -> String {
+            store
+                .conn()
+                .query_row("SELECT color FROM tags WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .expect("colour")
+        };
+
+        let pairs = vec![
+            ("work".to_owned(), Some("#1A6AE8".to_owned())),
+            ("keep".to_owned(), Some("Red".to_owned())),
+        ];
+        assert_eq!(store.bulk_set_tag_colors(&pairs).expect("bulk"), 2);
+        assert_eq!(read_color("work"), "#1A6AE8");
+        assert_eq!(read_color("keep"), "Red");
+
+        let bad = vec![
+            ("work".to_owned(), Some("Green".to_owned())),
+            ("keep".to_owned(), Some("rgb(1,2,3)".to_owned())),
+        ];
+        assert!(matches!(
+            store.bulk_set_tag_colors(&bad),
+            Err(WriteError::Invalid(_))
+        ));
+        assert_eq!(read_color("work"), "#1A6AE8");
+        assert_eq!(read_color("keep"), "Red");
+
+        // None clears both; SQLite counts matched rows even when the value was already ''.
+        let clear = vec![("work".to_owned(), None), ("keep".to_owned(), None)];
+        assert_eq!(store.bulk_set_tag_colors(&clear).expect("clear"), 2);
+        assert_eq!(read_color("work"), "");
+        assert_eq!(read_color("keep"), "");
+    }
+
+    /// F23 round 4: empty batches are successful no-ops, and bulk_delete_tags shares the same
+    /// all-or-nothing guarantee.
+    #[test]
+    fn bulk_tag_writes_handle_empty_batches_and_delete() {
+        let (_root, store) = store("bulk-empty-delete");
+        let a = store.capture("alpha", "test", false).expect("a").id;
+        let b = store.capture("beta", "test", false).expect("b").id;
+        store.add_tag(&a, "work").expect("tag");
+        store.add_tag(&b, "work").expect("tag");
+
+        assert_eq!(store.bulk_rename_tags(&[]).expect("empty rename"), 0);
+        assert_eq!(store.bulk_set_tag_colors(&[]).expect("empty colour"), 0);
+        assert_eq!(store.bulk_delete_tags(&[]).expect("empty delete"), 0);
+        assert_eq!(store.all_tags().expect("all"), vec!["work"]);
+
+        let bad_delete = vec!["work".to_owned(), " ".to_owned()];
+        assert!(matches!(
+            store.bulk_delete_tags(&bad_delete),
+            Err(WriteError::Invalid(_))
+        ));
+        assert_eq!(store.all_tags().expect("all"), vec!["work"]);
+
+        assert_eq!(
+            store
+                .bulk_delete_tags(&["work".to_owned()])
+                .expect("bulk delete"),
+            2
+        );
+        assert!(store.all_tags().expect("all").is_empty());
     }
 }

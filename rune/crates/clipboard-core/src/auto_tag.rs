@@ -11,11 +11,11 @@
 //! (`src-tauri/src/config/store.rs:329-359`) in first-occurrence-wins order.
 //!
 //! This module reproduces only that rule model as pure functions: no capture,
-//! no config I/O, no shared state. One deliberate, task-mandated difference:
-//! matching here is **case-insensitive** (the release compares regex hits
-//! case-sensitively). The released regex match is approximated by two literal
-//! modes, `Contains` and `Prefix`, because this crate has no regex dependency;
-//! full regex semantics stay with the caller / release build.
+//! no config I/O, no shared state. It exposes three match modes: `Regex`
+//! reproduces the release exactly — `regex_lite::RegexBuilder` with
+//! `case_insensitive(false)` and fail-closed handling of invalid patterns —
+//! while `Contains` and `Prefix` stay the original case-insensitive literal
+//! modes with zero semantic change for existing callers.
 
 /// How a rule's `pattern` is matched against the input text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,10 @@ pub enum MatchKind {
     Contains,
     /// The (case-folded) text starts with the pattern.
     Prefix,
+    /// The pattern is a `regex_lite` regex, matched case-sensitively exactly
+    /// like the released build (`src-tauri/src/tags/mod.rs:22-41`). An invalid
+    /// pattern is skipped (fail-closed): it never matches.
+    Regex,
 }
 
 /// One auto-tag rule: when `pattern` matches per `kind`, `tag` is emitted.
@@ -47,25 +51,36 @@ impl TagRule {
 /// Return the tags whose rules match `text`, in rule order and without
 /// duplicates.
 ///
-/// Matching folds both the text and the pattern to lowercase, so it is
-/// case-insensitive. `Contains` matches when the (case-folded) pattern is
-/// contained in the text; `Prefix` matches when the text starts with the
-/// pattern. An empty pattern therefore matches every text under both modes
-/// (every string contains, and starts with, the empty string). Duplicate tags
-/// keep the first matching rule's position, mirroring the release's
-/// `!tags.iter().any(...)` guard
+/// `Contains` and `Prefix` are case-insensitive literal modes: both the text
+/// and the pattern are folded to lowercase, so `Contains` matches when the
+/// folded pattern is contained in the folded text and `Prefix` matches when
+/// the folded text starts with the folded pattern. An empty pattern therefore
+/// matches every text under both modes.
+///
+/// `Regex` compiles the pattern with `regex_lite::RegexBuilder::new(pattern)`
+/// and `case_insensitive(false)` (the release's case-sensitive regex semantics)
+/// and tests it against the original, unfolded text. An invalid regex is
+/// skipped (fail-closed): it never matches and never emits a tag.
+///
+/// Duplicate tags keep the first matching rule's position, mirroring the
+/// release's `!tags.iter().any(...)` guard
 /// (`src-tauri/src/tags/mod.rs:56`); when two rules share the same `tag`, the
 /// tag is emitted at most once even if both match. Zero I/O: no logging, no
-/// capture, no state; a skipped/invalid rule belongs to the caller in this pure
-/// model.
+/// capture, no state.
 pub fn apply_rules(text: &str, rules: &[TagRule]) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tags: Vec<String> = Vec::new();
     for rule in rules {
-        let pattern = rule.pattern.to_lowercase();
         let matched = match rule.kind {
-            MatchKind::Contains => lowered.contains(&pattern),
-            MatchKind::Prefix => lowered.starts_with(&pattern),
+            MatchKind::Contains => lowered.contains(&rule.pattern.to_lowercase()),
+            MatchKind::Prefix => lowered.starts_with(&rule.pattern.to_lowercase()),
+            MatchKind::Regex => match regex_lite::RegexBuilder::new(&rule.pattern)
+                .case_insensitive(false)
+                .build()
+            {
+                Ok(regex) => regex.is_match(text),
+                Err(_) => false, // fail-closed: an invalid regex never matches
+            },
         };
         if matched && !tags.iter().any(|tag| tag == &rule.tag) {
             tags.push(rule.tag.clone());
@@ -186,5 +201,75 @@ mod tests {
         assert_eq!(apply_rules("text", &contains), vec!["any"]);
         assert_eq!(apply_rules("", &prefix), vec!["start"]);
         assert_eq!(apply_rules("text", &prefix), vec!["start"]);
+    }
+
+    #[test]
+    fn regex_rules_use_full_regex_semantics() {
+        let regex_rules = rules(&[
+            (r"TODO|FIXME", "alt", MatchKind::Regex),
+            (r"\d{3}-\d{2}-\d{4}", "ssn", MatchKind::Regex),
+        ]);
+        assert_eq!(apply_rules("FIXME: finish this", &regex_rules), vec!["alt"]);
+        assert_eq!(apply_rules("TODO: finish this", &regex_rules), vec!["alt"]);
+        assert_eq!(apply_rules("SSN 123-45-6789", &regex_rules), vec!["ssn"]);
+        assert!(apply_rules("nothing relevant", &regex_rules).is_empty());
+        // A literal Contains rule keeps treating the same text as a plain string:
+        // proof the regex mode really is a regex and not a substring match.
+        let literal = rules(&[(r"TODO|FIXME", "literal", MatchKind::Contains)]);
+        assert!(apply_rules("FIXME", &literal).is_empty());
+    }
+
+    #[test]
+    fn invalid_regex_is_skipped_fail_closed() {
+        let regex_rules = rules(&[
+            (r"([", "broken", MatchKind::Regex),
+            (r"valid", "ok", MatchKind::Regex),
+        ]);
+        // The broken pattern never panics and never emits a tag; the valid one
+        // after it still fires, so rule order and other rules are unaffected.
+        assert_eq!(apply_rules("this is valid text", &regex_rules), vec!["ok"]);
+        assert!(apply_rules("[", &regex_rules).is_empty());
+        // An all-invalid rule set tags nothing.
+        let all_bad = rules(&[
+            (r"[", "one", MatchKind::Regex),
+            (r"(", "two", MatchKind::Regex),
+        ]);
+        assert!(apply_rules("anything", &all_bad).is_empty());
+    }
+
+    #[test]
+    fn regex_matching_is_case_sensitive() {
+        let regex = rules(&[("TODO", "regex", MatchKind::Regex)]);
+        let literal = rules(&[("TODO", "literal", MatchKind::Contains)]);
+        assert_eq!(apply_rules("TODO", &regex), vec!["regex"]);
+        assert!(apply_rules("todo", &regex).is_empty());
+        // The literal modes stay case-insensitive: zero regression.
+        assert_eq!(apply_rules("todo", &literal), vec!["literal"]);
+        // An inline (?i) flag opts back into case-insensitivity, exactly as in
+        // the released build.
+        let inline = rules(&[("(?i)TODO", "inline", MatchKind::Regex)]);
+        assert_eq!(apply_rules("todo", &inline), vec!["inline"]);
+    }
+
+    #[test]
+    fn regex_and_literal_rules_coexist_in_rule_order() {
+        let rules = rules(&[
+            ("TODO", "regex-task", MatchKind::Regex),
+            ("https://", "link", MatchKind::Contains),
+            ("note", "prefix", MatchKind::Prefix),
+            ("todo", "duplicate", MatchKind::Regex),
+        ]);
+        // "TODO" hits the case-sensitive regex rule; "https://" and "NOTE" hit
+        // the literal Contains/Prefix rules. The lowercase "todo" regex never
+        // fires on these uppercase inputs, so no "duplicate" tag appears.
+        assert_eq!(
+            apply_rules("TODO: read https://example.com", &rules),
+            vec!["regex-task", "link"]
+        );
+        assert_eq!(
+            apply_rules("NOTE: TODO", &rules),
+            vec!["regex-task", "prefix"]
+        );
+        assert!(apply_rules("nothing relevant", &rules).is_empty());
     }
 }

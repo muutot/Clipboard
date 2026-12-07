@@ -13,3 +13,8 @@ sha2.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Aligned with the released build's `src-tauri/Cargo.toml:35` (`regex-lite = "0.1"`).
+# F25/F45: full regex semantics for auto-tag / capture-gate sensitive patterns.
+# Declared directly (not `.workspace = true`) because the rune workspace root manifest
+# is intentionally left untouched by this change.
+regex-lite = "0.1"
