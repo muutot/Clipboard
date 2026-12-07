@@ -21,24 +21,21 @@ test result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. The authoritative verification
-is **ROUND37_FINAL** (agent-266, report
-`rune/target/unified-style-check/out/ROUND37_FINAL_REPORT.md`, gitignored) at committed
-**HEAD `03255ed7`** (**127 commits** past `v1.8.6`): **360 tests pass (119 app + 241 core)**,
-all gates green (`fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0), one tooling
-release build (10.85 s), 24 combinations all exit 0 from one exe with 29 structural assertions
-PASS, and CLI `stats`/`list`/`import` round-trip/`backup-create`/`backup-inspect` all PASS on an
-isolated data root. New UI keys (detail find, save-as-new, auto-tag rules, source-rule manager,
-suggestion history pool), seven filter tabs and Chinese i18n strings were confirmed from tree
-and text payloads. `npm run format:check` exit 1 was attributable only to the untracked
-`pnpm-lock.yaml`, not to HEAD content. Structural evidence is **not** human-visual or real-device
-proof; macOS/Linux, CI packaging, real OS clipboard and IME remain unverified (see Acceptance).
+per-commit "tests ok / clippy clean" line in the former dated log. The authoritative **headless**
+verification is **ROUND2** at committed **HEAD `761a5624`**: **487 tests pass**, **58 headless
+combinations** from one build with **67/67 structural assertions PASS** and API **29/29** checks
+PASS. This is headless structural evidence — **not** human-visual or real-device proof; macOS/Linux,
+CI packaging, real OS clipboard and IME remain unverified (see Acceptance). ROUND3 has not been run
+yet. ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`) and the gate-only runs below are
+historical and do not replace this verdict; `rune/README.md` §§3/5 is the current-source CLI/API
+surface if a milestone section below still carries an older round's wording.
 
-> **Later gate-only runs:** subsequent local work and the module refactor raised the workspace
-> suite to **408 tests (151 app + 257 core)** with `fmt`/`clippy -D warnings`/`cargo test --workspace`
-> all exit 0 at later HEADs (through `4957dbe1`, 139 commits past `v1.8.6`). Those runs verified
-> source/tests only; they are **not** a replacement for ROUND37_FINAL's 24-combination headless
-> evidence, which remains the last full runtime-structure verdict.
+> **Later gate-only runs (not new headless evidence):** subsequent local work raised the workspace
+> suite to **507 tests (237 app + 270 core)** with `fmt`/`clippy -D warnings`/`cargo test --workspace`
+> all exit 0 on the current tree at HEAD `761a5624`. These runs verified source/tests only; they are
+> **not** a replacement for ROUND2's 58-combination headless evidence, which remains the authoritative
+> runtime-structure verdict. ROUND3 has not been run. The older 408 (151 app + 257 core, through
+> `4957dbe1`) and ROUND37_FINAL's 360-test / 24-combination runs are historical.
 
 ROUND36_FINAL (agent-241, 307 tests at `97f7ba45`) with its two explicitly-not-covered items
 (density+font-size 10k frame variant, F58 onboarding overlay) and ROUND35_FINAL (273 at
@@ -58,8 +55,11 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **ROUND37_FINAL unified verification (agent-266, HEAD `03255ed7`; authoritative)**: all three
-  gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **360 passed
+- **ROUND2 headless verification (HEAD `761a5624`; authoritative)**: **487 tests pass**, **58
+  headless combinations** from one build with **67/67 structural assertions PASS** and API **29/29**
+  checks PASS. Structural evidence only — not human-visual or real-device. ROUND3 is pending.
+- **ROUND37_FINAL unified verification (agent-266, HEAD `03255ed7`; historical, superseded by
+  ROUND2)**: all three gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **360 passed
   (119 app + 241 core)** — one tooling release build (exit 0, 10.85 s), 24 combinations reused
   from one exe all exit 0 with 29 structural assertions PASS (viewport, `warnings=[]`, zero
   horizontal overflow, ten content types, 7 tabs, 29 nav, overlay/Ctrl+F/save-as-new, Chinese
@@ -456,15 +456,15 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   `[id] title - text` (text truncated to 80 chars, `cli.rs:261-305`) and `stats` produces
   `total clipboard items: N` via `HistoryReader::item_count` (`cli.rs:279-291`); ROUND35_FINAL ran
   both against an isolated fixture and asserted 4/4 output checks (`ROUND35_FINAL_REPORT.md` §5).
-  `copy`/`paste`/`delete` still return explicit unsupported diagnostics — no write command is faked.
-  `CLIPBOARD_RUNE_API_HEALTH` (`api.rs`) starts a **minimal** loopback `GET /health`
-  (`{"status":"ok"}`) on `127.0.0.1:<dynamic port>` with loopback-`Host`/anti-`Origin` checks; the
-  other nine endpoints, POST/DELETE and the full security surface remain out of scope. Both have
-  unit tests; neither got a live process-level runtime check beyond the isolated CLI fixture run.
-  **Round-36 uncommitted work (F64 Bearer token; pending re-verification):** the working tree adds
-  `CLIPBOARD_RUNE_API_TOKEN` (`api.rs:12-14,25,85`): when set, non-`/health` endpoints require
-  `Authorization: Bearer <token>` with constant-time comparison (401/403), and `/health` stays
-  token-exempt; UTs at `api.rs:223-245`. Source + UTs only, **not committed, not in the 273-test verdict**.
+  `copy`/`paste` still return explicit unsupported diagnostics — no platform clipboard write is faked.
+  `CLIPBOARD_RUNE_API_HEALTH` (`api.rs`) now starts a loopback API with 5 read-only GET endpoints
+  (`/health`, `/items`, `/items/deleted`, `/search`, `/export`) and 3 ADR-06-gated preview write
+  endpoints (`DELETE /items/{id}`, `DELETE /items/{id}/permanent`, `POST /items/{id}/restore`). A
+  Bearer token comes from `CLIPBOARD_RUNE_API_TOKEN` (env first) or the preview store key
+  `api.token`; `api.port` in the same store fixes the bind (no env override). `rune/README.md` §5
+  carries the current-source contract. All routes still fail closed on loopback `Host`/anti-`Origin`,
+  and write routes answer 403 without the ADR-06 gate. F64's Bearer gate is committed and ROUND2
+  verified the API at 29/29; this paragraph claims no live process-level check.
   **Round-37 in-flight CLI/API additions (uncommitted working tree; no runtime verification).**
   `git status` shows these as uncommitted; they are **not** in the 307-test ROUND36_FINAL verdict:
   `import <path> [--format json|csv]` (`cli.rs:69-86,301-318,625-651`, UTs `:909-960`) and
@@ -540,12 +540,14 @@ image preview and deterministic headless fixture.
   (e.g. `+480`) and compute local-calendar day/month boundaries, matching the release's
   `startOfDay`/`startOfMonth` with a fixed offset (no DST table); UTs at `history.rs:670-749`.
   **Wired path (current source):** the GUI refresh (`State::refresh()` in `app/history.rs`) reads
-  `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` via `parse_tz_offset_minutes()` and calls
+  `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` via `effective_tz_offset_minutes()` (`main.rs`) and calls
   `HistoryReader::list_filtered_at_offset()` (`clipboard-core/src/history.rs`), so the caller-injected
   offset now reaches the runtime query; the bare `list_filtered()` UTC wrapper remains only on the
-  CLI path. **Remaining gap:** no automatic local-offset detection (a user who never sets the env
-  var keeps UTC, so phrases can be off by the machine offset) and no Chinese word segmentation.
-  There is still no dedicated headless runtime check of the injected-offset behaviour.
+  CLI path. **Remaining gap:** no Chinese word segmentation. Automatic local-offset detection now
+  uses chrono's safe `Local` API in `effective_tz_offset_minutes()` (`main.rs`): a valid env value
+  wins, otherwise unset/blank/malformed values fall back to the machine's current local offset (not
+  0), sampled as a fixed value with no DST table. There is still no dedicated headless runtime
+  check of the injected-offset behaviour.
 - **F02 date/currency recognition + quick action (committed at `cfed9726`, `9282f188`).**
   `clipboard_core::content::detect_date_or_currency()` / `ValueKind` (`content.rs:282-332,441-470`)
   recognise a standalone date (`2024-01-15`, `2024/1/5`, `2024年01月05日`, `DD/MM/YYYY` with
@@ -717,11 +719,11 @@ deciding whether to continue or archive.
 
 Per the user's A choice recorded in [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md),
 the Rune preview is **frozen as a spike — not a shipping replacement**; no further work toward 2.0
-delivery is claimed. The authoritative validation remains **ROUND37_FINAL** (agent-266, report
-`rune/target/unified-style-check/out/ROUND37_FINAL_REPORT.md`, gitignored) at committed
-**HEAD `03255ed7`**: **360 tests pass (119 app + 241 core)**, three gates green, one tooling release
-build, one batch of 24 combinations with **29/29 structural tree assertions PASS**; the single
-`npm run format:check` exit 1 was caused by the untracked `pnpm-lock.yaml`, not HEAD code.
+delivery is claimed. The authoritative headless validation is **ROUND2** at committed
+**HEAD `761a5624`**: **487 tests pass**, 58 combinations with **67/67 structural tree assertions
+PASS** and API **29/29** checks PASS; ROUND3 is pending. ROUND37_FINAL (360 tests, 24 combinations
+at `03255ed7`) remains historical evidence only; its single `npm run format:check` exit 1 was caused
+by the untracked `pnpm-lock.yaml`, not HEAD code.
 Ctrl+1..5 is being reassigned to the released app's quick-copy semantics in `main.rs` by agent-267 —
 **decided, pending commit** at this HEAD; do not read the freeze baseline as already carrying that
 change. The 10/44/21/6 equivalence split above is unchanged by the freeze: CI/packaging credentials,
