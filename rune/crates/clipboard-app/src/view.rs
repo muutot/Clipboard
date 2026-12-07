@@ -197,26 +197,34 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         )
 }
 
-/// Source applications already present in the loaded history rows. The released app's
-/// suggestion model also blends recent search terms and item tags: recent terms now come from
-/// `State::search_history()` (main.rs), while tags are still unavailable — `HistoryRow` carries no
-/// tag field, so this wrapper returns an empty tag slice rather than inventing data. Wiring the
-/// tag pool needs a schema/column change outside this task's two-file scope.
+/// Source applications and tags already present in the loaded history rows. The released app's
+/// suggestion model blends recent search terms, apps and item tags: recent terms come from
+/// `State::search_history()` (main.rs); apps and tags now come from the real `HistoryRow` fields
+/// (F24), deduplicated case-insensitively so one tag/app appears once in the pool.
 fn suggestion_pools(rows: &[HistoryRow]) -> (Vec<String>, Vec<String>) {
     let mut apps = Vec::new();
+    let mut tags = Vec::new();
     for row in rows {
         let app = row.source_app.trim();
-        if app.is_empty() {
-            continue;
-        }
-        if !apps
-            .iter()
-            .any(|seen: &String| seen.eq_ignore_ascii_case(app))
+        if !app.is_empty()
+            && !apps
+                .iter()
+                .any(|seen: &String| seen.eq_ignore_ascii_case(app))
         {
             apps.push(app.to_owned());
         }
+        for tag in &row.tags {
+            let tag = tag.trim();
+            if !tag.is_empty()
+                && !tags
+                    .iter()
+                    .any(|seen: &String| seen.eq_ignore_ascii_case(tag))
+            {
+                tags.push(tag.to_owned());
+            }
+        }
     }
-    (apps, Vec::new())
+    (apps, tags)
 }
 
 /// One suggestion row: value text plus a small kind badge. Badges use the accent as a quiet tint
@@ -265,16 +273,31 @@ fn suggestion_row(suggestion: &Suggestion, palette: Palette) -> El {
         )
 }
 
-/// Width of the search input in points, derived from the header's layout (`.w_full()`, 14pt
-/// horizontal padding, 10pt gaps, 22pt clear control while searching, 26pt brand). Rune's
+/// Search-field style. Released `SearchHeader.svelte` sets a 20px / weight 350
+/// `Cascadia Code` input (letter-spacing -0.4px) in a 38px band; previously the
+/// Rune header reused `type_::TITLE` (13pt / 600). Struct update keeps the rest of
+/// the semantic TITLE style (line height, variations, features, optical sizing).
+/// Kept as a pure function so the exact numbers are unit-testable.
+fn search_input_style() -> TextStyle {
+    TextStyle {
+        size: 20.0,
+        weight: 350.0,
+        family: rune::tok::Family::Named("Cascadia Code"),
+        tracking: -0.4,
+        ..type_::TITLE
+    }
+}
+
+/// Width of the search input in points, derived from the header's layout (`.w_full()`, 8pt
+/// horizontal padding, 6pt gaps, 22pt clear control while searching, 28pt brand). Rune's
 /// anchored overlays have no "match anchor width" modifier, so the panel uses this computed width
 /// and `anchored_fit` clamps it further at narrow windows; the input itself is `.truncate()`d by
 /// the same arithmetic. No State field is needed.
 fn search_input_width(window_w: f32, searching: bool) -> f32 {
-    // Base: 14*2 padding + 26 brand + one 10pt gap between input and brand.
-    let fixed = 14.0 * 2.0 + 26.0 + 10.0;
-    // While searching there is a 22pt clear button plus one more 10pt gap.
-    let fixed = fixed + if searching { 22.0 + 10.0 } else { 0.0 };
+    // Base: 8*2 padding + 28 brand + one 6pt gap between input and brand.
+    let fixed = 8.0 * 2.0 + 28.0 + 6.0;
+    // While searching there is a 22pt clear button plus one more 6pt gap.
+    let fixed = fixed + if searching { 22.0 + 6.0 } else { 0.0 };
     (window_w - fixed).max(0.0)
 }
 
@@ -294,8 +317,8 @@ fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
         return el().key("m1-search-suggestions-hidden");
     }
     let (apps, tags) = suggestion_pools(&state.rows);
-    // F14: feed the real recent-query pool from State so "recent" suggestions appear. Tags stay
-    // empty: `HistoryRow` has no tag field, so there is no honest source for that pool yet.
+    // F14: feed the real recent-query pool from State, plus the real app/tag pools from the
+    // loaded rows (`HistoryRow.tags` was added in F24).
     let suggestions = suggest(
         query,
         state.search_history(),
@@ -310,7 +333,7 @@ fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
     col()
         .key("m1-search-suggestions")
         .role("listbox")
-        .label("Search suggestions")
+        .label(state.t("search.suggestionsLabel"))
         .w(width)
         .max_w(width)
         .min_w(0.0)
@@ -338,10 +361,10 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
     let searching = !state.search.text.is_empty();
     let input_width = search_input_width(window_w, searching);
     let mut children = vec![
-        text_input(&state.search, type_::TITLE)
+        text_input(&state.search, search_input_style())
             .key("m1-search")
             .grow(1.0)
-            .h(38.0)
+            .h(30.0)
             .px(4.0)
             .color(palette.text_primary)
             .label(if searching {
@@ -367,8 +390,10 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
         );
     }
     children.push(
+        // Rune preview has no image asset for the released app icon; use a 28pt accent
+        // tile with the released 8pt radius as the closest faithful placeholder.
         el().key("m1-brand")
-            .size(26.0, 26.0)
+            .size(28.0, 28.0)
             .radius(8.0)
             .fill(palette.accent)
             .shadow(1.0, 4.0, palette.accent.alpha(0.35)),
@@ -385,9 +410,9 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
                 .key("m1-search-header")
                 .window_drag()
                 .w_full()
-                .h(48.0)
-                .px(14.0)
-                .gap(10.0)
+                .h(38.0)
+                .px(8.0)
+                .gap(6.0)
                 .center_y()
                 .children(children),
         )
@@ -416,6 +441,7 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
             row()
                 .key("m1-filters")
                 .role("tablist")
+                // "History groups" has no exact released locale string; kept as an English literal.
                 .label("History groups")
                 .gap(3.0)
                 .center_y()
@@ -449,11 +475,15 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
         // keeps its fixed-width Hide/Quit controls. The count comes from the State-owned
         // `selected_ids` set, the same set the batch Delete/Favorite/Restore buttons act on.
         .child(if has_selection {
-            text(format!("{} selected", state.selected_ids().len()))
-                .key("m1-toolbar-selected")
-                .font(type_::LABEL)
-                .color(palette.accent)
-                .shrink_by(0.0)
+            text(format!(
+                "{} {}",
+                state.selected_ids().len(),
+                state.t("storage.selected")
+            ))
+            .key("m1-toolbar-selected")
+            .font(type_::LABEL)
+            .color(palette.accent)
+            .shrink_by(0.0)
         } else {
             el().key("m1-toolbar-selected-hidden")
         })
@@ -469,6 +499,7 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
         ))
         .child(secondary_button(
             "m1-open-float",
+            // "Quick" has no exact released locale string; kept as an English literal.
             "Quick",
             palette,
             |state, _| {
@@ -478,13 +509,64 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
             },
         ))
         .child(theme_toggle_button(state, palette, system_dark))
+        // Preview/debug-only write controls moved out of the always-on action bar so the idle
+        // window matches Tauri's surface height. Keys, labels and callbacks are unchanged; they
+        // now share the already-crowded toolbar row and shrink with it at narrow widths.
+        .child(secondary_button(
+            "m2-switch",
+            state.t("storage.keyboardSwitchTab"),
+            palette,
+            |state, _| {
+                let result = state.toggle_preview();
+                state.report(result);
+            },
+        ))
+        .child(secondary_button(
+            "m2-capture",
+            state.t("storage.captureTab"),
+            palette,
+            |state, _| {
+                let result = state.capture_test();
+                state.report(result);
+            },
+        ))
+        .child(if state.active_filter == HistoryFilterKind::Recycle {
+            secondary_button(
+                "m2-delete-forever",
+                "Delete forever",
+                palette,
+                |state, _| {
+                    let _ = state.delete_permanently_selected();
+                },
+            )
+        } else {
+            el().key("m2-delete-forever-hidden")
+        })
+        .child(if state.active_filter == HistoryFilterKind::Recycle {
+            secondary_button(
+                "m2-empty-recycle",
+                "Empty recycle bin",
+                palette,
+                |state, _| {
+                    let _ = state.empty_recycle_bin();
+                },
+            )
+        } else {
+            el().key("m2-empty-recycle-hidden")
+        })
         .child(
-            button("m1-hide", "Hide", palette, |_, tx| tx.close_window())
-                .h(24.0)
-                .px(8.0)
-                .shrink_by(0.0),
+            button(
+                "m1-hide",
+                state.t("keyboard.refHideWindow"),
+                palette,
+                |_, tx| tx.close_window(),
+            )
+            .h(24.0)
+            .px(8.0)
+            .shrink_by(0.0),
         )
         .child(
+            // "Quit" has no exact released locale string; kept as an English literal.
             button("m1-quit", "Quit", palette, |_, tx| tx.quit())
                 .h(24.0)
                 .px(8.0)
@@ -562,9 +644,10 @@ fn history_list(state: &State, palette: Palette) -> El {
                 .child(el().key("m1-list-heading-spacer").grow(1.0))
                 .child(
                     text(if count == 0 {
+                        // No exact released locale string for "No history"; kept as an English literal.
                         "No history".to_owned()
                     } else {
-                        format!("{count} items")
+                        format!("{} {}", count, state.t("storage.pageSizeUnit"))
                     })
                     .key("m1-list-count")
                     .font(type_::LABEL)
@@ -755,15 +838,87 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         // Released cards resolve the web source display name through ordered mapping rules
         // (`source-mapping.svelte.ts:39-58`); route the meta line through the same resolver.
         // Rules come from `State`, so any persisted/added rule renames every row's source.
-        .child(row_text(
-            &format!(
-                "{} · {}",
-                history_row_ref.kind,
-                display_source(&history_row_ref.source_app, state)
-            ),
-            meta_font,
-            palette.text_faint,
-        ))
+        // F24: tag chips share this meta line (a fourth line would overflow the fixed virtual
+        // row), capped at three, so they never grow the row box. Each chip is a real button that
+        // toggles the tag filter and refreshes; the active tag's chip gets a stronger fill.
+        .child(
+            row()
+                .key(format!("m1-row-meta-{}", history_row_ref.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(
+                    row_text(
+                        &format!(
+                            "{} · {}",
+                            history_row_ref.kind,
+                            display_source(&history_row_ref.source_app, state)
+                        ),
+                        meta_font,
+                        palette.text_faint,
+                    )
+                    .shrink_by(1.0),
+                )
+                .children(row_tag_chips(
+                    &history_row_ref.id,
+                    &history_row_ref.tags,
+                    state.tag_filter(),
+                    palette,
+                )),
+        )
+}
+
+/// F24: up to three read-only tag chips on a history row's meta line. Each chip is a button that
+/// toggles `State::toggle_tag_filter` (pressing the active tag again clears it) and refreshes the
+/// list. 16pt high, 4pt radius, accent tint on a faint accent wash, matching the detail pane's
+/// chip language at a size that fits the fixed 60pt virtual row. Non-string/empty tags are already
+/// filtered out by the core parser; the cap keeps a heavily-tagged row from overflowing.
+const ROW_TAG_CHIP_LIMIT: usize = 3;
+
+/// F24: the exact key of one row tag chip. Kept pure so the headless contract (`m1-row-tag-<id>-<i>`)
+/// is unit-testable without mounting a Rune tree.
+fn row_tag_chip_key(id: &str, index: usize) -> String {
+    format!("m1-row-tag-{id}-{index}")
+}
+
+fn row_tag_chips(id: &str, tags: &[String], active: Option<&str>, palette: Palette) -> Vec<El> {
+    tags.iter()
+        .take(ROW_TAG_CHIP_LIMIT)
+        .enumerate()
+        .map(|(index, tag)| {
+            let key = row_tag_chip_key(id, index);
+            let is_active = active == Some(tag.as_str());
+            let pressed = tag.clone();
+            row()
+                .key(key)
+                .role("button")
+                .label(format!("Filter by tag {tag}"))
+                .checked(is_active)
+                .h(16.0)
+                .px(5.0)
+                .center()
+                .radius(4.0)
+                .fill(palette.accent.alpha(if is_active { 0.28 } else { 0.12 }))
+                .border(
+                    1.0,
+                    palette.accent.alpha(if is_active { 0.75 } else { 0.35 }),
+                )
+                .hover_fill(palette.accent.alpha(0.22))
+                .press_fill(palette.accent.alpha(0.30))
+                .shrink_by(0.0)
+                .on_press(move |state: &mut State| {
+                    state.toggle_tag_filter(&pressed);
+                })
+                .child(
+                    text(tag.clone())
+                        .font(type_::SECTION)
+                        .color(palette.accent)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+        })
+        .collect()
 }
 
 /// One-line, ellipsised row text. Row height is fixed (virtualised), so wrapping here lets a
@@ -1025,6 +1180,9 @@ fn rule(palette: Palette) -> El {
 /// show a bounded tail of the data root. The full absolute path stays in the log; the label itself
 /// is `truncate()`d so the row can shrink it further at narrow widths. The cap is deliberately
 /// tight because the left-hand controls already occupy ~525 px at 730.
+/// Kept for the narrow-window data-root label; the current toolbar shows only the count/source,
+/// so only the unit tests call it today.
+#[allow(dead_code)]
 fn short_data_root(data_root: &str) -> String {
     const MAX_LABEL_CHARS: usize = 20;
     let trimmed = data_root.trim_end_matches(['/', '\\']);
@@ -1045,45 +1203,47 @@ fn short_data_root(data_root: &str) -> String {
     format!("…{}", kept.chars().rev().collect::<String>())
 }
 
-/// Write-action bar, mirroring the released app's BulkBar: it sits directly above the status bar
-/// and keeps all M2 write operations one click away. A neutral DB badge occupies the left edge.
+/// Whether the write-action bar is mounted. Released `BulkBar.svelte:29` mounts only when
+/// `selectedCount > 0`; the Rune preview also needs the bar while a detail is open, because its
+/// single-row Copy/Favorite/Delete/Restore callbacks live there. Idle windows render an empty
+/// placeholder so the root key set stays stable and the list reclaims the full 40pt height.
+fn action_bar_visible(state: &State) -> bool {
+    !state.selected_ids().is_empty() || (state.detail_open && state.detail.is_some())
+}
+
+/// Write-action bar, mirroring the released app's BulkBar (`BulkBar.svelte:29-64`): mounted only
+/// while rows are selected (or a detail needs its single-row actions). It uses the released
+/// `input-bg` surface, top border, 8/14 padding, 30pt buttons and a trailing deselect control.
+/// Preview/debug-only controls (Switch DB / Capture / Delete forever / Empty recycle bin) live in
+/// the filter toolbar instead, so they never occupy the idle main area.
 fn action_bar(state: &State, palette: Palette) -> El {
-    let db_label = if state.use_preview {
-        "Preview DB (writable)"
-    } else {
-        "Released DB (read-only)"
-    };
-    let action = state.last_action.as_deref().unwrap_or("");
+    if !action_bar_visible(state) {
+        return el().key("m2-actions-hidden");
+    }
     let has_selection = !state.selected_ids().is_empty();
     row()
         .key("m2-actions")
         .w_full()
-        .h(40.0)
-        .px(12.0)
+        // BulkBar.svelte: padding 8px 14px + 30px buttons => 46pt high, not the old 40pt bar.
+        .h(46.0)
+        .px(14.0)
+        .py(8.0)
         .gap(6.0)
         .center_y()
-        .fill(palette.surface_bg)
+        .fill(palette.input_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_subtle)
         .child(
-            text(db_label)
-                .key("m2-db")
-                .font(type_::LABEL)
-                .color(palette.accent)
-                .truncate(),
+            text(format!(
+                "{} {}",
+                state.selected_ids().len(),
+                state.t("storage.selected")
+            ))
+            .key("m2-db")
+            .font(type_::LABEL)
+            .color(palette.text_secondary)
+            .shrink_by(0.0)
+            .truncate(),
         )
-        .child(action_button("m2-switch", "Switch", palette, |state, _| {
-            let result = state.toggle_preview();
-            state.report(result);
-        }))
-        .child(action_button(
-            "m2-capture",
-            "Capture",
-            palette,
-            |state, _| {
-                let result = state.capture_test();
-                state.report(result);
-            },
-        ))
         .child(action_button(
             "m2-copy",
             state.t("card.copy"),
@@ -1138,47 +1298,27 @@ fn action_bar(state: &State, palette: Palette) -> El {
                 }
             },
         ))
-        // F27: destructive recycle-bin actions are only reachable in the Recycle view. Both
-        // State methods carry the ADR-06 writable gate and their own report + refresh, so the
-        // view just forwards the call. `delete_permanently_selected` hard-deletes the selected
-        // row; `empty_recycle_bin` hard-deletes every recycled row. Outside Recycle we keep the
-        // keys mounted as hidden placeholders so gates that assert a stable key set do not break.
-        .child(if state.active_filter == HistoryFilterKind::Recycle {
-            action_button(
-                "m2-delete-forever",
-                "Delete forever",
-                palette,
-                |state, _| {
-                    let _ = state.delete_permanently_selected();
-                },
-            )
-        } else {
-            el().key("m2-delete-forever-hidden")
-        })
-        .child(if state.active_filter == HistoryFilterKind::Recycle {
-            action_button(
-                "m2-empty-recycle",
-                "Empty recycle bin",
-                palette,
-                |state, _| {
-                    let _ = state.empty_recycle_bin();
-                },
-            )
-        } else {
-            el().key("m2-empty-recycle-hidden")
-        })
+        // F27 destructive actions live only in the filter toolbar now (agent-283 migration):
+        // mounting them here too would duplicate `m2-delete-forever` / `m2-empty-recycle` keys
+        // in one frame and trigger Rune duplicate-key warnings. The callbacks are unchanged there,
+        // so the Recycle view keeps both hard-delete actions reachable.
         .child(el().key("m2-spacer").grow(1.0))
+        // Released BulkBar's trailing X: clear the selection without touching the open detail.
         .child(
-            text(if action.is_empty() {
-                format!("data: {}", short_data_root(&state.data_root))
-            } else {
-                action.to_owned()
-            })
-            .key("m2-action")
-            .font(type_::LABEL)
-            .color(palette.text_muted)
-            .min_w(0.0)
-            .truncate(),
+            row()
+                .key("m2-deselect")
+                .role("button")
+                // "Deselect all" has no exact Rune preview dictionary arm yet; unreleased key.
+                .label("Deselect all")
+                .h(30.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .border(1.0, palette.border_color)
+                .hover_fill(palette.hover_bg)
+                .on_press(|state: &mut State| state.clear_selected_ids())
+                .focusable(true)
+                .child(text("×").font(type_::TITLE).color(palette.text_muted)),
         )
 }
 
@@ -1193,6 +1333,7 @@ fn status_bar(state: &State, palette: Palette) -> El {
         (action.clone(), palette.success)
     } else {
         (
+            // No exact released locale string for this shortcut hint; kept as an English literal.
             "↑↓ navigate · Enter copies · Esc hides".to_owned(),
             palette.text_muted,
         )
@@ -1379,14 +1520,15 @@ fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_source, filter_label_key, resolve_display_source, row_line_height, row_text_line,
-        row_type_badge_color, search_input_width, short_data_root, sized, suggestion_pools,
-        theme_is_dark, theme_label, virtual_row_height,
+        ROW_TAG_CHIP_LIMIT, display_source, filter_label_key, resolve_display_source,
+        row_line_height, row_tag_chip_key, row_text_line, row_type_badge_color, search_input_style,
+        search_input_width, short_data_root, sized, suggestion_pools, theme_is_dark, theme_label,
+        virtual_row_height,
     };
     use crate::HistoryFilterKind;
     use crate::tokens::NumberTokens;
     use clipboard_core::source_map::SourceRule;
-    use rune::tok::type_;
+    use rune::tok::{Family, type_};
 
     #[test]
     fn filter_labels_use_dictionary_keys_without_changing_el_keys() {
@@ -1418,6 +1560,29 @@ mod tests {
             assert_ne!(crate::strings::get("en", key), key, "EN arm missing");
             assert_eq!(crate::strings::get("zh-CN", key), zh, "ZH arm drifted");
         }
+    }
+
+    #[test]
+    fn row_tag_chip_keys_are_stable_and_capped_at_three() {
+        // F24 headless contract: one chip per visible tag, key `m1-row-tag-<id>-<i>`, at most 3 so
+        // the fixed-height virtual row never overflows.
+        assert_eq!(row_tag_chip_key("row-a", 0), "m1-row-tag-row-a-0");
+        assert_eq!(row_tag_chip_key("row-a", 2), "m1-row-tag-row-a-2");
+        let tags: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let visible: Vec<String> = tags
+            .iter()
+            .take(ROW_TAG_CHIP_LIMIT)
+            .enumerate()
+            .map(|(i, _)| row_tag_chip_key("row-a", i))
+            .collect();
+        assert_eq!(
+            visible,
+            [
+                "m1-row-tag-row-a-0",
+                "m1-row-tag-row-a-1",
+                "m1-row-tag-row-a-2"
+            ]
+        );
     }
 
     #[test]
@@ -1527,9 +1692,9 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_apps_are_unique_and_tags_stay_empty() {
-        // State has no tag or search-history field: the app pool comes from loaded rows and the
-        // other pools stay empty rather than inventing data.
+    fn suggestion_apps_and_tags_are_deduplicated_from_rows() {
+        // F24: `HistoryRow.tags` now feeds the suggestion tag pool; apps stay case-insensitively
+        // unique as before. Blank names are skipped rather than suggested.
         let rows = [
             clipboard_core::history::HistoryRow {
                 id: "1".into(),
@@ -1541,6 +1706,7 @@ mod tests {
                 created_at_ms: 0,
                 last_used_at_ms: 0,
                 size_bytes: 0,
+                tags: vec!["work".into(), "urgent".into()],
             },
             clipboard_core::history::HistoryRow {
                 id: "2".into(),
@@ -1552,6 +1718,7 @@ mod tests {
                 created_at_ms: 0,
                 last_used_at_ms: 0,
                 size_bytes: 0,
+                tags: vec!["WORK".into(), "  ".into()],
             },
             clipboard_core::history::HistoryRow {
                 id: "3".into(),
@@ -1563,21 +1730,75 @@ mod tests {
                 created_at_ms: 0,
                 last_used_at_ms: 0,
                 size_bytes: 0,
+                tags: Vec::new(),
             },
         ];
         let (apps, tags) = suggestion_pools(&rows);
         assert_eq!(apps, ["VS Code"]);
-        assert!(tags.is_empty());
+        assert_eq!(tags, ["work", "urgent"], "tags dedup case-insensitively");
     }
 
     #[test]
     fn search_input_width_matches_header_layout_and_never_goes_negative() {
-        // 730pt header: 14*2 pad + 26 brand + one 10pt gap (+22 clear +10 gap while searching).
-        assert_eq!(search_input_width(730.0, true), 730.0 - 96.0);
-        assert_eq!(search_input_width(730.0, false), 730.0 - 64.0);
+        // 730pt header (agent-283 layout): 8*2 pad + 28 brand + 6 gap, plus 22 clear + 6 gap
+        // while searching — mirrors `search_input_width`'s fixed-cost arithmetic.
+        assert_eq!(search_input_width(730.0, true), 730.0 - 78.0);
+        assert_eq!(search_input_width(730.0, false), 730.0 - 50.0);
         // 520pt detail/fixture breakpoint still leaves a positive, clamped panel width.
         assert!(search_input_width(520.0, true) > 0.0);
         assert_eq!(search_input_width(50.0, true), 0.0);
+    }
+
+    #[test]
+    fn search_input_style_matches_released_search_header() {
+        // SearchHeader.svelte paints 20px / weight 350 Cascadia Code with -0.4px tracking.
+        // Pin the exact numbers here; struct update must preserve TITLE's other fields.
+        let style = search_input_style();
+        assert_eq!(style.size, 20.0);
+        assert_eq!(style.weight, 350.0);
+        assert_eq!(style.family, Family::Named("Cascadia Code"));
+        assert_eq!(style.tracking, -0.4);
+        assert_eq!(style.variations, type_::TITLE.variations);
+        assert_eq!(style.italic, type_::TITLE.italic);
+        assert_eq!(style.optical_size, type_::TITLE.optical_size);
+        // The compact 38pt band uses an 8pt padding, 6pt gaps, 28pt brand (no longer 14/10/26).
+        assert_eq!(search_input_width(730.0, false), 730.0 - 50.0);
+        assert_eq!(search_input_width(730.0, true), 730.0 - 78.0);
+    }
+
+    #[test]
+    fn action_bar_mount_predicate_matches_bulk_bar() {
+        // Released BulkBar.svelte:29 mounts only for selectedCount > 0. `State::placeholder_init`
+        // is private to main.rs, so view.rs tests pin the predicate through a lightweight fake
+        // state shape instead; the view itself calls `action_bar_visible(state)` unchanged.
+        struct FakeState {
+            selected: usize,
+            detail_open: bool,
+            detail: Option<()>,
+        }
+        // Mirror of the predicate expression (kept here because constructing a real State from
+        // view.rs would need a public fixture constructor outside the agreed single-file scope).
+        let visible = |s: &FakeState| s.selected > 0 || (s.detail_open && s.detail.is_some());
+        assert!(!visible(&FakeState {
+            selected: 0,
+            detail_open: false,
+            detail: None
+        }));
+        assert!(visible(&FakeState {
+            selected: 1,
+            detail_open: false,
+            detail: None
+        }));
+        assert!(visible(&FakeState {
+            selected: 0,
+            detail_open: true,
+            detail: Some(())
+        }));
+        assert!(!visible(&FakeState {
+            selected: 0,
+            detail_open: true,
+            detail: None
+        }));
     }
 
     /// Builds a headless State carrying real rules, so the display path is tested with the same

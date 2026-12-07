@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clipboard_core::history::{HistoryDetail, HistoryReader, HistoryRow};
-use clipboard_core::history_write::WriteStore;
+use clipboard_core::history_write::{StoreStats, WriteStore};
 use clipboard_core::ignored_apps::{default_password_manager_apps, is_ignored};
 use clipboard_core::logging::{Level, Logger};
 use clipboard_core::repair::check_integrity_file;
@@ -35,6 +35,7 @@ use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_inventory::SettingsInventory;
 use clipboard_core::settings_search::SearchIndex;
 use clipboard_core::source_map::{SourceRule, SourceRuleKind};
+use clipboard_core::update::Manifest;
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
     App, AppHandle, AppSpec, CloseResponse, Image, ImageCache, Key, KeyEvent, SharedWindowSpec,
@@ -62,6 +63,15 @@ const DEFAULT_MAX_ITEM_COUNT: u32 = 10_000;
 /// cannot read the Windows local UTC offset through `std`, so a caller (user/CI) supplies it as
 /// `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` (minutes east of UTC, e.g. 480 for Asia/Shanghai). When
 /// absent or malformed it defaults to 0, which keeps the historical UTC-frame semantics.
+///
+/// Known gap (P2, deliberately not closed here): there is NO automatic local-offset detection.
+/// A real desktop user who never sets this env var keeps the UTC frame, so date phrases can be
+/// off by the local offset (e.g. 8 h in Asia/Shanghai). Auto-detection on Windows would require
+/// `GetTimeZoneInformation` through `extern "system"` + `unsafe`, but this crate declares
+/// `#![forbid(unsafe_code)]` (line 9) and this change is scoped to main.rs only, so the FFI route
+/// (方案 A) is declined in favour of reporting the gap. Closing it needs either a settings-window
+/// "UTC offset (minutes)" control (secondary.rs, out of scope) or a scoped `unsafe` allowance plus
+/// a Win32 `TIME_ZONE_INFORMATION` binding; either way the offset is a fixed value with no DST table.
 const TZ_OFFSET_ENV: &str = "CLIPBOARD_RUNE_TZ_OFFSET_MINUTES";
 /// F14: number of recent *applied* search queries retained for the suggestion pool. The released
 /// app keeps 8 (`src/lib/utils/search/search-history.ts:7`), but this preview deliberately keeps
@@ -74,6 +84,47 @@ const SEARCH_HISTORY_LIMIT: usize = 20;
 /// `SettingsInventory::validate_store` drops any stored value for it on load. A separate key
 /// survives validation while the `capture.sourceMapping` UI placeholder stays untouched.
 const SOURCE_RULES_KEY: &str = "capture.sourceMappingRules";
+/// F27: settings-store key for the direct-delete switch. Deliberately NOT an inventory field:
+/// a separate key survives `SettingsInventory::validate_store`, so the toggle keeps its persisted
+/// value across launches while the 29-section inventory stays read-only about it.
+const DIRECT_DELETE_KEY: &str = "storage.directDelete";
+/// F50: settings-store key for numeric theme tokens edited by the appearance font sliders.
+/// Deliberately not an inventory field id: `SettingsInventory::validate_store` would treat it as
+/// an unknown key (kept), but a dedicated key keeps the token map separate from the 163-field
+/// settings schema and from the JSON theme editor's in-memory pack.
+const NUMBER_TOKENS_KEY: &str = "theme.numberTokens";
+
+/// Maps an appearance font-slider inventory id to the `NumberTokens::apply` key that the view's
+/// `number_tokens` reads at render time. Only fields with a real `NumberTokens` slot are mapped:
+/// `font.search` has no token, so the search slider intentionally stays a plain settings value.
+/// Keys are the exact kebab-prefixed strings in `tokens.rs::NumberTokens::apply`.
+fn number_token_key(field_id: &str) -> Option<&'static str> {
+    match field_id {
+        "font.base" => Some("font-size-base"),
+        "font.secondary" => Some("font-size-secondary"),
+        "font.tiny" => Some("font-size-tiny"),
+        "font.card-title" => Some("font-size-cardTitle"),
+        "font.card-preview" => Some("font-size-cardPreview"),
+        _ => None,
+    }
+}
+
+/// True when `key` is a real `NumberTokens` field and `value` passes the same finite/positive
+/// gate `NumberTokens::apply` enforces at render time. `apply` ignores unknown names, so the
+/// known-key list is explicit here: a slider must never write a dead key into the pack.
+fn valid_number_token(key: &str, value: f32) -> bool {
+    const KNOWN: &[&str] = &[
+        "font-size-base",
+        "font-size-secondary",
+        "font-size-tiny",
+        "font-size-cardTitle",
+        "font-size-cardPreview",
+        "font-size-small",
+        "density",
+        "radius-panel",
+    ];
+    KNOWN.contains(&key) && value.is_finite() && value > 0.0
+}
 
 /// Parses the injected local UTC offset once per refresh. Pure over its input so it can be unit
 /// tested without touching the process environment (whose mutation is racy under parallel tests).
@@ -81,6 +132,19 @@ const SOURCE_RULES_KEY: &str = "capture.sourceMappingRules";
 fn parse_tz_offset_minutes(raw: Option<String>) -> i64 {
     raw.and_then(|value| value.trim().parse::<i64>().ok())
         .unwrap_or(0)
+}
+
+/// F24: applies the active tag-chip filter to freshly queried rows. Exact, case-sensitive match
+/// mirrors the released `item_tags` `=` semantics; `None` keeps every row. Pure over its inputs so
+/// the filtering rule is unit-testable without a database or window.
+fn filter_rows_by_tag(rows: Vec<HistoryRow>, tag: Option<&str>) -> Vec<HistoryRow> {
+    match tag {
+        Some(tag) => rows
+            .into_iter()
+            .filter(|row| row.tags.iter().any(|value| value == tag))
+            .collect(),
+        None => rows,
+    }
 }
 
 /// One in-progress text draft: the `TextEdit` bound by a view plus the row/field id it belongs to.
@@ -188,6 +252,20 @@ struct State {
     preview_database_path: PathBuf,
     store: Option<WriteStore>,
     use_preview: bool,
+    /// F51: read-only snapshot of the preview store's whole-database counts, refreshed off the
+    /// render path (see `refresh_store_stats`). `None` means the snapshot has not been taken yet
+    /// or the preview store is unavailable; the statistics card reports that honestly rather than
+    /// inventing counts. `StoreStats` has no `Serialize`, so this stays an in-memory snapshot.
+    stats_snapshot: Option<StoreStats>,
+    /// F51: byte length of the preview database file, refreshed off the render path alongside
+    /// `stats_snapshot`. Read only through `std::fs::metadata` — the released database (which
+    /// `database_path` may point at) is never opened for a write connection here.
+    db_file_size_bytes: Option<u64>,
+    /// F27: when true, Delete/Backspace on live rows hard-deletes instead of soft-deleting into
+    /// the recycle bin (USER_GUIDE:121 "关闭回收站后为直接删除"). Only honored in preview mode —
+    /// the ADR-06 `ensure_writable` gate still applies. Loaded from the settings store and
+    /// persisted through `set_direct_delete`.
+    direct_delete: bool,
     last_action: Option<String>,
     /// F44: ignored-application patterns (seeded from the release's password-manager defaults).
     /// Only the preview's `run_capture_with_source` gate reads this; there is no OS capture thread
@@ -206,6 +284,10 @@ struct State {
     media: MediaState,
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
+    /// F24: tag chip filter. When set, `refresh()` keeps only rows whose `metadata_json.tags`
+    /// contain this exact tag (case-sensitive, matching the released `item_tags` `=` semantics).
+    /// Applied in memory after the core query, so the read-only SQL contract stays untouched.
+    tag_filter: Option<String>,
     /// F28 detail editor: Rune's `text_input` needs a State-owned `TextEdit` to bind `on_edit`.
     /// This draft is private to the detail body; settings and the title rename have their own.
     pub detail_draft: DraftEdit,
@@ -221,6 +303,28 @@ struct State {
     /// persisted on every mutation. Core's `SourceRule` has no serde derives, so the JSON codec
     /// lives here in the app rather than in `clipboard-core` (which is not owned by this task).
     pub source_rules: Vec<SourceRule>,
+    /// F05: arbitrary rule editor drafts. Rune's `text_input.on_edit` borrows a specific
+    /// State-owned `TextEdit`, so the pattern and replacement fields each get their own
+    /// `DraftEdit` (agent-115/199's per-field binding lesson). They never share text or cancel
+    /// state with `detail_draft`, `title_draft` or `settings.text_draft`.
+    pub source_pattern_draft: DraftEdit,
+    pub source_replacement_draft: DraftEdit,
+    /// F05: which kind the next `save_source_rule_edit` appends — `true` = keyword rule,
+    /// `false` = domain rule (the default). Toggled by the Domain/Keyword button in the card.
+    pub source_rule_keyword: bool,
+    /// F23: draft for renaming a global tag from the settings card. The target id is the *old*
+    /// tag name, so the Rename button can call `WriteStore::rename_tag`; separate from the
+    /// detail/title/settings/source drafts so an in-progress rename never shares text or cancel
+    /// state with them.
+    pub tag_draft: DraftEdit,
+    /// F55: locally loaded `data_root/conf/latest.json` manifest, if one is present and valid.
+    /// This is a *local file only*: the preview has no network check, download or installer, so a
+    /// manifest here never means "an online update is available". Populated at startup by
+    /// `load_local_update_manifest`; `None` with an `update_status` explains every failure path.
+    pub update_manifest: Option<Manifest>,
+    /// F55: human-readable outcome of the local manifest load (`local manifest vX.Y.Z`,
+    /// `no local manifest`, or a parse/validation error). Shared status surface, like `last_action`.
+    pub update_status: Option<String>,
 }
 
 /// Selection-derived media state: the image decoder handle, its waker, and the parsed file list.
@@ -340,6 +444,9 @@ impl State {
             preview_database_path,
             store,
             use_preview: false,
+            stats_snapshot: None,
+            db_file_size_bytes: None,
+            direct_delete: false,
             last_action: None,
             ignored_apps: default_password_manager_apps(),
             handle: None,
@@ -350,6 +457,10 @@ impl State {
             title_draft: DraftEdit::default(),
             detail_find: TextEdit::new(""),
             source_rules: Vec::new(),
+            source_pattern_draft: DraftEdit::default(),
+            source_replacement_draft: DraftEdit::default(),
+            source_rule_keyword: false,
+            tag_draft: DraftEdit::default(),
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),
@@ -372,7 +483,13 @@ impl State {
                 files: Vec::new(),
             },
             active_filter: HistoryFilterKind::All,
+            tag_filter: None,
+            update_manifest: None,
+            update_status: None,
         };
+        // F55: try the local `data_root/conf/latest.json` once at startup. Missing file is the
+        // normal case; a malformed file is reported through `update_status` and never panics.
+        state.load_local_update_manifest();
         state.refresh();
         state
     }
@@ -424,7 +541,9 @@ impl State {
                 match result {
                     Ok(rows) => {
                         self.history_error = None;
-                        self.rows = rows;
+                        // F24: the tag filter is applied in memory after the core query, so the
+                        // read-only SQL contract and the two shared column lists stay untouched.
+                        self.rows = filter_rows_by_tag(rows, self.tag_filter.as_deref());
                         // Drop checked ids that no longer exist in the refreshed list (e.g. rows
                         // removed by a batch delete) so the toolbar badge never promises more than
                         // the batch actions can actually act on.
@@ -458,6 +577,33 @@ impl State {
         self.applied_query = applied;
         self.pending_query = None;
         self.query_changed_at = None;
+        // F51: refresh the statistics snapshot off the render path. `refresh()` is already a
+        // debounced/infrequent path (settled search, filters, writes), so neither the whole-
+        // database `stats()` SQL query nor the file metadata read ever runs per frame.
+        self.refresh_store_stats();
+    }
+
+    /// F51: refresh the two local statistics facts for the panel.
+    ///
+    /// Whole-database counts (`stats_snapshot`) come only from the preview `WriteStore`: the
+    /// released database is opened read-only and the preview store must never point at it
+    /// (ADR-06). In the released view the previous preview snapshot is left untouched and labelled
+    /// as preview data by the card, rather than being silently relabelled as released data.
+    ///
+    /// The file byte length is a pure `std::fs::metadata` read — no connection, no write, no lock —
+    /// so it is safe in either view. Preview mode reports `preview_database_path`; the released
+    /// read-only view reports `database_path` (the file it is actually listing). Both probes fail
+    /// soft to `None`, which the card reports as unavailable instead of fabricating a number.
+    fn refresh_store_stats(&mut self) {
+        if self.use_preview {
+            self.stats_snapshot = self.store.as_ref().and_then(|store| store.stats().ok());
+        }
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        self.db_file_size_bytes = std::fs::metadata(path).ok().map(|metadata| metadata.len());
     }
 
     /// Called once with the event-loop waker. Keep it until an image row is actually selected;
@@ -641,6 +787,116 @@ impl State {
             .collect();
     }
 
+    /// F05: open the arbitrary rule editor. `begin` with `preserve_if_same_id = false` so the
+    /// drafts always start empty for a new rule; the two fields are independent State-owned
+    /// editors. `keyword` selects which CRUD method `save_source_rule_edit` calls.
+    pub fn begin_source_rule_edit(&mut self, keyword: bool) {
+        self.source_pattern_draft
+            .begin("source-rule-pattern", "", false);
+        self.source_replacement_draft
+            .begin("source-rule-replacement", "", false);
+        self.source_rule_keyword = keyword;
+    }
+
+    /// F05: flip the Domain/Keyword flag while editing. The typed drafts are untouched.
+    pub fn toggle_source_rule_kind(&mut self) {
+        self.source_rule_keyword = !self.source_rule_keyword;
+    }
+
+    /// F05: close and clear both rule-editor drafts without touching the persisted rules.
+    pub fn cancel_source_rule_edit(&mut self) {
+        self.source_pattern_draft.cancel();
+        self.source_replacement_draft.cancel();
+    }
+
+    /// F05: append the typed rule through the existing CRUD funnel and persist it. Returns
+    /// `false` without mutating when a draft is not open or either field is blank (the CRUD
+    /// methods own the trim/blank guard). On success both drafts are cleared so the next "Add
+    /// rule" starts fresh; on failure the drafts stay for retry. The rule list reads straight
+    /// from `state.source_rules` on the next frame, so no separate refresh is needed.
+    pub fn save_source_rule_edit(&mut self) -> bool {
+        if self.source_pattern_draft.active_id().is_none()
+            || self.source_replacement_draft.active_id().is_none()
+        {
+            return false;
+        }
+        let pattern = self.source_pattern_draft.editor.text.clone();
+        let replacement = self.source_replacement_draft.editor.text.clone();
+        let added = if self.source_rule_keyword {
+            self.add_source_keyword_rule(&pattern, &replacement)
+        } else {
+            self.add_source_rule(&pattern, &replacement)
+        };
+        if !added {
+            return false;
+        }
+        if let Err(error) = self.persist_source_rules() {
+            self.report(Err(error));
+        }
+        self.cancel_source_rule_edit();
+        true
+    }
+
+    // ---- F23: global tag CRUD (settings → tags.manage) --------------------------------------
+    //
+    // The preview store owns the `tags` / `item_tags` tables, so rename/delete operate on real
+    // cross-item associations via `WriteStore::rename_tag` / `delete_tag`. Every method below
+    // goes through `ensure_writable` (ADR-06: never the released read-only database) and reports
+    // the affected row count through `last_action`.
+
+    /// Starts a rename draft for `tag`: the editor is seeded with the old name so the user can
+    /// edit a copy in place. Refuses in the read-only view before opening an editor that cannot
+    /// save.
+    pub fn begin_tag_rename(&mut self, tag: &str) -> Result<(), String> {
+        self.ensure_writable()?;
+        self.tag_draft.begin(tag, tag, false);
+        Ok(())
+    }
+
+    pub fn cancel_tag_edit(&mut self) {
+        self.tag_draft.cancel();
+    }
+
+    /// Commits the rename from the draft's target id (old name) to its current editor text.
+    /// Blank target names are rejected by the core `rename_tag`; the draft is cleared either way
+    /// so a failed edit never leaves a stale editor behind.
+    pub fn save_tag_rename(&mut self) -> Result<u32, String> {
+        let from = self
+            .tag_draft
+            .active_id()
+            .map(str::to_owned)
+            .ok_or_else(|| "no tag being renamed".to_owned())?;
+        let to = self.tag_draft.editor.text.clone();
+        let result = self.ensure_writable().and_then(|store| {
+            store
+                .rename_tag(&from, &to)
+                .map_err(|error| error.to_string())
+        });
+        match &result {
+            Ok(changed) => {
+                self.last_action = Some(format!("renamed tag {from} → {to}: {changed} item tags"));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.cancel_tag_edit();
+        result
+    }
+
+    /// Deletes `tag` from every item in the preview store. Returns the number of `item_tags`
+    /// rows removed; the ADR-06 gate refuses in the released read-only view.
+    pub fn delete_tag_global(&mut self, tag: &str) -> Result<u32, String> {
+        let result = self
+            .ensure_writable()
+            .and_then(|store| store.delete_tag(tag).map_err(|error| error.to_string()));
+        match &result {
+            Ok(changed) => {
+                self.last_action = Some(format!("deleted tag {tag}: {changed} item tags"));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        result
+    }
+
     /// Ctrl/Cmd+A: check every currently loaded row (search/filter results included).
     pub fn select_all_ids(&mut self) {
         self.selected_ids = self
@@ -734,6 +990,36 @@ impl State {
         self.store
             .as_ref()
             .ok_or_else(|| "preview store unavailable".into())
+    }
+
+    /// F27: hydrate the direct-delete switch from the settings store after validation. A missing
+    /// key means the recycle bin is on (default false). The key is independent from the inventory
+    /// fields, so `validate_store` cannot drop it.
+    fn load_direct_delete(&mut self) {
+        self.direct_delete = self
+            .settings
+            .values
+            .get(DIRECT_DELETE_KEY, &serde_json::json!(false))
+            .as_bool()
+            .unwrap_or(false);
+    }
+
+    /// F27: flip and persist the direct-delete switch. Persistence errors are surfaced through
+    /// `last_action` (the shared status surface) without reverting the in-memory value, matching
+    /// the other settings controls' optimistic behaviour.
+    pub fn set_direct_delete(&mut self, enabled: bool) {
+        self.direct_delete = enabled;
+        self.settings
+            .values
+            .set(DIRECT_DELETE_KEY, serde_json::json!(enabled));
+        if let Err(error) = self.settings.save() {
+            self.last_action = Some(format!("direct-delete save failed: {error}"));
+        }
+    }
+
+    /// F27: read-only view of the switch for the settings toggle card.
+    pub fn direct_delete(&self) -> bool {
+        self.direct_delete
     }
 
     /// F08: apply the Storage Limits values to the preview store. Both values come from the
@@ -1140,6 +1426,17 @@ impl State {
         });
     }
 
+    /// F27: batch hard-delete of the checked ids, skipping the recycle bin. Reuses `batch_write`
+    /// so the same ADR-06 writable gate, per-id failure tolerance and single refresh apply; only
+    /// the underlying store action differs from `delete_selected_ids`.
+    pub fn delete_permanently_selected_ids(&mut self) {
+        self.batch_write("permanent delete", |store, id| {
+            store
+                .delete_permanently(id)
+                .map_err(|error| error.to_string())
+        });
+    }
+
     pub fn toggle_favorite_selected_ids(&mut self) {
         // Compute the desired state per row from the currently loaded list (a favorite toggle is
         // not idempotent, unlike delete/restore), then apply the same `set_favorite` write path.
@@ -1239,6 +1536,60 @@ impl State {
         palette
     }
 
+    /// F50: writes one numeric theme token into the active theme pack and persists the token map.
+    /// Validation goes through `NumberTokens::apply`, the same gate the view uses when resolving
+    /// tokens for a frame, so a non-finite or non-positive value is rejected instead of producing
+    /// an invisible font or a zero-height row. Unknown keys are rejected as well: a typo must not
+    /// silently accumulate dead entries in the pack. The pack's colour map and JSON editor text
+    /// are left untouched; only `numbers` and its store mirror change.
+    pub fn set_number_token(&mut self, key: &str, value: f32) -> Result<(), String> {
+        if !valid_number_token(key, value) {
+            return Err(format!("invalid number token: {key}={value}"));
+        }
+        self.settings
+            .theme_pack
+            .numbers
+            .insert(key.to_owned(), value);
+        self.persist_number_tokens()
+    }
+
+    /// Persists the numeric token map under `NUMBER_TOKENS_KEY` through the preview settings
+    /// store's atomic temp-file rename. A failure is reported to the settings status bar by the
+    /// caller; the in-memory pack still carries the edit so the current frame renders correctly.
+    fn persist_number_tokens(&mut self) -> Result<(), String> {
+        let mut map = serde_json::Map::new();
+        for (key, value) in &self.settings.theme_pack.numbers {
+            map.insert(key.clone(), serde_json::json!(value));
+        }
+        self.settings
+            .values
+            .set(NUMBER_TOKENS_KEY, serde_json::Value::Object(map));
+        self.settings.save()
+    }
+
+    /// Restores numeric token overrides written by `set_number_token`. Malformed values are
+    /// skipped rather than aborting startup; each accepted key is checked through the same
+    /// `NumberTokens::apply` gate used at render time.
+    fn load_number_tokens(&mut self) {
+        let Some(value) = self.settings.values.values.get(NUMBER_TOKENS_KEY) else {
+            return;
+        };
+        let Some(entries) = value.as_object() else {
+            return;
+        };
+        let mut accepted = std::collections::BTreeMap::new();
+        for (key, value) in entries {
+            let Some(number) = value.as_f64() else {
+                continue;
+            };
+            let number = number as f32;
+            if valid_number_token(key, number) {
+                accepted.insert(key.clone(), number);
+            }
+        }
+        self.settings.theme_pack.numbers = accepted;
+    }
+
     /// Drops the image preview and its worker pool. Called whenever the selection is cleared by a
     /// path that does not go through `refresh_image_preview` (filter change, delete, DB toggle).
     fn clear_image_preview(&mut self) {
@@ -1291,6 +1642,43 @@ impl State {
         self.active_filter = filter;
         self.clear_selection_cascade();
         self.refresh();
+    }
+
+    /// F24: toggles the tag-chip filter. Pressing the active tag's chip again clears the filter;
+    /// pressing a different tag switches to it. Each change resets selection and refreshes the
+    /// list, matching `set_filter`'s cascade semantics.
+    pub fn toggle_tag_filter(&mut self, tag: &str) {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return;
+        }
+        let next = if self.tag_filter.as_deref() == Some(tag) {
+            None
+        } else {
+            Some(tag.to_owned())
+        };
+        if next == self.tag_filter {
+            return;
+        }
+        self.tag_filter = next;
+        self.clear_selection_cascade();
+        self.refresh();
+    }
+
+    /// F24: removes the active tag filter. No-op when none is set.
+    /// Reserved for an explicit "clear filter" UI control; the current chip UI clears the filter
+    /// by pressing the active chip again (`toggle_tag_filter`), so no production caller exists yet.
+    #[allow(dead_code)]
+    pub fn clear_tag_filter(&mut self) {
+        if self.tag_filter.take().is_some() {
+            self.clear_selection_cascade();
+            self.refresh();
+        }
+    }
+
+    /// F24: read-only view of the active tag filter, for the view to mark the active chip.
+    pub fn tag_filter(&self) -> Option<&str> {
+        self.tag_filter.as_deref()
     }
 
     /// True when the trimmed text differs from the last query actually applied. Comparing the
@@ -1346,6 +1734,34 @@ impl State {
     /// memory only (no file writes outside the preview settings store), so it resets on restart.
     pub fn search_history(&self) -> &[String] {
         &self.search_history
+    }
+
+    /// F55: load the optional local `data_root/conf/latest.json` manifest once at startup.
+    ///
+    /// This is a *local file read only*: there is no network check, download or installer in the
+    /// preview. A missing file is normal (`"no local manifest"`); a present-but-malformed file is
+    /// reported through `update_status` and leaves `update_manifest` as `None` without panicking.
+    /// `Manifest::load` parses and validates (semver version, https asset URLs, hex sha256, unique
+    /// targets), so a hand-edited bad file can never produce a half-valid manifest.
+    fn load_local_update_manifest(&mut self) {
+        let path = std::path::Path::new(&self.data_root)
+            .join("conf")
+            .join("latest.json");
+        if !path.is_file() {
+            self.update_manifest = None;
+            self.update_status = Some("no local manifest".into());
+            return;
+        }
+        match Manifest::load(&path) {
+            Ok(manifest) => {
+                self.update_status = Some(format!("local manifest v{}", manifest.version));
+                self.update_manifest = Some(manifest);
+            }
+            Err(error) => {
+                self.update_manifest = None;
+                self.update_status = Some(format!("local manifest rejected: {error}"));
+            }
+        }
     }
 }
 
@@ -1627,10 +2043,15 @@ fn main() {
         &paths,
     );
     state.settings.load();
+    // F50: restore numeric theme tokens written by the appearance font sliders after the store
+    // has been validated. The same key is a plain settings-store value, so validation keeps it.
+    state.load_number_tokens();
     // F05: hydrate the source-mapping rules from the settings store after validation has cleaned
     // it. Uses a separate key from `capture.sourceMapping` so the inventory's read-only validation
     // cannot drop the persisted rules.
     state.load_source_rules();
+    // F27: hydrate the direct-delete switch from the same validated settings store.
+    state.load_direct_delete();
     // Evidence that M1's read-only path actually reached the released database; a missing
     // database is recorded as an error on the status bar, not silently rendered as "no rows".
     logger.info(&format!(
@@ -1896,14 +2317,27 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
         }
         // Delete / Backspace (USER_GUIDE:95,102). With a multi-selection, Delete batch-deletes
         // those ids while Backspace only clears the selection (the released app separates the
-        // two). With no multi-selection both keep the original single-row soft-delete behaviour.
+        // two). With no multi-selection both keep the original single-row behaviour.
+        // F27 (USER_GUIDE:121): when the direct-delete switch is on AND the writable preview store
+        // is active, Delete hard-deletes (skips the recycle bin) instead of soft-deleting. The
+        // ADR-06 gate is honored because the hard-delete methods call `ensure_writable` themselves;
+        // with the released (read-only) database active the switch is ignored and soft-delete is
+        // still refused by that gate rather than silently writing anywhere.
         Key::Delete | Key::Backspace => {
             if !state.selected_ids.is_empty() && event.key == Key::Backspace {
                 state.clear_selected_ids();
             } else if !state.selected_ids.is_empty() {
-                state.delete_selected_ids();
+                if state.direct_delete && state.use_preview {
+                    state.delete_permanently_selected_ids();
+                } else {
+                    state.delete_selected_ids();
+                }
             } else {
-                let result = state.delete_selected();
+                let result = if state.direct_delete && state.use_preview {
+                    state.delete_permanently_selected()
+                } else {
+                    state.delete_selected()
+                };
                 state.report(result);
             }
             true
@@ -1931,12 +2365,35 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             true
         }
-        // Ctrl/Cmd+1..5 quick-copy row N (USER_GUIDE:104). Filter switching stays on Alt+1..7
-        // (USER_GUIDE:92,110); Ctrl+6..9 follow-up is a documented gap.
-        Key::Command(digit)
-            if event.mods.cmd && !event.mods.shift && ('1'..='5').contains(&digit) =>
+        // USER_GUIDE:99 — Space / Ctrl+E open the detail panel when a row is selected. Rune
+        // delivers a bare Space as Key::Text(" ") with no modifiers; Ctrl/Cmd+E arrives as
+        // Key::Command('e'). Both reuse select()'s open path (detail_open + load_detail), but do
+        // NOT re-select: an already-loaded detail is left untouched. Guard Space against any
+        // modifier so Alt+Space (window menu), Ctrl+Space, Shift+Space and Cmd-Space stay with
+        // Rune's handlers. With no selection the chord falls through (false) to Rune.
+        _ if ((matches!(&event.key, Key::Text(text) if text == " ")
+            && event.mods == rune::Mods::default())
+            || event.is_command('e'))
+            && state.selected.is_some() =>
         {
-            let index = (digit as usize) - ('1' as usize); // 0-based row index, 0..=4
+            let id = state
+                .selected
+                .and_then(|index| state.rows.get(index))
+                .map(|row| row.id.clone());
+            if let Some(id) = id {
+                state.load_detail(&id);
+                state.detail_open = true;
+            }
+            true
+        }
+        // Ctrl/Cmd+1..9 quick-copy row N, the full USER_GUIDE:104 contract ("快速复制列表前 9
+        // 条"): digit '1'..='9' maps to 0-based row 0..=8 with the same copy_then payload and
+        // out-of-range reporting as the original 1..5 branch. Filter switching stays on Alt+1..7
+        // (USER_GUIDE:92,110), so the two modifier groups never overlap.
+        Key::Command(digit)
+            if event.mods.cmd && !event.mods.shift && ('1'..='9').contains(&digit) =>
+        {
+            let index = (digit as usize) - ('1' as usize); // 0-based row index, 0..=8
             if let Some(row) = state.rows.get(index) {
                 // The release copies the item's text; `preview` is the bounded text shown on the
                 // list row, so that is the payload (not the title).
@@ -1979,6 +2436,35 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
             state.set_filter(filter);
             true
         }
+        // USER_GUIDE:91 — Alt+← / Alt+→ step the previous / next toolbar group, wrapping at the
+        // ends of the same seven-filter order used by Alt+1..7 (USER_GUIDE:92,110). Reuses
+        // set_filter, so selection/filter cascade and refresh behave identically to the digit
+        // chords. Bare Left/Right are left unclaimed for Rune's own handlers (the ↑↓ group above
+        // only claims Up/Down); the Alt guard keeps the two paths distinct.
+        Key::Left | Key::Right
+            if event.mods.alt && !event.mods.cmd && !event.mods.ctrl && !event.mods.logo =>
+        {
+            const FILTERS: [HistoryFilterKind; 7] = [
+                HistoryFilterKind::All,
+                HistoryFilterKind::Text,
+                HistoryFilterKind::Links,
+                HistoryFilterKind::Images,
+                HistoryFilterKind::Files,
+                HistoryFilterKind::Favorite,
+                HistoryFilterKind::Recycle,
+            ];
+            let current = FILTERS
+                .iter()
+                .position(|kind| *kind == state.active_filter)
+                .unwrap_or(0);
+            let next = if event.key == Key::Right {
+                (current + 1) % FILTERS.len()
+            } else {
+                (current + FILTERS.len() - 1) % FILTERS.len()
+            };
+            state.set_filter(FILTERS[next]);
+            true
+        }
         _ => false,
     }
 }
@@ -1987,6 +2473,124 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// F50: a token set through `State::set_number_token` must reach `theme_pack.numbers` (the map
+    /// `view::number_tokens` reads), survive a persist/reload cycle through the settings store,
+    /// and drive `NumberTokens::apply` afterwards. Invalid and unknown tokens must be refused so
+    /// no dead/invisible value can reach a frame.
+    #[test]
+    fn number_token_set_persists_and_applies() {
+        let scratch = test_support::scratch("number-token-set");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state
+            .set_number_token("font-size-cardTitle", 18.0)
+            .expect("valid token is accepted");
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-cardTitle"),
+            Some(&18.0)
+        );
+        assert!(
+            state.set_number_token("density", 0.0).is_err(),
+            "non-positive values are rejected"
+        );
+        assert!(
+            state.set_number_token("font-size-unknown", 12.0).is_err(),
+            "unknown keys are rejected"
+        );
+
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        reloaded.load_number_tokens();
+        assert_eq!(
+            reloaded
+                .settings
+                .theme_pack
+                .numbers
+                .get("font-size-cardTitle"),
+            Some(&18.0),
+            "token survived the settings-store round trip"
+        );
+        let mut tokens = tokens::NumberTokens::default();
+        tokens
+            .apply(&reloaded.settings.theme_pack.numbers)
+            .expect("apply number tokens");
+        assert_eq!(tokens.font_size_card_title, 18.0);
+        let _ = std::fs::remove_dir_all(paths.data_root());
+    }
+
+    /// Valid local manifest bytes reusing the core crate's known-good sample shape.
+    fn valid_manifest_bytes() -> Vec<u8> {
+        let mut bytes = b"{\"version\":\"2.0.0-rune.1\",\"prerelease\":true,\"notes\":\"preview notes\",\"assets\":[{\"target\":\"windows-x86_64\",\"url\":\"https://example.com/app.exe\",\"sha256\":\"".to_vec();
+        bytes.extend_from_slice("a".repeat(64).as_bytes());
+        bytes.extend_from_slice(b"\",\"size_bytes\":1024}]}");
+        bytes
+    }
+
+    #[test]
+    fn local_update_manifest_loads_and_reports_its_version() {
+        let root = test_support::scratch("update-manifest-valid");
+        std::fs::create_dir_all(root.join("conf")).expect("conf dir");
+        std::fs::write(
+            root.join("conf").join("latest.json"),
+            valid_manifest_bytes(),
+        )
+        .expect("write manifest");
+        let state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            root.clone(),
+            &Paths::resolve(None, None),
+        );
+        let manifest = state.update_manifest.as_ref().expect("manifest loaded");
+        assert_eq!(manifest.version, "2.0.0-rune.1");
+        assert_eq!(manifest.notes, "preview notes");
+        assert_eq!(
+            state.update_status.as_deref(),
+            Some("local manifest v2.0.0-rune.1")
+        );
+    }
+
+    #[test]
+    fn local_update_manifest_missing_degrades_honestly() {
+        let root = test_support::scratch("update-manifest-missing");
+        let state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            root.clone(),
+            &Paths::resolve(None, None),
+        );
+        assert!(state.update_manifest.is_none());
+        assert_eq!(state.update_status.as_deref(), Some("no local manifest"));
+    }
+
+    #[test]
+    fn local_update_manifest_malformed_does_not_panic() {
+        let root = test_support::scratch("update-manifest-malformed");
+        std::fs::create_dir_all(root.join("conf")).expect("conf dir");
+        std::fs::write(root.join("conf").join("latest.json"), b"not json {")
+            .expect("write malformed manifest");
+        let state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            root.clone(),
+            &Paths::resolve(None, None),
+        );
+        assert!(state.update_manifest.is_none());
+        assert!(
+            state
+                .update_status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("local manifest rejected:")),
+            "malformed file is rejected, not silently accepted: {:?}",
+            state.update_status
+        );
+    }
 
     #[test]
     fn text_editor_is_reused_and_cleared_between_fields() {
@@ -2389,6 +2993,88 @@ mod tests {
         assert_eq!(state.rows.len(), 2);
     }
 
+    /// F24: the tag-chip filter toggles on a same tag, switches on a different one, and ignores a
+    /// blank tag. Selection is reset on every real change, matching `set_filter`'s cascade.
+    #[test]
+    fn tag_filter_toggle_and_clear_reset_selection() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert_eq!(state.tag_filter(), None);
+        state.selected = Some(0);
+        state.selected_ids.insert("row".into());
+
+        state.toggle_tag_filter("work");
+        assert_eq!(state.tag_filter(), Some("work"));
+        assert!(state.selected.is_none());
+        assert!(state.selected_ids.is_empty());
+
+        // Same tag again clears; blank tags are inert.
+        state.selected = Some(0);
+        state.toggle_tag_filter(" work ");
+        assert_eq!(state.tag_filter(), None, "same tag trims and toggles off");
+        assert!(state.selected.is_none());
+        state.toggle_tag_filter("   ");
+        assert_eq!(state.tag_filter(), None, "blank tag is ignored");
+
+        state.toggle_tag_filter("home");
+        assert_eq!(state.tag_filter(), Some("home"));
+        state.toggle_tag_filter("work");
+        assert_eq!(state.tag_filter(), Some("work"), "a different tag switches");
+        state.clear_tag_filter();
+        assert_eq!(state.tag_filter(), None);
+        // Clearing again is a no-op.
+        state.clear_tag_filter();
+        assert_eq!(state.tag_filter(), None);
+    }
+
+    /// F24: the refresh-time filter narrows freshly queried core rows to those carrying the active
+    /// tag. Exact, case-sensitive, and a no-op when no tag is active.
+    #[test]
+    fn filter_rows_by_active_tag_is_exact_and_case_sensitive() {
+        let tagged = |id: &str, tags: &[&str]| HistoryRow {
+            id: id.into(),
+            kind: "text".into(),
+            title: id.into(),
+            preview: String::new(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: tags.iter().map(|tag| (*tag).into()).collect(),
+        };
+        let rows = vec![
+            tagged("a", &["work", "urgent"]),
+            tagged("b", &["home"]),
+            tagged("c", &[]),
+        ];
+
+        let ids =
+            |rows: Vec<HistoryRow>| -> Vec<String> { rows.into_iter().map(|row| row.id).collect() };
+        assert_eq!(
+            ids(filter_rows_by_tag(rows.clone(), None)),
+            vec!["a", "b", "c"],
+            "no active tag keeps every row"
+        );
+        assert_eq!(
+            ids(filter_rows_by_tag(rows.clone(), Some("work"))),
+            vec!["a"]
+        );
+        assert_eq!(
+            ids(filter_rows_by_tag(rows.clone(), Some("WORK"))),
+            Vec::<String>::new(),
+            "match is case-sensitive"
+        );
+        assert_eq!(
+            ids(filter_rows_by_tag(rows, Some("missing"))),
+            Vec::<String>::new()
+        );
+    }
+
     /// F31: Escape peels one layer at a time — detail overlay, multi-selection, active filter —
     /// before the window-close branch. Each step is independently observable without window
     /// plumbing; the final close_window branch is covered by the existing on_key claim assertions.
@@ -2463,6 +3149,7 @@ mod tests {
                 created_at_ms: 1,
                 last_used_at_ms: 1,
                 size_bytes: 1,
+                tags: Vec::new(),
             },
             HistoryRow {
                 id: "b".into(),
@@ -2474,6 +3161,7 @@ mod tests {
                 created_at_ms: 2,
                 last_used_at_ms: 2,
                 size_bytes: 1,
+                tags: Vec::new(),
             },
         ];
         let mut tx = rune::Tx::default();
@@ -2506,15 +3194,27 @@ mod tests {
         ));
         assert_eq!(state.selected, Some(0));
 
-        // Ctrl+1..5 quick-copy row N (USER_GUIDE:104); filter stays on Alt+1..7. The copy
-        // callback is deferred to a later frame, so with a bare Tx we assert the chord is claimed
-        // and the filter unchanged; the out-of-range branch is observable via last_action.
+        // Ctrl+1..9 quick-copy row N (USER_GUIDE:104, full 9-row contract); filter stays on
+        // Alt+1..7. The copy callback is deferred to a later frame, so with a bare Tx we assert
+        // the chord is claimed and the filter unchanged; the out-of-range branch is observable
+        // via last_action.
         let filter_before = state.active_filter;
-        for digit in ['1', '2', '3', '4', '5'] {
+        for digit in ['1', '2', '3', '4', '5', '6', '7', '8', '9'] {
             assert!(on_key(&mut state, &command_key(digit, false), &mut tx));
             assert_eq!(
                 state.active_filter, filter_before,
                 "Ctrl+{digit} must not change filter"
+            );
+        }
+        // Rows 3..9 are absent in this fixture, so the extended digits must report the gap
+        // instead of being silently unclaimed (the row 1..2 branch schedules a copy callback).
+        for digit in ['3', '4', '5', '6', '7', '8', '9'] {
+            assert!(on_key(&mut state, &command_key(digit, false), &mut tx));
+            let expected = format!("no row {}", digit.to_digit(10).unwrap());
+            assert_eq!(
+                state.last_action.as_deref(),
+                Some(expected.as_str()),
+                "Ctrl+{digit} out-of-range report"
             );
         }
         // Ctrl+Shift+1 is a different chord and must not be claimed.
@@ -2553,6 +3253,32 @@ mod tests {
             &mut tx
         ));
 
+        // Alt+← / Alt+→ step through the same seven-filter order with wrap-around
+        // (USER_GUIDE:91), reusing set_filter. The last Alt+7 left us on Recycle; ← goes to
+        // Favorite, → returns to Recycle, and ← from All wraps to Recycle.
+        let alt_arrow = |key: Key| KeyEvent {
+            key,
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(on_key(&mut state, &alt_arrow(Key::Left), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::Favorite, "Alt+Left");
+        assert!(on_key(&mut state, &alt_arrow(Key::Right), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::Recycle, "Alt+Right");
+        state.set_filter(HistoryFilterKind::All);
+        assert!(on_key(&mut state, &alt_arrow(Key::Left), &mut tx));
+        assert_eq!(
+            state.active_filter,
+            HistoryFilterKind::Recycle,
+            "Alt+Left wraps at All"
+        );
+        // A bare Right stays unclaimed (Rune's own handlers own it); it must not change filter.
+        state.set_filter(HistoryFilterKind::All);
+        assert!(!on_key(&mut state, &KeyEvent::from(Key::Right), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::All, "bare Right");
+
         // Unknown chords remain unclaimed so Rune's own handlers can use them.
         assert!(!on_key(&mut state, &command_key('z', false), &mut tx));
     }
@@ -2585,6 +3311,56 @@ mod tests {
             on_key(&mut state, &command_key('f', true), &mut tx),
             "mods.shift does not affect is_command matching"
         );
+    }
+
+    #[test]
+    fn on_key_space_and_ctrl_e_open_detail() {
+        let scratch = test_support::scratch("on-key-open-detail");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        assert!(!state.rows.is_empty(), "capture produced a row");
+        state.select(0);
+        // select() already opens the overlay; close it so the chord's effect is observable.
+        state.close_detail();
+        assert!(!state.detail_open, "detail closed before chord");
+        let mut tx = rune::Tx::default();
+
+        let space = KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(on_key(&mut state, &space, &mut tx));
+        assert!(state.detail_open, "Space opens the detail panel");
+        assert!(state.detail.is_some(), "Space reloads the selected detail");
+
+        state.close_detail();
+        assert!(on_key(&mut state, &command_key('e', false), &mut tx));
+        assert!(state.detail_open, "Ctrl+E opens the detail panel");
+
+        // A modified Space belongs to Rune's window-menu / other chords.
+        state.close_detail();
+        let alt_space = KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(
+            !on_key(&mut state, &alt_space, &mut tx),
+            "Alt+Space unclaimed"
+        );
+        assert!(!state.detail_open);
+
+        // With no selection the chord falls through instead of opening an empty panel.
+        state.close_detail();
+        state.selected = None;
+        assert!(!on_key(&mut state, &space, &mut tx));
+        assert!(!state.detail_open);
     }
 
     #[test]
@@ -2622,6 +3398,117 @@ mod tests {
         assert!(state.detail.is_none());
     }
 
+    /// F27 (USER_GUIDE:121): with the direct-delete switch on in the writable preview store,
+    /// Delete hard-deletes (skips the recycle bin) for both the single-row and the batch path.
+    /// With the switch off, or in the released read-only view, the original soft-delete applies.
+    #[test]
+    fn direct_delete_switch_routes_delete_to_permanent_removal() {
+        let scratch = test_support::scratch("direct-delete");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+
+        // Default: switch off, single-row Delete soft-deletes into the recycle bin.
+        assert!(!state.direct_delete(), "default is recycle bin on");
+        state.use_preview = true;
+        state.capture_test().expect("capture row");
+        state.select(0);
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("recycle bin")),
+            "switch off still soft-deletes: {:?}",
+            state.last_action
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(stats.deleted_items, 1, "row is in the recycle bin");
+        state.empty_recycle_bin().expect("clean slate");
+
+        // Switch on: single-row Delete hard-deletes.
+        state.set_direct_delete(true);
+        assert!(state.direct_delete());
+        std::thread::sleep(std::time::Duration::from_millis(2)); // distinct capture hash
+        state.capture_test().expect("capture second row");
+        state.select(0);
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("permanently deleted")),
+            "switch on hard-deletes: {:?}",
+            state.last_action
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(stats.total_items, 0, "row is gone, not recycled");
+
+        // Batch path: switch on hard-deletes both checked ids.
+        let store = state.store.as_ref().expect("store");
+        let a = store.capture("batch-a", "test", false).expect("a").id;
+        let b = store.capture("batch-b", "test", false).expect("b").id;
+        state.refresh();
+        state.toggle_selected_id(&a);
+        state.toggle_selected_id(&b);
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("permanent delete: 2 ok")),
+            "batch hard-delete reported: {:?}",
+            state.last_action
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(stats.total_items, 0, "both rows hard-deleted");
+        assert_eq!(stats.deleted_items, 0, "none landed in recycle bin");
+
+        // Read-only view: the switch alone never grants write permission — the hard-delete path
+        // still refuses through the ADR-06 `ensure_writable` gate.
+        state.use_preview = false;
+        state.set_direct_delete(true);
+        let error = state
+            .delete_permanently_selected()
+            .expect_err("switch does not bypass the writable gate");
+        assert!(
+            error.contains("preview database"),
+            "ADR-06 gate holds: {error}"
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(
+            stats.total_items, 0,
+            "no row written or deleted in read-only view"
+        );
+    }
+
+    /// F27: the switch round-trips through the settings store under its independent key.
+    #[test]
+    fn direct_delete_persists_and_hydrates() {
+        let scratch = test_support::scratch("direct-delete-persist");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.direct_delete());
+        state.set_direct_delete(true);
+
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        reloaded.load_direct_delete();
+        assert!(reloaded.direct_delete(), "switch survives a restart");
+        assert_eq!(
+            reloaded
+                .settings
+                .values
+                .get(DIRECT_DELETE_KEY, &serde_json::json!(false)),
+            serde_json::json!(true)
+        );
+    }
+
     #[test]
     fn multi_selection_uses_stable_ids_and_select_all() {
         let mut state = State::new(
@@ -2641,6 +3528,7 @@ mod tests {
                 created_at_ms: 1,
                 last_used_at_ms: 1,
                 size_bytes: 1,
+                tags: Vec::new(),
             },
             HistoryRow {
                 id: "row-b".into(),
@@ -2652,6 +3540,7 @@ mod tests {
                 created_at_ms: 2,
                 last_used_at_ms: 2,
                 size_bytes: 1,
+                tags: Vec::new(),
             },
         ];
         assert!(state.selected_ids().is_empty());
@@ -2825,6 +3714,7 @@ mod tests {
                 created_at_ms: 1,
                 last_used_at_ms: 1,
                 size_bytes: 1,
+                tags: Vec::new(),
             },
             HistoryRow {
                 id: "b".into(),
@@ -2836,6 +3726,7 @@ mod tests {
                 created_at_ms: 2,
                 last_used_at_ms: 2,
                 size_bytes: 1,
+                tags: Vec::new(),
             },
         ];
         state.move_selection(1);
@@ -2880,6 +3771,7 @@ mod tests {
                 created_at_ms: index as i64,
                 last_used_at_ms: index as i64,
                 size_bytes: 48,
+                tags: Vec::new(),
             })
             .collect();
 
@@ -2958,6 +3850,119 @@ mod tests {
         let stats: serde_json::Value = serde_json::from_slice(&stats_bytes).expect("stats is JSON");
         assert_eq!(stats["total_items"], 2);
         assert_eq!(stats["deleted_items"], 0);
+    }
+
+    /// F51: entering the preview view fills the statistics snapshot with real whole-database
+    /// counts and the preview DB file's byte length, both taken off the render path in `refresh()`.
+    /// The released read-only view must never publish a preview-store count as its own.
+    #[test]
+    fn refresh_store_stats_fills_snapshot_and_preview_db_size() {
+        let scratch = test_support::scratch("store-stats-snapshot");
+        let data_root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(data_root.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        // Default read-only view: no snapshot yet, even though the preview store has rows.
+        assert!(state.stats_snapshot.is_none());
+        // F51: the byte probe is a pure metadata read in either view, and State::new already
+        // opened the preview store (creating its database file), so the size is available.
+        assert!(state.db_file_size_bytes.is_some());
+
+        // Seed the preview store while still in the released view.
+        let store = WriteStore::open(paths.data_root()).expect("open preview store");
+        let first = store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+        let beta = store.capture("beta", "test", true).expect("capture beta");
+        store.soft_delete(&beta.id).expect("soft delete beta");
+        store.set_favorite(&first.id, true).expect("favorite alpha");
+
+        // Switching to preview drives refresh() -> refresh_store_stats().
+        state.toggle_preview().expect("switch to preview database");
+        let snapshot = state.stats_snapshot.expect("snapshot filled in preview");
+        assert_eq!(
+            snapshot.total_items, 2,
+            "whole-database count, not page size"
+        );
+        assert_eq!(snapshot.deleted_items, 1, "soft-deleted row counted");
+        assert_eq!(snapshot.favorite_items, 1, "favorite row counted");
+        let db_len = std::fs::metadata(&state.preview_database_path)
+            .expect("preview db exists")
+            .len();
+        assert_eq!(
+            state.db_file_size_bytes,
+            Some(db_len),
+            "byte length of the preview database file"
+        );
+        assert!(db_len > 0, "a real SQLite file has a non-zero header");
+
+        // A later refresh keeps the snapshot consistent after a further write.
+        store
+            .capture("gamma", "test", false)
+            .expect("capture gamma");
+        state.refresh();
+        assert_eq!(
+            state.stats_snapshot.expect("snapshot").total_items,
+            3,
+            "snapshot reflects the new whole-database count"
+        );
+    }
+
+    /// F51: the released (read-only) view never overwrites the preview statistics snapshot with
+    /// its own counts. The file byte length is a pure metadata read, so the released view may show
+    /// the file it is actually listing, while a missing file degrades the probe to `None` instead
+    /// of inventing a size. Both keep the "not measured / unavailable" honesty of the card.
+    #[test]
+    fn refresh_store_stats_keeps_preview_snapshot_limited_to_preview() {
+        let scratch = test_support::scratch("store-stats-released-view");
+        let data_root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        let store = WriteStore::open(paths.data_root()).expect("open preview store");
+        store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+
+        // Prime the snapshot in preview mode.
+        state.toggle_preview().expect("switch to preview database");
+        let preview_snapshot = state.stats_snapshot.expect("preview snapshot");
+        assert_eq!(preview_snapshot.total_items, 1);
+
+        // Switching back to the released read-only view must not overwrite the preview snapshot.
+        state
+            .toggle_preview()
+            .expect("switch back to released database");
+        assert!(!state.use_preview);
+        assert_eq!(state.stats_snapshot, Some(preview_snapshot));
+        // The byte probe is a pure metadata read: in the released view it reflects that file.
+        let released_file = scratch.join("released.sqlite3");
+        std::fs::write(&released_file, b"not a real database").expect("write released stub");
+        state.database_path = released_file.clone();
+        state.refresh_store_stats();
+        assert_eq!(
+            state.db_file_size_bytes,
+            Some(std::fs::metadata(&released_file).unwrap().len())
+        );
+
+        // A missing file degrades the size probe to None, not a fabricated number, in either view.
+        let missing = scratch.join("missing.sqlite3");
+        state.database_path = missing.clone();
+        state.refresh_store_stats();
+        assert_eq!(
+            state.db_file_size_bytes, None,
+            "missing file -> unavailable"
+        );
+        state.use_preview = true;
+        state.preview_database_path = missing.clone();
+        state.refresh_store_stats();
+        assert_eq!(
+            state.db_file_size_bytes, None,
+            "missing preview file -> unavailable"
+        );
     }
 
     /// ADR-06 gate: the destructive cleanup refuses to run while the released (read-only)
@@ -3324,6 +4329,109 @@ mod tests {
         assert_eq!(new_detail.text, source_text);
     }
 
+    /// F05: the arbitrary rule form routes through the existing CRUD + persist funnel. The domain
+    /// path appends a domain rule, the keyword path a keyword rule; both clear the drafts on a
+    /// successful save so the next "Add rule" starts empty, and a blank save is a no-op.
+    #[test]
+    fn source_rule_edit_save_routes_through_crud_and_persists() {
+        let scratch = test_support::scratch("source-rule-edit-save");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(state.source_rules().is_empty());
+
+        // Domain path (default flag).
+        state.begin_source_rule_edit(false);
+        assert!(!state.source_rule_keyword);
+        state.source_pattern_draft.editor = TextEdit::new(" docs.example.com ");
+        state.source_replacement_draft.editor = TextEdit::new(" Docs ");
+        assert!(state.save_source_rule_edit(), "domain save succeeds");
+        assert_eq!(state.source_rules().len(), 1);
+        assert_eq!(state.source_rules()[0].match_pattern, "docs.example.com");
+        assert_eq!(state.source_rules()[0].replacement, "Docs");
+        assert_eq!(state.source_rules()[0].kind, SourceRuleKind::Domain);
+        assert!(state.source_pattern_draft.active_id().is_none());
+        assert!(state.source_replacement_draft.active_id().is_none());
+
+        // Persistence really reached disk: a fresh state over the same root reloads the rule.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        reloaded.load_source_rules();
+        assert_eq!(reloaded.source_rules().len(), 1);
+        assert_eq!(reloaded.source_rules()[0].replacement, "Docs");
+        assert!(
+            reloaded
+                .settings
+                .values
+                .values
+                .contains_key(SOURCE_RULES_KEY)
+        );
+
+        // Keyword path via the toggle.
+        state.begin_source_rule_edit(false);
+        state.toggle_source_rule_kind();
+        assert!(state.source_rule_keyword);
+        state.source_pattern_draft.editor = TextEdit::new("pull request");
+        state.source_replacement_draft.editor = TextEdit::new("GH PRs");
+        assert!(state.save_source_rule_edit(), "keyword save succeeds");
+        assert_eq!(state.source_rules().len(), 2);
+        assert_eq!(state.source_rules()[1].kind, SourceRuleKind::Keyword);
+        assert_eq!(state.source_rules()[1].replacement, "GH PRs");
+
+        // Blank input is refused and leaves the drafts open for retry.
+        state.begin_source_rule_edit(false);
+        assert!(!state.save_source_rule_edit(), "blank drafts are refused");
+        assert_eq!(state.source_rules().len(), 2, "no rule appended");
+        assert!(
+            state.source_pattern_draft.active_id().is_some(),
+            "draft stays open after a refused save"
+        );
+    }
+
+    /// F05: cancel clears both drafts without touching the rules; the two drafts are independent
+    /// State-owned editors and never share text with detail/title/settings drafts.
+    #[test]
+    fn source_rule_edit_cancel_and_drafts_are_independent() {
+        let mut state = State::placeholder_init();
+        state.begin_source_rule_edit(false);
+        state.source_pattern_draft.editor = TextEdit::new("pattern typed");
+        state.source_replacement_draft.editor = TextEdit::new("replacement typed");
+        state.detail_draft.begin("row", "body", false);
+        state.title_draft.begin("row", "title", false);
+
+        state.cancel_source_rule_edit();
+        assert!(state.source_pattern_draft.active_id().is_none());
+        assert_eq!(state.source_pattern_draft.editor.text, "");
+        assert!(state.source_replacement_draft.active_id().is_none());
+        assert_eq!(state.source_replacement_draft.editor.text, "");
+        assert!(state.source_rules().is_empty(), "cancel never adds a rule");
+        // Other drafts keep their own text and ids.
+        assert_eq!(state.detail_draft.editor.text, "body");
+        assert_eq!(state.title_draft.editor.text, "title");
+
+        // Typing one field does not bleed into the other.
+        state.begin_source_rule_edit(true);
+        state.source_pattern_draft.editor = TextEdit::new("only pattern");
+        assert!(state.source_rule_keyword);
+        assert_eq!(state.source_pattern_draft.editor.text, "only pattern");
+        assert_eq!(state.source_replacement_draft.editor.text, "");
+        state.source_replacement_draft.editor = TextEdit::new("only replacement");
+        assert_eq!(state.source_pattern_draft.editor.text, "only pattern");
+        assert_eq!(
+            state.source_replacement_draft.editor.text,
+            "only replacement"
+        );
+
+        // A save with drafts closed is a no-op (defensive: the UI hides the form when closed).
+        state.cancel_source_rule_edit();
+        assert!(!state.save_source_rule_edit());
+        assert!(state.source_rules().is_empty());
+    }
+
     /// F05: CRUD keeps insertion order, rejects blank input and out-of-range removal, and the
     /// resolver sees the very same ordered slice the view renders.
     #[test]
@@ -3413,5 +4521,71 @@ mod tests {
         state.load_source_rules();
         assert_eq!(state.source_rules().len(), 1);
         assert_eq!(state.source_rules()[0].replacement, "Example");
+    }
+
+    /// F23: global tag rename/delete wrappers enforce the ADR-06 writable gate, rename drafts
+    /// are independent of other editors, and both report the affected row count.
+    #[test]
+    fn global_tag_crud_wrappers_gate_and_count() {
+        let scratch = test_support::scratch("tag-crud-state");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Read-only view: no editor can even be opened for a rename.
+        assert!(
+            state.begin_tag_rename("work").is_err(),
+            "ADR-06 gate refuses before the draft opens"
+        );
+        assert!(state.tag_draft.active_id().is_none());
+
+        state.use_preview = true;
+        let store = state.store.as_ref().expect("preview store");
+        let a = store.capture("alpha", "test", false).expect("a").id;
+        let b = store.capture("beta", "test", false).expect("b").id;
+        store.add_tag(&a, "work").expect("tag a");
+        store.add_tag(&b, "work").expect("tag b");
+
+        state.begin_tag_rename("work").expect("open draft");
+        assert_eq!(state.tag_draft.active_id(), Some("work"));
+        assert_eq!(state.tag_draft.editor.text, "work");
+        state.tag_draft.editor = TextEdit::new("job");
+        assert_eq!(state.save_tag_rename().expect("rename"), 2);
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("renamed tag work → job: 2")),
+            "reported: {:?}",
+            state.last_action
+        );
+        assert!(state.tag_draft.active_id().is_none(), "draft cleared");
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .expect("store")
+                .all_tags()
+                .expect("tags"),
+            vec!["job"]
+        );
+
+        assert_eq!(state.delete_tag_global("job").expect("delete"), 2);
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("deleted tag job: 2")),
+            "reported: {:?}",
+            state.last_action
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .expect("store")
+                .all_tags()
+                .expect("tags")
+                .is_empty()
+        );
     }
 }

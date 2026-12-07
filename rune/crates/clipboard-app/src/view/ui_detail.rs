@@ -5,6 +5,8 @@
 //! two types are shown as plain text with an explicit downgrade note. Absolute `originalPath`
 //! values are deliberately never rendered.
 
+use std::cell::Cell;
+
 use clipboard_core::content::{
     ContactKind, ContentSignals, ContentType, ValueKind, detect_contact_kind,
     detect_date_or_currency,
@@ -17,6 +19,46 @@ use super::display_source;
 use crate::State;
 use crate::palette::Palette;
 use crate::rich::{code_el, language_hint, markdown_el};
+
+/// Which section of the detail body is shown. Mirrors Tauri `DetailPanel.svelte`'s four-tab
+/// `activeTab` (`:136`, `:569-600`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailTab {
+    Preview,
+    Details,
+    Tags,
+    Ocr,
+}
+
+// View-local tab selection. `State` has no `detail_tab` field and this file owns no `State`
+// fields, so the selection lives here as a thread-local `Cell` until a `main.rs` field can be
+// added. DEBT: this is per-UI-thread, not per-detail-window; separate Rune windows on the same
+// thread would share one selection. The main detail panel is open as a single overlay, so this
+// is invisible today, but a second concurrent detail window would need a State-backed field.
+thread_local! {
+    static DETAIL_TAB: Cell<DetailTab> = const { Cell::new(DetailTab::Preview) };
+    static DETAIL_TAB_FINGERPRINT: Cell<Option<(String, i64)>> = const { Cell::new(None) };
+}
+
+/// Resets the tab to preview when the selected entry changes (matching Tauri's per-open reset).
+/// Uses the title + last-used timestamp as a cheap identity fingerprint because this file cannot
+/// read `detail.id` (not carried in `HistoryDetail`) and cannot add a State field.
+fn sync_detail_tab(detail: &HistoryDetail) -> DetailTab {
+    let fingerprint = Some((detail.title.clone(), detail.last_used_at_ms));
+    let previous = DETAIL_TAB_FINGERPRINT.replace(fingerprint.clone());
+    if previous.as_ref() != fingerprint.as_ref() {
+        set_detail_tab(DetailTab::Preview);
+    }
+    detail_tab()
+}
+
+fn detail_tab() -> DetailTab {
+    DETAIL_TAB.get()
+}
+
+fn set_detail_tab(tab: DetailTab) {
+    DETAIL_TAB.set(tab);
+}
 
 /// Builds the scrollable detail body for the selected row (or an honest empty state).
 pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
@@ -51,22 +93,135 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
 
     let signals = state.content_signals();
     let kind = classify(signals, detail);
+    let tab = sync_detail_tab(detail);
 
+    // Tauri DetailPanel: header (owned by view.rs's detail_pane) → tab bar →
+    // detail-actions on its own row → body. Each section keeps stable keys so the
+    // headless tree can assert the structure and every existing button callback is unchanged.
     col()
         .key("m1-detail-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
+        .child(detail_tab_bar(tab, palette))
+        .child(detail_actions(state, detail, palette))
+        .child(match tab {
+            DetailTab::Preview => col()
+                .key("m5-detail-tab-content-preview")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(title_row(state, detail, palette))
+                .child(title_editor(state, palette))
+                .child(presentation(state, detail, kind, palette, dark))
+                .child(if detail.kind == "image" {
+                    image_preview(state, palette)
+                } else {
+                    el().key("m5-image-empty")
+                }),
+            DetailTab::Details => detail_details_tab(state, detail, kind, palette),
+            DetailTab::Tags => col()
+                .key("m5-detail-tab-content-tags")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(tag_chips(detail, palette)),
+            DetailTab::Ocr => col()
+                .key("m5-detail-tab-content-ocr")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(if detail.kind == "image" {
+                    ocr_unavailable_note(palette)
+                } else {
+                    text("OCR is only available for image items in the released app.")
+                        .key("m5-ocr-not-image")
+                        .font(type_::LABEL)
+                        .color(palette.text_muted)
+                        .wrap()
+                }),
         })
+}
+
+/// Four-tab bar mirroring Tauri `DetailPanel.svelte:569-600`. Each tab is a real, focusable
+/// control whose `on_press_tx_any` writes the view-local `Cell`; a normal (non-`live_only`)
+/// press makes Rune rebuild the view, so the selected tab and the body content switch on the
+/// next frame. No State field or `main.rs` change is needed.
+fn detail_tab_bar(tab: DetailTab, palette: Palette) -> El {
+    let tabs = [
+        (DetailTab::Preview, "Preview", "m5-detail-tab-preview"),
+        (DetailTab::Details, "Details", "m5-detail-tab-details"),
+        (DetailTab::Tags, "Tags", "m5-detail-tab-tags"),
+        (DetailTab::Ocr, "OCR", "m5-detail-tab-ocr"),
+    ];
+    let mut bar = row()
+        .key("m5-detail-tabs")
+        .role("tablist")
+        .label("Detail sections")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y()
+        .px(8.0)
+        .py(6.0)
+        .border(1.0, palette.border_subtle);
+    for (candidate, label, key) in tabs {
+        let active = candidate == tab;
+        bar = bar.child(
+            row()
+                .key(key)
+                .role("tab")
+                .label(label)
+                .checked(active)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(6.0)
+                .fill(if active {
+                    palette.hover_bg
+                } else {
+                    palette.card_bg
+                })
+                .hover_fill(palette.hover_bg)
+                .press_fill(palette.hover_bg)
+                .focusable(true)
+                .min_w(0.0)
+                .shrink()
+                .child(
+                    text(label)
+                        .font(type_::LABEL)
+                        .color(if active {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .on_press_tx_any(move |_tx: &mut Tx| set_detail_tab(candidate)),
+        );
+    }
+    bar
+}
+
+/// Details tab: metadata row plus the State-owned edit/find drafts. Kept as its own keyed
+/// section so "edit" and "find" no longer appear above the preview body.
+fn detail_details_tab(
+    state: &State,
+    detail: &HistoryDetail,
+    kind: ContentType,
+    palette: Palette,
+) -> El {
+    col()
+        .key("m5-detail-tab-content-details")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
         .child(title_row(state, detail, palette))
         .child(title_editor(state, palette))
         .child(detail_editor(state, palette))
         .child(detail_find_row(state, detail, palette))
-        .child(detail_actions(state, detail, palette))
-        .child(presentation(state, detail, kind, palette, dark))
         .child(
             el().key("m5-detail-meta-rule")
                 .w_full()
@@ -77,6 +232,7 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
             row()
                 .key("m1-detail-meta-row")
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .center_y()
                 .child(
@@ -121,12 +277,6 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                         .color(palette.text_faint),
                 ),
         )
-        .child(tag_chips(detail, palette))
-        .child(if detail.kind == "image" {
-            image_preview(state, palette)
-        } else {
-            el().key("m5-image-empty")
-        })
 }
 
 /// Title row with a Rename action, mirroring Tauri `DetailPanel.svelte:515-565`'s double-click
@@ -147,6 +297,7 @@ fn title_row(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
         .gap(8.0)
         .center_y()
         .child(heading.grow(1.0).min_w(0.0))
+        // "Rename" has no exact released locale string; kept as an English literal.
         .child(action_button(
             "m5-title-rename",
             "Rename",
@@ -185,7 +336,7 @@ fn title_editor(state: &State, palette: Palette) -> El {
                 .gap(6.0)
                 .child(action_button(
                     "m5-title-editor-save",
-                    "Save", // no dictionary key for "Save"
+                    state.t("edit.save"),
                     palette,
                     |state: &mut State, _tx| {
                         if let Err(error) = state.save_title_edit() {
@@ -228,7 +379,7 @@ fn detail_editor(state: &State, palette: Palette) -> El {
                     .gap(6.0)
                     .child(action_button(
                         "m5-detail-editor-save",
-                        "Save",
+                        state.t("edit.save"),
                         palette,
                         |state: &mut State, _tx| {
                             if let Err(error) = state.save_detail_edit() {
@@ -250,7 +401,7 @@ fn detail_editor(state: &State, palette: Palette) -> El {
             .justify_end()
             .child(action_button(
                 "m5-detail-edit",
-                "Edit",
+                state.t("card.edit"),
                 palette,
                 |state: &mut State, _tx| {
                     if let Err(error) = state.begin_detail_edit() {
@@ -402,12 +553,20 @@ fn detail_actions(state: &State, detail: &HistoryDetail, palette: Palette) -> El
 
     let mut actions = row()
         .key("m5-detail-actions")
+        .role("group")
+        .label("Detail actions")
         .w_full()
         .min_w(0.0)
         .gap(6.0)
-        .center_y();
+        .center_y()
+        .h(30.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(palette.input_bg)
+        .border(1.0, palette.border_subtle);
 
     if !text.is_empty() {
+        // "Copy as text" has no exact released locale string; kept as an English literal.
         actions = actions.child(action_button(
             "m5-detail-copy-text",
             "Copy as text",
@@ -428,7 +587,7 @@ fn detail_actions(state: &State, detail: &HistoryDetail, palette: Palette) -> El
         let path = detail.resource_path.clone();
         actions = actions.child(action_button(
             "m5-detail-copy-path",
-            "Copy path",
+            state.t("card.copyPath"),
             palette,
             move |_state: &mut State, tx: &mut Tx| {
                 tx.copy_then(path.clone(), |state: &mut State, result, _| {
@@ -445,7 +604,7 @@ fn detail_actions(state: &State, detail: &HistoryDetail, palette: Palette) -> El
     if state.use_preview {
         actions = actions.child(action_button(
             "m5-detail-save-as-new",
-            "Save as new",
+            state.t("edit.saveAsNew"),
             palette,
             |state: &mut State, _tx| {
                 if let Err(error) = state.save_detail_as_new() {
@@ -566,8 +725,8 @@ fn presentation(
             )
             .child(ocr_unavailable_note(palette)),
         ContentType::MultiFile | ContentType::Folder => file_list(&state.media.files, palette),
-        ContentType::Color => color_value(&detail.text, query, palette),
-        ContentType::Link => link_value(&detail.text, query, palette),
+        ContentType::Color => color_value(state, &detail.text, query, palette),
+        ContentType::Link => link_value(state, &detail.text, query, palette),
         ContentType::PlainText => {
             if detail.kind == "file" {
                 // A single captured file classifies as plain text (content.rs), but the row still
@@ -638,7 +797,7 @@ fn ocr_unavailable_note(palette: Palette) -> El {
         .wrap()
 }
 
-fn color_value(body: &str, query: &str, palette: Palette) -> El {
+fn color_value(state: &State, body: &str, query: &str, palette: Palette) -> El {
     let value = rune::color::hex(body.trim());
     let copy_value = body.trim().to_owned();
     let mut line = row()
@@ -659,7 +818,7 @@ fn color_value(body: &str, query: &str, palette: Palette) -> El {
     // Tauri DetailDetailsTab pairs the colour marker with a copy action; reuse copy_then.
     line.child(action_button(
         "m5-color-copy",
-        "Copy",
+        state.t("card.copy"),
         palette,
         move |_state: &mut State, tx: &mut Tx| {
             tx.copy_then(copy_value.clone(), |state: &mut State, result, _| {
@@ -675,7 +834,7 @@ fn color_value(body: &str, query: &str, palette: Palette) -> El {
 
 /// F21: link detail with a real "Open" action through `Tx::open_url_then` plus the existing
 /// copy-then path, mirroring `DetailDetailsTab.svelte`'s URL row (anchor + copy button).
-fn link_value(url: &str, query: &str, palette: Palette) -> El {
+fn link_value(state: &State, url: &str, query: &str, palette: Palette) -> El {
     let open_url = url.trim().to_owned();
     let copy_url = open_url.clone();
     col()
@@ -691,7 +850,7 @@ fn link_value(url: &str, query: &str, palette: Palette) -> El {
                 .center_y()
                 .child(action_button(
                     "m5-link-open",
-                    "Open",
+                    state.t("storage.open"),
                     palette,
                     move |state: &mut State, tx: &mut Tx| {
                         let url = open_url.clone();
@@ -710,7 +869,7 @@ fn link_value(url: &str, query: &str, palette: Palette) -> El {
                 ))
                 .child(action_button(
                     "m5-link-copy",
-                    "Copy",
+                    state.t("card.copy"),
                     palette,
                     move |_state: &mut State, tx: &mut Tx| {
                         tx.copy_then(copy_url.clone(), |state: &mut State, result, _| {
@@ -757,6 +916,7 @@ fn contact_value(kind: ContactKind, body: &str, query: &str, palette: Palette) -
     // mailto: is allowed by Rune (open_url.rs:3,174-189); tel: is rejected, so phone is copy-only.
     if kind == ContactKind::Email {
         let mail_url = format!("mailto:{value}");
+        // "Open mail" has no exact released locale string; kept as an English literal.
         actions = actions.child(action_button(
             "m5-contact-open-mail",
             "Open mail",
@@ -820,6 +980,7 @@ fn dated_value(kind: ValueKind, body: &str, query: &str, palette: Palette) -> El
 }
 
 /// Copy-action label for a detected date/currency value.
+/// No exact released locale strings exist for these quick-action captions; kept as English literals.
 fn value_copy_label(kind: ValueKind) -> &'static str {
     match kind {
         ValueKind::Date => "Copy date",
@@ -836,6 +997,7 @@ fn value_copy_feedback(kind: ValueKind) -> &'static str {
 }
 
 /// Copy-action label for a detected contact kind, mirroring the released quick-action labels.
+/// No exact released locale strings exist for these quick-action captions; kept as English literals.
 fn copy_label(kind: ContactKind) -> &'static str {
     match kind {
         ContactKind::Email => "Copy email",
@@ -1147,6 +1309,50 @@ fn format_relative_time(now_ms: i64, then_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_tab_selection_is_view_local_and_defaults_to_preview() {
+        set_detail_tab(DetailTab::Preview);
+        assert_eq!(detail_tab(), DetailTab::Preview);
+        for tab in [
+            DetailTab::Details,
+            DetailTab::Tags,
+            DetailTab::Ocr,
+            DetailTab::Preview,
+        ] {
+            set_detail_tab(tab);
+            assert_eq!(detail_tab(), tab);
+        }
+    }
+
+    #[test]
+    fn detail_tab_resets_to_preview_when_selected_entry_changes() {
+        set_detail_tab(DetailTab::Tags);
+        let mut first = detail_with_metadata(None);
+        first.title = "first".into();
+        first.last_used_at_ms = 100;
+        assert_eq!(
+            sync_detail_tab(&first),
+            DetailTab::Preview,
+            "first selection"
+        );
+
+        set_detail_tab(DetailTab::Ocr);
+        assert_eq!(
+            sync_detail_tab(&first),
+            DetailTab::Ocr,
+            "same entry keeps tab"
+        );
+
+        let mut second = detail_with_metadata(None);
+        second.title = "second".into();
+        second.last_used_at_ms = 200;
+        assert_eq!(
+            sync_detail_tab(&second),
+            DetailTab::Preview,
+            "new entry resets"
+        );
+    }
 
     #[test]
     fn relative_time_is_compact_and_clamped() {
