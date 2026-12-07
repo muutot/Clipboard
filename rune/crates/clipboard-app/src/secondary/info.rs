@@ -373,6 +373,7 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
             let kind = match rule.kind {
                 MatchKind::Contains => "contains",
                 MatchKind::Prefix => "prefix",
+                MatchKind::Regex => "regex",
             };
             body = body.child(
                 row()

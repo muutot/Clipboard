@@ -4,13 +4,26 @@
 
 use rune::tok::type_;
 use rune::{El, Tx, row, text};
+use std::path::PathBuf;
 
-use super::info::{info_card, info_card_parts, setting_card_with};
+use super::info::{info_card_parts, setting_card_with};
 use crate::State;
 use crate::palette::Palette;
 
 /// F61 stage A: file name of the local metadata-only snapshot inside the preview data root.
 const BACKUP_SNAPSHOT_FILE: &str = "rune-backup-v1.json";
+
+/// F60: fixed GUI import path inside the preview data root resolved by the same `Paths` as the
+/// CLI. Rune has no file dialog, so the user places a JSON export here and presses "Import now";
+/// arbitrary paths (and CSV) stay a CLI-only capability (`--cli import <path> [--format json|csv]`).
+const IMPORT_FILE: &str = "import.json";
+
+/// Resolver shared by the card body and its button so the displayed path is exactly the one read.
+fn preview_import_path() -> PathBuf {
+    clipboard_core::Paths::for_current_executable()
+        .data_root()
+        .join(IMPORT_FILE)
+}
 
 /// Honest, read-only preview line for the backup card. The snapshot carries no resource bytes,
 /// is not the released app's `.clipbackup`, and `inspect` only validates metadata; none of these
@@ -241,27 +254,94 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
     )
 }
 
-/// F59 export capability card (read-only). The GUI has one honest entry: the main-window
-/// `m2-export` action-bar button writes the JSON snapshot to `<preview data root>/export.json`
-/// through `crate::run_export` — the same root `CLIPBOARD_RUNE_EXPORT=<path>` and
-/// `--cli export <path>` use (ADR-06, preview store only). Rune has no save-file dialog, so there
-/// is deliberately no path picker here; the other formats and filters below are **CLI only** and
-/// are documented rather than faked as buttons.
+/// F59 export capability card (read-only). The GUI now has two honest entries in the main-window
+/// action bar: `m2-export-format` cycles JSON → CSV → TEXT (session-only, resets to JSON on
+/// restart) and `m2-export` writes the selected format to `<preview data root>/export.<suffix>`
+/// through the same core-backed writers the CLI uses (ADR-06, preview store only). The current
+/// format and exact output path are shown on the main-window status bar (`m1-status-export`).
+/// Rune has no save-file dialog, so the path stays fixed; filters and date bounds remain CLI only
+/// and are documented rather than faked as buttons. This card cannot read the view-local format
+/// cell (`view::chrome` is private and `view.rs` is outside this task's scope), so it states the
+/// mechanism and points to the status bar instead of mirroring a value it cannot see.
 pub(super) fn export_info_card(state: &State, palette: Palette) -> El {
-    info_card(
+    setting_card_with(
         "export-info",
-        "export-info-body",
-        &format!("{} (formats & filters)", state.t("storage.exportLabel")),
-        "GUI button (main window, m2-export): writes a JSON snapshot to \\
-         <preview data root>/export.json via the same run_export used by CLIPBOARD_RUNE_EXPORT \\
-         and --cli export (preview store only, ADR-06). Rune has no file picker, so the output \\
-         path is fixed to that default; the resulting path is shown in the status bar. \
-         Formats: JSON (default, plus a <stem>.stats.json sidecar), CSV, plain text (TXT). \
-         Filters: favorites-only (--favorite), type/kind (--kind text|link|image|file); date \\
-         range (--from/--to) supported in CLI only (UTC epoch ms or YYYY-MM-DD, half-open [from,to)); no GUI date picker in Rune. CLI only; no file picker in preview: \
-         --cli export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <ms|date>] [--to <ms|date>] <path>. \\
-         CSV and plain-text renderers exist in the core crate but have no GUI button here.",
-        4.0,
+        info_card_parts(
+            &format!("{} (formats & filters)", state.t("storage.exportLabel")),
+            "GUI (main window): m2-export-format cycles JSON → CSV → TEXT, then m2-export writes \
+             the selected format to <preview data root>/export.<suffix> via the same core-backed \
+             writers as --cli export (ADR-06, preview store only). The current format and the exact \
+             output path are shown in the main-window status bar. Rune has no file picker, so the \
+             path is fixed. Formats: JSON (default, plus a <stem>.stats.json sidecar), CSV, plain \
+             text (TXT). Filters: favorites-only (--favorite), type/kind (--kind text|link|image|file) \
+             and date range (--from/--to, UTC epoch ms or YYYY-MM-DD, half-open [from,to)) are CLI \
+             only; there is no GUI date picker. CLI: --cli export [--format json|csv|text] \
+             [--favorite] [--kind <kind>] [--from <ms|date>] [--to <ms|date>] <path>.",
+            palette,
+        )
+        .key("export-info-body")
+        .gap(4.0)
+        .child(
+            text("GUI format is session-only (resets to JSON on restart); read the live format and path from the main-window status bar.")
+                .key("export-info-gui-note")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+        ),
+        palette,
+    )
+}
+
+/// F60 GUI import entry, placed next to `export_info_card`. Rune has no file dialog, so there is
+/// deliberately **no browse button**: the user puts a JSON export at `<preview data root>/import.json`
+/// and presses "Import now". The button calls `State::import_from_path`, whose ADR-06 gate writes
+/// only the preview store; counts or errors come back through `State::last_action` below.
+/// Arbitrary paths and CSV are CLI-only, and PPaste `.clipbackup` recovery is an external contract
+/// that this card does not claim to implement.
+pub(super) fn import_info_card(state: &State, palette: Palette) -> El {
+    let path = preview_import_path();
+    setting_card_with(
+        "import-info",
+        info_card_parts(
+            "Import from a fixed path in the preview data root",
+            "Rune has no file dialog, so there is no browse button: place a JSON export at the \\
+             fixed path shown below, then press \"Import now\". Only the preview database is \\
+             written (ADR-06); switch to the preview view first. Duplicate content is skipped by \\
+             the shared core importer. For any other path, or for CSV, use the CLI: --cli import \\
+             <path> [--format json|csv]. This does not restore a PPaste .clipbackup.",
+            palette,
+        )
+        .key("import-info-body")
+        .gap(6.0)
+        .child(
+            text(path.display().to_string())
+                .key("import-info-path")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(small_button(
+            "import-now",
+            "Import now",
+            palette,
+            |state: &mut crate::State| {
+                // Success counts and every error are reported through `last_action` by
+                // `import_from_path` itself (same shared status surface as the other action cards).
+                let _ =
+                    state.import_from_path(&preview_import_path(), crate::cli::ImportFormat::Json);
+            },
+            false,
+        ))
+        .child(
+            text(state.last_action.as_deref().unwrap_or(""))
+                .key("import-info-status")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        ),
         palette,
     )
 }
@@ -351,6 +431,21 @@ mod tests {
         assert_eq!(
             backup_snapshot_preview_line(None),
             "No local metadata snapshot"
+        );
+    }
+
+    /// F60: the GUI's displayed path and the path the button reads are the same fixed
+    /// `<preview data root>/import.json`, never a fabricated browse result.
+    #[test]
+    fn import_fixed_path_is_the_preview_roots_import_json() {
+        let path = preview_import_path();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(IMPORT_FILE)
+        );
+        assert_eq!(
+            path.parent(),
+            Some(clipboard_core::Paths::for_current_executable().data_root()),
         );
     }
 }

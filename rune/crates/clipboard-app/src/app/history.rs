@@ -4,11 +4,11 @@
 //! compile time (one directory deeper than in the root file).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clipboard_core::history::HistoryReader;
-use clipboard_core::history_write::WriteStore;
+use clipboard_core::history_write::{ImportReport, WriteStore};
 use clipboard_core::ignored_apps::default_password_manager_apps;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_inventory::SettingsInventory;
@@ -16,11 +16,21 @@ use clipboard_core::settings_search::SearchIndex;
 use clipboard_core::{Paths, PreviewConfig};
 use rune::TextEdit;
 
+use crate::cli::ImportFormat;
 use crate::{
     DraftEdit, HistoryFilterKind, MediaState, PAGE_SIZE, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
     SettingsState, State, effective_tz_offset_minutes, filter_rows_by_tag, strings,
     tokens::ThemePack,
 };
+
+/// Pure status line for an import, byte-for-byte the CLI's `format_import_report`
+/// (`cli.rs::format_import_report`). Kept here so the State status text can be unit-tested without a database.
+fn format_import_report(report: &ImportReport) -> String {
+    format!(
+        "imported {}, skipped {}, failed {}",
+        report.imported, report.skipped, report.failed
+    )
+}
 
 impl State {
     /// F56: translate `key` into the active interface language. Thin wrapper over the pure
@@ -450,17 +460,71 @@ impl State {
     pub(crate) fn search_history(&self) -> &[String] {
         &self.search_history
     }
+
+    /// F60 GUI import entry: read `path` and apply the shared core importer to the **preview**
+    /// store only. `ensure_writable` is the ADR-06 hard gate and runs before any file I/O, so the
+    /// released read-only database is never opened for writing (and the gate failure never even
+    /// reads the input file). The I/O and dispatch mirror `cli::run_import` byte-for-byte; only the
+    /// destination is the already-open preview `WriteStore`.
+    ///
+    /// Success reports `imported/skipped/failed` through `last_action`; every error (gate, missing
+    /// file, malformed JSON/UTF-8 or a core write failure) is reported through the same surface
+    /// and returned to the caller. `refresh()` runs on **every** path because the core importer
+    /// writes row-by-row without a whole-batch transaction: a batch that failed part-way still
+    /// has rows that must appear in the list.
+    pub(crate) fn import_from_path(
+        &mut self,
+        path: &Path,
+        format: ImportFormat,
+    ) -> Result<ImportReport, String> {
+        let result = self.import_from_path_inner(path, format);
+        match &result {
+            Ok(report) => self.last_action = Some(format_import_report(report)),
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// File I/O + core dispatch half of [`Self::import_from_path`]. Split out so the caller can
+    /// `refresh()` and update `last_action` after the immutable `&WriteStore` borrow has ended;
+    /// this method itself never mutates `State`.
+    fn import_from_path_inner(
+        &self,
+        path: &Path,
+        format: ImportFormat,
+    ) -> Result<ImportReport, String> {
+        let store = self.ensure_writable()?;
+        let bytes =
+            std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        match format {
+            ImportFormat::Json => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("parse {} as JSON: {error}", path.display()))?;
+                store.import_json(&value).map_err(|error| error.to_string())
+            }
+            ImportFormat::Csv => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|error| format!("parse {} as UTF-8: {error}", path.display()))?;
+                store.import_csv(&text).map_err(|error| error.to_string())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::format_import_report;
+    use crate::cli::ImportFormat;
     use crate::{
         DEFAULT_HEIGHT, DEFAULT_WIDTH, HistoryFilterKind, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
         State, effective_tz_offset_from, filter_rows_by_tag, test_support,
     };
     use chrono::{Local, Offset};
     use clipboard_core::{
-        Paths, PreviewConfig, history::HistoryRow, history_write::WriteStore,
+        Paths, PreviewConfig,
+        history::HistoryRow,
+        history_write::{ImportReport, WriteStore},
         settings_inventory::SettingsInventory,
     };
     use std::collections::BTreeMap;
@@ -1142,5 +1206,200 @@ mod tests {
             state.db_file_size_bytes, None,
             "missing preview file -> unavailable"
         );
+    }
+
+    /// F60: the report line is byte-for-byte the CLI's `format_import_report`.
+    #[test]
+    fn format_import_report_matches_cli_wording() {
+        assert_eq!(
+            format_import_report(&ImportReport {
+                imported: 3,
+                skipped: 2,
+                failed: 1,
+            }),
+            "imported 3, skipped 2, failed 1"
+        );
+        assert_eq!(
+            format_import_report(&ImportReport::default()),
+            "imported 0, skipped 0, failed 0"
+        );
+    }
+
+    /// F60 happy path: a bare-array JSON file at the caller's path is imported into the preview
+    /// store, the list refreshes, and `last_action` carries the CLI-aligned counts.
+    #[test]
+    fn import_from_path_imports_json_and_reports_counts() {
+        let scratch = test_support::scratch("import-json-path");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        let input = scratch.join("import.json");
+        std::fs::write(
+            &input,
+            serde_json::json!([
+                {"kind": "text", "text_content": "hello from import"},
+                {"kind": "link", "text_content": "https://example.com/import"}
+            ])
+            .to_string(),
+        )
+        .expect("write JSON fixture");
+
+        let report = state
+            .import_from_path(&input, ImportFormat::Json)
+            .expect("JSON import succeeds");
+        assert_eq!(
+            report,
+            ImportReport {
+                imported: 2,
+                skipped: 0,
+                failed: 0,
+            }
+        );
+        assert_eq!(state.rows.len(), 2, "the list refreshes after import");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("imported 2, skipped 0, failed 0"),
+            "the counts are reported through last_action"
+        );
+    }
+
+    /// F60: the CSV branch dispatches to the same core importer and reports its own counts.
+    #[test]
+    fn import_from_path_imports_csv_and_reports_counts() {
+        let scratch = test_support::scratch("import-csv-path");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        let input = scratch.join("import.csv");
+        std::fs::write(&input, "text,kind\ncsv body from import,text\n")
+            .expect("write CSV fixture");
+
+        let report = state
+            .import_from_path(&input, ImportFormat::Csv)
+            .expect("CSV import succeeds");
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(state.rows.len(), 1, "the list refreshes after import");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("imported 1, skipped 0, failed 0")
+        );
+    }
+
+    /// F60 failure path: malformed input fails closed, is reported through `last_action`, and
+    /// writes nothing. The error names the decode step so the status line is actionable.
+    #[test]
+    fn import_from_path_reports_parse_failure_without_writing() {
+        let scratch = test_support::scratch("import-parse-failure");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        let input = scratch.join("bad.json");
+        std::fs::write(&input, b"{ not json").expect("write malformed fixture");
+
+        let error = state
+            .import_from_path(&input, ImportFormat::Json)
+            .expect_err("malformed input fails closed");
+        assert!(
+            error.contains("as JSON"),
+            "error names the decode step: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:") && text.contains("as JSON")),
+            "failure is reported through last_action: {:?}",
+            state.last_action
+        );
+        assert!(state.rows.is_empty(), "nothing was imported");
+    }
+
+    /// F60 ADR-06 gate: the released read-only view refuses the import before any file I/O. The
+    /// input path deliberately does not exist — if the gate ran after `std::fs::read` the error
+    /// would be about the missing file instead of the missing preview switch.
+    #[test]
+    fn import_from_path_refuses_the_read_only_released_database() {
+        let scratch = test_support::scratch("import-read-only");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(!state.use_preview, "default view is the released database");
+        let missing = scratch.join("never-created.json");
+
+        let error = state
+            .import_from_path(&missing, ImportFormat::Json)
+            .expect_err("ADR-06 gate refuses");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "the gate failure is reported through last_action: {:?}",
+            state.last_action
+        );
+        assert!(!missing.exists(), "the gate runs before any file I/O");
+    }
+
+    /// F60 graceful degradation for the fixed GUI path: a missing file is an error with the path
+    /// in it (not a panic, not an empty success), reported through `last_action`.
+    #[test]
+    fn import_from_path_reports_a_missing_fixed_path_gracefully() {
+        let scratch = test_support::scratch("import-missing-path");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        let missing = scratch.join("import.json");
+        assert!(!missing.exists());
+
+        let error = state
+            .import_from_path(&missing, ImportFormat::Json)
+            .expect_err("missing file fails");
+        assert!(
+            error.contains("read "),
+            "error names the failed read: {error}"
+        );
+        assert!(
+            error.contains("import.json"),
+            "error names the missing file: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "the missing file is reported honestly: {:?}",
+            state.last_action
+        );
+        assert!(state.rows.is_empty(), "no fabricated rows");
     }
 }

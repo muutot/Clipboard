@@ -3,13 +3,42 @@
 //! Split out of `view.rs` (§2.3 refactor). Everything here is view-shell logic that
 //! sits outside the search/filter/list/detail content columns.
 
+use std::cell::Cell;
+
 use rune::tok::type_;
 use rune::{El, el, row, text};
 
 use crate::State;
+use crate::cli::ExportFormat;
 use crate::palette::Palette;
 
 use super::widgets::{action_button, secondary_button};
+
+thread_local! {
+    /// Debt (F59 GUI export format): a view-local, session-only selector kept out of `State`
+    /// because `main.rs` / `app/*` are outside this task's three-file scope (same pattern as
+    /// `view.rs::ONBOARDING_DISMISSED`). It resets to JSON on a window restart and is never
+    /// persisted; the format button label and the status line are its honest reflection. Rune
+    /// drives the main and settings windows on one UI thread, so a single cell is consistent.
+    static EXPORT_FORMAT: Cell<ExportFormat> = const { Cell::new(ExportFormat::Json) };
+}
+
+fn export_format() -> ExportFormat {
+    EXPORT_FORMAT.with(Cell::get)
+}
+
+fn cycle_export_format() -> ExportFormat {
+    EXPORT_FORMAT.with(|cell| {
+        let next = cell.get().next();
+        cell.set(next);
+        next
+    })
+}
+
+/// Pure filename mapping so the button's advertised suffix and the writer's actual output agree.
+fn export_output_file_name(format: ExportFormat) -> String {
+    format!("export.{}", format.extension())
+}
 
 /// Whether the write-action bar is mounted. Released `BulkBar.svelte:29` mounts only when
 /// `selectedCount > 0`; the Rune preview also needs the bar while a detail is open, because its
@@ -106,20 +135,50 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 }
             },
         ))
-        // F59 GUI export entry. Rune has no save-file dialog, so this reuses `crate::run_export`
-        // to write the JSON snapshot to the fixed default path `<preview data root>/export.json`
-        // — the same root `CLIPBOARD_RUNE_EXPORT` / `--cli export` use (ADR-06: preview store only).
-        // No fake file picker is mounted; the resulting path is reported through `last_action`.
+        // F59 GUI export entry. Rune has no save-file dialog, so the output stays the fixed default
+        // `<preview data root>/export.<suffix>` (ADR-06: preview store only). The adjacent
+        // `m2-export-format` button is the honest selector: clicking Export never silently changes
+        // the format. JSON keeps the exact `crate::run_export` path (plus its `<stem>.stats.json`
+        // sidecar); CSV/TXT call the same core-backed writers the CLI uses, so there is no fake
+        // format button. The selected format and the exact path are reported through `last_action`
+        // and the status bar's stable `m1-status-export` line.
+        .child(action_button(
+            "m2-export-format",
+            &format!("Format: {}", export_format().label()),
+            palette,
+            move |state, _| {
+                let format = cycle_export_format();
+                state.last_action = Some(format!(
+                    "Export format: {} (click Export to write <preview data root>/export.{})",
+                    format.label(),
+                    format.extension()
+                ));
+            },
+        ))
         .child(action_button(
             "m2-export",
             state.t("storage.exportLabel"),
             palette,
             move |state, _| {
                 let root = std::path::PathBuf::from(state.data_root.as_str());
-                let out_path = root.join("export.json");
-                match crate::run_export(&root, &out_path) {
+                let format = export_format();
+                let out_path = root.join(export_output_file_name(format));
+                let result = match format {
+                    ExportFormat::Json => crate::run_export(&root, &out_path),
+                    ExportFormat::Csv => {
+                        crate::cli::run_export_csv(&root, &out_path, false, None, None, None)
+                    }
+                    ExportFormat::Text => {
+                        crate::cli::run_export_text(&root, &out_path, false, None, None, None)
+                    }
+                };
+                match result {
                     Ok(()) => {
-                        state.last_action = Some(format!("Exported to {}", out_path.display()))
+                        state.last_action = Some(format!(
+                            "Exported {} to {}",
+                            format.label(),
+                            out_path.display()
+                        ))
                     }
                     Err(error) => state.report(Err(error)),
                 }
@@ -190,6 +249,21 @@ pub(super) fn status_bar(state: &State, palette: Palette) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
+        // F59: stable key; always shows the currently selected format and the exact target path,
+        // not just after an export. Shrinks/truncates so the 520pt detail breakpoint still fits.
+        .child(
+            text(format!(
+                "Export: {} → {}",
+                export_format().label(),
+                export_output_file_name(export_format())
+            ))
+            .key("m1-status-export")
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .shrink_by(0.0)
+            .min_w(0.0)
+            .truncate(),
+        )
         .child(
             text(message)
                 .key("m1-status-text")
@@ -246,7 +320,32 @@ pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{theme_is_dark, theme_label};
+    use super::{
+        EXPORT_FORMAT, cycle_export_format, export_format, export_output_file_name, theme_is_dark,
+        theme_label,
+    };
+    use crate::cli::ExportFormat;
+
+    /// F59: the view-local selector is a real, resettable cell. Pin it first so the assertion is
+    /// independent of test execution order, then prove the full JSON → CSV → TEXT → JSON cycle.
+    #[test]
+    fn export_format_cell_cycles_json_csv_text_and_repeats() {
+        EXPORT_FORMAT.with(|cell| cell.set(ExportFormat::Json));
+        assert_eq!(export_format(), ExportFormat::Json);
+        assert_eq!(cycle_export_format(), ExportFormat::Csv);
+        assert_eq!(export_format(), ExportFormat::Csv);
+        assert_eq!(cycle_export_format(), ExportFormat::Text);
+        assert_eq!(export_format(), ExportFormat::Text);
+        assert_eq!(cycle_export_format(), ExportFormat::Json);
+        assert_eq!(export_format(), ExportFormat::Json);
+    }
+
+    #[test]
+    fn export_output_file_name_matches_each_format_suffix() {
+        assert_eq!(export_output_file_name(ExportFormat::Json), "export.json");
+        assert_eq!(export_output_file_name(ExportFormat::Csv), "export.csv");
+        assert_eq!(export_output_file_name(ExportFormat::Text), "export.txt");
+    }
 
     #[test]
     fn theme_toggle_label_and_flip_match_palette_resolution() {

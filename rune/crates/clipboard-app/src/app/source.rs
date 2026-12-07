@@ -20,11 +20,12 @@ const AUTO_TAG_RULES_KEY: &str = "tags.autoTagRules";
 const AUTO_TAG_RULES_MIRROR_KEY: &str = "tags.autoTagRulesPreview";
 
 /// F25: encode one core `TagRule` (no serde derives in core) to the release-shaped object
-/// `{"pattern","tag","kind"}`, with `kind` as lowercase `"contains"` / `"prefix"`.
+/// `{"pattern","tag","kind"}`, with `kind` as lowercase `"contains"` / `"prefix"` / `"regex"`.
 fn encode_auto_tag_rule(rule: &TagRule) -> serde_json::Value {
     let kind = match rule.kind {
         MatchKind::Contains => "contains",
         MatchKind::Prefix => "prefix",
+        MatchKind::Regex => "regex",
     };
     serde_json::json!({
         "pattern": rule.pattern,
@@ -41,6 +42,7 @@ fn decode_auto_tag_rule(entry: &serde_json::Value) -> Option<TagRule> {
     let kind = match entry.get("kind")?.as_str()? {
         "contains" => MatchKind::Contains,
         "prefix" => MatchKind::Prefix,
+        "regex" => MatchKind::Regex,
         _ => return None,
     };
     if pattern.trim().is_empty() || tag.trim().is_empty() {
@@ -604,23 +606,25 @@ mod tests {
         assert_eq!(state.source_rules()[0].replacement, "Example");
     }
 
-    /// F25: the hand-written codec round-trips both match kinds in insertion order and emits the
-    /// release-shaped object keys (`pattern`, `tag`, lowercase `kind`).
+    /// F25: the hand-written codec round-trips all three match kinds in insertion order and emits
+    /// the release-shaped object keys (`pattern`, `tag`, lowercase `kind`).
     #[test]
-    fn auto_tag_rule_codec_round_trips_both_kinds() {
+    fn auto_tag_rule_codec_round_trips_all_kinds() {
         let rules = vec![
             TagRule::new("TODO", "task", MatchKind::Contains),
             TagRule::new("https://", "link", MatchKind::Contains),
             TagRule::new("NOTE", "note", MatchKind::Prefix),
+            TagRule::new(r"TODO|FIXME", "urgent", MatchKind::Regex),
         ];
         let value = encode_auto_tag_rules(&rules);
         let entries = value.as_array().expect("array");
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         assert_eq!(
             entries[0],
             serde_json::json!({"pattern": "TODO", "tag": "task", "kind": "contains"})
         );
         assert_eq!(entries[2]["kind"], serde_json::json!("prefix"));
+        assert_eq!(entries[3]["kind"], serde_json::json!("regex"));
         assert_eq!(decode_auto_tag_rules(&value), rules);
     }
 
@@ -633,7 +637,7 @@ mod tests {
         let mixed = serde_json::json!([
             {"pattern": "TODO", "tag": "task", "kind": "contains"},
             {"pattern": "no tag", "kind": "contains"},
-            {"pattern": "x", "tag": "y", "kind": "regex"},
+            {"pattern": "x", "tag": "y", "kind": "glob"},
             {"pattern": "  ", "tag": "blank", "kind": "prefix"},
             {"pattern": "num", "tag": 7, "kind": "contains"},
             "not-an-object"

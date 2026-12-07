@@ -77,6 +77,36 @@ impl ExportFormat {
             )),
         }
     }
+
+    /// Next format in the GUI's JSON → CSV → TEXT → JSON cycle. Pure so the cycle is unit-testable
+    /// without touching the view-local `EXPORT_FORMAT` cell in `view/chrome.rs`.
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Json => Self::Csv,
+            Self::Csv => Self::Text,
+            Self::Text => Self::Json,
+        }
+    }
+
+    /// Short label for the format button and the status line. Living on the enum keeps the two
+    /// surfaces from drifting apart.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Csv => "CSV",
+            Self::Text => "TEXT",
+        }
+    }
+
+    /// Canonical file suffix. The GUI builds `<preview data root>/export.<suffix>` from this, and
+    /// the CSV/TXT writers below force the same suffix through `with_extension`.
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::Text => "txt",
+        }
+    }
 }
 
 /// Import format selected by `import --format`. Unknown formats are rejected.
@@ -365,7 +395,11 @@ fn run_export_json_filtered(
 }
 
 /// CSV export. Forces a `.csv` extension so the file's suffix matches its content.
-fn run_export_csv(
+///
+/// Also reused by the main-window export action (`view/chrome.rs`), which passes the preview data
+/// root and default (no) filters so the GUI writes real CSV through this exact core-backed writer
+/// instead of mounting a fake format button.
+pub(crate) fn run_export_csv(
     data_root: &std::path::Path,
     path: &std::path::Path,
     favorite_only: bool,
@@ -385,7 +419,10 @@ fn run_export_csv(
 
 /// Plain-text export. Reuses `export_all` items, maps each to `(title, text_content)` and lets
 /// `render_plain_text` apply the release framing/escaping. Forces a `.txt` extension.
-fn run_export_text(
+///
+/// Also reused by the main-window export action (`view/chrome.rs`) with default filters, so the
+/// GUI's TEXT button writes real renderer output (ADR-06: preview store only).
+pub(crate) fn run_export_text(
     data_root: &std::path::Path,
     path: &std::path::Path,
     favorite_only: bool,
@@ -1406,5 +1443,21 @@ mod tests {
             with_extension(Path::new("export"), "txt"),
             PathBuf::from("export.txt")
         );
+    }
+
+    /// F59 GUI format selector: the pure enum cycle/label/suffix that the view-local cell and the
+    /// status line depend on. Kept here (not in chrome.rs) so the CLI and GUI share one definition.
+    #[test]
+    fn export_format_cycle_label_and_extension_are_consistent() {
+        let formats = [ExportFormat::Json, ExportFormat::Csv, ExportFormat::Text];
+        for (index, format) in formats.iter().enumerate() {
+            assert_eq!(format.next(), formats[(index + 1) % formats.len()]);
+        }
+        assert_eq!(ExportFormat::Json.label(), "JSON");
+        assert_eq!(ExportFormat::Csv.label(), "CSV");
+        assert_eq!(ExportFormat::Text.label(), "TEXT");
+        assert_eq!(ExportFormat::Json.extension(), "json");
+        assert_eq!(ExportFormat::Csv.extension(), "csv");
+        assert_eq!(ExportFormat::Text.extension(), "txt");
     }
 }
