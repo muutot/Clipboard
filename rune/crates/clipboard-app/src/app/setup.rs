@@ -237,6 +237,7 @@ pub fn run() {
     state.load_source_rules();
     // F27: hydrate the direct-delete switch from the same validated settings store.
     state.load_direct_delete();
+    state.load_detail_display_mode();
     // Evidence that M1's read-only path actually reached the released database; a missing
     // database is recorded as an error on the status bar, not silently rendered as "no rows".
     logger.info(&format!(

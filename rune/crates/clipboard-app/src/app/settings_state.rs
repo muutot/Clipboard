@@ -13,6 +13,17 @@ use crate::{SettingsState, State, ThemePack};
 /// camelCase `general.onboardingCompleted` without ever writing the released config (ADR-06).
 pub(crate) const ONBOARDING_COMPLETED_KEY: &str = "general.onboardingCompleted";
 
+/// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
+/// Tauri config name rather than the inventory field `general.detail-display-mode`
+/// (`control: "select"`, read-only in the released settings UI): a separate key survives
+/// `SettingsInventory::validate_store`, holds the persisted value across launches, and never
+/// touches the released config (ADR-06).
+pub(crate) const DETAIL_DISPLAY_MODE_KEY: &str = "general.detailDisplayMode";
+/// F16: Tauri default for `general.detailDisplayMode` (`settings-inventory.json:519`) — overlay.
+pub(crate) const DEFAULT_DETAIL_DISPLAY_MODE: &str = "overlay";
+/// F16: the split option of `general.detailDisplayMode` (`settings-inventory.json:518`).
+pub(crate) const SPLIT_DETAIL_DISPLAY_MODE: &str = "split";
+
 impl State {
     /// F58: marks the first-run welcome as seen and persists it under the preview data root.
     /// Both the in-memory `PreviewConfig.general.onboarding_completed` field (read by the root
@@ -50,6 +61,77 @@ impl State {
                 .get(ONBOARDING_COMPLETED_KEY, &serde_json::Value::Bool(false))
                 .as_bool()
                 .unwrap_or(false)
+    }
+
+    /// F58 follow-up: re-arm the first-run welcome from the settings window (inventory
+    /// `general.replay-onboarding`, label "User Guide"). Writes the dedicated preview key back to
+    /// `false` — rather than deleting it — so `validate_store` keeps it and `onboarding_completed`
+    /// reads false after a reload; flips the in-memory field too; persists through the same atomic
+    /// temp-file rename; and reports the outcome via `last_action`. ADR-06: the released config is
+    /// never written.
+    ///
+    /// Gap (not owned here): `view.rs` caches a session-only `ONBOARDING_DISMISSED` thread_local
+    /// that also gates the overlay. This method cannot reset it, so on a live session the welcome
+    /// stays hidden until the window is restarted; the settings card description states that
+    /// honestly instead of promising an immediate replay.
+    pub(crate) fn replay_onboarding(&mut self) {
+        self.config.general.onboarding_completed = false;
+        self.settings
+            .values
+            .set(ONBOARDING_COMPLETED_KEY, serde_json::Value::Bool(false));
+        match self.settings.save() {
+            Ok(()) => {
+                self.last_action = Some("onboarding replay armed".to_owned());
+            }
+            Err(error) => {
+                self.last_action = Some(format!("onboarding replay save failed: {error}"));
+            }
+        }
+    }
+
+    /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
+    /// non-string or unknown value normalizes to the overlay default, so a hand-edited store can
+    /// never put the layout into split mode by accident. Call after `SettingsState::load`.
+    pub(crate) fn load_detail_display_mode(&mut self) {
+        let stored = self
+            .settings
+            .values
+            .get(
+                DETAIL_DISPLAY_MODE_KEY,
+                &serde_json::json!(DEFAULT_DETAIL_DISPLAY_MODE),
+            )
+            .as_str()
+            .unwrap_or(DEFAULT_DETAIL_DISPLAY_MODE)
+            .to_owned();
+        self.detail_display_mode = if stored == SPLIT_DETAIL_DISPLAY_MODE {
+            SPLIT_DETAIL_DISPLAY_MODE.to_owned()
+        } else {
+            DEFAULT_DETAIL_DISPLAY_MODE.to_owned()
+        };
+    }
+
+    /// F16: set and persist the detail display mode. Writes the dedicated camelCase key and saves
+    /// through `SettingsState::save`'s atomic temp-file rename (ADR-06: preview root only, never
+    /// the released config). The in-memory field updates optimistically; a save failure is
+    /// reported through `last_action` without reverting it, matching the other settings controls.
+    ///
+    /// Currently called from tests and reserved for the settings-window select control; the
+    /// `general.detail-display-mode` inventory field still has no UI binding in the preview.
+    #[allow(dead_code)]
+    pub(crate) fn set_detail_display_mode(&mut self, mode: &str) {
+        let normalized = if mode == SPLIT_DETAIL_DISPLAY_MODE {
+            SPLIT_DETAIL_DISPLAY_MODE
+        } else {
+            DEFAULT_DETAIL_DISPLAY_MODE
+        };
+        self.detail_display_mode = normalized.to_owned();
+        self.settings.values.set(
+            DETAIL_DISPLAY_MODE_KEY,
+            serde_json::Value::String(normalized.to_owned()),
+        );
+        if let Err(error) = self.settings.save() {
+            self.last_action = Some(format!("detail display mode save failed: {error}"));
+        }
     }
 }
 
@@ -136,7 +218,10 @@ impl SettingsState {
 
 #[cfg(test)]
 mod tests {
-    use super::ONBOARDING_COMPLETED_KEY;
+    use super::{
+        DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY, ONBOARDING_COMPLETED_KEY,
+        SPLIT_DETAIL_DISPLAY_MODE,
+    };
     use crate::State;
     use clipboard_core::{Paths, PreviewConfig};
     use rune::TextEdit;
@@ -277,6 +362,188 @@ mod tests {
         assert!(
             reloaded.onboarding_completed(),
             "persisted preview-store key keeps the overlay hidden after restart"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F58 follow-up: replay must flip the gate back to first-run, clear the persisted preview
+    /// key, save under the preview root, report the outcome, and leave the released config
+    /// byte-for-byte untouched (ADR-06). A fresh State reloading that store must see gate=false.
+    #[test]
+    fn replay_onboarding_clears_key_and_gate_without_touching_released_config() {
+        let scratch = crate::test_support::scratch("onboarding-replay");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        // Start from the dismissed state so "replay" is meaningful.
+        state.complete_onboarding();
+        assert!(state.onboarding_completed(), "seeded as dismissed");
+
+        // Seed a released config carrying onboardingCompleted: true so the "gate now false" and
+        // "not written" assertions are meaningful: that file must neither keep the overlay hidden
+        // nor be modified by replay.
+        let released_conf = paths.existing_config_file();
+        std::fs::create_dir_all(released_conf.parent().unwrap()).expect("create released conf dir");
+        let released_bytes = br#"{ "general": { "theme": "dark", "onboardingCompleted": true } }"#;
+        std::fs::write(&released_conf, released_bytes).expect("write released conf");
+
+        state.replay_onboarding();
+
+        assert!(
+            !state.config.general.onboarding_completed,
+            "in-memory field cleared back to first run"
+        );
+        assert!(!state.onboarding_completed(), "gate now shows the overlay");
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(ONBOARDING_COMPLETED_KEY, &serde_json::json!(true)),
+            serde_json::json!(false),
+            "dedicated key exists and is false (default true here proves the write landed)"
+        );
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("onboarding replay armed"),
+            "outcome reported through the shared status surface"
+        );
+        let settings_path = paths.data_root().join("conf").join("settings.json");
+        assert!(
+            settings_path.is_file(),
+            "atomic save landed under the preview root"
+        );
+        assert!(
+            !settings_path.with_extension("json.tmp").exists(),
+            "no temp file left"
+        );
+        assert_eq!(
+            std::fs::read(&released_conf).expect("read released conf"),
+            released_bytes,
+            "ADR-06: the released config was not written"
+        );
+
+        // Simulate a window restart: a fresh State reloading the persisted preview-store key.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert!(
+            !reloaded.config.general.onboarding_completed,
+            "in-memory config starts first-run; the released file is never read into it"
+        );
+        assert!(
+            !reloaded.onboarding_completed(),
+            "reloaded gate is false — welcome returns after restart"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F16: a first-run store has no `general.detailDisplayMode` key, so hydration must keep the
+    /// overlay default; an unknown hand-edited value must normalize to overlay too (never split).
+    #[test]
+    fn detail_display_mode_defaults_to_overlay() {
+        let scratch = crate::test_support::scratch("detail-mode-default");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), data_root, &paths);
+        state.settings.load();
+        state.load_detail_display_mode();
+        assert_eq!(
+            state.detail_display_mode, DEFAULT_DETAIL_DISPLAY_MODE,
+            "missing key keeps the Tauri overlay default"
+        );
+
+        // A non-string or unknown stored value is normalized on the next load.
+        state.settings.values.set(
+            DETAIL_DISPLAY_MODE_KEY,
+            serde_json::json!("unexpected-mode"),
+        );
+        state.load_detail_display_mode();
+        assert_eq!(
+            state.detail_display_mode, DEFAULT_DETAIL_DISPLAY_MODE,
+            "unknown mode falls back to overlay"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F16: setting split must flip the State field, persist the dedicated key, and survive a
+    /// restart (`settings.load()` + `load_detail_display_mode()`), while leaving the released
+    /// config byte-for-byte untouched (ADR-06).
+    #[test]
+    fn detail_display_mode_split_persists_and_hydrates_after_reload() {
+        let scratch = crate::test_support::scratch("detail-mode-persist");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        state.settings.load();
+        state.load_detail_display_mode();
+        assert_eq!(state.detail_display_mode, DEFAULT_DETAIL_DISPLAY_MODE);
+
+        // Seed a released config so the "not written" assertion is meaningful.
+        let released_conf = paths.existing_config_file();
+        std::fs::create_dir_all(released_conf.parent().unwrap()).expect("create released conf dir");
+        let released_bytes = br#"{ "general": { "theme": "dark" } }"#;
+        std::fs::write(&released_conf, released_bytes).expect("write released conf");
+
+        state.set_detail_display_mode(SPLIT_DETAIL_DISPLAY_MODE);
+        assert_eq!(
+            state.detail_display_mode, SPLIT_DETAIL_DISPLAY_MODE,
+            "in-memory field flipped"
+        );
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(DETAIL_DISPLAY_MODE_KEY, &serde_json::json!("")),
+            serde_json::json!(SPLIT_DETAIL_DISPLAY_MODE),
+            "persisted under the dedicated camelCase key"
+        );
+        let settings_path = paths.data_root().join("conf").join("settings.json");
+        assert!(
+            settings_path.is_file(),
+            "atomic save landed under preview root"
+        );
+        assert!(
+            !settings_path.with_extension("json.tmp").exists(),
+            "no temp file left"
+        );
+
+        // Simulate a restart: a fresh State reading back the validated store.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        reloaded.load_detail_display_mode();
+        assert_eq!(
+            reloaded.detail_display_mode, SPLIT_DETAIL_DISPLAY_MODE,
+            "split mode survives a restart"
+        );
+        assert_eq!(
+            std::fs::read(&released_conf).expect("read released conf"),
+            released_bytes,
+            "ADR-06: the released config was not written"
         );
         let _ = std::fs::remove_dir_all(&scratch);
     }

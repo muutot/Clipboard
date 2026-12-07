@@ -44,6 +44,7 @@ type CardFactory = fn(&State, Palette) -> El;
 const EXTRA_CARDS: &[(&str, CardFactory)] = &[
     ("custom_css", theme::theme_pack_card),
     ("general_general", info::autostart_info_card),
+    ("general_general", cards::replay_onboarding_card),
     ("storage_limits", cards::retention_action_card),
     ("storage_limits", cards::direct_delete_card),
     ("storage_tools", cards::integrity_check_card),

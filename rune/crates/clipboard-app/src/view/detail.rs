@@ -21,27 +21,44 @@ use super::ui_detail;
 
 // ---- Split-mode switch ---------------------------------------------------
 //
-// Debt (F16): the switch belongs in `State.detail_display_mode` (`main.rs`) and is read from the
-// released `general.detailDisplayMode` config. Neither `main.rs` nor `view.rs` is owned by this
-// module, so a view-local flag is the minimal self-contained switch that keeps default behaviour
-// byte-identical. It follows the F58 `ONBOARDING_DISMISSED` precedent: session-only, not persisted.
-// `set_detail_split` is the single write point; the headless/settings owner can replace it with a
-// State field later without touching any layout code below.
+// F16: the authoritative switch now lives in `State.detail_display_mode`, hydrated from the
+// dedicated preview settings-store key `general.detailDisplayMode` (Tauri parity: options
+// `overlay`/`split`, default `overlay`; see `settings_state.rs`). The thread-local below is no
+// longer the production source: it degrades to a session-only headless override (via
+// `set_detail_split`) and the `CLIPBOARD_RUNE_DETAIL_SPLIT=1` env flag, so the split layout can be
+// verified without a settings-window control. Both overrides can only turn split ON; with neither
+// present the persisted State value decides, so the default overlay stays byte-identical.
 thread_local! {
+    /// Session-only headless override. Tests set it through `set_detail_split`; never persisted.
     static DETAIL_SPLIT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether split mode is requested. `false` by default, so existing overlay baselines are intact.
+/// Env flag that forces split mode for headless verification, independent of the persisted mode.
+pub(super) const DETAIL_SPLIT_ENV: &str = "CLIPBOARD_RUNE_DETAIL_SPLIT";
+
+/// Whether the session-only headless override is armed (`false` by default).
 pub(super) fn detail_split_enabled() -> bool {
     DETAIL_SPLIT.with(Cell::get)
 }
 
-/// Flip the split switch. Kept pure (no I/O, no State) so it is unit-testable in isolation.
-/// The State/settings owner is the intended production caller; until that wiring lands only the
-/// unit tests call it, hence the allow (it is a deliberate public activation point, not dead code).
+/// Flip the session-only headless override. Kept pure (no I/O, no persistence) so it is
+/// unit-testable in isolation; production callers should set `State.detail_display_mode` through
+/// `State::set_detail_display_mode` instead.
 #[allow(dead_code)]
 pub(super) fn set_detail_split(enabled: bool) {
     DETAIL_SPLIT.with(|flag| flag.set(enabled));
+}
+
+/// True when the headless env flag requests split mode (`CLIPBOARD_RUNE_DETAIL_SPLIT=1`).
+fn env_split_requested() -> bool {
+    std::env::var(DETAIL_SPLIT_ENV).as_deref() == Ok("1")
+}
+
+/// Pure resolution of the split request. The persisted `mode` is authoritative; the session
+/// override and env flag are verification aids that can only turn split on. Keeping this pure
+/// avoids mutating the process environment in unit tests (racy under parallel execution).
+fn split_requested(mode: &str, session_override: bool, env_override: bool) -> bool {
+    mode == "split" || session_override || env_override
 }
 
 /// The detail column never goes below 360 pt or above 520 pt, matching Tauri's
@@ -67,14 +84,21 @@ pub(super) fn split_available(window_w: f32) -> bool {
     window_w.is_finite() && window_w >= SPLIT_DETAIL_MIN + SPLIT_CHROME + SPLIT_MIN_LIST
 }
 
-/// Pure combination of the switch and the width gate — the single predicate layout code reads.
-pub(super) fn split_active_for(window_w: f32, enabled: bool) -> bool {
-    enabled && split_available(window_w)
+/// Pure combination of the State-backed switch and the width gate — the single predicate the
+/// layout reads. `State.detail_display_mode` wins (`"split"` → on); the thread-local/env overrides
+/// can only force it on. Narrow windows still fall back to overlay regardless of the mode.
+pub(super) fn split_active_for(state: &State, window_w: f32) -> bool {
+    split_available(window_w)
+        && split_requested(
+            &state.detail_display_mode,
+            detail_split_enabled(),
+            env_split_requested(),
+        )
 }
 
-/// Live split predicate (switch + window width).
-pub(super) fn split_active(window_w: f32) -> bool {
-    split_active_for(window_w, detail_split_enabled())
+/// Live split predicate (State mode + headless override + window width).
+pub(super) fn split_active(state: &State, window_w: f32) -> bool {
+    split_active_for(state, window_w)
 }
 
 /// The two `m1-main` grid tracks for split mode.
@@ -227,13 +251,26 @@ fn rule(palette: Palette) -> El {
 mod tests {
     use super::{
         SPLIT_DETAIL_MAX, SPLIT_DETAIL_MIN, detail_split_enabled, set_detail_split, split_active,
-        split_active_for, split_available, split_detail_width, split_tracks,
+        split_active_for, split_available, split_detail_width, split_requested, split_tracks,
     };
+    use crate::State;
+    use clipboard_core::{Paths, PreviewConfig};
+    use std::path::PathBuf;
+
+    /// A State with no persisted overrides: `detail_display_mode` starts at the overlay default.
+    fn fresh_state() -> State {
+        State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        )
+    }
 
     #[test]
     fn split_switch_defaults_off_and_is_pure_state() {
-        // Default is overlay mode; the flag flips only via the single write point and never
-        // persists to disk (view-local debt, mirroring F58).
+        // The headless override is session-only: it flips via the single write point and never
+        // persists to disk. It no longer decides production mode — State does.
         set_detail_split(false);
         assert!(!detail_split_enabled());
         set_detail_split(true);
@@ -254,16 +291,32 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_never_splits() {
+    fn narrow_window_forces_overlay_fallback_even_when_state_requests_split() {
         // 520 pt (the documented detail/fixture breakpoint) falls back to overlay; the 730 pt
-        // native main window clears the 632 pt threshold and can host both columns.
+        // native main window clears the 632 pt threshold and can host both columns — but only
+        // when the State-persisted mode actually asks for split.
+        let mut state = fresh_state();
+        assert_eq!(state.detail_display_mode, "overlay");
+        state.detail_display_mode = "split".to_owned();
+        set_detail_split(false);
         assert!(!split_available(520.0));
-        assert!(!split_active_for(520.0, true));
+        assert!(
+            !split_active_for(&state, 520.0),
+            "narrow falls back to overlay"
+        );
         assert!(split_available(730.0));
-        assert!(split_active_for(730.0, true));
-        assert!(!split_active_for(730.0, false));
-        assert!(!split_active_for(f32::NAN, true));
-        assert!(!split_active_for(f32::INFINITY, true));
+        assert!(
+            split_active_for(&state, 730.0),
+            "wide + split mode activates"
+        );
+        assert!(!split_active_for(&state, f32::NAN));
+        assert!(!split_active_for(&state, f32::INFINITY));
+
+        state.detail_display_mode = "overlay".to_owned();
+        assert!(
+            !split_active_for(&state, 730.0),
+            "default overlay mode stays single-column"
+        );
     }
 
     #[test]
@@ -282,12 +335,41 @@ mod tests {
     }
 
     #[test]
-    fn live_split_predicate_follows_the_thread_local() {
+    fn live_split_predicate_follows_state_then_headless_override() {
+        let mut state = fresh_state();
         set_detail_split(false);
-        assert!(!split_active(730.0));
+        state.detail_display_mode = "overlay".to_owned();
+        assert!(!split_active(&state, 730.0), "default overlay");
+
+        state.detail_display_mode = "split".to_owned();
+        assert!(split_active(&state, 730.0), "persisted split wins");
+        assert!(
+            !split_active(&state, 520.0),
+            "narrow window still falls back"
+        );
+
         set_detail_split(true);
-        assert!(split_active(730.0));
-        assert!(!split_active(520.0));
+        state.detail_display_mode = "overlay".to_owned();
+        assert!(
+            split_active(&state, 730.0),
+            "headless override forces split without persisting"
+        );
+        assert_eq!(
+            state.detail_display_mode, "overlay",
+            "override left State untouched"
+        );
         set_detail_split(false);
+    }
+
+    #[test]
+    fn split_requested_resolves_mode_session_and_env_priority() {
+        // Pure resolution: State mode is authoritative and both overrides only widen it. Testing
+        // the pure fn avoids mutating the process env (racy under parallel test execution).
+        assert!(!split_requested("overlay", false, false));
+        assert!(!split_requested("unknown", false, false));
+        assert!(split_requested("split", false, false));
+        assert!(split_requested("overlay", true, false));
+        assert!(split_requested("overlay", false, true));
+        assert!(split_requested("anything", false, true));
     }
 }

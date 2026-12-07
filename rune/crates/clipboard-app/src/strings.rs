@@ -32,13 +32,20 @@
 //! | storage.settingsSearchPlaceholder | 563 | 539      |
 //! | confirm.confirm / cancel  | 915–916 | 881–882 |
 //! | general.language          | 929   | 895      |
+//! | tags.autoTagTitle         | 1291  | 1235     |
+//! | capture.ignoredApps       | 702   | 673      |
+//! | general.sortRemoveRule    | 1059  | 1014     |
 //!
 //! Labels with no exact released counterpart ("No history", "History groups", "Quit", "Quick",
 //! "Copy as text", "Copy email/phone/IP/date/amount", "Browse…", "Not set",
 //! "No matching sections", "No settings matched", the keyboard hints) stay as English literals.
 //!
 //! F56 follow-up: view.rs, secondary.rs and view/ui_detail.rs route their matching hardcoded
-//! captions through `State::t`; unmatched captions remain English literals.
+//! captions through `State::t`; unmatched captions remain English literals. A later pass also wired
+//! secondary/info.rs and secondary/cards.rs (`tags.autoTagTitle`, `capture.ignoredApps`,
+//! `general.sortRemoveRule` and the already-registered `general.on`/`general.off`); every other
+//! preview-specific caption in those two files has no exact released counterpart and stays an
+//! English literal.
 
 /// Returns the localized text for `key` in `lang`.
 ///
@@ -142,6 +149,12 @@ fn match_en(key: &str) -> &'static str {
         "confirm.cancel" => "Cancel",
         // Language setting label itself (so the selector can be localized too).
         "general.language" => "Language",
+        // Auto-tag rules card title (en.ts:1291 / zh-CN.ts:1235 `tags.autoTagTitle`) and the
+        // ignored-applications description prefix (en.ts:702 / zh-CN.ts:673 `capture.ignoredApps`),
+        // and the auto-tag rule Remove button (en.ts:1059 / zh-CN.ts:1014 `general.sortRemoveRule`).
+        "tags.autoTagTitle" => "Auto-tag rules",
+        "capture.ignoredApps" => "Currently ignored",
+        "general.sortRemoveRule" => "Remove",
         // Unknown keys fall back to an empty string: this function returns `&'static str`,
         // so it cannot return the borrowed `key` itself. Callers that need a visible
         // fallback can use the key at the call site.
@@ -215,6 +228,11 @@ fn match_zh(key: &str) -> &'static str {
         "confirm.cancel" => "取消",
         // Language setting label itself (so the selector can be localized too).
         "general.language" => "语言",
+        // Auto-tag rules card title (en.ts:1291 / zh-CN.ts:1235 `tags.autoTagTitle`) and the
+        // ignored-applications description prefix (en.ts:702 / zh-CN.ts:673 `capture.ignoredApps`).
+        "tags.autoTagTitle" => "自动标签规则",
+        "capture.ignoredApps" => "已忽略的应用",
+        "general.sortRemoveRule" => "移除",
         _ => "",
     }
 }
@@ -311,11 +329,14 @@ mod tests {
         ("confirm.confirm", "Confirm", "确认"),
         ("confirm.cancel", "Cancel", "取消"),
         ("general.language", "Language", "语言"),
+        ("tags.autoTagTitle", "Auto-tag rules", "自动标签规则"),
+        ("capture.ignoredApps", "Currently ignored", "已忽略的应用"),
+        ("general.sortRemoveRule", "Remove", "移除"),
     ];
 
     #[test]
     fn every_key_has_both_languages() {
-        assert_eq!(CASES.len(), 49, "dictionary stays at the pinned 49-key set");
+        assert_eq!(CASES.len(), 52, "dictionary stays at the pinned 52-key set");
         for &(key, en, zh) in CASES {
             assert_ne!(get("en", key), key, "English arm missing for {key}");
             assert_ne!(get("zh-CN", key), key, "Chinese arm missing for {key}");
@@ -332,6 +353,31 @@ mod tests {
             assert_eq!(get(lang, "edit.saveAsNew"), "Save as new", "lang={lang}");
             assert_eq!(get(lang, "general.on"), "On", "lang={lang}");
             assert_eq!(get(lang, "general.off"), "Off", "lang={lang}");
+        }
+    }
+
+    #[test]
+    fn new_secondary_card_keys_translate_and_fall_back() {
+        // Values are verbatim from en.ts:1291/702/1059 and zh-CN.ts:1235/673/1014.
+        assert_eq!(get("en", "tags.autoTagTitle"), "Auto-tag rules");
+        assert_eq!(get("zh-CN", "tags.autoTagTitle"), "自动标签规则");
+        assert_eq!(get("en", "capture.ignoredApps"), "Currently ignored");
+        assert_eq!(get("zh-CN", "capture.ignoredApps"), "已忽略的应用");
+        assert_eq!(get("en", "general.sortRemoveRule"), "Remove");
+        assert_eq!(get("zh-CN", "general.sortRemoveRule"), "移除");
+        // Unknown / system languages resolve to the English source value.
+        for lang in ["en", "system", "fr", "de-DE", "", "zhx"] {
+            assert_eq!(
+                get(lang, "tags.autoTagTitle"),
+                "Auto-tag rules",
+                "lang={lang}"
+            );
+            assert_eq!(
+                get(lang, "capture.ignoredApps"),
+                "Currently ignored",
+                "lang={lang}"
+            );
+            assert_eq!(get(lang, "general.sortRemoveRule"), "Remove", "lang={lang}");
         }
     }
 

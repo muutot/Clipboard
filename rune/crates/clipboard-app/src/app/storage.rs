@@ -1,8 +1,22 @@
 //! Storage limits, direct-delete switch and read-only integrity checks.
 
-use clipboard_core::repair::check_integrity_file;
+use clipboard_core::repair::{IntegrityDetail, check_integrity_file_with_detail};
 
 use crate::{DEFAULT_MAX_ITEM_COUNT, DEFAULT_RETENTION_DAYS, DIRECT_DELETE_KEY, State};
+
+/// Stable, human-readable summary of the extra read-only integrity counts. Kept as a pure
+/// formatter so the app can unit-test its exact keys without a damaged database fixture; the SQL
+/// producing the counts is covered by `clipboard_core::repair` UTs.
+fn integrity_detail_summary(detail: &IntegrityDetail) -> String {
+    format!(
+        "extra read-only checks: orphan_tags: {} (stale registry: {}), duplicate_hashes: {} (rows: {}), malformed_metadata_json: {}",
+        detail.orphan_tags.dangling_associations,
+        detail.orphan_tags.stale_registry,
+        detail.duplicate_hashes.distinct_hashes,
+        detail.duplicate_hashes.rows,
+        detail.malformed_metadata_json
+    )
+}
 
 impl State {
     /// F27: hydrate the direct-delete switch from the settings store after validation. A missing
@@ -113,29 +127,33 @@ impl State {
     }
 
     /// F52: read-only integrity check of the preview database. The connection is opened by
-    /// `clipboard_core::repair::check_integrity_file` with `SQLITE_OPEN_READ_ONLY` and
+    /// `clipboard_core::repair::check_integrity_file_with_detail` with `SQLITE_OPEN_READ_ONLY` and
     /// `PRAGMA query_only = ON` (mirroring `HistoryReader::open_file`, `history.rs:53-64`), so this
-    /// method never writes, VACUUMs or repairs anything. It always targets `preview_database_path`,
-    /// independent of `use_preview`: when the released database is selected, the check still
-    /// inspects only the preview copy and the returned text makes that explicit (ADR-06: the
-    /// released database is read-only and no write-side repair belongs in this preview build).
+    /// method never writes, VACUUMs or repairs anything. Besides `PRAGMA integrity_check` it reports
+    /// the extra read-only counts (orphan tags, duplicate hashes, malformed `metadata_json`) from
+    /// `check_integrity_detail`; all are `SELECT`s and degrade to zero on an older/missing table.
+    /// It always targets `preview_database_path`, independent of `use_preview`: when the released
+    /// database is selected, the check still inspects only the preview copy and the returned text
+    /// makes that explicit (ADR-06: the released database is read-only and no write-side repair
+    /// belongs in this preview build).
     pub(crate) fn run_integrity_check(&mut self) -> Result<String, String> {
         let path = self.preview_database_path.clone();
-        let report = check_integrity_file(&path)
+        let (report, detail) = check_integrity_file_with_detail(&path)
             .map_err(|error| format!("integrity check failed: {error}"))?;
         let scope = if self.use_preview {
             "preview database (read-only check)"
         } else {
             "preview database only; released database is read-only under ADR-06 and is never written or repaired here"
         };
-        let text = if report.ok {
-            format!("{scope}: database integrity ok")
+        let verdict = if report.ok {
+            "database integrity ok".to_owned()
         } else {
             format!(
-                "{scope}: database integrity problems:\n{}",
+                "database integrity problems:\n{}",
                 report.messages.join("\n")
             )
         };
+        let text = format!("{scope}: {verdict}\n{}", integrity_detail_summary(&detail));
         self.last_action = Some(text.clone());
         Ok(text)
     }
@@ -145,6 +163,7 @@ impl State {
 mod tests {
     use crate::app::input::on_key;
     use crate::{DIRECT_DELETE_KEY, State, test_support};
+    use clipboard_core::repair::{DuplicateHashCounts, IntegrityDetail, OrphanTagCounts};
     use clipboard_core::{Paths, PreviewConfig};
     use rune::{Key, KeyEvent};
 
@@ -386,10 +405,39 @@ mod tests {
             text.contains("preview database only"),
             "scope is explicit even when the released DB is active: {text}"
         );
+        assert!(
+            text.contains("extra read-only checks: orphan_tags: 0"),
+            "extra counts are appended: {text}"
+        );
+        assert!(
+            text.contains("malformed_metadata_json: 0"),
+            "malformed metadata count is appended: {text}"
+        );
         assert_eq!(
             state.last_action.as_deref(),
             Some(text.as_str()),
             "the result is surfaced through last_action"
+        );
+    }
+
+    /// F52: the app-facing detail summary uses stable keys. The SQL that produces the counts is
+    /// covered in `clipboard_core::repair`; this pins only the string contract shown in the card.
+    #[test]
+    fn integrity_detail_summary_uses_stable_keys() {
+        let detail = IntegrityDetail {
+            orphan_tags: OrphanTagCounts {
+                dangling_associations: 2,
+                stale_registry: 1,
+            },
+            duplicate_hashes: DuplicateHashCounts {
+                distinct_hashes: 3,
+                rows: 7,
+            },
+            malformed_metadata_json: 4,
+        };
+        assert_eq!(
+            super::integrity_detail_summary(&detail),
+            "extra read-only checks: orphan_tags: 2 (stale registry: 1), duplicate_hashes: 3 (rows: 7), malformed_metadata_json: 4"
         );
     }
 }

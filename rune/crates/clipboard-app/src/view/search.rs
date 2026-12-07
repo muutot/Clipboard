@@ -318,6 +318,82 @@ fn current_suggestions(state: &State) -> Vec<Suggestion> {
     )
 }
 
+/// Inline completion keys. Kept as constants so the visible chip and its hidden placeholder share
+/// one source of truth (mirrors `m1-search-suggestions` / `m1-search-suggestions-hidden` below).
+pub(super) const INLINE_SUFFIX_KEY: &str = "m1-search-inline-suffix";
+pub(super) const INLINE_SUFFIX_HIDDEN_KEY: &str = "m1-search-inline-suffix-hidden";
+
+/// Ghost-completion suffix for the search field: the trailing part of the **first** suggestion
+/// after the typed query. `None` for a blank query, an empty pool, an exact match, or when the
+/// first candidate does not start with the query (case-insensitive, Unicode-aware). Kept pure so
+/// prefix / case / UTF-8 byte-boundary behaviour is unit-testable without a UI.
+///
+/// Rune cannot paint this suffix *inside* the text field: `El::spans` recolours only bytes that
+/// already exist in `TextEdit::text`, and `El::replace_range` drops empty ranges
+/// (`rune-edit/display_map/mod.rs:504-518`). Neither can add a ghost byte, so the suffix is a
+/// neighbouring grey `text` El instead (see `inline_suffix_el`).
+pub(super) fn inline_suffix<'a>(query: &str, suggestions: &'a [Suggestion]) -> Option<&'a str> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let value = suggestions.first()?.value.as_str();
+    let query_chars = query.chars().count();
+    if value.chars().count() <= query_chars {
+        return None;
+    }
+    if !query
+        .chars()
+        .zip(value.chars())
+        .all(|(q, v)| q.to_lowercase().eq(v.to_lowercase()))
+    {
+        return None;
+    }
+    // Advance by character count, then slice at the matching UTF-8 byte boundary.
+    let cut = value.char_indices().nth(query_chars)?.0;
+    let suffix = &value[cut..];
+    (!suffix.is_empty()).then_some(suffix)
+}
+
+/// Resolve the inline completion (value to apply + suffix to paint) from `State`, reusing
+/// `current_suggestions` so the hint, the panel and the keyboard always see the same ranked
+/// first candidate. A dismissed panel also hides the hint: applying a suggestion must not leave
+/// a new ghost completion sprouting from the replacement text.
+fn inline_completion(state: &State) -> Option<(String, String)> {
+    let suggestions = current_suggestions(state);
+    if !suggestions_visible(state, &suggestions) {
+        return None;
+    }
+    let suffix = inline_suffix(&state.search.text, &suggestions)?;
+    Some((suggestions.first()?.value.clone(), suffix.to_owned()))
+}
+
+/// Ghost completion chip: grey, non-focusable, with no persistent fill, sitting beside the input
+/// (never over it). Click applies the full suggestion through the same `apply_suggestion` path as
+/// Tab/Enter. Both this row and the input are shrinkable so the 520pt breakpoint never overflows.
+fn inline_suffix_el(value: &str, suffix: &str, palette: Palette) -> El {
+    let applied = value.to_owned();
+    row()
+        .key(INLINE_SUFFIX_KEY)
+        .role("button")
+        .label(format!("Complete with {value}"))
+        .h(30.0)
+        .px(2.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink_by(1.0)
+        .hover_fill(palette.hover_bg)
+        .press_fill(palette.hover_bg)
+        .on_press(move |state: &mut State| apply_suggestion(state, &applied))
+        .child(
+            text(suffix.to_owned())
+                .font(search_input_style())
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
 /// Handle ↑↓/Tab/Enter while the search field has focus. Returns true when the key was consumed
 /// so it never reaches the list's selection/copy semantics in `main.rs::on_key` nor the TextEdit's
 /// caret/paste behaviour. `on_key_preview` (not `on_key_any`) is required here: Rune skips
@@ -357,10 +433,14 @@ fn suggestion_preview(state: &mut State, event: &KeyEvent) -> bool {
 pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
     let searching = !state.search.text.is_empty();
     let input_width = search_input_width(window_w, searching);
+    let completion = inline_completion(state);
     let mut children = vec![
         text_input(&state.search, search_input_style())
             .key("m1-search")
             .grow(1.0)
+            // F14 inline completion: the input and the ghost chip share the row, so both must be
+            // allowed to shrink at the 520pt breakpoint instead of pushing the brand off-window.
+            .min_w(0.0)
             .h(30.0)
             .px(4.0)
             .color(palette.text_primary)
@@ -371,6 +451,12 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
             })
             .on_edit(edit_access(|state: &mut State| &mut state.search)),
     ];
+    // Only mount the ghost chip when a completion exists. When it does not, the row keeps its
+    // exact pre-F14 geometry (no extra 6pt gap before the clear button); a zero-size placeholder
+    // keyed `m1-search-inline-suffix-hidden` still exposes the contract for headless assertions.
+    if let Some((value, suffix)) = &completion {
+        children.push(inline_suffix_el(value, suffix, palette));
+    }
     if searching {
         children.push(
             row()
@@ -396,7 +482,7 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
             .color(palette.accent)
             .shrink_by(0.0),
     );
-    col()
+    let mut header = col()
         .key("m1-search-header-wrap")
         .w_full()
         // Relative: the search row is the containing block for nothing here, but the anchored
@@ -419,14 +505,21 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
                     suggestion_preview(state, event)
                 })
                 .children(children),
-        )
+        );
+    // Zero-size placeholder, mounted on the wrap column (not the row) so a hidden hint adds no
+    // gap and cannot shift `m1-search-clear`. The `col` has no gap, so this costs no layout.
+    if completion.is_none() {
+        header = header.child(el().key(INLINE_SUFFIX_HIDDEN_KEY));
+    }
+    header
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SEARCH_FONT_STACK, SUGGESTION_ACTIVE_INDEX, SuggestionKeyAction, apply_suggestion,
-        classify_suggestion_key, dismiss_suggestions, display_source, resolve_display_source,
+        INLINE_SUFFIX_HIDDEN_KEY, INLINE_SUFFIX_KEY, SEARCH_FONT_STACK, SUGGESTION_ACTIVE_INDEX,
+        Suggestion, SuggestionKeyAction, SuggestionKind, apply_suggestion, classify_suggestion_key,
+        dismiss_suggestions, display_source, inline_suffix, resolve_display_source,
         search_input_style, search_input_width, step_active_index, suggestion_pools,
     };
     use clipboard_core::source_map::SourceRule;
@@ -661,6 +754,61 @@ mod tests {
             !super::suggestions_visible(&state, &[]),
             "panel closed after apply"
         );
+    }
+
+    fn suggestion(value: &str) -> Suggestion {
+        Suggestion {
+            value: value.to_owned(),
+            kind: SuggestionKind::App,
+        }
+    }
+
+    #[test]
+    fn inline_suffix_slices_case_insensitive_prefix() {
+        // The ghost text is only the part *after* the typed query, never the whole suggestion.
+        let notes = [suggestion("notes")];
+        assert_eq!(inline_suffix("not", &notes), Some("es"));
+        assert_eq!(inline_suffix("NOT", &notes), Some("es"));
+        assert_eq!(inline_suffix("NoTe", &notes), Some("s"));
+        // Unicode case folding keeps the slice on a real UTF-8 boundary ("É" is two bytes).
+        assert_eq!(inline_suffix("ÉCO", &[suggestion("École")]), Some("le"));
+    }
+
+    #[test]
+    fn inline_suffix_omits_every_non_completing_case() {
+        // No pool / no query / exact match / query longer than candidate / mid-string match.
+        assert_eq!(inline_suffix("not", &[]), None, "empty pool");
+        assert_eq!(
+            inline_suffix("   ", &[suggestion("notes")]),
+            None,
+            "blank query"
+        );
+        assert_eq!(
+            inline_suffix("notes", &[suggestion("notes")]),
+            None,
+            "exact match has no ghost text"
+        );
+        assert_eq!(
+            inline_suffix("notes!", &[suggestion("notes")]),
+            None,
+            "query longer than candidate"
+        );
+        assert_eq!(
+            inline_suffix("ote", &[suggestion("notes")]),
+            None,
+            "a contains-match is not a prefix completion"
+        );
+        // Only the first (highest-ranked) candidate may drive the inline hint.
+        let mixed = [suggestion("about notes"), suggestion("notes app")];
+        assert_eq!(inline_suffix("notes", &mixed), None);
+    }
+
+    #[test]
+    fn inline_suffix_keys_are_stable_and_hidden_key_is_distinct() {
+        // Headless contract: the chip and its hidden placeholder are stable, non-colliding keys.
+        assert_eq!(INLINE_SUFFIX_KEY, "m1-search-inline-suffix");
+        assert_eq!(INLINE_SUFFIX_HIDDEN_KEY, "m1-search-inline-suffix-hidden");
+        assert_ne!(INLINE_SUFFIX_KEY, INLINE_SUFFIX_HIDDEN_KEY);
     }
 
     #[test]

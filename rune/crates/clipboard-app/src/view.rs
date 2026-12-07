@@ -84,11 +84,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let alpha = state.config.general.window_transparency as f32 / 100.0;
     let (window_w, _) = cx.window_size();
-    // F16: split mode is a view-local switch (debt: belongs in State + general.detailDisplayMode).
-    // Narrow windows force the overlay fallback, and — mirroring Tauri's
-    // `detailDisplayMode === "split" && detailItem != null` — the two-column grid only applies
-    // while a detail is open. Default (off) keeps the original single-row list + overlay untouched.
-    let split = detail::split_active(window_w) && state.detail_open && state.detail.is_some();
+    // F16: split mode reads `State.detail_display_mode` (persisted via general.detailDisplayMode),
+    // with a session/env override for headless tests. Narrow windows force the overlay fallback,
+    // and — mirroring Tauri's `detailDisplayMode === "split" && detailItem != null` — the two-column
+    // grid only applies while a detail is open. Default (overlay) keeps the original list + overlay.
+    let split =
+        detail::split_active(state, window_w) && state.detail_open && state.detail.is_some();
 
     col()
         .key("m1-root")

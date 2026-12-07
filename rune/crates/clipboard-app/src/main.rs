@@ -227,6 +227,13 @@ struct State {
     /// overlay `DetailPanel` with an `onclose` button. This flag tracks that open/closed state;
     /// `detail` may stay loaded underneath after closing without painting the panel.
     detail_open: bool,
+    /// F16: detail display mode, hydrated from the dedicated preview settings-store key
+    /// `general.detailDisplayMode` (Tauri parity: `general.detailDisplayMode`, options
+    /// `overlay`/`split`, default `overlay`). `"split"` enables the two-column list+detail grid
+    /// when the window is wide enough; any other value keeps the overlay panel. The camelCase key
+    /// is deliberately distinct from the inventory field `general.detail-display-mode`,
+    /// which `SettingsInventory::validate_store` treats as read-only.
+    pub detail_display_mode: String,
     history_error: Option<String>,
     /// Last *trimmed* query applied to the database. `poll` compares it with the trimmed
     /// `search.text` so IME edits are picked up without a UI-thread cursor dance, while changes

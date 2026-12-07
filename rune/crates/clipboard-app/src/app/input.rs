@@ -300,6 +300,73 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> 
             state.set_filter(FILTERS[next]);
             true
         }
+        // USER_GUIDE:95 — Ctrl/Cmd+D deletes the selected row into the recycle bin (the released
+        // `deleteItem` chord, keyboard-defaults.json:6). Reuses the same State delete methods as
+        // the Delete/Backspace branch above, including the F27 direct-delete gate, but leaves that
+        // branch untouched. The "copy / paste" reading does not match the release: the release
+        // keeps `quickPaste` empty (keyboard-defaults.json:25) and has no clipboard-read path here,
+        // so no copy chord is invented.
+        _ if event.is_command('d') => {
+            if !state.selected_ids.is_empty() {
+                if state.direct_delete && state.use_preview {
+                    state.delete_permanently_selected_ids();
+                } else {
+                    state.delete_selected_ids();
+                }
+            } else {
+                let result = if state.direct_delete && state.use_preview {
+                    state.delete_permanently_selected()
+                } else {
+                    state.delete_selected()
+                };
+                state.report(result);
+            }
+            true
+        }
+        // USER_GUIDE:98 — Ctrl/Cmd+T adds a tag to the selected row (released `addTag` chord,
+        // keyboard-defaults.json:9). The app layer has no `add_tag` State wrapper, so reuse the
+        // ADR-06-gated `ensure_writable()` store and the core `WriteStore::add_tag` with a fixed
+        // demo tag ("marked"): a real persisted association, not a fake picker. Read-only profiles
+        // report the gate error through `last_action` and still claim the chord.
+        _ if event.is_command('t') => {
+            let result = match state.selected_id() {
+                Ok(id) => state.ensure_writable().and_then(|store| {
+                    store
+                        .add_tag(&id, "marked")
+                        .map(|()| id)
+                        .map_err(|error| error.to_string())
+                }),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(id) => state.last_action = Some(format!("tagged {id} with marked")),
+                Err(error) => state.report(Err(error)),
+            }
+            true
+        }
+        // USER_GUIDE:100 — Ctrl/Cmd+S saves the in-progress detail edit when an editor is open,
+        // otherwise exports the preview data (released `downloadItem` chord,
+        // keyboard-defaults.json:23). `crate::run_export` is pub(crate) and already backs the GUI
+        // export button (view/chrome.rs:109-127): it opens the preview store at `state.data_root`
+        // only (ADR-06) and writes `<preview data root>/export.json`, so there is no path ambiguity
+        // and no save-file dialog to fake.
+        _ if event.is_command('s') => {
+            if state.detail_draft.active_id().is_some() {
+                if let Err(error) = state.save_detail_edit() {
+                    state.report(Err(error));
+                }
+            } else {
+                let root = std::path::PathBuf::from(state.data_root.as_str());
+                let out_path = root.join("export.json");
+                match crate::run_export(&root, &out_path) {
+                    Ok(()) => {
+                        state.last_action = Some(format!("Exported to {}", out_path.display()))
+                    }
+                    Err(error) => state.report(Err(error)),
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -649,5 +716,129 @@ mod tests {
         );
         assert!(state.selected.is_none());
         assert!(state.detail.is_none());
+    }
+
+    /// USER_GUIDE:95 — Ctrl+D is the released `deleteItem` chord. Assert the chord is claimed and
+    /// the captured row is actually soft-deleted through the same State path as Delete/Backspace.
+    #[test]
+    fn on_key_routes_ctrl_d_delete() {
+        let scratch = test_support::scratch("on-key-ctrl-d");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        assert!(!state.rows.is_empty(), "capture produced a row");
+        state.select(0);
+        let mut tx = rune::Tx::default();
+
+        assert!(on_key(&mut state, &command_key('d', false), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("recycle bin")),
+            "delete reported: {:?}",
+            state.last_action
+        );
+        assert!(state.selected.is_none(), "selection cleared after delete");
+        assert!(state.detail.is_none(), "detail cleared after delete");
+    }
+
+    /// USER_GUIDE:98 — Ctrl+T attaches the fixed demo tag "marked" through the ADR-06-gated
+    /// `WriteStore::add_tag`; the app layer has no `add_tag` State wrapper to call instead.
+    #[test]
+    fn on_key_routes_ctrl_t_add_tag() {
+        let scratch = test_support::scratch("on-key-ctrl-t");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        state.select(0);
+        let id = state.selected_id().expect("selected id");
+        let mut tx = rune::Tx::default();
+
+        // Read-only view: the ADR-06 gate reports an error, but the chord is still claimed.
+        state.use_preview = false;
+        assert!(on_key(&mut state, &command_key('t', false), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("preview database")),
+            "gate reported: {:?}",
+            state.last_action
+        );
+
+        // Writable preview: a real persisted "marked" association is created, and a second chord
+        // is idempotent (add_tag is INSERT OR IGNORE).
+        state.use_preview = true;
+        assert!(on_key(&mut state, &command_key('t', false), &mut tx));
+        let expected = format!("tagged {id} with marked");
+        assert_eq!(state.last_action.as_deref(), Some(expected.as_str()));
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&id)
+            .expect("read back item tags");
+        assert!(
+            tags.iter().any(|tag| tag == "marked"),
+            "tag persisted: {tags:?}"
+        );
+        assert!(on_key(&mut state, &command_key('t', false), &mut tx));
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&id)
+            .expect("read back item tags");
+        assert_eq!(tags.iter().filter(|tag| *tag == "marked").count(), 1);
+    }
+
+    /// USER_GUIDE:100 — Ctrl+S exports into the preview data root with no editor open, and saves
+    /// the detail draft when one is open. Both are real State/run_export paths, no fake dialog.
+    #[test]
+    fn on_key_routes_ctrl_s_export_or_save() {
+        let scratch = test_support::scratch("on-key-ctrl-s");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        state.select(0);
+        let mut tx = rune::Tx::default();
+
+        // No editor: export.json is written under the preview data root only (ADR-06).
+        let out = scratch.join("export.json");
+        assert!(!out.exists(), "no export before the chord");
+        assert!(on_key(&mut state, &command_key('s', false), &mut tx));
+        assert!(out.exists(), "export.json written to the preview data root");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("Exported to")),
+            "export reported: {:?}",
+            state.last_action
+        );
+
+        // Editor open: the same chord saves the draft instead of exporting (USER_GUIDE:100).
+        state.begin_detail_edit().expect("open detail editor");
+        assert!(state.detail_draft.active_id().is_some());
+        assert!(on_key(&mut state, &command_key('s', false), &mut tx));
+        assert!(
+            state.detail_draft.active_id().is_none(),
+            "draft saved and closed"
+        );
     }
 }

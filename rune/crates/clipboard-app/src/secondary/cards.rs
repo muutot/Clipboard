@@ -159,7 +159,11 @@ pub(super) fn retention_action_card(state: &State, palette: Palette) -> El {
 /// only takes effect in the writable preview view (ADR-06 still gates every delete).
 pub(super) fn direct_delete_card(state: &State, palette: Palette) -> El {
     let on = state.direct_delete();
-    let value = if on { "On" } else { "Off" };
+    let value = if on {
+        state.t("general.on")
+    } else {
+        state.t("general.off")
+    };
     setting_card_with(
         "direct-delete",
         info_card_parts(
@@ -285,6 +289,44 @@ pub(super) fn backup_info_card(_state: &State, palette: Palette) -> El {
         .child(
             text(line)
                 .key("backup-info-preview")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        ),
+        palette,
+    )
+}
+
+/// F58 follow-up: settings rewatch entry for inventory `general.replay-onboarding` (label
+/// "User Guide"). The button calls `State::replay_onboarding`, which clears the persisted preview
+/// key and the in-memory gate. `view.rs` owns a session-only `ONBOARDING_DISMISSED` thread_local
+/// that also gates the overlay and cannot be reset from `State`, so a live session needs a window
+/// restart before the welcome reappears; the description says so rather than promising an
+/// immediate replay. Feedback reuses `State::last_action`, the shared status surface.
+pub(super) fn replay_onboarding_card(state: &State, palette: Palette) -> El {
+    setting_card_with(
+        "replay-onboarding",
+        info_card_parts(
+            "Replay onboarding (User Guide)",
+            "Reset the first-run welcome; requires a window restart to take effect if the session flag is set.",
+            palette,
+        )
+        .key("replay-onboarding-body")
+        .gap(6.0)
+        .child(small_button(
+            "replay-onboarding-button",
+            "Replay onboarding",
+            palette,
+            |state: &mut crate::State| {
+                // Success and error text are both reported through `last_action`.
+                state.replay_onboarding();
+            },
+            false,
+        ))
+        .child(
+            text(state.last_action.as_deref().unwrap_or(""))
+                .key("replay-onboarding-status")
                 .font(type_::LABEL)
                 .color(palette.text_muted)
                 .min_w(0.0)

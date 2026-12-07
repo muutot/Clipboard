@@ -2,6 +2,7 @@
 // Function bodies, keys, callbacks and comments are preserved byte-for-byte; only the
 // module boundary and cross-module visibility changed.
 
+use clipboard_core::auto_tag::MatchKind;
 use clipboard_core::config::{AutostartPlan, AutostartStatus};
 use clipboard_core::update::{is_newer, manifest_urls};
 use rune::tok::type_;
@@ -342,21 +343,125 @@ pub(super) fn statistics_info_card(
     )
 }
 
-/// F25: read-only explanation card for the released app's auto-tag rule feature. The released build
-/// tags captures by matching an ordered list of user rules (regex `pattern` + source/kind
-/// conditions), edited in Tags → Auto-tag rules. The Rune preview ships the pure rule engine in
-/// `clipboard-core::auto_tag` (`TagRule` / `MatchKind` / `apply_rules`, case-insensitive Contains /
-/// Prefix), but `State` carries no rule set and there is no rule editor or SettingsStore wiring, so
-/// no rule count is claimed. This card states that limit honestly instead of faking a rule list.
-pub(super) fn auto_tag_rules_info_card(_state: &State, palette: Palette) -> El {
-    info_card(
-        "auto-tag-rules-info",
-        "auto-tag-rules-info-body",
-        "Auto-tag rules",
-        "Release supports automatic tagging by regex / keyword rules. The Rune preview's rule engine is available in core; no rule editor in this preview.",
-        4.0,
+/// F25: rule-management card for the preview's auto-tag rules. `State` gains no rule-related
+/// field in this change (main.rs is not owned here), so the list is read back from the settings
+/// store on every render through `State::load_auto_tag_rules`, and Add/Remove run the same CRUD
+/// methods the persistence tests exercise. Free-text pattern/tag editing would need two extra
+/// State-owned `DraftEdit` fields (`auto_tag_pattern_draft` / `auto_tag_tag_draft`) plus a save
+/// handler in main.rs; that is an explicit gap, so the Add form offers fixed demo presets and
+/// says so on the card instead of pretending to be a full editor.
+pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
+    let rules = state.load_auto_tag_rules();
+    let mut body = info_card_parts(
+        state.t("tags.autoTagTitle"),
+        "Release: ordered regex rules edited in Tags → Auto-tag rules. Preview: rules are stored in the settings store and matched by the core engine.",
         palette,
     )
+    .key("auto-tag-rules-info-body")
+    .gap(4.0);
+
+    if rules.is_empty() {
+        body = body.child(
+            text("No rules saved yet. Add a preset below.")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        );
+    } else {
+        for (index, rule) in rules.iter().enumerate() {
+            let kind = match rule.kind {
+                MatchKind::Contains => "contains",
+                MatchKind::Prefix => "prefix",
+            };
+            body = body.child(
+                row()
+                    .key(format!("auto-tag-rule-{index}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "{}. {} → {} ({kind})",
+                            index + 1,
+                            rule.pattern,
+                            rule.tag
+                        ))
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .min_w(0.0)
+                        .wrap(),
+                    )
+                    .child(small_button(
+                        format!("auto-tag-remove-{index}"),
+                        state.t("general.sortRemoveRule"),
+                        palette,
+                        move |state: &mut crate::State| {
+                            state.remove_auto_tag_rule(index);
+                        },
+                        false,
+                    )),
+            );
+        }
+    }
+
+    body = body
+        .child(
+            text("Add preset rule — free-text pattern/tag editing needs two State draft fields (main.rs), which is out of scope here.")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("auto-tag-add-presets")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(small_button(
+                    "auto-tag-add-todo-task",
+                    "TODO → task",
+                    palette,
+                    |state: &mut crate::State| {
+                        state.add_auto_tag_rule("TODO", "task", MatchKind::Contains);
+                    },
+                    false,
+                ))
+                .child(small_button(
+                    "auto-tag-add-https-link",
+                    "https:// → link",
+                    palette,
+                    |state: &mut crate::State| {
+                        state.add_auto_tag_rule("https://", "link", MatchKind::Contains);
+                    },
+                    false,
+                ))
+                .child(small_button(
+                    "auto-tag-add-note-prefix",
+                    "NOTE → note (prefix)",
+                    palette,
+                    |state: &mut crate::State| {
+                        state.add_auto_tag_rule("NOTE", "note", MatchKind::Prefix);
+                    },
+                    false,
+                )),
+        )
+        .child(
+            text("Boundary: preview matching is case-insensitive Contains/Prefix on literal text, not the release's case-sensitive regex; source-app and type conditions are not modelled.")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text("Captures still use the hard-coded write.rs demo rules; applying edited rules to existing history is not wired in this preview.")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+        );
+    setting_card_with("auto-tag-rules-info", body, palette)
 }
 
 /// Read-only explanation of the F77 autostart decision (§12.1). The persisted
@@ -407,7 +512,7 @@ pub(super) fn autostart_info_card(state: &State, palette: Palette) -> El {
 /// thread in Rune, so nothing is intercepted at the platform layer.
 pub(super) fn ignored_apps_card(state: &State, palette: Palette) -> El {
     let apps = state.ignored_apps().join(", ");
-    let description = format!("Currently ignored: {apps}");
+    let description = format!("{}: {}", state.t("capture.ignoredApps"), apps);
     setting_card_with(
         "ignored-apps-preview",
         info_card_parts("Ignored applications (preview gate)", &description, palette)

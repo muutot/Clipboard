@@ -2,9 +2,65 @@
 //!
 //! Persisted under `SOURCE_RULES_KEY` in the preview settings store.
 
+use clipboard_core::auto_tag::{MatchKind, TagRule};
 use clipboard_core::source_map::{SourceRule, SourceRuleKind};
 
 use crate::{SOURCE_RULES_KEY, State};
+
+/// F25: the release-shaped settings key for auto-tag rules. Deliberately also written, but NOT
+/// relied on: `tags.autoTagRules` is an inventory `custom` (read-only) field
+/// (`settings-inventory.json:1725-1735`), so `FieldDef::validate` rejects it
+/// (`settings_inventory.rs:89`) and `SettingsInventory::validate_store` drops the stored value on
+/// every `SettingsState::load` (`settings_inventory.rs:131-146`). Keeping the key preserves the
+/// released JSON shape; it is not durable in this preview.
+const AUTO_TAG_RULES_KEY: &str = "tags.autoTagRules";
+/// F25: preview-owned mirror key. Unknown to the 163-field inventory, so `validate_store` keeps it
+/// and it survives `load()` — the same precedent as `SOURCE_RULES_KEY` (`main.rs:78-82`) and
+/// `ONBOARDING_COMPLETED_KEY` (`settings_state.rs:9-14`). This is the durable source of truth.
+const AUTO_TAG_RULES_MIRROR_KEY: &str = "tags.autoTagRulesPreview";
+
+/// F25: encode one core `TagRule` (no serde derives in core) to the release-shaped object
+/// `{"pattern","tag","kind"}`, with `kind` as lowercase `"contains"` / `"prefix"`.
+fn encode_auto_tag_rule(rule: &TagRule) -> serde_json::Value {
+    let kind = match rule.kind {
+        MatchKind::Contains => "contains",
+        MatchKind::Prefix => "prefix",
+    };
+    serde_json::json!({
+        "pattern": rule.pattern,
+        "tag": rule.tag,
+        "kind": kind,
+    })
+}
+
+/// F25: decode one rule, skipping anything that is not a well-shaped object with non-blank
+/// `pattern`/`tag` and a known `kind` (fail-closed, mirroring `load_source_rules`).
+fn decode_auto_tag_rule(entry: &serde_json::Value) -> Option<TagRule> {
+    let pattern = entry.get("pattern")?.as_str()?;
+    let tag = entry.get("tag")?.as_str()?;
+    let kind = match entry.get("kind")?.as_str()? {
+        "contains" => MatchKind::Contains,
+        "prefix" => MatchKind::Prefix,
+        _ => return None,
+    };
+    if pattern.trim().is_empty() || tag.trim().is_empty() {
+        return None;
+    }
+    Some(TagRule::new(pattern, tag, kind))
+}
+
+/// F25: whole-list codec. A non-array value decodes to an empty list; bad entries are skipped
+/// while the surviving rules keep their original order.
+fn encode_auto_tag_rules(rules: &[TagRule]) -> serde_json::Value {
+    serde_json::Value::Array(rules.iter().map(encode_auto_tag_rule).collect())
+}
+
+fn decode_auto_tag_rules(value: &serde_json::Value) -> Vec<TagRule> {
+    value
+        .as_array()
+        .map(|entries| entries.iter().filter_map(decode_auto_tag_rule).collect())
+        .unwrap_or_default()
+}
 
 impl State {
     // ---- F05: ordered web-source mapping rules --------------------------------------------
@@ -161,9 +217,85 @@ impl State {
     }
 }
 
+impl State {
+    // ---- F25: user auto-tag rules (settings-store backed; no State field in this task) --------
+    //
+    // `TagRule` has no serde derives in core, so the module-level codec above is the contract.
+    // There is deliberately no `Vec<TagRule>` on `State` (main.rs is not owned by this change):
+    // every method reads the store, applies exactly one mutation and writes it back through
+    // `SettingsState::save`'s atomic temp-file rename. A malformed stored value is skipped, never
+    // guessed, so a hand-edited settings file cannot inject a broken rule.
+    //
+    // Honest boundary: this is rule CRUD + persistence only. Capture-time tagging still uses the
+    // hard-coded demo rules in `app/write.rs`, and applying edited rules to existing history is
+    // not wired here — both need files outside this change.
+
+    /// Returns the ordered rules from the settings store. The preview mirror wins because it is
+    /// the key that survives `SettingsState::load`; the release-shaped key is the fallback so a
+    /// hand-written settings file in the release shape is still honoured. Missing or malformed
+    /// values yield an empty list (fail-closed).
+    pub(crate) fn load_auto_tag_rules(&self) -> Vec<TagRule> {
+        let values = &self.settings.values.values;
+        values
+            .get(AUTO_TAG_RULES_MIRROR_KEY)
+            .or_else(|| values.get(AUTO_TAG_RULES_KEY))
+            .map(decode_auto_tag_rules)
+            .unwrap_or_default()
+    }
+
+    /// Writes `rules` under both keys and flushes the settings store to disk. The release-shaped
+    /// key keeps the JSON contract visible; the mirror key is what actually survives reload.
+    pub(crate) fn persist_auto_tag_rules(&mut self, rules: &[TagRule]) -> Result<(), String> {
+        let value = encode_auto_tag_rules(rules);
+        self.settings.values.set(AUTO_TAG_RULES_KEY, value.clone());
+        self.settings.values.set(AUTO_TAG_RULES_MIRROR_KEY, value);
+        self.settings.save()
+    }
+
+    /// Appends one rule, trimming both fields and refusing blank input. Insertion order is the
+    /// rule order the core engine consumes. Returns `false` without writing when the input is
+    /// blank or the store write fails (the error is reported through `State::report`).
+    pub(crate) fn add_auto_tag_rule(&mut self, pattern: &str, tag: &str, kind: MatchKind) -> bool {
+        let (pattern, tag) = (pattern.trim(), tag.trim());
+        if pattern.is_empty() || tag.is_empty() {
+            return false;
+        }
+        let mut rules = self.load_auto_tag_rules();
+        rules.push(TagRule::new(pattern, tag, kind));
+        match self.persist_auto_tag_rules(&rules) {
+            Ok(()) => true,
+            Err(error) => {
+                self.report(Err(error));
+                false
+            }
+        }
+    }
+
+    /// Removes the rule at `index` in the persisted order. Returns `false` without writing for an
+    /// out-of-range index or a failed store write (reported through `State::report`).
+    pub(crate) fn remove_auto_tag_rule(&mut self, index: usize) -> bool {
+        let mut rules = self.load_auto_tag_rules();
+        if index >= rules.len() {
+            return false;
+        }
+        rules.remove(index);
+        match self.persist_auto_tag_rules(&rules) {
+            Ok(()) => true,
+            Err(error) => {
+                self.report(Err(error));
+                false
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{
+        AUTO_TAG_RULES_KEY, AUTO_TAG_RULES_MIRROR_KEY, decode_auto_tag_rules, encode_auto_tag_rules,
+    };
     use crate::{SOURCE_RULES_KEY, State, test_support};
+    use clipboard_core::auto_tag::{MatchKind, TagRule};
     use clipboard_core::source_map::SourceRuleKind;
     use clipboard_core::{Paths, PreviewConfig};
     use rune::TextEdit;
@@ -368,5 +500,105 @@ mod tests {
         state.load_source_rules();
         assert_eq!(state.source_rules().len(), 1);
         assert_eq!(state.source_rules()[0].replacement, "Example");
+    }
+
+    /// F25: the hand-written codec round-trips both match kinds in insertion order and emits the
+    /// release-shaped object keys (`pattern`, `tag`, lowercase `kind`).
+    #[test]
+    fn auto_tag_rule_codec_round_trips_both_kinds() {
+        let rules = vec![
+            TagRule::new("TODO", "task", MatchKind::Contains),
+            TagRule::new("https://", "link", MatchKind::Contains),
+            TagRule::new("NOTE", "note", MatchKind::Prefix),
+        ];
+        let value = encode_auto_tag_rules(&rules);
+        let entries = value.as_array().expect("array");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            serde_json::json!({"pattern": "TODO", "tag": "task", "kind": "contains"})
+        );
+        assert_eq!(entries[2]["kind"], serde_json::json!("prefix"));
+        assert_eq!(decode_auto_tag_rules(&value), rules);
+    }
+
+    /// F25: a malformed persisted value never becomes a rule. Non-arrays, non-objects, missing or
+    /// blank fields, wrong types and unknown kinds are skipped; valid entries keep their order.
+    #[test]
+    fn malformed_auto_tag_rules_are_skipped() {
+        assert!(decode_auto_tag_rules(&serde_json::json!({"pattern": "x"})).is_empty());
+        assert!(decode_auto_tag_rules(&serde_json::Value::Null).is_empty());
+        let mixed = serde_json::json!([
+            {"pattern": "TODO", "tag": "task", "kind": "contains"},
+            {"pattern": "no tag", "kind": "contains"},
+            {"pattern": "x", "tag": "y", "kind": "regex"},
+            {"pattern": "  ", "tag": "blank", "kind": "prefix"},
+            {"pattern": "num", "tag": 7, "kind": "contains"},
+            "not-an-object"
+        ]);
+        assert_eq!(
+            decode_auto_tag_rules(&mixed),
+            vec![TagRule::new("TODO", "task", MatchKind::Contains)]
+        );
+    }
+
+    /// F25: CRUD keeps insertion order, refuses blank input and out-of-range removal, and a
+    /// persist/reload round trip survives the real `SettingsState::load`. The inventory-shaped
+    /// `tags.autoTagRules` key is validated away on load (it is a read-only `custom` field) while
+    /// the preview mirror keeps the rules — direct evidence for writing both keys.
+    #[test]
+    fn auto_tag_rule_crud_order_and_persistence_survive_reload() {
+        let scratch = test_support::scratch("auto-tag-rules");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        assert!(state.add_auto_tag_rule(" TODO ", " task ", MatchKind::Contains));
+        assert!(state.add_auto_tag_rule("https://", "link", MatchKind::Contains));
+        assert!(state.add_auto_tag_rule("NOTE", "note", MatchKind::Prefix));
+        assert!(!state.add_auto_tag_rule("  ", "blank", MatchKind::Contains));
+        assert!(!state.add_auto_tag_rule("pattern", "  ", MatchKind::Prefix));
+
+        let rules = state.load_auto_tag_rules();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0], TagRule::new("TODO", "task", MatchKind::Contains));
+        assert_eq!(
+            rules[1],
+            TagRule::new("https://", "link", MatchKind::Contains)
+        );
+        assert_eq!(rules[2], TagRule::new("NOTE", "note", MatchKind::Prefix));
+
+        assert!(!state.remove_auto_tag_rule(9), "out-of-range is a no-op");
+        assert_eq!(state.load_auto_tag_rules().len(), 3);
+        assert!(state.remove_auto_tag_rule(1));
+        let rules = state.load_auto_tag_rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1], TagRule::new("NOTE", "note", MatchKind::Prefix));
+
+        // Reload through the real settings path: `validate_store` drops the `custom` inventory
+        // field but keeps the unknown mirror key, so the rules survive.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(reloaded.load_auto_tag_rules(), rules);
+        assert!(
+            reloaded
+                .settings
+                .values
+                .values
+                .contains_key(AUTO_TAG_RULES_MIRROR_KEY),
+            "preview mirror survives validate_store"
+        );
+        assert!(
+            !reloaded
+                .settings
+                .values
+                .values
+                .contains_key(AUTO_TAG_RULES_KEY),
+            "read-only inventory key is dropped on load (evidence for the mirror)"
+        );
     }
 }

@@ -76,6 +76,7 @@ impl State {
             selected_ids: HashSet::new(),
             detail: None,
             detail_open: false,
+            detail_display_mode: "overlay".to_owned(),
             history_error: None,
             applied_query: String::new(),
             pending_query: None,
