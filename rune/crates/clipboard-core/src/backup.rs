@@ -1,17 +1,34 @@
-//! Metadata-only snapshot for the Rune preview build (matrix F61, stage A).
+//! Metadata-only snapshot for the Rune preview build (matrix F61, stage A), plus the stage-B
+//! byte-archive core.
 //!
-//! Scope is deliberately narrow, matching `dsh/rune-backup-contract.md` §4 stage A: this module
+//! Stage A scope is deliberately narrow, matching `dsh/rune-backup-contract.md` §4: this module
 //! turns the `WriteStore::export_all` document (`{version, schema_version, format, items, tags}`)
 //! into a self-describing JSON snapshot and validates that snapshot before it is trusted. Both
 //! functions are **pure**: no file I/O, no database access, no shared state.
 //!
-//! Honest limitation: the output is a *metadata snapshot*, **not** the released app's `.clipbackup`
-//! ZIP. It contains no image/file resource bytes and no preview/restore protocol. `validate`
-//! only checks that the metadata is internally consistent (kind marker plus `item_count` against
-//! `items.len()`); it does not and cannot prove that any resource is recoverable. Callers must not
-//! present a successful validation as "backup can be restored".
+//! Stage B adds [`create_backup_zip`]: a self-contained ZIP containing `manifest.json`,
+//! `records.jsonl` and `resources/<id>.<ext>` entries with per-entry SHA-256 and byte count. It
+//! reads only the caller-supplied `export` value and writes only inside the caller-supplied preview
+//! `data_root`; it never opens the released database or released data directory.
+//!
+//! Honest limitations: the output is a **Rune-native** archive, not the released app's
+//! `.clipbackup` (different hash/field shapes, no interoperability). There is no restore path,
+//! no CLI/GUI entry and no fingerprint/TOCTOU protocol — those are stages C/D. `validate_metadata_snapshot`
+//! checks only metadata consistency, never resource recoverability.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{Cursor, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde_json::{Map, Value, json};
+use sha2::Digest;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+use crate::file_entries::parse_file_entries;
 
 /// Marker that distinguishes a stage-A metadata snapshot from any other export document.
 pub const BACKUP_KIND_METADATA_ONLY: &str = "metadata-only";
@@ -20,6 +37,17 @@ const BACKUP_KIND_KEY: &str = "backup_kind";
 const ITEM_COUNT_KEY: &str = "item_count";
 const ITEMS_KEY: &str = "items";
 const TAGS_KEY: &str = "tags";
+
+/// Kind marker carried by the stage-B byte archive manifest (never `metadata-only`).
+pub const BACKUP_KIND_BYTES: &str = "bytes-v1";
+/// Format version of the Rune-native ZIP container. Shape changes must bump this.
+pub const BACKUP_ZIP_VERSION: u32 = 1;
+/// Single output artifact, always written directly under the caller's preview `data_root`.
+pub const BACKUP_ZIP_NAME: &str = "backup-v1.zip";
+const MANIFEST_ENTRY: &str = "manifest.json";
+const RECORDS_ENTRY: &str = "records.jsonl";
+const RESOURCE_PREFIX: &str = "resources/";
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Build a metadata-only snapshot from an `export_all` document.
 ///
@@ -96,6 +124,466 @@ pub fn snapshot_summary(value: &Value) -> Option<(String, usize)> {
     let kind = value.get(BACKUP_KIND_KEY)?.as_str()?.to_owned();
     let count = usize::try_from(value.get(ITEM_COUNT_KEY)?.as_u64()?).ok()?;
     Some((kind, count))
+}
+
+// ---------------------------------------------------------------------------
+// Stage B — Rune-native byte archive. Preview data root only; no released-library access.
+// ---------------------------------------------------------------------------
+
+/// Failures while building a Rune byte archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupError {
+    InvalidExport(String),
+    UnsafeResourcePath(String),
+    Io(String),
+    Zip(String),
+    Json(String),
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidExport(reason) => write!(f, "invalid backup export: {reason}"),
+            Self::UnsafeResourcePath(reason) => write!(f, "unsafe backup resource path: {reason}"),
+            Self::Io(reason) => write!(f, "backup I/O failed: {reason}"),
+            Self::Zip(reason) => write!(f, "backup ZIP failed: {reason}"),
+            Self::Json(reason) => write!(f, "backup JSON failed: {reason}"),
+        }
+    }
+}
+impl std::error::Error for BackupError {}
+impl From<std::io::Error> for BackupError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+impl From<zip::result::ZipError> for BackupError {
+    fn from(error: zip::result::ZipError) -> Self {
+        Self::Zip(error.to_string())
+    }
+}
+impl From<serde_json::Error> for BackupError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error.to_string())
+    }
+}
+
+/// On-disk state of one candidate resource, separated from I/O so the fail-closed admission
+/// policy is testable without elevated privileges (creating a real Windows symlink needs admin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceState {
+    Missing,
+    Symlink,
+    Directory,
+    RegularFile,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Archive,
+    Skip,
+    Reject(&'static str),
+}
+
+/// Decide whether a candidate may contribute bytes. `..` and canonical paths outside `root` are
+/// rejected outright; anything that is not a regular file is skipped (record kept, bytes dropped)
+/// to mirror the released app's `sanitize_archivable_media`.
+fn admit_source(
+    raw: &Path,
+    canonical: Option<&Path>,
+    root: &Path,
+    state: SourceState,
+) -> Admission {
+    if raw
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Admission::Reject("path contains '..'");
+    }
+    if state != SourceState::RegularFile {
+        return Admission::Skip;
+    }
+    let Some(canonical) = canonical else {
+        // A path that vanished between metadata and canonicalize cannot be proven safe.
+        return Admission::Skip;
+    };
+    if !canonical.starts_with(root) {
+        return Admission::Reject("path resolves outside the preview data root");
+    }
+    Admission::Archive
+}
+
+/// Probe a path supplied by an untrusted export and return its canonical location when it may be
+/// archived. Missing/unreadable files and symlinks yield `None`; traversal and escape are errors.
+fn probe_source(raw: &Path, root: &Path) -> Result<Option<PathBuf>, BackupError> {
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let state = match fs::symlink_metadata(&candidate) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                SourceState::Symlink
+            } else if file_type.is_dir() {
+                SourceState::Directory
+            } else if file_type.is_file() {
+                SourceState::RegularFile
+            } else {
+                SourceState::Other
+            }
+        }
+        Err(_) => SourceState::Missing,
+    };
+    // canonicalize resolves `.`/symlinks; `admit_source` applies the prefix gate to the result.
+    let canonical = fs::canonicalize(&candidate).ok();
+    match admit_source(raw, canonical.as_deref(), root, state) {
+        Admission::Archive => Ok(canonical),
+        Admission::Skip => Ok(None),
+        Admission::Reject(reason) => Err(BackupError::UnsafeResourcePath(format!(
+            "{}: {reason}",
+            raw.display()
+        ))),
+    }
+}
+
+fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.as_ref().len() * 2);
+    for byte in bytes.as_ref() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Extension for an archive entry, reduced to at most 16 ASCII alphanumeric characters. Never
+/// derived from anything but a file name — the source directory path is not retained.
+fn resource_extension(path: &Path) -> String {
+    let raw = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    let ext: String = raw
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    if ext.is_empty() {
+        "bin".to_owned()
+    } else {
+        ext.to_ascii_lowercase()
+    }
+}
+
+fn safe_component(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Reserve a collision-free `resources/<id>[-n].<ext>` name. No source path is ever encoded.
+fn allocate_entry_name(
+    item_id: &str,
+    item_index: usize,
+    ordinal: usize,
+    extension: &str,
+    used: &mut HashSet<String>,
+) -> String {
+    let base = safe_component(item_id, &format!("item-{item_index}"));
+    let stem = if ordinal == 0 {
+        base
+    } else {
+        format!("{base}-{ordinal}")
+    };
+    let mut name = format!("{RESOURCE_PREFIX}{stem}.{extension}");
+    let mut suffix = 2u64;
+    while !used.insert(name.clone()) {
+        name = format!("{RESOURCE_PREFIX}{stem}-{suffix}.{extension}");
+        suffix += 1;
+    }
+    name
+}
+
+/// Stream one entry into the ZIP while computing its SHA-256 and byte count.
+fn write_zip_entry<R: Read>(
+    zip: &mut ZipWriter<fs::File>,
+    name: &str,
+    mut reader: R,
+    method: CompressionMethod,
+) -> Result<(u64, String), BackupError> {
+    zip.start_file(
+        name,
+        SimpleFileOptions::default().compression_method(method),
+    )?;
+    let mut hasher = <sha2::Sha256 as Digest>::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        Digest::update(&mut hasher, &buffer[..count]);
+        zip.write_all(&buffer[..count])?;
+    }
+    Ok((size, hex_encode(Digest::finalize(hasher))))
+}
+
+/// Translate a record's original path to the archive entry that now holds its bytes.
+fn remap_path(
+    raw: &str,
+    by_raw: &HashMap<String, String>,
+    by_canonical: &HashMap<String, String>,
+    root: &Path,
+) -> Option<String> {
+    if let Some(name) = by_raw.get(raw) {
+        return Some(name.clone());
+    }
+    let candidate = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let canonical = fs::canonicalize(&candidate).ok()?;
+    by_canonical
+        .get(&canonical.to_string_lossy().into_owned())
+        .cloned()
+}
+
+/// Rewrite resource references in one record to archive entry names, dropping references that
+/// have no archived bytes. Derived preview/icon paths are never carried into the archive.
+fn remap_record(
+    record: &mut Value,
+    by_raw: &HashMap<String, String>,
+    by_canonical: &HashMap<String, String>,
+    root: &Path,
+) {
+    let Some(object) = record.as_object_mut() else {
+        return;
+    };
+    if let Some(path) = object
+        .get("resource_path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+    {
+        let mapped = remap_path(path, by_raw, by_canonical, root)
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        object.insert("resource_path".to_owned(), mapped);
+    }
+    object.insert("preview_path".to_owned(), Value::Null);
+    object.insert("icon_path".to_owned(), Value::Null);
+
+    let Some(raw_metadata) = object.get("metadata_json").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(mut metadata) = serde_json::from_str::<Value>(raw_metadata) else {
+        object.insert("metadata_json".to_owned(), Value::Null);
+        return;
+    };
+    if let Some(meta) = metadata.as_object_mut() {
+        for key in ["resourcePath", "storagePath"] {
+            if let Some(path) = meta
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            {
+                match remap_path(path, by_raw, by_canonical, root) {
+                    Some(name) => {
+                        meta.insert(key.to_owned(), Value::String(name));
+                    }
+                    None => {
+                        meta.remove(key);
+                    }
+                }
+            }
+        }
+        meta.remove("previewPath");
+        meta.remove("iconPath");
+        if let Some(files) = meta.get_mut("files").and_then(Value::as_array_mut) {
+            for file in files {
+                let Some(file_object) = file.as_object_mut() else {
+                    continue;
+                };
+                let source = ["storagePath", "path", "originalPath"]
+                    .into_iter()
+                    .find_map(|key| {
+                        file_object
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_owned)
+                    });
+                if let Some(source) = source {
+                    match remap_path(&source, by_raw, by_canonical, root) {
+                        Some(name) => {
+                            file_object
+                                .insert("storagePath".to_owned(), Value::String(name.clone()));
+                            file_object.insert("originalPath".to_owned(), Value::String(name));
+                            file_object.remove("path");
+                            file_object.insert("copied".to_owned(), Value::Bool(true));
+                        }
+                        None => {
+                            file_object.remove("storagePath");
+                            file_object.remove("path");
+                            file_object.remove("originalPath");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    object.insert(
+        "metadata_json".to_owned(),
+        Value::String(metadata.to_string()),
+    );
+}
+
+/// Build the ZIP into `target` after fully discovering and validating every resource path.
+fn write_archive(export: &Value, data_root: &Path, target: &Path) -> Result<(), BackupError> {
+    let snapshot = create_metadata_snapshot(export);
+    validate_metadata_snapshot(&snapshot).map_err(BackupError::InvalidExport)?;
+    let items = snapshot[ITEMS_KEY]
+        .as_array()
+        .expect("validated snapshot has an items array");
+    let tags = snapshot[TAGS_KEY].as_object();
+    let root = fs::canonicalize(data_root)?;
+
+    // Pass 1: discover admissible resource bytes. A rejected path aborts before any ZIP exists.
+    let mut by_raw: HashMap<String, String> = HashMap::new();
+    let mut by_canonical: HashMap<String, String> = HashMap::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut resources: Vec<(String, PathBuf)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(path) = item
+            .get("resource_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+        {
+            candidates.push(path.to_owned());
+        }
+        if let Some(raw) = item.get("metadata_json").and_then(Value::as_str) {
+            for file in parse_file_entries(Some(raw)) {
+                for path in [file.storage_path, file.original_path] {
+                    if !path.is_empty() {
+                        candidates.push(path);
+                    }
+                }
+            }
+        }
+        for raw in candidates {
+            let Some(canonical) = probe_source(Path::new(&raw), &root)? else {
+                continue;
+            };
+            let key = canonical.to_string_lossy().into_owned();
+            let name = if let Some(name) = by_canonical.get(&key) {
+                name.clone()
+            } else {
+                let extension = resource_extension(Path::new(&raw));
+                let name = allocate_entry_name(
+                    item["id"].as_str().unwrap_or(""),
+                    index,
+                    resources.len(),
+                    &extension,
+                    &mut used_names,
+                );
+                by_canonical.insert(key, name.clone());
+                resources.push((name.clone(), canonical));
+                name
+            };
+            by_raw.insert(raw, name);
+        }
+    }
+
+    // Pass 2: write entry bytes, recording sha256/size for every non-manifest entry.
+    let mut zip = ZipWriter::new(fs::File::create(target)?);
+    let mut entries = Vec::new();
+    for (name, source) in &resources {
+        let (bytes, sha256) = write_zip_entry(
+            &mut zip,
+            name,
+            fs::File::open(source)?,
+            CompressionMethod::Stored,
+        )?;
+        entries.push(json!({"name": name, "bytes": bytes, "sha256": sha256}));
+    }
+
+    let mut records = Vec::new();
+    for item in items {
+        let mut record = item.clone();
+        if let Some(id) = item["id"].as_str()
+            && let Some(value) = tags.and_then(|map| map.get(id))
+        {
+            record["tags"] = value.clone();
+        }
+        remap_record(&mut record, &by_raw, &by_canonical, &root);
+        let line = serde_json::to_vec(&record)?;
+        records.extend_from_slice(&line);
+        records.push(b'\n');
+    }
+    let (bytes, sha256) = write_zip_entry(
+        &mut zip,
+        RECORDS_ENTRY,
+        Cursor::new(&records),
+        CompressionMethod::Deflated,
+    )?;
+    entries.push(json!({"name": RECORDS_ENTRY, "bytes": bytes, "sha256": sha256}));
+
+    let manifest = json!({
+        "version": BACKUP_ZIP_VERSION,
+        "backup_kind": BACKUP_KIND_BYTES,
+        "item_count": items.len(),
+        "resource_count": resources.len(),
+        "entries": entries,
+    });
+    let encoded = serde_json::to_vec(&manifest)?;
+    zip.start_file(MANIFEST_ENTRY, SimpleFileOptions::default())?;
+    zip.write_all(&encoded)?;
+    zip.finish()?;
+    Ok(())
+}
+
+/// Create a Rune-native byte archive from an `export_all` document.
+///
+/// The only files read are regular files under `data_root`; symlinks, directories, missing files
+/// and paths that escape `data_root` never contribute bytes, and `..`/escape paths fail the whole
+/// operation. The ZIP is written to a temporary file in `data_root` and renamed to
+/// [`BACKUP_ZIP_NAME`] on success; the released library is never touched. There is intentionally
+/// no restore counterpart here (stages C/D).
+pub fn create_backup_zip(export: &Value, data_root: &Path) -> Result<PathBuf, BackupError> {
+    fs::create_dir_all(data_root)?;
+    let target = data_root.join(BACKUP_ZIP_NAME);
+    let temporary = data_root.join(format!(
+        "{BACKUP_ZIP_NAME}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    match write_archive(export, data_root, &temporary) {
+        Ok(()) => {
+            // A stale preview artifact is ours to replace; `fs::rename` cannot overwrite on Windows.
+            if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            fs::rename(&temporary, &target)?;
+            Ok(target)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,5 +728,292 @@ mod tests {
         let inspected = original.clone();
         let _ = snapshot_summary(&inspected);
         assert_eq!(inspected, original);
+    }
+
+    // ---- Stage B: byte archive ----
+
+    use std::sync::atomic::AtomicUsize;
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            // Stay inside the Cargo target tree: sandboxed test runners may deny writes to the
+            // OS temp directory even though an interactive shell can create files there.
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/backup-ut")
+                .join(format!(
+                    "{tag}-{}-{}",
+                    std::process::id(),
+                    NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+                ));
+            fs::create_dir_all(&path).expect("create temp data root");
+            // Canonicalize so test-supplied resource paths never carry their own `..`.
+            Self(fs::canonicalize(&path).expect("canonicalize temp data root"))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn export_with(items: Vec<Value>) -> Value {
+        json!({
+            "version": 1,
+            "schema_version": 1,
+            "format": "clipboard-rune-preview",
+            "items": items,
+            "tags": {}
+        })
+    }
+
+    fn read_entry(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        archive
+            .by_name(name)
+            .unwrap_or_else(|error| panic!("missing ZIP entry {name}: {error}"))
+            .read_to_end(&mut bytes)
+            .expect("read ZIP entry");
+        bytes
+    }
+
+    fn manifest_from(archive: &mut zip::ZipArchive<fs::File>) -> Value {
+        serde_json::from_slice(&read_entry(archive, MANIFEST_ENTRY)).expect("parse manifest")
+    }
+
+    #[test]
+    fn stage_b_round_trip_preserves_bytes_and_rewrites_resource_paths() {
+        let root = TempRoot::new("round-trip");
+        let image = root.path().join("pic.png");
+        let payload = b"\x89PNG\r\n\x1a\nrune-stage-b-bytes";
+        fs::write(&image, payload).unwrap();
+        let export = export_with(vec![json!({
+            "id": "img-1",
+            "kind": "image",
+            "resource_path": image.to_string_lossy(),
+            "preview_path": "C:/released/preview.png",
+            "icon_path": "C:/released/icon.png",
+            "metadata_json": "{}"
+        })]);
+
+        let zip_path = create_backup_zip(&export, root.path()).unwrap();
+        assert_eq!(zip_path, root.path().join(BACKUP_ZIP_NAME));
+
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&MANIFEST_ENTRY.to_owned()));
+        assert!(names.contains(&RECORDS_ENTRY.to_owned()));
+
+        let resource_names: Vec<&String> = names
+            .iter()
+            .filter(|name| name.starts_with(RESOURCE_PREFIX))
+            .collect();
+        assert_eq!(resource_names.len(), 1);
+        let entry_name = resource_names[0].clone();
+        assert!(!entry_name.contains("pic.png"));
+        assert!(!entry_name.contains(&root.path().to_string_lossy().into_owned()));
+        assert_eq!(read_entry(&mut archive, &entry_name), payload.to_vec());
+
+        let records = read_entry(&mut archive, RECORDS_ENTRY);
+        let record: Value = serde_json::from_slice(&records).unwrap();
+        assert_eq!(record["resource_path"], json!(entry_name));
+        assert_eq!(record["preview_path"], Value::Null);
+        assert_eq!(record["icon_path"], Value::Null);
+    }
+
+    #[test]
+    fn stage_b_missing_resource_keeps_the_record_without_bytes() {
+        let root = TempRoot::new("missing");
+        let missing = root.path().join("gone.png");
+        let export = export_with(vec![json!({
+            "id": "gone",
+            "kind": "image",
+            "resource_path": missing.to_string_lossy(),
+            "metadata_json": "{}"
+        })]);
+
+        let zip_path = create_backup_zip(&export, root.path()).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(zip_path).unwrap()).unwrap();
+        let has_resource = (0..archive.len()).any(|index| {
+            archive
+                .by_index(index)
+                .unwrap()
+                .name()
+                .unwrap()
+                .starts_with(RESOURCE_PREFIX)
+        });
+        assert!(!has_resource);
+        let records = read_entry(&mut archive, RECORDS_ENTRY);
+        assert_eq!(records.iter().filter(|byte| **byte == b'\n').count(), 1);
+        let record: Value = serde_json::from_slice(&records).unwrap();
+        assert_eq!(record["resource_path"], Value::Null);
+        let manifest = manifest_from(&mut archive);
+        assert_eq!(manifest["item_count"], json!(1));
+        assert_eq!(manifest["resource_count"], json!(0));
+    }
+
+    #[test]
+    fn stage_b_parent_dir_and_outside_root_paths_are_rejected() {
+        let root = TempRoot::new("traversal");
+        let sibling = root.path().parent().unwrap().join(format!(
+            "rune-backup-outside-{}.txt",
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&sibling, b"secret").unwrap();
+
+        for path in [
+            format!("../{}", sibling.file_name().unwrap().to_string_lossy()),
+            sibling.to_string_lossy().into_owned(),
+        ] {
+            let export = export_with(vec![json!({
+                "id": "bad",
+                "kind": "image",
+                "resource_path": path,
+                "metadata_json": "{}"
+            })]);
+            let error = create_backup_zip(&export, root.path()).unwrap_err();
+            assert!(
+                matches!(error, BackupError::UnsafeResourcePath(_)),
+                "{error}"
+            );
+            assert!(!root.path().join(BACKUP_ZIP_NAME).exists());
+        }
+        fs::remove_file(&sibling).unwrap();
+    }
+
+    #[test]
+    fn stage_b_symlinks_and_non_regular_sources_are_excluded() {
+        let root = TempRoot::new("symlink");
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        let inside = canonical_root.join("real.txt");
+
+        // The admission gate is probed with explicit states: real symlink creation needs admin
+        // rights on Windows, but the decision that drops symlinks is identical either way.
+        assert_eq!(
+            admit_source(
+                Path::new("real.txt"),
+                Some(&inside),
+                &canonical_root,
+                SourceState::Symlink
+            ),
+            Admission::Skip
+        );
+        assert_eq!(
+            admit_source(
+                Path::new("real.txt"),
+                Some(&inside),
+                &canonical_root,
+                SourceState::Directory
+            ),
+            Admission::Skip
+        );
+        assert_eq!(
+            admit_source(
+                Path::new("real.txt"),
+                Some(&inside),
+                &canonical_root,
+                SourceState::RegularFile
+            ),
+            Admission::Archive
+        );
+        assert!(matches!(
+            admit_source(
+                Path::new("../real.txt"),
+                Some(&inside),
+                &canonical_root,
+                SourceState::RegularFile
+            ),
+            Admission::Reject(_)
+        ));
+        let outside = canonical_root.parent().unwrap().join("outside.txt");
+        assert!(matches!(
+            admit_source(
+                Path::new("outside.txt"),
+                Some(&outside),
+                &canonical_root,
+                SourceState::RegularFile
+            ),
+            Admission::Reject(_)
+        ));
+
+        // End-to-end: a directory is a non-regular source, so it contributes no bytes.
+        let directory = root.path().join("a-directory");
+        fs::create_dir(&directory).unwrap();
+        let export = export_with(vec![json!({
+            "id": "dir",
+            "kind": "file",
+            "resource_path": directory.to_string_lossy(),
+            "metadata_json": "{}"
+        })]);
+        let zip_path = create_backup_zip(&export, root.path()).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(zip_path).unwrap()).unwrap();
+        assert!(!(0..archive.len()).any(|index| {
+            archive
+                .by_index(index)
+                .unwrap()
+                .name()
+                .unwrap()
+                .starts_with(RESOURCE_PREFIX)
+        }));
+    }
+
+    #[test]
+    fn stage_b_manifest_sha256_and_size_match_extracted_bytes() {
+        let root = TempRoot::new("sha256");
+        let image = root.path().join("a.png");
+        let pdf = root.path().join("b.pdf");
+        fs::write(&image, b"first resource payload").unwrap();
+        fs::write(&pdf, b"second resource payload").unwrap();
+        let export = export_with(vec![
+            json!({
+                "id": "img",
+                "kind": "image",
+                "resource_path": image.to_string_lossy(),
+                "metadata_json": json!({"files":[
+                    {"name": "b.pdf", "extension": "pdf", "storagePath": pdf.to_string_lossy()}
+                ]}).to_string()
+            }),
+            json!({"id": "txt", "kind": "text", "text_content": "hello"}),
+        ]);
+
+        let zip_path = create_backup_zip(&export, root.path()).unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(zip_path).unwrap()).unwrap();
+        let manifest = manifest_from(&mut archive);
+        assert_eq!(manifest["backup_kind"], json!(BACKUP_KIND_BYTES));
+        assert_eq!(manifest["item_count"], json!(2));
+        assert_eq!(manifest["resource_count"], json!(2));
+
+        let entries = manifest["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3); // two resources + records.jsonl
+        let mut names = std::collections::HashSet::new();
+        for entry in entries {
+            let name = entry["name"].as_str().unwrap();
+            assert!(names.insert(name.to_owned()), "duplicate ZIP entry {name}");
+            let bytes = read_entry(&mut archive, name);
+            assert_eq!(entry["bytes"], json!(bytes.len() as u64));
+            assert_eq!(
+                entry["sha256"],
+                json!(hex_encode(<sha2::Sha256 as Digest>::digest(&bytes)))
+            );
+        }
+    }
+
+    #[test]
+    fn stage_b_malformed_export_is_rejected_before_publishing_an_archive() {
+        let root = TempRoot::new("invalid");
+        let error = create_backup_zip(&json!({"version": 1}), root.path()).unwrap_err();
+        assert!(matches!(error, BackupError::InvalidExport(_)), "{error}");
+        assert!(!root.path().join(BACKUP_ZIP_NAME).exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 }

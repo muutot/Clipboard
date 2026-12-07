@@ -18,3 +18,7 @@ serde_json.workspace = true
 # Declared directly (not `.workspace = true`) because the rune workspace root manifest
 # is intentionally left untouched by this change.
 regex-lite = "0.1"
+# F61 stage B: byte archive container. Pure Rust backend only — the default features pull in
+# bzip2-sys/zstd-sys (C toolchain); `deflate-flate2-zlib-rs` keeps the build offline-friendly.
+# Declared directly (not `.workspace = true`) for the same reason as regex-lite above.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -17,6 +17,8 @@
 //! domain matching stays case-insensitive, mirroring `matchesDomain`'s
 //! `pattern.trim().toLocaleLowerCase()` (`source-mapping.svelte.ts:21-24`).
 
+use std::borrow::Cow;
+
 /// Which part of `raw` a rule matches against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceRuleKind {
@@ -66,9 +68,11 @@ impl SourceRule {
 /// empty replacement are inert, matching the release's `rule.name && ...`
 /// guard and its normalized-rule persistence.
 ///
-/// Pure: allocates only the folded domain comparison strings and the returned
-/// `String`; performs no filesystem, config, network or global-state I/O.
-pub fn resolve_source(raw: &str, rules: &[SourceRule]) -> String {
+/// Pure: allocates only the folded domain comparison strings and, on a rule hit, the
+/// returned replacement. With no rules or no match it borrows `raw` verbatim, so the
+/// per-frame list/detail path pays zero allocation on the common untouched-profile case.
+/// No filesystem, config, network or global-state I/O.
+pub fn resolve_source<'a>(raw: &'a str, rules: &[SourceRule]) -> Cow<'a, str> {
     for rule in rules {
         if rule.replacement.trim().is_empty() {
             continue;
@@ -93,10 +97,10 @@ pub fn resolve_source(raw: &str, rules: &[SourceRule]) -> String {
             }
         };
         if hit {
-            return rule.replacement.clone();
+            return Cow::Owned(rule.replacement.clone());
         }
     }
-    raw.to_owned()
+    Cow::Borrowed(raw)
 }
 
 #[cfg(test)]
@@ -218,6 +222,124 @@ mod tests {
         assert_eq!(
             resolve_source("docs.example.com", &rules),
             "docs.example.com"
+        );
+    }
+
+    // ---- Cow fast-path contract (Top2 perf) -------------------------------------------------
+
+    #[test]
+    fn no_rule_borrows_raw_without_allocating() {
+        // Structural proof of the allocation elimination: with no rules (or with rules that do
+        // not match) the result is `Cow::Borrowed` pointing at the exact same bytes as `raw` —
+        // no `String` is constructed, so the per-frame list/detail path pays zero allocation.
+        let raw = "docs.example.com/a/long/source/name/that/would/cost/to/clone/every/frame";
+        let empty: &[SourceRule] = &[];
+        let resolved = resolve_source(raw, empty);
+        assert!(matches!(resolved, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(resolved.as_ptr(), raw.as_ptr()));
+        assert_eq!(resolved, raw);
+
+        let rules = [SourceRule::domain("example.com", "Example")];
+        let missed_raw = "mozilla.org/a/long/source/name";
+        let missed = resolve_source(missed_raw, &rules);
+        assert!(matches!(missed, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(missed.as_ptr(), missed_raw.as_ptr()));
+        assert_eq!(missed, missed_raw);
+
+        // Inert rules (blank replacement/pattern) are also a borrow, not an allocation.
+        let inert = [
+            SourceRule::domain("example.com", "   "),
+            SourceRule::keyword("   ", "blank"),
+        ];
+        let untouched = resolve_source(raw, &inert);
+        assert!(matches!(untouched, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(untouched.as_ptr(), raw.as_ptr()));
+    }
+
+    #[test]
+    fn rule_hit_returns_owned_replacement() {
+        // A hit must own its replacement: the Cow cannot borrow from the rules slice's `String`
+        // with a lifetime tied to `raw`, so `Cow::Owned` is the only sound return.
+        let rules = [
+            SourceRule::domain("example.com", "Example"),
+            SourceRule::keyword("Pull Request", "GitHub PRs"),
+        ];
+        let by_domain = resolve_source("docs.example.com", &rules);
+        assert!(matches!(by_domain, Cow::Owned(_)));
+        assert_eq!(by_domain, "Example");
+        let by_keyword = resolve_source("Fix login Pull Request #42", &rules);
+        assert!(matches!(by_keyword, Cow::Owned(_)));
+        assert_eq!(by_keyword, "GitHub PRs");
+    }
+
+    #[test]
+    fn displayed_text_is_byte_identical_to_the_old_string_return() {
+        // Zero-regression guard: every Cow variant renders exactly the text the old `String`
+        // return produced. `as_ref()` is the same `&str` a `format!`/`text()` consumer sees.
+        let raw = "  spaced title  ";
+        let rules = [
+            SourceRule::domain("example.com", "Example"),
+            SourceRule::keyword("Rust", "Rust pages"),
+        ];
+        let old_no_rules = raw.to_owned();
+        assert_eq!(resolve_source(raw, &[]).as_ref(), old_no_rules.as_str());
+        let old_miss = "mozilla.org".to_owned();
+        assert_eq!(
+            resolve_source("mozilla.org", &rules).as_ref(),
+            old_miss.as_str()
+        );
+        let old_hit = "Example".to_owned();
+        assert_eq!(
+            resolve_source("docs.example.com", &rules).as_ref(),
+            old_hit.as_str()
+        );
+        assert_eq!(resolve_source("", &rules).as_ref(), "");
+    }
+
+    /// Direct timing evidence for the Top2 allocation elimination. The 10k frame-budget test
+    /// in `app::history` samples frames where Rune skips `view()` (agent-337, `frame.rs:127`),
+    /// so it cannot see view-layer savings; this pure-function benchmark times the resolver
+    /// itself. Old = unconditional `raw.to_owned()` per call; new = `Cow::Borrowed(raw)`.
+    /// Best of 5 rounds to filter scheduler noise. Informational `eprintln!` plus a generous
+    /// absolute gate: 10k borrow-only calls must stay far below 50 ms on any machine.
+    #[test]
+    fn ten_thousand_no_rule_resolutions_do_not_pay_allocation_cost() {
+        use std::time::Instant;
+
+        const N: usize = 10_000;
+        let raw =
+            std::hint::black_box("docs.example.com/a/long/source/name/that/would/cost/to/clone");
+        let empty: &[SourceRule] = &[];
+
+        let old = (0..5)
+            .map(|_| {
+                let started = Instant::now();
+                let mut sink = 0usize;
+                for _ in 0..N {
+                    let owned: String = raw.to_owned();
+                    sink += owned.len();
+                }
+                std::hint::black_box(sink);
+                started.elapsed()
+            })
+            .min()
+            .expect("at least one sample");
+        let new = (0..5)
+            .map(|_| {
+                let started = Instant::now();
+                let mut sink = 0usize;
+                for _ in 0..N {
+                    sink += resolve_source(raw, empty).len();
+                }
+                std::hint::black_box(sink);
+                started.elapsed()
+            })
+            .min()
+            .expect("at least one sample");
+        eprintln!("resolve_source 10k no-rule calls: old String={old:?}, new Cow={new:?}");
+        assert!(
+            new.as_millis() < 50,
+            "10k borrow-only resolutions must stay well under 50 ms, got {new:?}"
         );
     }
 }

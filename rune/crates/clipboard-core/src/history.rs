@@ -146,9 +146,11 @@ impl HistoryReader {
     ) -> Result<Vec<HistoryRow>, HistoryError> {
         let limit = limit.clamp(1, 500);
         // Whitespace-separated terms are ANDed (F10); each term matches title, text or source app
-        // (F12). A `tag:name` term instead filters by tag (F22). A relative-date phrase (F11)
-        // becomes a created_at_ms window and is NOT also used as a LIKE term. Only escaped user
-        // input goes into params, never concatenated into SQL text.
+        // (F12). A term longer than three characters is expanded into overlapping trigrams by
+        // `like_patterns_for_term` (the shared N-gram primitive), mirroring the release query
+        // layer's `required_ngrams`; all grams stay ANDed. A `tag:name` term instead filters by tag
+        // (F22). A relative-date phrase (F11) becomes a created_at_ms window and is NOT also used
+        // as a LIKE term. Only escaped user input goes into params, never concatenated into SQL.
         let tokens: Vec<&str> = query
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -180,7 +182,9 @@ impl HistoryReader {
                 // literal name and make tags containing `%`, `_` or `\` unfindable.
                 tag_terms.push(tag.to_owned());
             } else {
-                terms.push(format!("%{}%", escape_like(word)));
+                // One term may expand into several ANDed n-gram patterns; all are collected in
+                // `terms`, so the existing positional numbering and AND semantics are unchanged.
+                terms.extend(like_patterns_for_term(word));
             }
         }
         // An older profile may have no item_tags table; in that case tag filters are ignored
@@ -500,6 +504,141 @@ fn escape_like(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
+}
+
+/// Build the ANDed LIKE operands for one whitespace-free query term.
+///
+/// Mirrors the release query layer's `SearchQuery::required_ngrams`
+/// (`src-tauri/src/search/query.rs:41-60`): a term of at most three characters stays whole so
+/// adjacency is preserved, while a longer term becomes the overlapping three-character windows
+/// emitted by the shared [`crate::tokenize::tokenize_ngram`] primitive. That primitive also
+/// lowercases each segment, matching the release's `SearchQuery::parse`. Every returned pattern is
+/// ANDed by the caller, so the existing AND-of-terms contract is untouched: terms of at most three
+/// characters keep exactly the old match set, and longer terms take the release's trigram matching
+/// (ASCII and CJK alike).
+///
+/// The caller supplies a non-empty, whitespace-free term (from `split_whitespace`); an empty input
+/// yields no operands, which is equivalent to the old unconditional `%%` pattern (no filtering).
+fn like_patterns_for_term(word: &str) -> Vec<String> {
+    let n = word.chars().flat_map(char::to_lowercase).count().min(3);
+    crate::tokenize::tokenize_ngram(word, n)
+        .into_iter()
+        .map(|gram| format!("%{}%", escape_like(&gram)))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in approximate relevance ordering (F10 follow-up).
+//
+// HONEST BOUNDARY: the released build ranks with BM25 over a whitespace-joined N-gram index,
+// while this ranker scores the three raw list columns of an ALREADY FETCHED page (≤ 500 rows).
+// Neither the numeric scores nor the resulting order are guaranteed to match the release. This
+// provides "a relevance ordering", NOT equivalence of F10's ranking with the released app; the
+// multi-word AND semantics were already equivalent and are unchanged. Pure functions, no new
+// dependency, and OFF by default at every caller.
+// ---------------------------------------------------------------------------
+
+/// Field weights for the three list columns. Title outranks the body, which outranks the source
+/// app. These are heuristic constants, NOT the released BM25 term-frequency / inverse-document-
+/// frequency weights: this ranker never sees the whole corpus, only the current page.
+const RELEVANCE_TITLE_WEIGHT: f32 = 4.0;
+const RELEVANCE_TEXT_WEIGHT: f32 = 2.0;
+const RELEVANCE_SOURCE_WEIGHT: f32 = 1.0;
+/// A first hit at character index 0 scores `1.0`; at index 32 it scores `0.5`, and so on. Bounded
+/// and monotone, so an earlier hit always outranks a later one with the same frequency.
+const RELEVANCE_POSITION_SCALE: f32 = 32.0;
+/// Cap one field's term frequency so a single repeated word cannot swamp every other signal.
+const RELEVANCE_TF_CAP: usize = 16;
+
+/// Words used for approximate relevance scoring. Whitespace-split, lowercased; empty words and
+/// `tag:` filters are dropped because SQL treats them as a tag predicate, not a text term. Date
+/// phrases are intentionally left in: they only ever reorder rows SQL already returned, so any
+/// word that matched remains harmless signal. See the boundary note above — this is NOT the
+/// released BM25 tokenizer.
+pub fn relevance_terms(query: Option<&str>) -> Vec<String> {
+    query
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .split_whitespace()
+                .filter(|word| !word.is_empty() && !word.to_ascii_lowercase().starts_with("tag:"))
+                .map(str::to_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Score one (term, field) pair: `weight * (min(TF, 16) + 1/(1 + first_pos/32))`.
+/// Both strings are lowercased first, so matching is case-insensitive. Occurrences are counted
+/// non-overlapping; `first_pos` is a character index (not a byte index), so CJK text decays at the
+/// same rate as Latin text. A missing term contributes exactly 0.
+fn field_hit_score(haystack: &str, term: &str, weight: f32) -> f32 {
+    if term.is_empty() {
+        return 0.0;
+    }
+    let haystack = haystack.to_lowercase();
+    let term = term.to_lowercase();
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(offset) = haystack[from..].find(&term) {
+        count += 1;
+        from += offset + term.len();
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let first_byte = haystack.find(&term).unwrap_or(0);
+    let first_char = haystack[..first_byte].chars().count();
+    let position = 1.0 / (1.0 + first_char as f32 / RELEVANCE_POSITION_SCALE);
+    weight * (count.min(RELEVANCE_TF_CAP) as f32 + position)
+}
+
+/// Approximate relevance score of one row for `terms` (normally produced by [`relevance_terms`]).
+///
+/// ```text
+/// score = Σ_term Σ_field W_field · ( min(TF_field, 16) + 1 / (1 + first_pos_chars / 32) )
+///           W_title = 4, W_text = 2, W_source = 1;  absent term in a field = 0
+/// ```
+///
+/// Higher is more relevant. Pure: no clock, no database, no I/O. The score is local to the page
+/// and is NOT comparable with the released build's BM25 score (different index, different corpus
+/// statistics); see the boundary note above.
+pub fn relevance_score(row: &HistoryRow, terms: &[String]) -> f32 {
+    terms
+        .iter()
+        .map(|term| {
+            field_hit_score(&row.title, term, RELEVANCE_TITLE_WEIGHT)
+                + field_hit_score(&row.preview, term, RELEVANCE_TEXT_WEIGHT)
+                + field_hit_score(&row.source_app, term, RELEVANCE_SOURCE_WEIGHT)
+        })
+        .sum()
+}
+
+/// Sort an already fetched page by descending approximate relevance. The rows arrive in the SQL
+/// order (`ORDER BY last_used_at_ms DESC, id DESC` in `list_filtered_at_offset`); with
+/// `base_order_preserved_for_ties = true` the stable `sort_by` keeps that recency order for equal
+/// scores, so opting in never reshuffles ties. With `false` a deterministic `id` tie-break is
+/// added, which makes the result independent of the incoming order for callers that need a
+/// reproducible ranking. Both branches use Rust's stable sort; an empty `terms` list is a no-op.
+///
+/// This is an opt-in, in-page approximation — see [`relevance_score`] for the boundary.
+pub fn sort_by_relevance(
+    rows: &mut [HistoryRow],
+    terms: &[String],
+    base_order_preserved_for_ties: bool,
+) {
+    if terms.is_empty() {
+        return;
+    }
+    rows.sort_by(|a, b| {
+        let order = relevance_score(b, terms).total_cmp(&relevance_score(a, terms));
+        if order == std::cmp::Ordering::Equal && !base_order_preserved_for_ties {
+            a.id.cmp(&b.id)
+        } else {
+            order
+        }
+    });
 }
 
 /// Recognize one whitespace-delimited date phrase, returning a half-open `[start_ms, end_ms)`
@@ -1154,6 +1293,78 @@ mod tests {
     }
 
     #[test]
+    fn like_patterns_for_term_feeds_ngram_output_into_the_query() {
+        // A term of at most three characters stays whole: the primitive returns one window,
+        // which becomes the single LIKE operand (lowercased as in the release query layer;
+        // SQLite already folds ASCII case, so the match set is unchanged).
+        assert_eq!(like_patterns_for_term("abc"), vec!["%abc%".to_owned()]);
+        assert_eq!(like_patterns_for_term("中文"), vec!["%中文%".to_owned()]);
+
+        // Longer terms take the primitive's overlapping trigrams; each gram becomes a separate
+        // ANDed operand, matching `SearchQuery::required_ngrams` in the release build.
+        assert_eq!(
+            like_patterns_for_term("Alpha"),
+            vec!["%alp%".to_owned(), "%lph%".to_owned(), "%pha%".to_owned()]
+        );
+        assert_eq!(
+            like_patterns_for_term("中国人民"),
+            vec!["%中国人%".to_owned(), "%国人民%".to_owned()]
+        );
+        // LIKE metacharacters are escaped inside each gram, never concatenated into SQL text.
+        assert_eq!(
+            like_patterns_for_term("100%"),
+            vec!["%100%".to_owned(), "%00\\%%".to_owned()]
+        );
+    }
+
+    #[test]
+    fn long_cjk_query_uses_ngram_expansion_on_the_live_search_path() {
+        let (root, _connection) = fixture(
+            "ngram-live",
+            &[
+                ("whole", "中国人民", "body", 300, false),
+                ("split", "中国人 国人民", "body", 200, false),
+                ("other", "其他内容", "body", 100, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        // "split" holds both trigrams but not the four-character substring, so it is returned
+        // only because `like_patterns_for_term` fed tokenize_ngram's grams into the real query.
+        let ids: Vec<String> = reader
+            .list(Some("中国人民"), false, 100)
+            .expect("ngram search")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec!["whole", "split"]);
+    }
+
+    #[test]
+    fn short_term_search_results_are_unchanged_after_ngram_wiring() {
+        // Same fixture and queries as `search_matches_title_and_text_but_escapes_like_metacharacters`:
+        // both terms below now flow through the tokenizer, yet must keep the old result set.
+        let (root, _connection) = fixture(
+            "ngram-no-regression",
+            &[
+                ("a", "Alpha report", "plain text", 100, false),
+                ("b", "Other", "100% done", 200, false),
+            ],
+        );
+        let reader = HistoryReader::open(&root).expect("open read-only");
+        let ids = |query: &str| {
+            reader
+                .list(Some(query), false, 100)
+                .expect("search")
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("alpha"), vec!["a"]);
+        assert_eq!(ids("100%"), vec!["b"], "LIKE metacharacters stay escaped");
+        assert!(ids("missing").is_empty());
+    }
+
+    #[test]
     fn favorite_filter_and_deleted_rows_are_honoured() {
         let (root, connection) = fixture(
             "filters",
@@ -1419,5 +1630,143 @@ mod tests {
             .connection
             .execute("UPDATE clipboard_items SET title = 'changed'", []);
         assert!(result.is_err(), "query_only must reject a write");
+    }
+
+    fn score_row(title: &str, preview: &str, source: &str) -> HistoryRow {
+        HistoryRow {
+            id: "score".into(),
+            kind: "text".into(),
+            title: title.into(),
+            preview: preview.into(),
+            source_app: source.into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: Vec::new(),
+        }
+    }
+
+    fn scored_ids(rows: &[HistoryRow]) -> Vec<&str> {
+        rows.iter().map(|row| row.id.as_str()).collect()
+    }
+
+    #[test]
+    fn relevance_score_weights_title_above_text_above_source() {
+        let terms = relevance_terms(Some("alpha"));
+        let title = relevance_score(&score_row("alpha", "body", "fixture"), &terms);
+        let text = relevance_score(&score_row("title", "alpha", "fixture"), &terms);
+        let source = relevance_score(&score_row("title", "body", "alpha"), &terms);
+        assert!(
+            title > text && text > source,
+            "title {title} > text {text} > source {source}"
+        );
+        // All three fields hit at the same position: the total is exactly the weighted sum.
+        let all = relevance_score(&score_row("alpha", "alpha", "alpha"), &terms);
+        assert!((all - (title + text + source)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn relevance_score_uses_term_frequency_and_first_hit_position() {
+        let terms = relevance_terms(Some("alpha"));
+        let once = relevance_score(&score_row("t", "alpha", "s"), &terms);
+        let twice = relevance_score(&score_row("t", "alpha alpha", "s"), &terms);
+        assert!(twice > once, "two hits {twice} must outrank one {once}");
+
+        let front = relevance_score(&score_row("t", "alpha note", "s"), &terms);
+        let back = relevance_score(&score_row("t", "note alpha", "s"), &terms);
+        assert!(
+            front > back,
+            "front hit {front} must outrank later hit {back}"
+        );
+    }
+
+    #[test]
+    fn relevance_terms_are_case_insensitive_and_drop_tag_filters() {
+        assert_eq!(relevance_terms(None), Vec::<String>::new());
+        assert_eq!(relevance_terms(Some("   ")), Vec::<String>::new());
+        assert_eq!(relevance_terms(Some("alpha")), vec!["alpha"]);
+        assert_eq!(relevance_terms(Some("ALPHA")), vec!["alpha"]);
+        assert_eq!(
+            relevance_terms(Some("  alpha   tag:work BETA ")),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(
+            relevance_score(&score_row("Alpha", "", ""), &relevance_terms(Some("alpha"))),
+            relevance_score(&score_row("alpha", "", ""), &relevance_terms(Some("alpha"))),
+            "matching is case-insensitive"
+        );
+        assert_eq!(
+            relevance_score(
+                &score_row("alpha", "", ""),
+                &relevance_terms(Some("tag:alpha"))
+            ),
+            0.0,
+            "a tag predicate is not a text term"
+        );
+    }
+
+    #[test]
+    fn sort_by_relevance_preserves_recency_for_ties_and_is_deterministic_without_it() {
+        let terms = relevance_terms(Some("alpha"));
+        // Input is already SQL recency order: two equal low scores, then one high score.
+        let mut rows = vec![
+            HistoryRow {
+                id: "low-a".into(),
+                ..score_row("note", "note", "note")
+            },
+            HistoryRow {
+                id: "low-b".into(),
+                ..score_row("note", "note", "note")
+            },
+            HistoryRow {
+                id: "high".into(),
+                ..score_row("alpha", "note", "note")
+            },
+        ];
+        sort_by_relevance(&mut rows, &terms, true);
+        assert_eq!(
+            scored_ids(&rows),
+            vec!["high", "low-a", "low-b"],
+            "stable sort keeps recency order for ties"
+        );
+
+        // Same rows in a different incoming order: without base preservation, ties follow id.
+        let mut reversed = vec![
+            HistoryRow {
+                id: "low-b".into(),
+                ..score_row("note", "note", "note")
+            },
+            HistoryRow {
+                id: "low-a".into(),
+                ..score_row("note", "note", "note")
+            },
+            HistoryRow {
+                id: "high".into(),
+                ..score_row("alpha", "note", "note")
+            },
+        ];
+        sort_by_relevance(&mut reversed, &terms, false);
+        assert_eq!(
+            scored_ids(&reversed),
+            vec!["high", "low-a", "low-b"],
+            "id tie-break is independent of the incoming order"
+        );
+    }
+
+    #[test]
+    fn sort_by_relevance_without_terms_leaves_recency_order_untouched() {
+        let mut rows = vec![
+            HistoryRow {
+                id: "old".into(),
+                ..score_row("alpha", "note", "note")
+            },
+            HistoryRow {
+                id: "new".into(),
+                ..score_row("note", "note", "note")
+            },
+        ];
+        sort_by_relevance(&mut rows, &[], true);
+        assert_eq!(scored_ids(&rows), vec!["old", "new"]);
     }
 }

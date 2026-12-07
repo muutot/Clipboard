@@ -7,6 +7,11 @@
 //! This primitive normalizes the same way: split on whitespace, lowercase, then
 //! emit every sliding window of exactly `n` Unicode scalar values from each
 //! segment. Callers that need the release's 1-3 range call this once per n.
+//!
+//! It is on the live search path: `crate::history::like_patterns_for_term` uses it to
+//! build the ANDed LIKE operands for each query term, mirroring the release query
+//! layer's `required_ngrams` (query.rs:41-60). This is a pure string primitive, not
+//! a Tantivy/BM25 engine: no index is built or queried here.
 
 /// Split `text` into lowercase, whitespace-free segments and emit every
 /// overlapping window of `n` Unicode characters.
