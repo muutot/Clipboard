@@ -1,0 +1,696 @@
+// Extracted from `secondary.rs` by the single-file <=800-line split.
+// Function bodies, keys, callbacks and comments are preserved byte-for-byte; only the
+// module boundary and cross-module visibility changed.
+
+use rune::tok::type_;
+use rune::{El, FileDialogOptions, Tx, col, el, row, text, text_input};
+
+use super::cards::{small_button, small_button_tx};
+use super::info::{setting_card_with, statistics_info_card, update_info_card};
+use super::source::source_mapping_info_card;
+use super::tags::tags_manage_card;
+use crate::State;
+use crate::palette::Palette;
+
+/// Validate a candidate through the field's schema before touching the store. The status bar is
+/// the shared feedback surface for the settings window, so both validation and persistence errors
+/// are reported there without changing `State` or silently dropping the edit.
+pub(super) fn commit_value(
+    state: &mut State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    candidate: serde_json::Value,
+) {
+    let value = match field.validate(&candidate) {
+        Ok(value) => value,
+        Err(error) => {
+            state.settings.theme_status = Some(error);
+            return;
+        }
+    };
+    state.settings.values.set(field.id.clone(), value.clone());
+    // F50: an appearance font slider drives the same `theme_pack.numbers` token that
+    // `view::number_tokens` resolves at render time. The inventory value remains the control's
+    // persisted source of truth; the token is a second, validated view of the same edit. Only
+    // fields with a real `NumberTokens` slot are mapped (font.search has no token). A token write
+    // persists the whole settings store, so no separate `save()` is needed for mapped fields.
+    let saved = if let (Some(number), Some(token_key)) =
+        (value.as_f64(), crate::number_token_key(&field.id))
+    {
+        state.set_number_token(token_key, number as f32)
+    } else {
+        state.settings.save()
+    };
+    match saved {
+        Ok(()) => state.settings.theme_status = None,
+        Err(error) => state.settings.theme_status = Some(format!("save failed: {error}")),
+    }
+}
+
+/// The two inventory placeholders that are already mounted as dedicated cards in `detail_pane`
+/// (or intentionally omitted from the preview) must not render a second card. Returns the hidden
+/// element for those ids; `capture.sourceMapping` is deliberately excluded because it needs its
+/// replacement explanation card in the main flow.
+pub(super) fn hidden_placeholder(field_id: &str) -> Option<El> {
+    match field_id {
+        // The real Ignored Applications UI is the dedicated card mounted by `detail_pane` in the
+        // `capture` section. Hide this inventory placeholder so the section does not show two cards.
+        "capture.ignored-applications" => {
+            Some(el().key("field-capture-ignored-applications-hidden"))
+        }
+        // The read-only integrity check is mounted as `integrity_check_card` in `storage_tools`.
+        // Hide this inventory placeholder: its "check and attempt repairs" label overstates the
+        // preview, which only runs PRAGMA integrity_check and never repairs or vacuums.
+        "storage.database-maintenance" => {
+            Some(el().key("field-storage-database-maintenance-hidden"))
+        }
+        _ => None,
+    }
+}
+
+/// Read-only `info`/`custom` rows are rendered as an explicit label/badge pair instead of an editor.
+pub(super) fn info_field_row(
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    setting_card_with(
+        &format!("field-{}", field.id),
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .child(
+                text(&field.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .wrap(),
+            )
+            .child(
+                text(if field.control == "info" {
+                    "info"
+                } else {
+                    "action"
+                })
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0),
+            ),
+        palette,
+    )
+}
+
+/// The editable text field's active editor: input plus Save/Cancel on their own row.
+pub(super) fn text_edit_row(
+    id: &str,
+    label: &str,
+    save_label: &'static str,
+    cancel_label: &'static str,
+    draft: &rune::TextEdit,
+    schema: clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    // Two rows: the input fills the editor column, and Save/Cancel sit on their own
+    // right-aligned row. The editor column grows into the space left by the label
+    // instead of taking 100% of the card width: a fixed-width input plus inline
+    // buttons overflowed the detail pane at 720x560 (and worse at 520x400), pushing
+    // the buttons outside the scroll viewport. `.min_w(0.0)` lets the column shrink
+    // below its content width at narrow window sizes.
+    col()
+        .key(format!("{id}-text-edit"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text_input(draft, type_::BODY)
+                .key(format!("{id}-text-input"))
+                .label(label)
+                .w_full()
+                .h(28.0)
+                .on_edit(|state: &mut crate::State| state.settings.text_draft.editor_mut()),
+        )
+        .child(
+            row()
+                .key(format!("{id}-text-actions"))
+                .w_full()
+                .gap(6.0)
+                .justify_end()
+                .child(
+                    small_button_tx(
+                        format!("{id}-text-save"),
+                        save_label,
+                        palette,
+                        move |state: &mut State, _| {
+                            let typed = state.settings.text_draft.editor.text.clone();
+                            commit_value(state, &schema, serde_json::Value::String(typed));
+                            state.settings.cancel_text_edit();
+                        },
+                        true,
+                    )
+                    .h(26.0)
+                    .px(8.0),
+                )
+                .child(
+                    small_button(
+                        format!("{id}-text-cancel"),
+                        cancel_label,
+                        palette,
+                        |state: &mut State| state.settings.cancel_text_edit(),
+                        false,
+                    )
+                    .h(26.0)
+                    .px(8.0),
+                ),
+        )
+}
+
+/// Build the control for one editable field. Each branch keeps the original key, label, styling,
+/// and handler clones; only the surrounding function boundary moved.
+pub(super) fn field_editor(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    value: &serde_json::Value,
+    palette: Palette,
+) -> El {
+    let id = field.id.clone();
+    let label = field.label.clone();
+    let schema = field.clone();
+    match field.control.as_str() {
+        "toggle" => {
+            let on = value.as_bool().unwrap_or(false);
+            let text_value = if on {
+                state.t("general.on")
+            } else {
+                state.t("general.off")
+            };
+            let id = id.clone();
+            let schema = schema.clone();
+            row()
+                .key(format!("{id}-toggle"))
+                .role("button")
+                .label(format!("{label}: {text_value}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(if on {
+                    palette.accent
+                } else {
+                    palette.surface_bg
+                })
+                .on_press_tx(move |state: &mut State, _| {
+                    let next = !state
+                        .settings
+                        .values
+                        .get(&id, &serde_json::json!(false))
+                        .as_bool()
+                        .unwrap_or(false);
+                    commit_value(state, &schema, serde_json::json!(next));
+                })
+                .child(
+                    text(text_value)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary),
+                )
+        }
+        "select" => {
+            let current = value.as_str().unwrap_or("").to_owned();
+            let options = field.options.clone();
+            let id = id.clone();
+            let schema = schema.clone();
+            row()
+                .key(format!("{id}-select"))
+                .role("button")
+                .label(format!("{label}: {current}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                // Tauri `.settings-select` (settings-shared.css:335-350) is a
+                // 1px `--border-color` border over `--input-bg`, which the
+                // settings shell scopes to transparent
+                // (StorageSettingsDialog.svelte:575). A solid `surface_bg`
+                // fill made this read as a button instead of a field.
+                .fill(rune::Color::TRANSPARENT)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |state: &mut State, _| {
+                    if options.is_empty() {
+                        return;
+                    }
+                    let current = state
+                        .settings
+                        .values
+                        .get(&id, &serde_json::json!(options[0].clone()))
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let next = options
+                        .iter()
+                        .position(|option| *option == current)
+                        .map_or(options[0].clone(), |index| {
+                            options[(index + 1) % options.len()].clone()
+                        });
+                    commit_value(state, &schema, serde_json::Value::String(next));
+                })
+                .child(text(current).font(type_::LABEL).color(palette.text_primary))
+        }
+        "slider" | "number" => {
+            let number = value.as_f64().unwrap_or(0.0);
+            // The inventory only records bounds the released panel declared. Fallbacks are the
+            // conservative preview defaults (step 10, range 0..1000), not invented source ranges;
+            // FieldDef::validate still clamps to the declared bounds when they exist.
+            let step = field.step.unwrap_or(10.0);
+            let min = field.min.unwrap_or(0.0);
+            let max = field.max.unwrap_or(1000.0);
+            let id_minus = id.clone();
+            let id_plus = id.clone();
+            let schema_minus = schema.clone();
+            let schema_plus = schema;
+            row()
+                .key(format!("{id}-number"))
+                .role("spinbutton")
+                .label(format!("{label}: {number}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .key(format!("{id}-minus"))
+                        .role("button")
+                        .label("Decrease")
+                        .min_w(24.0)
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(5.0)
+                        // Number steppers are settings controls too: transparent
+                        // at rest like the shell's `--input-bg`, not a solid
+                        // `surface_bg` button (same rule as `.settings-select`).
+                        .fill(rune::Color::TRANSPARENT)
+                        .border(1.0, palette.border_color)
+                        .on_press_tx(move |state: &mut State, _| {
+                            let current = state
+                                .settings
+                                .values
+                                .get(&id_minus, &serde_json::json!(min))
+                                .as_f64()
+                                .unwrap_or(min);
+                            let next = (current - step).max(min);
+                            commit_value(state, &schema_minus, serde_json::json!(next));
+                        })
+                        .child(text("−").font(type_::LABEL).color(palette.text_primary)),
+                )
+                .child(
+                    text(format!("{number}"))
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .key(format!("{id}-plus"))
+                        .role("button")
+                        .label("Increase")
+                        .min_w(24.0)
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(5.0)
+                        // Transparent stepper rest state, matching the minus
+                        // button above (Tauri `--input-bg: transparent`).
+                        .fill(rune::Color::TRANSPARENT)
+                        .border(1.0, palette.border_color)
+                        .on_press_tx(move |state: &mut State, _| {
+                            let current = state
+                                .settings
+                                .values
+                                .get(&id_plus, &serde_json::json!(min))
+                                .as_f64()
+                                .unwrap_or(min);
+                            let next = (current + step).min(max);
+                            commit_value(state, &schema_plus, serde_json::json!(next));
+                        })
+                        .child(text("+").font(type_::LABEL).color(palette.text_primary)),
+                )
+        }
+        "color" => {
+            let current = value.as_str().unwrap_or("").to_owned();
+            let id = id.clone();
+            let action_id = id.clone();
+            let schema = schema.clone();
+            row()
+                .key(format!("{id}-color"))
+                .role("button")
+                .label(format!("{label}: {current}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(10.0)
+                .gap(6.0)
+                .center()
+                .radius(5.0)
+                // Same border-only control treatment as select/number:
+                // transparent `--input-bg` over the card, not a solid tile.
+                .fill(rune::Color::TRANSPARENT)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |state: &mut State, _| {
+                    let current = state
+                        .settings
+                        .values
+                        .get(&action_id, &serde_json::json!(""))
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let next = next_preset_color(&current);
+                    commit_value(state, &schema, serde_json::Value::String(next.into()));
+                })
+                .child(
+                    el().key(format!("{id}-swatch"))
+                        .size(14.0, 14.0)
+                        .radius(3.0)
+                        .fill(parse_color_or(&current, palette.accent)),
+                )
+                .child(
+                    text(current)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+        }
+        "path" => {
+            let current = value.as_str().unwrap_or("").to_owned();
+            let schema = schema.clone();
+            let display = if current.is_empty() {
+                // No exact released locale string; kept as an English literal.
+                "Not set".to_owned()
+            } else {
+                current.clone()
+            };
+            row()
+                .key(format!("{id}-path"))
+                .role("button")
+                .label(format!("{label}: {display}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(10.0)
+                .gap(8.0)
+                .center()
+                .radius(5.0)
+                // Tauri path rows (`.dir-input-row input`, settings-shared.css:709-721)
+                // are bordered over transparent `--input-bg`, not solid tiles.
+                .fill(rune::Color::TRANSPARENT)
+                .border(1.0, palette.border_color)
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "Select a folder".into(),
+                        ..Default::default()
+                    };
+                    let schema = schema.clone();
+                    tx.open_folder(options, move |state: &mut State, result, _| match result {
+                        Ok(Some(path)) => commit_value(
+                            state,
+                            &schema,
+                            serde_json::Value::String(path.to_string_lossy().into_owned()),
+                        ),
+                        Ok(None) => {}
+                        Err(error) => {
+                            state.settings.theme_status = Some(format!("dialog failed: {error}"))
+                        }
+                    });
+                })
+                .child(
+                    text(display)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    // No exact released locale string; kept as an English literal.
+                    text("Browse…")
+                        .font(type_::LABEL)
+                        .color(palette.accent)
+                        .min_w(0.0),
+                )
+        }
+        "text" => {
+            if state.settings.text_draft.active_id() == Some(id.as_str()) {
+                text_edit_row(
+                    &id,
+                    &label,
+                    state.t("actions.save"),
+                    state.t("confirm.cancel"),
+                    &state.settings.text_draft.editor,
+                    schema,
+                    palette,
+                )
+            } else {
+                let id = id.clone();
+                let current = value.as_str().unwrap_or("").to_owned();
+                row()
+                    .key(format!("{id}-text"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(if current.is_empty() {
+                            // No exact released locale string; kept as an English literal.
+                            "Not set"
+                        } else {
+                            &current
+                        })
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                    )
+                    .child(
+                        small_button(
+                            format!("{id}-text-edit"),
+                            state.t("card.edit"),
+                            palette,
+                            move |state: &mut State| state.settings.begin_text_edit(&id, &current),
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+            }
+        }
+        _ => row().key(format!("{id}-value")).grow(1.0).min_w(0.0).child(
+            text(format!("{value}"))
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        ),
+    }
+}
+
+/// The shared two-column card body: label + control type on the left, editor on the right.
+pub(super) fn field_card_body(
+    field: &clipboard_core::settings_inventory::FieldDef,
+    editor: El,
+    palette: Palette,
+) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .key(format!("{}-label", field.id))
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(&field.label)
+                        .font(type_::BODY)
+                        .color(palette.text_primary)
+                        .truncate(),
+                )
+                .child(
+                    text(field.control.clone())
+                        .font(type_::LABEL)
+                        .color(palette.text_faint)
+                        .truncate(),
+                ),
+        )
+        .child(editor.w(0.0).grow(1.0).min_w(0.0))
+}
+
+/// Renders one field from the generated 163-field inventory. Read-only `info`/`custom` fields are
+/// shown as text; editable fields use a type-appropriate editor backed by that field's schema.
+pub(super) fn field_row(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    // `capture.sourceMapping` is an inventory-only placeholder: it is replaced by a card that
+    // lists the rules actually loaded in `State` plus an honest editing-limit note (see
+    // `source_mapping_info_card`), not hidden — keep that distinction from `hidden_placeholder`.
+    if field.id == "capture.sourceMapping" {
+        return source_mapping_info_card(state, field, palette);
+    }
+    if let Some(hidden) = hidden_placeholder(&field.id) {
+        return hidden;
+    }
+    // F51: every `statistics.*` field is a read-only info placeholder. Route them to one honest
+    // card backed by data the preview actually has (the loaded history rows and the last reported
+    // error/action) instead of the generic "info" badge. No CPU/memory/telemetry numbers are
+    // invented: the released app's performance monitor is not connected to this build.
+    if field.id.starts_with("statistics.") {
+        return statistics_info_card(state, field, palette);
+    }
+    // F23: the released app's `listAllTags` inventory is rendered here as a read-only tag list.
+    // Keep the inventory field (and its search hit) intact instead of hiding it behind a badge.
+    if field.id == "tags.manage" {
+        return tags_manage_card(state, field, palette);
+    }
+    // F55: `about.update` was an inventory `custom` field showing only an "action" badge. Route
+    // it to a read-only card backed by the locally loaded latest.json manifest (if any). Must run
+    // before the `!field.is_editable()` fallback so the badge never replaces the real card.
+    if field.id == "about.update" {
+        return update_info_card(state, field, palette);
+    }
+    if !field.is_editable() {
+        return info_field_row(field, palette);
+    }
+    let default = field.default.clone().unwrap_or(serde_json::json!(null));
+    let value = state.settings.values.get(&field.id, &default);
+    let editor = field_editor(state, field, &value, palette);
+    setting_card_with(
+        &format!("field-{}", field.id),
+        field_card_body(field, editor, palette),
+        palette,
+    )
+}
+
+pub(super) const PRESET_COLORS: [&str; 8] = [
+    "#1a6ae8", "#2576f8", "#d32f2f", "#388e3c", "#f9a825", "#f5c842", "#666666", "#1a1a1a",
+];
+
+pub(super) fn next_preset_color(current: &str) -> &'static str {
+    match PRESET_COLORS.iter().position(|color| *color == current) {
+        Some(index) => PRESET_COLORS[(index + 1) % PRESET_COLORS.len()],
+        None => PRESET_COLORS[0],
+    }
+}
+
+pub(super) fn parse_color_or(value: &str, fallback: rune::Color) -> rune::Color {
+    rune::color::hex(value).unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::Palette;
+
+    #[test]
+    fn preset_colors_cycle_without_a_missing_value() {
+        let first = next_preset_color("");
+        assert_eq!(first, PRESET_COLORS[0]);
+        let second = next_preset_color(first);
+        assert_eq!(second, PRESET_COLORS[1]);
+        let last = next_preset_color(PRESET_COLORS[PRESET_COLORS.len() - 1]);
+        assert_eq!(last, first, "the palette wraps around");
+    }
+
+    #[test]
+    fn an_invalid_colour_falls_back_to_the_accent() {
+        let fallback = Palette::dark().accent;
+        assert_eq!(parse_color_or("not-a-colour", fallback), fallback);
+        assert_ne!(parse_color_or("#ff0000", fallback), fallback);
+    }
+
+    /// F50: the appearance font slider write path must feed the exact `theme_pack.numbers` key
+    /// that `view::number_tokens` reads, and `NumberTokens::apply` must turn that write into the
+    /// effective render value. This exercises `commit_value` (not a synthetic `apply` call), so a
+    /// future rename of either the inventory id or the token key breaks this test.
+    #[test]
+    fn font_slider_commit_updates_theme_pack_and_applies_to_number_tokens() {
+        use crate::tokens::NumberTokens;
+        use clipboard_core::settings_inventory::FieldDef;
+
+        let scratch = crate::test_support::scratch("font-slider-token");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+
+        let field = FieldDef {
+            id: "font.card-title".into(),
+            label: "Title".into(),
+            description: String::new(),
+            control: "slider".into(),
+            options: Vec::new(),
+            default: Some(serde_json::json!(13)),
+            keywords: Vec::new(),
+            min: Some(10.0),
+            max: Some(20.0),
+            step: None,
+        };
+        commit_value(&mut state, &field, serde_json::json!(18));
+
+        // The settings value is still the control's source of truth...
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get("font.card-title", &serde_json::json!(13))
+                .as_f64(),
+            Some(18.0),
+            "slider commit persists the numeric value regardless of serde JSON number form"
+        );
+        // ...and the token write reached the same map the view reads with the exact apply key.
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-cardTitle"),
+            Some(&18.0)
+        );
+        let mut tokens = NumberTokens::default();
+        tokens
+            .apply(&state.settings.theme_pack.numbers)
+            .expect("apply number tokens");
+        assert_eq!(tokens.font_size_card_title, 18.0);
+
+        // font.search has no NumberTokens slot: its commit must not write a dead token.
+        let search = FieldDef {
+            id: "font.search".into(),
+            label: "Search Font Size".into(),
+            control: "slider".into(),
+            min: Some(10.0),
+            max: Some(24.0),
+            ..field.clone()
+        };
+        commit_value(&mut state, &search, serde_json::json!(22));
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-search"),
+            None,
+            "unmapped slider must not create a dead token"
+        );
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-cardTitle"),
+            Some(&18.0),
+            "unmapped slider must not disturb an existing token"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+}

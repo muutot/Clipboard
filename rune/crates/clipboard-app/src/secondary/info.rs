@@ -1,0 +1,514 @@
+// Extracted from `secondary.rs` by the single-file <=800-line split.
+// Function bodies, keys, callbacks and comments are preserved byte-for-byte; only the
+// module boundary and cross-module visibility changed.
+
+use clipboard_core::config::{AutostartPlan, AutostartStatus};
+use clipboard_core::update::{is_newer, manifest_urls};
+use rune::tok::type_;
+use rune::{El, col, row, text};
+
+use super::cards::small_button;
+use crate::State;
+use crate::palette::Palette;
+
+/// F55: pure label for the local-manifest version comparison. `is_newer` succeeds only when both
+/// versions are valid semver; on a comparison error we say "version comparison unavailable" rather
+/// than guessing. Crucially, "newer" refers **only** to the local manifest: it never means "an
+/// online update is available".
+pub(super) fn update_comparison_label(current: &str, manifest_version: Option<&str>) -> String {
+    let Some(version) = manifest_version else {
+        return "up to date / no local manifest".into();
+    };
+    match is_newer(current, version) {
+        Ok(true) => "newer version listed in local manifest".into(),
+        Ok(false) => "up to date / no local manifest".into(),
+        Err(_) => "version comparison unavailable".into(),
+    }
+}
+
+/// F55: URL text for each of the three manifest mirrors, derived from the manifest version (not
+/// from the local file path). These are displayed as text only — never opened, downloaded or
+/// verified against the network.
+pub(super) fn update_manifest_urls(version: &str) -> Vec<(String, String)> {
+    manifest_urls(version)
+        .into_iter()
+        .map(|(source, url)| (source.as_str().to_owned(), url))
+        .collect()
+}
+
+/// F51: human-readable byte size for the database-size card, e.g. `1.2 MiB`. Kept as a module-level
+/// pure helper (rather than nested in the card) so the formatting rule can be unit-tested directly.
+/// Binary (1024-based) units match the released build's storage panel, which reports MiB/GiB.
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Pluralised count line for the read-only tag inventory (kept pure for a focused UT).
+pub(super) fn tag_count_label(count: usize) -> String {
+    format!("{count} tag{} in use", if count == 1 { "" } else { "s" })
+}
+
+pub(super) fn setting_card_with(key: &str, content: El, palette: Palette) -> El {
+    row()
+        .key(key)
+        .w_full()
+        // Tauri `.setting-card`: `padding: 6px 13px`, `--settings-card-radius: 9px`.
+        .px(13.0)
+        .py(6.0)
+        .radius(9.0)
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
+        .child(content)
+}
+
+/// Shared title/description column for the info-style cards. Callers that add buttons or status
+/// lines keep their own `col()` and append those children after this content.
+pub(super) fn info_card_parts(title: &str, description: &str, palette: Palette) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text(title)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .truncate(),
+        )
+        .child(
+            text(description)
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+/// A read-only info card: `setting_card_with` around the shared title/description column.
+/// `gap` preserves the original spacing of each caller (4 for source mapping, 2 for autostart).
+pub(super) fn info_card(
+    key: &str,
+    body_key: &str,
+    title: &str,
+    description: &str,
+    gap: f32,
+    palette: Palette,
+) -> El {
+    setting_card_with(
+        key,
+        info_card_parts(title, description, palette)
+            .key(body_key)
+            .gap(gap),
+        palette,
+    )
+}
+
+/// F55: read-only update card for `about.update`. Replaces the old "action" badge with the facts
+/// the preview actually has: the compile-time current version, the locally loaded manifest's
+/// version/notes, the semver comparison, and the three mirror URL texts. Every line is qualified as
+/// local-only so nothing here pretends to be a live release check.
+pub(super) fn update_info_card(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    let current = env!("CARGO_PKG_VERSION");
+    let manifest = state.update_manifest.as_ref();
+    let comparison =
+        update_comparison_label(current, manifest.map(|manifest| manifest.version.as_str()));
+    let mut body = col()
+        .key("update-info-body")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text(&field.label)
+                .font(type_::BODY)
+                .color(palette.text_primary)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text(format!("Current version: {current}"))
+                .font(type_::LABEL)
+                .color(palette.text_primary)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text(format!("Comparison: {comparison}"))
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        );
+
+    if let Some(manifest) = manifest {
+        body = body.child(
+            text(format!("Local manifest version: {}", manifest.version))
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        );
+        if !manifest.notes.is_empty() {
+            body = body.child(
+                text(format!("Notes: {}", manifest.notes))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+        for (source, url) in update_manifest_urls(&manifest.version) {
+            body = body.child(
+                text(format!("{source}: {url}"))
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            );
+        }
+    } else if let Some(status) = state.update_status.as_deref() {
+        body = body.child(
+            text(format!("Local manifest status: {status}"))
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+
+    body = body.child(
+        text("Local manifest only; no network check, download or install in the preview.")
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .min_w(0.0)
+            .wrap(),
+    );
+    setting_card_with(&format!("field-{}", field.id), body, palette)
+}
+
+/// F51: read-only statistics card for every `statistics.*` info field. Storage fields report real
+/// preview facts where a local source exists: whole-database counts from `StoreStats` (taken via
+/// `State::stats_snapshot`), the preview database file's byte length, and per-kind counts from the
+/// loaded/filtered rows. Fields with no local source — the 17 `statistics.performance.*` and
+/// `statistics.memory.*` entries, plus search-index size — stay honestly "Preview: not measured";
+/// no timing, memory or index numbers are fabricated. One card is still rendered per field so the
+/// 29-section navigation, 163-field count and search hits stay intact.
+pub(super) fn statistics_info_card(
+    state: &State,
+    field: &clipboard_core::settings_inventory::FieldDef,
+    palette: Palette,
+) -> El {
+    let status = state
+        .history_error
+        .as_deref()
+        .or(state.last_action.as_deref())
+        .unwrap_or("none");
+    let count_kind = |kind: &str| state.rows.iter().filter(|row| row.kind == kind).count();
+    // (primary value, provenance). Two honest sources are wired:
+    //  * `stats_snapshot` — whole-database counts from the preview store (`StoreStats::stats()`),
+    //    taken off the render path in `State::refresh_store_stats()` only in preview mode; and
+    //  * the loaded/filtered `rows` list (capped at PAGE_SIZE) for per-kind counts, which the
+    //    full-database `StoreStats` does not expose.
+    // The released read-only view may show stale preview stats but is labelled as preview-only;
+    // every performance/memory field stays "not measured" because this preview has no probes.
+    let (value, provenance): (String, String) = match field.id.as_str() {
+        "statistics.storage.total-records" => state
+            .stats_snapshot
+            .map(|stats| {
+                (
+                    format!("Preview database rows: {}", stats.total_items),
+                    format!(
+                        "Whole preview store: {} total, {} recycled, {} favorite, {} stored bytes; loaded list: {}. Last status: {status}",
+                        stats.total_items,
+                        stats.deleted_items,
+                        stats.favorite_items,
+                        stats.total_bytes,
+                        state.rows.len(),
+                    ),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    format!("Loaded history rows: {}", state.rows.len()),
+                    format!("Last status: {status}"),
+                )
+            }),
+        "statistics.storage.text" => (
+            format!("Loaded text rows: {}", count_kind("text")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.links" => (
+            format!("Loaded link rows: {}", count_kind("link")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.images" => (
+            format!("Loaded image rows: {}", count_kind("image")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.files" => (
+            format!("Loaded file rows: {}", count_kind("file")),
+            "Counted from loaded rows (filtered, cap 500).".to_owned(),
+        ),
+        "statistics.storage.database" => state
+            .db_file_size_bytes
+            .map(|bytes| {
+                (
+                    format_bytes(bytes),
+                    format!(
+                        "File byte length ({}); pure metadata read, no database connection opened.",
+                        if state.use_preview {
+                            "preview database"
+                        } else {
+                            "released read-only database"
+                        }
+                    ),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "Preview: not measured".to_owned(),
+                    "No database file size available in this session.".to_owned(),
+                )
+            }),
+        "statistics.storage.search-index" => (
+            "Preview: not measured".to_owned(),
+            "No search-index file in this preview (SQL LIKE, no Tantivy index).".to_owned(),
+        ),
+        id if id.starts_with("statistics.performance.") => (
+            "Preview: not measured".to_owned(),
+            "No timing probe in this preview.".to_owned(),
+        ),
+        id if id.starts_with("statistics.memory.") => (
+            "Preview: not measured".to_owned(),
+            "No memory probe in this preview.".to_owned(),
+        ),
+        _ => (
+            "Preview: not measured".to_owned(),
+            "No local data source for this field.".to_owned(),
+        ),
+    };
+    setting_card_with(
+        &format!("field-{}", field.id),
+        col()
+            .key(format!("statistics-body-{}", field.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(&field.label)
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text(value)
+                    .key(format!("statistics-rows-{}", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text(provenance)
+                    .key(format!("statistics-status-{}", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(
+                text("Preview-only counts; not a live performance monitor. The released app's telemetry is not wired here.")
+                    .key(format!("statistics-note-{}", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
+/// F25: read-only explanation card for the released app's auto-tag rule feature. The released build
+/// tags captures by matching an ordered list of user rules (regex `pattern` + source/kind
+/// conditions), edited in Tags → Auto-tag rules. The Rune preview ships the pure rule engine in
+/// `clipboard-core::auto_tag` (`TagRule` / `MatchKind` / `apply_rules`, case-insensitive Contains /
+/// Prefix), but `State` carries no rule set and there is no rule editor or SettingsStore wiring, so
+/// no rule count is claimed. This card states that limit honestly instead of faking a rule list.
+pub(super) fn auto_tag_rules_info_card(_state: &State, palette: Palette) -> El {
+    info_card(
+        "auto-tag-rules-info",
+        "auto-tag-rules-info-body",
+        "Auto-tag rules",
+        "Release supports automatic tagging by regex / keyword rules. The Rune preview's rule engine is available in core; no rule editor in this preview.",
+        4.0,
+        palette,
+    )
+}
+
+/// Read-only explanation of the F77 autostart decision (§12.1). The persisted
+/// `general.launch-at-startup` preference is the only input; `AutostartStatus::Unknown`
+/// is used on purpose because core never queries the OS (that belongs to the platform
+/// layer), so we describe the mechanism and the intended action without claiming the
+/// real registration state. This is text only — it never writes any system setting.
+pub(super) fn autostart_info_card(state: &State, palette: Palette) -> El {
+    let enabled = state
+        .settings
+        .values
+        .get("general.launch-at-startup", &serde_json::json!(false))
+        .as_bool()
+        .unwrap_or(false);
+    let plan = AutostartPlan::describe(enabled, AutostartStatus::Unknown, std::env::consts::OS);
+    let preference = if enabled {
+        state.t("general.on")
+    } else {
+        state.t("general.off")
+    };
+    // `Unknown` makes `needs_change` false by design (config.rs:303-306): an undeterminable
+    // OS state conservatively plans no immediate write. The plan's `command_hint` still states
+    // the intended registration action from the preference, which is the useful part here.
+    // Be explicit that the preview never queries the OS and never writes a system setting.
+    let change = if plan.needs_change {
+        "A registration change is needed."
+    } else {
+        "No registration change is decided here (OS state is not queried in the preview)."
+    };
+    let description = format!(
+        "Preference: {preference}. {change} Intended action: {}. Mechanism: {}.",
+        plan.command_hint, plan.location_description
+    );
+
+    info_card(
+        "autostart-info",
+        "autostart-info-body",
+        "Autostart registration",
+        &description,
+        2.0,
+        palette,
+    )
+}
+
+/// F44 ignored-application preview card. Lists the seeded ignore patterns read-only and offers
+/// two demo buttons that run `State::run_capture_with_source`, so the gate can be observed without
+/// editing the list. This is deliberately a *rule-model preview only*: there is no OS capture
+/// thread in Rune, so nothing is intercepted at the platform layer.
+pub(super) fn ignored_apps_card(state: &State, palette: Palette) -> El {
+    let apps = state.ignored_apps().join(", ");
+    let description = format!("Currently ignored: {apps}");
+    setting_card_with(
+        "ignored-apps-preview",
+        info_card_parts("Ignored applications (preview gate)", &description, palette)
+            .key("ignored-apps-body")
+            .gap(6.0)
+            .child(
+                text(
+                    "Preview gate only; OS-level app-name interception requires the platform layer.",
+                )
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(
+                row()
+                    .key("ignored-apps-demo-buttons")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(small_button(
+                        "ignored-apps-demo-1password",
+                        "1Password",
+                        palette,
+                        |state: &mut crate::State| {
+                            let _ = state.run_capture_with_source("1Password");
+                        },
+                        false,
+                    ))
+                    .child(small_button(
+                        "ignored-apps-demo-notepad",
+                        "Notepad",
+                        palette,
+                        |state: &mut crate::State| {
+                            let _ = state.run_capture_with_source("Notepad");
+                        },
+                        false,
+                    )),
+            )
+            .child(
+                text(state.last_action.as_deref().unwrap_or(""))
+                    .key("ignored-apps-demo-status")
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bytes_uses_binary_units_for_the_statistics_database_card() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        // 1.2 MiB as the spec's example: 1.2 * 1024 * 1024.
+        assert_eq!(format_bytes(1_258_291), "1.2 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GiB");
+    }
+
+    #[test]
+    fn update_comparison_handles_missing_newer_equal_and_invalid() {
+        assert_eq!(
+            update_comparison_label("2.0.0-rune.0", None),
+            "up to date / no local manifest"
+        );
+        assert_eq!(
+            update_comparison_label("2.0.0-rune.0", Some("2.0.0-rune.1")),
+            "newer version listed in local manifest"
+        );
+        assert_eq!(
+            update_comparison_label("2.0.0-rune.0", Some("2.0.0-rune.0")),
+            "up to date / no local manifest"
+        );
+        assert_eq!(
+            update_comparison_label("2.0.0-rune.0", Some("not-a-version")),
+            "version comparison unavailable"
+        );
+    }
+
+    #[test]
+    fn update_manifest_urls_covers_all_three_mirrors() {
+        let urls = update_manifest_urls("2.0.0-rune.1");
+        let sources: Vec<&str> = urls.iter().map(|(source, _)| source.as_str()).collect();
+        assert_eq!(sources, vec!["github", "gitcode", "cdn"]);
+        assert!(
+            urls.iter()
+                .all(|(_, url)| url.contains("v2.0.0-rune.1/latest.json"))
+        );
+        assert!(urls.iter().all(|(_, url)| url.starts_with("https://")));
+    }
+
+    #[test]
+    fn tag_count_label_pluralises_zero_one_and_many() {
+        assert_eq!(tag_count_label(1), "1 tag in use");
+        assert_eq!(tag_count_label(0), "0 tags in use");
+        assert_eq!(tag_count_label(3), "3 tags in use");
+    }
+}

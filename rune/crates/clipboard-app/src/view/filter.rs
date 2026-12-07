@@ -1,0 +1,365 @@
+//! Toolbar filter strip: filter definitions, static icons and the tab builder.
+//!
+//! Split out of `view.rs` (§2.3 refactor). The FILTER_ICON_* statics and `filter_icon` live here
+//! because only the filter toolbar consumes them.
+
+use rune::tok::type_;
+use rune::{El, Icon, el, icon, row, text};
+
+use crate::HistoryFilterKind;
+use crate::State;
+use crate::palette::Palette;
+
+use super::chrome::theme_toggle_button;
+use super::widgets::{button, secondary_button};
+
+/// The Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
+/// labels come from `HistoryFilterKind::as_str` so the literals live in one place. The F26
+/// favourites tab cuts across every storage kind (`main.rs` routes it through `favorite_only`).
+pub(super) const FILTERS: [HistoryFilterKind; 7] = [
+    HistoryFilterKind::All,
+    HistoryFilterKind::Text,
+    HistoryFilterKind::Links,
+    HistoryFilterKind::Images,
+    HistoryFilterKind::Files,
+    HistoryFilterKind::Favorite,
+    HistoryFilterKind::Recycle,
+];
+
+/// Dictionary key for one filter chip. Kept separate from `HistoryFilterKind::as_str` so the
+/// headless El key (`m1-filter-{as_str}`) stays byte-stable while only the caption localizes.
+pub(super) fn filter_label_key(kind: HistoryFilterKind) -> &'static str {
+    match kind {
+        HistoryFilterKind::All => "filter.all",
+        HistoryFilterKind::Text => "filter.text",
+        HistoryFilterKind::Links => "filter.link",
+        HistoryFilterKind::Images => "filter.image",
+        HistoryFilterKind::Files => "filter.file",
+        HistoryFilterKind::Favorite => "filter.favorite",
+        HistoryFilterKind::Recycle => "filter.deleted",
+    }
+}
+
+/// Static, single-colour SVG icons copied from the released `AppIcon.svelte` bodies
+/// (`src/lib/components/card/AppIcon.svelte:36-65`, viewBox `0 0 24 24`), drawn through
+/// `rune::icon(&Icon, pt).color(..)`. Rune's `Icon::svg` is `const`, so these are zero-allocation
+/// statics; one per filter, keyed by the same `HistoryFilterKind` the El keys use. The released
+/// toolbar draws these at 16pt in each group's fixed hue (`Toolbar.svelte:127-133,364-378`).
+pub static FILTER_ICON_ALL: Icon = Icon::svg(
+    "filter-all",
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor"/><rect x="14" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor"/><rect x="3" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor"/><rect x="14" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static FILTER_ICON_TEXT: Icon = Icon::svg(
+    "filter-text",
+    r#"<svg viewBox="0 0 24 24"><path d="M5 4h14M9 20h6M12 4v16" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static FILTER_ICON_LINK: Icon = Icon::svg(
+    "filter-link",
+    r#"<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1M14 11a5 5 0 0 0-7.1-.1l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static FILTER_ICON_IMAGE: Icon = Icon::svg(
+    "filter-image",
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor"/><circle cx="8.5" cy="9" r="1.5" fill="currentColor"/><path d="m21 15-5-5L5 20" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static FILTER_ICON_FILE: Icon = Icon::svg(
+    "filter-file",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="none" stroke="currentColor"/><path d="M14 2v5h5" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static FILTER_ICON_FAVORITE: Icon = Icon::svg(
+    "filter-favorite",
+    r#"<svg viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z" fill="none" stroke="currentColor" stroke-linejoin="round"/></svg>"#,
+);
+pub static FILTER_ICON_RECYCLE: Icon = Icon::svg(
+    "filter-recycle",
+    r#"<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0 1 14h8l1-14M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+
+/// Pure mapping from a `HistoryFilterKind` to its static vector icon. Kept separate from the El
+/// builder so the wiring is unit-testable without a GPU (the test asserts no two filters share
+/// one icon name or body).
+pub(super) fn filter_icon(kind: HistoryFilterKind) -> &'static Icon {
+    match kind {
+        HistoryFilterKind::All => &FILTER_ICON_ALL,
+        HistoryFilterKind::Text => &FILTER_ICON_TEXT,
+        HistoryFilterKind::Links => &FILTER_ICON_LINK,
+        HistoryFilterKind::Images => &FILTER_ICON_IMAGE,
+        HistoryFilterKind::Files => &FILTER_ICON_FILE,
+        HistoryFilterKind::Favorite => &FILTER_ICON_FAVORITE,
+        HistoryFilterKind::Recycle => &FILTER_ICON_RECYCLE,
+    }
+}
+
+/// Compact group tabs plus window actions, matching `Toolbar.svelte`: a tab strip on the left,
+/// dropdown/action buttons on the right. In the preview the history groups are surfaced as a
+/// filter row; the active group is highlighted with the selection colour.
+pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
+    let count = state.rows.len();
+    let has_selection = !state.selected_ids().is_empty();
+    let source = if state.use_preview {
+        "preview"
+    } else {
+        "released"
+    };
+    row()
+        .key("m1-toolbar")
+        .window_drag()
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            row()
+                .key("m1-filters")
+                .role("tablist")
+                // "History groups" has no exact released locale string; kept as an English literal.
+                .label("History groups")
+                .gap(3.0)
+                .center_y()
+                // The tab strip must give way to the right-side Hide/Quit controls when the
+                // window narrows (e.g. the 520px detail/fixture breakpoint). Without elastic
+                // shrink the strip keeps its natural width and pushes Quit out of the viewport.
+                // `min_w(0)` + `shrink()` lets it compress; each tab keeps its role/label and its
+                // text truncates, so every tab (including F26 Favorite) remains reachable.
+                .min_w(0.0)
+                .shrink()
+                .children(FILTERS.iter().copied().map(|kind| {
+                    filter_tab(
+                        kind.as_str(),
+                        state.t(filter_label_key(kind)),
+                        state.active_filter == kind,
+                        filter_icon(kind),
+                        palette,
+                        move |s| s.set_filter(kind),
+                    )
+                })),
+        )
+        .child(el().key("m1-toolbar-spacer").grow(1.0))
+        .child(
+            text(format!("{count} · {source}"))
+                .key("m1-toolbar-count")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .shrink_by(0.0),
+        )
+        // Released BulkBar selection total (ClipboardCard.svelte:74-75 / bulk.svelte.ts:41):
+        // only painted while rows are checked, like the released bar, so the idle 520px toolbar
+        // keeps its fixed-width Hide/Quit controls. The count comes from the State-owned
+        // `selected_ids` set, the same set the batch Delete/Favorite/Restore buttons act on.
+        .child(if has_selection {
+            text(format!(
+                "{} {}",
+                state.selected_ids().len(),
+                state.t("storage.selected")
+            ))
+            .key("m1-toolbar-selected")
+            .font(type_::LABEL)
+            .color(palette.accent)
+            .shrink_by(0.0)
+        } else {
+            el().key("m1-toolbar-selected-hidden")
+        })
+        .child(secondary_button(
+            "m1-open-settings",
+            state.t("toolbar.settings"),
+            palette,
+            |state, _| {
+                if let Some(handle) = &state.settings_window {
+                    handle.open();
+                }
+            },
+        ))
+        .child(secondary_button(
+            "m1-open-float",
+            // "Quick" has no exact released locale string; kept as an English literal.
+            "Quick",
+            palette,
+            |state, _| {
+                if let Some(handle) = &state.float_window {
+                    handle.open();
+                }
+            },
+        ))
+        .child(theme_toggle_button(state, palette, system_dark))
+        // Preview/debug-only write controls moved out of the always-on action bar so the idle
+        // window matches Tauri's surface height. Keys, labels and callbacks are unchanged; they
+        // now share the already-crowded toolbar row and shrink with it at narrow widths.
+        .child(secondary_button(
+            "m2-switch",
+            state.t("storage.keyboardSwitchTab"),
+            palette,
+            |state, _| {
+                let result = state.toggle_preview();
+                state.report(result);
+            },
+        ))
+        .child(secondary_button(
+            "m2-capture",
+            state.t("storage.captureTab"),
+            palette,
+            |state, _| {
+                let result = state.capture_test();
+                state.report(result);
+            },
+        ))
+        .child(if state.active_filter == HistoryFilterKind::Recycle {
+            secondary_button(
+                "m2-delete-forever",
+                "Delete forever",
+                palette,
+                |state, _| {
+                    let _ = state.delete_permanently_selected();
+                },
+            )
+        } else {
+            el().key("m2-delete-forever-hidden")
+        })
+        .child(if state.active_filter == HistoryFilterKind::Recycle {
+            secondary_button(
+                "m2-empty-recycle",
+                "Empty recycle bin",
+                palette,
+                |state, _| {
+                    let _ = state.empty_recycle_bin();
+                },
+            )
+        } else {
+            el().key("m2-empty-recycle-hidden")
+        })
+        .child(
+            button(
+                "m1-hide",
+                state.t("keyboard.refHideWindow"),
+                palette,
+                |_, tx| tx.close_window(),
+            )
+            .h(24.0)
+            .px(8.0)
+            .shrink_by(0.0),
+        )
+        .child(
+            // "Quit" has no exact released locale string; kept as an English literal.
+            button("m1-quit", "Quit", palette, |_, tx| tx.quit())
+                .h(24.0)
+                .px(8.0)
+                .shrink_by(0.0),
+        )
+}
+
+fn filter_tab(
+    key_label: &'static str,
+    label: &'static str,
+    active: bool,
+    tab_icon: &'static Icon,
+    palette: Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(format!("m1-filter-{key_label}"))
+        .role("tab")
+        .label(label)
+        .checked(active)
+        .h(26.0)
+        .px(11.0)
+        .gap(3.0)
+        .center()
+        .radius(7.0)
+        // Tauri Toolbar.svelte: filters rest transparent and paint --hover-bg on hover; the
+        // active tab keeps a quiet neutral fill, with accent reserved for the "All" tab text.
+        .fill(if active {
+            palette.hover_bg
+        } else {
+            palette.card_bg
+        })
+        .hover_fill(palette.hover_bg)
+        .press_fill(palette.hover_bg)
+        .on_press(on_press)
+        .focusable(true)
+        // Shrink with the strip at narrow widths; the text truncates rather than hiding the tab.
+        .min_w(0.0)
+        .shrink()
+        // Tauri Toolbar.svelte:127-133 draws a 16pt AppIcon left of the caption. The glyph takes
+        // the same foreground as its caption (accent on the active tab, secondary otherwise),
+        // matching the released tint rather than the per-group fixed hues in the CSS: those hues
+        // are overridden by the active/hover colour rules. Keep the glyph rigid so only the text
+        // truncates at 520px; the El key remains `m1-filter-{as_str}`.
+        .child(
+            icon(tab_icon, 16.0)
+                .color(if active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                })
+                .shrink_by(0.0),
+        )
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(if active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                })
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FILTERS, filter_icon, filter_label_key};
+    use crate::HistoryFilterKind;
+
+    #[test]
+    fn filter_labels_use_dictionary_keys_without_changing_el_keys() {
+        // Every filter chip resolves to a real dictionary key, and its `as_str()` (the headless
+        // El key suffix) keeps its exact historical value — only the visible caption localizes.
+        // The strings.rs UTs cover EN/ZH values for every key; here we pin the wiring itself.
+        let cases = [
+            (HistoryFilterKind::All, "filter.all", "All", "全部"),
+            (HistoryFilterKind::Text, "filter.text", "Text", "文本"),
+            (HistoryFilterKind::Links, "filter.link", "Links", "链接"),
+            (HistoryFilterKind::Images, "filter.image", "Images", "图片"),
+            (HistoryFilterKind::Files, "filter.file", "Files", "文件"),
+            (
+                HistoryFilterKind::Favorite,
+                "filter.favorite",
+                "Favorite",
+                "收藏",
+            ),
+            (
+                HistoryFilterKind::Recycle,
+                "filter.deleted",
+                "Recycle",
+                "回收站",
+            ),
+        ];
+        for (kind, key, as_str, zh) in cases {
+            assert_eq!(filter_label_key(kind), key);
+            assert_eq!(kind.as_str(), as_str, "El key must not change");
+            assert_ne!(crate::strings::get("en", key), key, "EN arm missing");
+            assert_eq!(crate::strings::get("zh-CN", key), zh, "ZH arm drifted");
+        }
+    }
+
+    #[test]
+    fn filter_icon_names_and_bodies_are_unique_per_tab() {
+        // The seven toolbar tabs get one static SVG glyph each. `Icon::svg` is const, so no GPU
+        // work is needed to check the wiring: every tab must have a distinct icon name *and* a
+        // distinct body, otherwise two filters would render as the same shape. The El key
+        // (`m1-filter-{as_str}`) is pinned by the test above and must stay byte-stable.
+        let icons: Vec<_> = FILTERS.iter().copied().map(filter_icon).collect();
+        assert_eq!(icons.len(), 7);
+        for (i, a) in icons.iter().enumerate() {
+            assert!(!a.name.is_empty(), "filter icon needs a non-empty name");
+            assert!(
+                a.view_box().is_some(),
+                "filter icon needs a valid SVG viewBox"
+            );
+            for b in icons.iter().skip(i + 1) {
+                assert_ne!(a.name, b.name, "two filter tabs share an icon name");
+                assert_ne!(a.body, b.body, "two filter tabs share an icon body");
+            }
+        }
+    }
+}

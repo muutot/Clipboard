@@ -15,7 +15,7 @@ use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
 use rune::{El, ScrollSpec, Span, Tx, col, edit_access, el, row, text, text_input};
 
-use super::display_source;
+use super::search::display_source;
 use crate::State;
 use crate::palette::Palette;
 use crate::rich::{code_el, language_hint, markdown_el};

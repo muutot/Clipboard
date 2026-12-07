@@ -1,0 +1,290 @@
+//! Window chrome: the write-action bar, status bar and theme quick-switch.
+//!
+//! Split out of `view.rs` (§2.3 refactor). Everything here is view-shell logic that
+//! sits outside the search/filter/list/detail content columns.
+
+use rune::tok::type_;
+use rune::{El, el, row, text};
+
+use crate::State;
+use crate::palette::Palette;
+
+use super::widgets::{action_button, secondary_button};
+
+/// Whether the write-action bar is mounted. Released `BulkBar.svelte:29` mounts only when
+/// `selectedCount > 0`; the Rune preview also needs the bar while a detail is open, because its
+/// single-row Copy/Favorite/Delete/Restore callbacks live there. Idle windows render an empty
+/// placeholder so the root key set stays stable and the list reclaims the full 40pt height.
+pub(super) fn action_bar_visible(state: &State) -> bool {
+    !state.selected_ids().is_empty() || (state.detail_open && state.detail.is_some())
+}
+
+/// Write-action bar, mirroring the released app's BulkBar (`BulkBar.svelte:29-64`): mounted only
+/// while rows are selected (or a detail needs its single-row actions). It uses the released
+/// `input-bg` surface, top border, 8/14 padding, 30pt buttons and a trailing deselect control.
+/// Preview/debug-only controls (Switch DB / Capture / Delete forever / Empty recycle bin) live in
+/// the filter toolbar instead, so they never occupy the idle main area.
+pub(super) fn action_bar(state: &State, palette: Palette) -> El {
+    if !action_bar_visible(state) {
+        return el().key("m2-actions-hidden");
+    }
+    let has_selection = !state.selected_ids().is_empty();
+    row()
+        .key("m2-actions")
+        .w_full()
+        // BulkBar.svelte: padding 8px 14px + 30px buttons => 46pt high, not the old 40pt bar.
+        .h(46.0)
+        .px(14.0)
+        .py(8.0)
+        .gap(6.0)
+        .center_y()
+        .fill(palette.input_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_subtle)
+        .child(
+            text(format!(
+                "{} {}",
+                state.selected_ids().len(),
+                state.t("storage.selected")
+            ))
+            .key("m2-db")
+            .font(type_::LABEL)
+            .color(palette.text_secondary)
+            .shrink_by(0.0)
+            .truncate(),
+        )
+        .child(action_button(
+            "m2-copy",
+            state.t("card.copy"),
+            palette,
+            move |state, tx| {
+                if !has_selection {
+                    // Single-row path matches Enter / Ctrl+Shift+C: copy the open detail's text.
+                    if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
+                        tx.copy_then(text, |_: &mut State, _, _| {});
+                    }
+                } else {
+                    state.copy_selected_ids(tx);
+                }
+            },
+        ))
+        .child(action_button(
+            "m2-favorite",
+            state.t("card.favorite"),
+            palette,
+            move |state, _| {
+                if !has_selection {
+                    let result = state.toggle_favorite_selected();
+                    state.report(result);
+                } else {
+                    state.toggle_favorite_selected_ids();
+                }
+            },
+        ))
+        .child(action_button(
+            "m2-delete",
+            state.t("card.delete"),
+            palette,
+            move |state, _| {
+                if !has_selection {
+                    let result = state.delete_selected();
+                    state.report(result);
+                } else {
+                    state.delete_selected_ids();
+                }
+            },
+        ))
+        .child(action_button(
+            "m2-restore",
+            state.t("card.restore"),
+            palette,
+            move |state, _| {
+                if !has_selection {
+                    let result = state.restore_selected();
+                    state.report(result);
+                } else {
+                    state.restore_selected_ids();
+                }
+            },
+        ))
+        // F27 destructive actions live only in the filter toolbar now (agent-283 migration):
+        // mounting them here too would duplicate `m2-delete-forever` / `m2-empty-recycle` keys
+        // in one frame and trigger Rune duplicate-key warnings. The callbacks are unchanged there,
+        // so the Recycle view keeps both hard-delete actions reachable.
+        .child(el().key("m2-spacer").grow(1.0))
+        // Released BulkBar's trailing X: clear the selection without touching the open detail.
+        .child(
+            row()
+                .key("m2-deselect")
+                .role("button")
+                // "Deselect all" has no exact Rune preview dictionary arm yet; unreleased key.
+                .label("Deselect all")
+                .h(30.0)
+                .px(8.0)
+                .center()
+                .radius(6.0)
+                .border(1.0, palette.border_color)
+                .hover_fill(palette.hover_bg)
+                .on_press(|state: &mut State| state.clear_selected_ids())
+                .focusable(true)
+                .child(text("×").font(type_::TITLE).color(palette.text_muted)),
+        )
+}
+
+/// Footer mirroring `StatusBar.svelte`: a small live dot + runtime label on the left, a flexible
+/// status message in the middle, and the record count pinned to the right.
+pub(super) fn status_bar(state: &State, palette: Palette) -> El {
+    let (message, message_color) = if let Some(error) = &state.shortcut_status {
+        (format!("Shortcut conflict: {error}"), palette.danger)
+    } else if let Some(error) = &state.history_error {
+        (format!("Database: {error}"), palette.danger)
+    } else if let Some(action) = &state.last_action {
+        (action.clone(), palette.success)
+    } else {
+        (
+            // No exact released locale string for this shortcut hint; kept as an English literal.
+            "↑↓ navigate · Enter copies · Esc hides".to_owned(),
+            palette.text_muted,
+        )
+    };
+    row()
+        .key("m1-status")
+        .w_full()
+        .h(32.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .fill(palette.statusbar_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_subtle)
+        .child(
+            el().key("m1-status-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(palette.success)
+                .shadow(0.0, 4.0, palette.success.alpha(0.4)),
+        )
+        .child(
+            text("Rune preview · core connected")
+                .key("m1-status-runtime")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .shrink_by(0.6)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(message)
+                .key("m1-status-text")
+                .font(type_::LABEL)
+                .color(message_color)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(
+                state
+                    .t("status.recordCount")
+                    .replace("{count}", &state.rows.len().to_string()),
+            )
+            .key("m1-status-count")
+            .font(type_::LABEL)
+            .color(palette.text_faint)
+            .shrink_by(0.0),
+        )
+}
+
+/// Toolbar quick switch between the two built-in themes. Mirrors the released app's theme
+/// control but is intentionally runtime-only: it writes `config.general.theme` in memory so
+/// `State::palette()` repaints the next frame, and never calls the settings store's `save()`.
+/// Persistence stays owned by the settings window (see `SettingsState::save`); restarting the
+/// preview restores the theme the config file held at startup. The settings-window theme field reads a separate
+/// `SettingsStore`, so this write cannot desynchronise it — the two sources were never linked.
+/// `system`/`custom` resolve through the same `Palette::resolve` rules as the main view, so the
+/// label and the flip target always agree with what is actually painted.
+pub(super) fn theme_toggle_button(state: &State, palette: Palette, system_dark: bool) -> El {
+    let label = theme_label(&state.config.general.theme, system_dark);
+    let next = if theme_is_dark(&state.config.general.theme, system_dark) {
+        "light"
+    } else {
+        "dark"
+    };
+    secondary_button("m1-theme-toggle", label, palette, move |state, _| {
+        state.config.general.theme = next.to_owned();
+    })
+}
+
+/// Short toolbar caption for the effective theme. `dark`/`custom` paint dark and `light` paints
+/// light; `system` (and unknown values) follow the OS — all via `Palette::resolve`'s rules.
+pub(super) fn theme_label(theme: &str, system_dark: bool) -> &'static str {
+    if theme_is_dark(theme, system_dark) {
+        "Dark"
+    } else {
+        "Light"
+    }
+}
+
+pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" | "custom" => true,
+        "light" => false,
+        _ => system_dark,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{theme_is_dark, theme_label};
+
+    #[test]
+    fn theme_toggle_label_and_flip_match_palette_resolution() {
+        // Explicit themes mirror `Palette::resolve`: dark/custom are dark, light is light.
+        assert_eq!(theme_label("dark", false), "Dark");
+        assert_eq!(theme_label("custom", false), "Dark");
+        assert_eq!(theme_label("LIGHT", true), "Light");
+        // system and unknown values follow the OS, so the caption matches what is painted.
+        assert_eq!(theme_label("system", true), "Dark");
+        assert_eq!(theme_label("system", false), "Light");
+        assert_eq!(theme_label("", true), "Dark");
+        // The flip target is always the opposite of the effective theme.
+        assert!(theme_is_dark("dark", false));
+        assert!(!theme_is_dark("light", true));
+        assert!(theme_is_dark("system", true));
+        assert!(!theme_is_dark("system", false));
+    }
+
+    #[test]
+    fn action_bar_mount_predicate_matches_bulk_bar() {
+        // Released BulkBar.svelte:29 mounts only for selectedCount > 0. `State::placeholder_init`
+        // is private to main.rs, so view.rs tests pin the predicate through a lightweight fake
+        // state shape instead; the view itself calls `action_bar_visible(state)` unchanged.
+        struct FakeState {
+            selected: usize,
+            detail_open: bool,
+            detail: Option<()>,
+        }
+        // Mirror of the predicate expression (kept here because constructing a real State from
+        // view.rs would need a public fixture constructor outside the agreed single-file scope).
+        let visible = |s: &FakeState| s.selected > 0 || (s.detail_open && s.detail.is_some());
+        assert!(!visible(&FakeState {
+            selected: 0,
+            detail_open: false,
+            detail: None
+        }));
+        assert!(visible(&FakeState {
+            selected: 1,
+            detail_open: false,
+            detail: None
+        }));
+        assert!(visible(&FakeState {
+            selected: 0,
+            detail_open: true,
+            detail: Some(())
+        }));
+        assert!(!visible(&FakeState {
+            selected: 0,
+            detail_open: true,
+            detail: None
+        }));
+    }
+}
