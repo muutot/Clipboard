@@ -30,9 +30,11 @@ pub(super) fn commit_value(
     state.settings.values.set(field.id.clone(), value.clone());
     // F50: an appearance font slider drives the same `theme_pack.numbers` token that
     // `view::number_tokens` resolves at render time. The inventory value remains the control's
-    // persisted source of truth; the token is a second, validated view of the same edit. Only
-    // fields with a real `NumberTokens` slot are mapped (font.search has no token). A token write
-    // persists the whole settings store, so no separate `save()` is needed for mapped fields.
+    // persisted source of truth; the token is a second, validated view of the same edit. All six
+    // appearance font sliders — base, secondary, tiny, search, card-title and card-preview —
+    // map to a real `NumberTokens` slot via `crate::number_token_key`; the search slider also
+    // feeds `view::search::search_input_style`. A token write persists the whole settings store,
+    // so no separate `save()` is needed for mapped fields.
     let saved = if let (Some(number), Some(token_key)) =
         (value.as_f64(), crate::number_token_key(&field.id))
     {
@@ -165,6 +167,40 @@ pub(super) fn text_edit_row(
         )
 }
 
+/// Inventory field id for the F16 detail display mode. Its select writes the inventory value (so
+/// the control keeps rendering the chosen option) and mirrors it into `State.detail_display_mode`
+/// through `State::set_detail_display_mode`. Writing only the kebab inventory field would leave
+/// the layout dead: `view::detail::split_active_for` reads the State switch / camelCase key.
+const DETAIL_DISPLAY_MODE_FIELD: &str = "general.detail-display-mode";
+
+/// Advance one select field to its next option and commit it. Extracted from the editor closure so
+/// the option routing and the detail-display-mode State side effect are unit-testable. For every
+/// other select this is exactly the old cycle-and-commit behaviour (zero regression).
+fn advance_select(
+    state: &mut State,
+    schema: &clipboard_core::settings_inventory::FieldDef,
+) -> Option<String> {
+    if schema.options.is_empty() {
+        return None;
+    }
+    let current = state
+        .settings
+        .values
+        .get(&schema.id, &serde_json::json!(schema.options[0].clone()))
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let next = match schema.options.iter().position(|option| *option == current) {
+        Some(index) => schema.options[(index + 1) % schema.options.len()].clone(),
+        None => schema.options[0].clone(),
+    };
+    commit_value(state, schema, serde_json::Value::String(next.clone()));
+    if schema.id == DETAIL_DISPLAY_MODE_FIELD {
+        state.set_detail_display_mode(&next);
+    }
+    Some(next)
+}
+
 /// Build the control for one editable field. Each branch keeps the original key, label, styling,
 /// and handler clones; only the surrounding function boundary moved.
 pub(super) fn field_editor(
@@ -218,9 +254,6 @@ pub(super) fn field_editor(
         }
         "select" => {
             let current = value.as_str().unwrap_or("").to_owned();
-            let options = field.options.clone();
-            let id = id.clone();
-            let schema = schema.clone();
             row()
                 .key(format!("{id}-select"))
                 .role("button")
@@ -239,23 +272,7 @@ pub(super) fn field_editor(
                 .fill(rune::Color::TRANSPARENT)
                 .border(1.0, palette.border_color)
                 .on_press_tx(move |state: &mut State, _| {
-                    if options.is_empty() {
-                        return;
-                    }
-                    let current = state
-                        .settings
-                        .values
-                        .get(&id, &serde_json::json!(options[0].clone()))
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    let next = options
-                        .iter()
-                        .position(|option| *option == current)
-                        .map_or(options[0].clone(), |index| {
-                            options[(index + 1) % options.len()].clone()
-                        });
-                    commit_value(state, &schema, serde_json::Value::String(next));
+                    advance_select(state, &schema);
                 })
                 .child(text(current).font(type_::LABEL).color(palette.text_primary))
         }
@@ -618,6 +635,119 @@ mod tests {
         assert_ne!(parse_color_or("#ff0000", fallback), fallback);
     }
 
+    /// F16: the inventory `general.detail-display-mode` field must render through the real select
+    /// editor (not an `info`/`custom` badge), so a click can drive the authoritative State switch.
+    #[test]
+    fn detail_display_mode_field_routes_to_the_select_editor() {
+        use clipboard_core::settings_inventory::FieldDef;
+
+        let field = FieldDef {
+            id: DETAIL_DISPLAY_MODE_FIELD.into(),
+            label: "Detail Display Mode".into(),
+            description: String::new(),
+            control: "select".into(),
+            options: vec!["overlay".into(), "split".into()],
+            default: Some(serde_json::json!("overlay")),
+            keywords: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+        };
+        let scratch = crate::test_support::scratch("detail-mode-select-routing");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+
+        assert!(
+            field.is_editable(),
+            "the field must not take the info badge path"
+        );
+        let editor = field_editor(
+            &state,
+            &field,
+            &serde_json::json!("overlay"),
+            Palette::dark(),
+        );
+        assert_eq!(
+            editor.key_ref(),
+            Some("general.detail-display-mode-select"),
+            "the field must take the real select branch, not an info/custom placeholder"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F16: the select's onChange must call `State::set_detail_display_mode`, not just write the
+    /// kebab inventory field, or layout's `split_active_for` never sees the change. Also asserts
+    /// the option cycle wraps and other select fields have zero side effects on the layout switch.
+    #[test]
+    fn detail_display_mode_select_mirrors_into_state_and_persists_both_keys() {
+        use clipboard_core::settings_inventory::FieldDef;
+
+        let scratch = crate::test_support::scratch("detail-mode-select-state");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        let field = FieldDef {
+            id: DETAIL_DISPLAY_MODE_FIELD.into(),
+            label: "Detail Display Mode".into(),
+            description: String::new(),
+            control: "select".into(),
+            options: vec!["overlay".into(), "split".into()],
+            default: Some(serde_json::json!("overlay")),
+            keywords: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+        };
+        assert_eq!(state.detail_display_mode, "overlay");
+
+        // First click: overlay -> split. The inventory value keeps the control's display in sync
+        // while the State switch + camelCase key (what layout reads) move with it.
+        assert_eq!(advance_select(&mut state, &field).as_deref(), Some("split"));
+        assert_eq!(state.detail_display_mode, "split");
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get("general.detail-display-mode", &serde_json::json!("overlay")),
+            serde_json::json!("split")
+        );
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get("general.detailDisplayMode", &serde_json::json!("")),
+            serde_json::json!("split")
+        );
+
+        // Second click wraps back to overlay and clears the State switch again.
+        assert_eq!(
+            advance_select(&mut state, &field).as_deref(),
+            Some("overlay")
+        );
+        assert_eq!(state.detail_display_mode, "overlay");
+
+        // A different select field keeps the old cycle-and-commit path with no State side effect.
+        let other = FieldDef {
+            id: "layout.other-select".into(),
+            ..field.clone()
+        };
+        assert_eq!(advance_select(&mut state, &other).as_deref(), Some("split"));
+        assert_eq!(
+            state.detail_display_mode, "overlay",
+            "an unrelated select must not change the layout switch"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     /// F50: the appearance font slider write path must feed the exact `theme_pack.numbers` key
     /// that `view::number_tokens` reads, and `NumberTokens::apply` must turn that write into the
     /// effective render value. This exercises `commit_value` (not a synthetic `apply` call), so a
@@ -671,7 +801,8 @@ mod tests {
             .expect("apply number tokens");
         assert_eq!(tokens.font_size_card_title, 18.0);
 
-        // font.search has no NumberTokens slot: its commit must not write a dead token.
+        // font.search is now a real NumberTokens slot: its commit must write the exact apply key
+        // the search header reads, without disturbing the other slider's token.
         let search = FieldDef {
             id: "font.search".into(),
             label: "Search Font Size".into(),
@@ -683,14 +814,20 @@ mod tests {
         commit_value(&mut state, &search, serde_json::json!(22));
         assert_eq!(
             state.settings.theme_pack.numbers.get("font-size-search"),
-            None,
-            "unmapped slider must not create a dead token"
+            Some(&22.0),
+            "search slider writes the token the search header reads"
         );
         assert_eq!(
             state.settings.theme_pack.numbers.get("font-size-cardTitle"),
             Some(&18.0),
-            "unmapped slider must not disturb an existing token"
+            "search slider must not disturb an existing token"
         );
+        let mut tokens = NumberTokens::default();
+        tokens
+            .apply(&state.settings.theme_pack.numbers)
+            .expect("apply number tokens");
+        assert_eq!(tokens.font_size_search, 22.0, "round trip through apply");
+        assert_eq!(tokens.font_size_card_title, 18.0);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

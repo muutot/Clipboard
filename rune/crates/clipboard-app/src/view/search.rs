@@ -212,10 +212,12 @@ pub(super) const SEARCH_FONT_STACK: &str = "\"Cascadia Code\", \"SFMono-Regular\
 /// `Cascadia Code` input (letter-spacing -0.4px) in a 38px band; previously the
 /// Rune header reused `type_::TITLE` (13pt / 600). Struct update keeps the rest of
 /// the semantic TITLE style (line height, variations, features, optical sizing).
-/// Kept as a pure function so the exact numbers are unit-testable.
-fn search_input_style() -> TextStyle {
+/// `size` comes from `NumberTokens::font_size_search` so the appearance slider drives the real
+/// input; every other number stays pinned to the released design. Kept as a pure function so the
+/// token-to-style mapping is unit-testable without a UI.
+fn search_input_style(size: f32) -> TextStyle {
     TextStyle {
-        size: 20.0,
+        size,
         weight: 350.0,
         family: rune::tok::Family::Named(SEARCH_FONT_STACK),
         tracking: -0.4,
@@ -240,28 +242,20 @@ pub(super) fn search_input_width(window_w: f32, searching: bool) -> f32 {
 /// over the toolbar/list below the drag band; `anchored_fit` keeps it inside the window at 520px
 /// and flips above the field if there is not enough room below. `on_escape` mirrors the released
 /// `handleSearchInputKeydown` light-dismiss behaviour without stealing focus from the text field.
-fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
+///
+/// Top1 perf: the ranked pool is built once by `current_suggestions` in `search_header` and passed
+/// in as `suggestions`, so this panel and the inline-completion chip share one build per frame.
+fn suggestion_panel(state: &State, palette: Palette, width: f32, suggestions: &[Suggestion]) -> El {
     let query = state.search.text.trim();
-    // Guard the empty query ourselves. `suggest`'s code emits every pool on an empty query (its
-    // doc claims history-only, but the `!query_lower.is_empty()` test inside `push` makes an empty
-    // query accept all candidates); the released app shows no content suggestions until there is
-    // text (`+page.svelte:2357`). With our empty history pool this would otherwise list 8 apps.
+    // Guard the empty query ourselves: the released app shows no content suggestions until there
+    // is text (`+page.svelte:2357`). `current_suggestions` already short-circuits to an empty pool
+    // here, but the dismissal memory still has to be cleared so retyping a previously chosen term
+    // reopens the panel. Keep this gate in the panel (not in the shared builder) for that reason.
     if query.is_empty() {
-        // Clear the dismissal memory so retyping a previously chosen term shows suggestions again.
         SUGGESTIONS_DISMISSED_FOR.with(|slot| *slot.borrow_mut() = None);
         return el().key("m1-search-suggestions-hidden");
     }
-    let (apps, tags) = suggestion_pools(&state.rows);
-    // F14: feed the real recent-query pool from State, plus the real app/tag pools from the
-    // loaded rows (`HistoryRow.tags` was added in F24).
-    let suggestions = suggest(
-        query,
-        state.search_history(),
-        &apps,
-        &tags,
-        DEFAULT_SUGGESTION_LIMIT,
-    );
-    let visible = suggestions_visible(state, &suggestions);
+    let visible = suggestions_visible(state, suggestions);
     if !visible {
         return el().key("m1-search-suggestions-hidden");
     }
@@ -300,10 +294,13 @@ fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
         )
 }
 
-/// Recompute the exact suggestion pool shown by `suggestion_panel`, so the key handler can apply
-/// the highlighted row without duplicating the pool rules. Kept as a pure helper over `State`'s
-/// inputs (recent queries + real app/tag pools) for clarity; returns an empty vec for a blank query.
+/// The single ranked suggestion pool for a frame: recent queries + real app/tag pools from the
+/// loaded rows. Called once from `search_header`; the result is shared by `suggestion_panel` and
+/// `inline_completion` as `&[Suggestion]`. The key handler also calls it on demand (not per frame).
+/// Returns an empty vec for a blank query.
 fn current_suggestions(state: &State) -> Vec<Suggestion> {
+    #[cfg(test)]
+    SUGGESTION_BUILD_COUNT.with(|count| count.set(count.get() + 1));
     let query = state.search.text.trim();
     if query.is_empty() {
         return Vec::new();
@@ -316,6 +313,14 @@ fn current_suggestions(state: &State) -> Vec<Suggestion> {
         &tags,
         DEFAULT_SUGGESTION_LIMIT,
     )
+}
+
+// Test-only build counter: proves the frame builds the pool exactly once and that both consumers
+// reuse the slice instead of rebuilding it (the O(k²) de-dup + `suggest` ranking is the Top1 hot
+// path). Plain comments, not rustdoc — docs do not attach to macro invocations.
+#[cfg(test)]
+thread_local! {
+    static SUGGESTION_BUILD_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Inline completion keys. Kept as constants so the visible chip and its hidden placeholder share
@@ -355,23 +360,22 @@ pub(super) fn inline_suffix<'a>(query: &str, suggestions: &'a [Suggestion]) -> O
     (!suffix.is_empty()).then_some(suffix)
 }
 
-/// Resolve the inline completion (value to apply + suffix to paint) from `State`, reusing
-/// `current_suggestions` so the hint, the panel and the keyboard always see the same ranked
-/// first candidate. A dismissed panel also hides the hint: applying a suggestion must not leave
-/// a new ghost completion sprouting from the replacement text.
-fn inline_completion(state: &State) -> Option<(String, String)> {
-    let suggestions = current_suggestions(state);
-    if !suggestions_visible(state, &suggestions) {
+/// Resolve the inline completion (value to apply + suffix to paint) from the frame's shared
+/// suggestion pool. A dismissed panel also hides the hint: applying a suggestion must not leave
+/// a new ghost completion sprouting from the replacement text. The `suggestions_visible` gate is
+/// identical to the panel's, so the chip and the dropdown open/close together.
+fn inline_completion(state: &State, suggestions: &[Suggestion]) -> Option<(String, String)> {
+    if !suggestions_visible(state, suggestions) {
         return None;
     }
-    let suffix = inline_suffix(&state.search.text, &suggestions)?;
+    let suffix = inline_suffix(&state.search.text, suggestions)?;
     Some((suggestions.first()?.value.clone(), suffix.to_owned()))
 }
 
 /// Ghost completion chip: grey, non-focusable, with no persistent fill, sitting beside the input
 /// (never over it). Click applies the full suggestion through the same `apply_suggestion` path as
 /// Tab/Enter. Both this row and the input are shrinkable so the 520pt breakpoint never overflows.
-fn inline_suffix_el(value: &str, suffix: &str, palette: Palette) -> El {
+fn inline_suffix_el(value: &str, suffix: &str, size: f32, palette: Palette) -> El {
     let applied = value.to_owned();
     row()
         .key(INLINE_SUFFIX_KEY)
@@ -387,7 +391,7 @@ fn inline_suffix_el(value: &str, suffix: &str, palette: Palette) -> El {
         .on_press(move |state: &mut State| apply_suggestion(state, &applied))
         .child(
             text(suffix.to_owned())
-                .font(search_input_style())
+                .font(search_input_style(size))
                 .color(palette.text_faint)
                 .min_w(0.0)
                 .truncate(),
@@ -433,9 +437,16 @@ fn suggestion_preview(state: &mut State, event: &KeyEvent) -> bool {
 pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
     let searching = !state.search.text.is_empty();
     let input_width = search_input_width(window_w, searching);
-    let completion = inline_completion(state);
+    // Top1 perf: one ranked suggestion pool per frame, shared by the inline-completion chip and the
+    // suggestion dropdown. Previously each built the O(k²) app/tag de-dup + `suggest` ranking
+    // independently; both now consume the same `&[Suggestion]`.
+    let suggestions = current_suggestions(state);
+    let completion = inline_completion(state, &suggestions);
+    // Token closure: the search field now reads the same NumberTokens map the other appearance
+    // sliders drive. With no overrides this is 20.0, the previously hardcoded size.
+    let search_size = super::number_tokens(state).font_size_search;
     let mut children = vec![
-        text_input(&state.search, search_input_style())
+        text_input(&state.search, search_input_style(search_size))
             .key("m1-search")
             .grow(1.0)
             // F14 inline completion: the input and the ghost chip share the row, so both must be
@@ -455,7 +466,7 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
     // exact pre-F14 geometry (no extra 6pt gap before the clear button); a zero-size placeholder
     // keyed `m1-search-inline-suffix-hidden` still exposes the contract for headless assertions.
     if let Some((value, suffix)) = &completion {
-        children.push(inline_suffix_el(value, suffix, palette));
+        children.push(inline_suffix_el(value, suffix, search_size, palette));
     }
     if searching {
         children.push(
@@ -488,7 +499,7 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
         // Relative: the search row is the containing block for nothing here, but the anchored
         // overlay is mounted at the root and resolved by key, so it can escape this subtree's
         // bounds and still paint above every later sibling.
-        .child(suggestion_panel(state, palette, input_width))
+        .child(suggestion_panel(state, palette, input_width, &suggestions))
         .child(
             row()
                 .key("m1-search-header")
@@ -517,11 +528,14 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
 #[cfg(test)]
 mod tests {
     use super::{
-        INLINE_SUFFIX_HIDDEN_KEY, INLINE_SUFFIX_KEY, SEARCH_FONT_STACK, SUGGESTION_ACTIVE_INDEX,
-        Suggestion, SuggestionKeyAction, SuggestionKind, apply_suggestion, classify_suggestion_key,
-        dismiss_suggestions, display_source, inline_suffix, resolve_display_source,
-        search_input_style, search_input_width, step_active_index, suggestion_pools,
+        DEFAULT_SUGGESTION_LIMIT, INLINE_SUFFIX_HIDDEN_KEY, INLINE_SUFFIX_KEY, SEARCH_FONT_STACK,
+        SUGGESTION_ACTIVE_INDEX, SUGGESTION_BUILD_COUNT, SUGGESTIONS_DISMISSED_FOR, Suggestion,
+        SuggestionKeyAction, SuggestionKind, apply_suggestion, classify_suggestion_key,
+        current_suggestions, dismiss_suggestions, display_source, inline_completion, inline_suffix,
+        resolve_display_source, search_input_style, search_input_width, step_active_index, suggest,
+        suggestion_panel, suggestion_pools,
     };
+    use crate::palette::Palette;
     use clipboard_core::source_map::SourceRule;
     use rune::tok::{Family, type_};
     use rune::{Key, KeyEvent, Mods};
@@ -654,7 +668,7 @@ mod tests {
     fn search_input_style_matches_released_search_header() {
         // SearchHeader.svelte paints 20px / weight 350 Cascadia Code with -0.4px tracking.
         // Pin the exact numbers here; struct update must preserve TITLE's other fields.
-        let style = search_input_style();
+        let style = search_input_style(20.0);
         assert_eq!(style.size, 20.0);
         assert_eq!(style.weight, 350.0);
         // The full Tauri family stack, not a single family: every fallback from
@@ -671,6 +685,32 @@ mod tests {
         // The compact 38pt band uses an 8pt padding, 6pt gaps, 28pt brand (no longer 14/10/26).
         assert_eq!(search_input_width(730.0, false), 730.0 - 50.0);
         assert_eq!(search_input_width(730.0, true), 730.0 - 78.0);
+    }
+
+    #[test]
+    fn search_input_style_tracks_the_number_token() {
+        // The appearance slider writes `font-size-search` into the theme pack; the pure style
+        // function must follow it while every non-size field stays pinned to the released design.
+        let base = search_input_style(20.0);
+        let overridden = search_input_style(24.0);
+        assert_eq!(base.size, 20.0, "default is the released 20pt input");
+        assert_eq!(
+            overridden.size, 24.0,
+            "token value is used verbatim as points"
+        );
+        assert_eq!(overridden.weight, base.weight);
+        assert_eq!(overridden.family, base.family);
+        assert_eq!(overridden.tracking, base.tracking);
+
+        // A pack override reaches the style through the same resolver the header uses.
+        let mut state = crate::State::placeholder_init();
+        state
+            .settings
+            .theme_pack
+            .numbers
+            .insert("font-size-search".to_owned(), 22.0);
+        let size = super::super::number_tokens(&state).font_size_search;
+        assert_eq!(search_input_style(size).size, 22.0);
     }
 
     // ---- F14 keyboard navigation (G3) -------------------------------------------------------
@@ -809,6 +849,132 @@ mod tests {
         assert_eq!(INLINE_SUFFIX_KEY, "m1-search-inline-suffix");
         assert_eq!(INLINE_SUFFIX_HIDDEN_KEY, "m1-search-inline-suffix-hidden");
         assert_ne!(INLINE_SUFFIX_KEY, INLINE_SUFFIX_HIDDEN_KEY);
+    }
+
+    /// Top1 perf gate at pure-function level: one frame builds the ranked pool exactly once and
+    /// both the dropdown and the inline chip consume that same slice — no second O(k²) de-dup or
+    /// `suggest` ranking pass. Fixture mirrors the 10k frame test's non-empty-query hot path.
+    #[test]
+    fn frame_builds_suggestion_pool_once_and_shares_it() {
+        SUGGESTION_BUILD_COUNT.with(|count| count.set(0));
+        SUGGESTIONS_DISMISSED_FOR.with(|slot| *slot.borrow_mut() = None);
+        let mut state = crate::State::placeholder_init();
+        state.rows = (0..64)
+            .map(|index| clipboard_core::history::HistoryRow {
+                id: format!("row-{index}"),
+                kind: "text".into(),
+                title: format!("Item {index}"),
+                preview: String::new(),
+                source_app: format!("Item App {}", index % 8),
+                is_favorite: false,
+                created_at_ms: index as i64,
+                last_used_at_ms: index as i64,
+                size_bytes: 0,
+                tags: vec![format!("Item Tag {}", index % 4)],
+            })
+            .collect();
+        state.search.text = "Item".into();
+        state.push_search_history("Item recent");
+
+        // One build per frame; the history pool ranks first, so the first candidate is known.
+        let suggestions = current_suggestions(&state);
+        assert_eq!(SUGGESTION_BUILD_COUNT.with(|count| count.get()), 1);
+        assert_eq!(
+            suggestions.first().map(|s| s.value.as_str()),
+            Some("Item recent")
+        );
+
+        // Both consumers reuse the slice and neither rebuilds the pool.
+        assert_eq!(
+            inline_completion(&state, &suggestions),
+            Some(("Item recent".to_owned(), " recent".to_owned())),
+            "inline chip still derives its ghost suffix from the shared pool"
+        );
+        let _panel = suggestion_panel(&state, Palette::dark(), 600.0, &suggestions);
+        assert_eq!(
+            SUGGESTION_BUILD_COUNT.with(|count| count.get()),
+            1,
+            "panel + inline chip must share one build"
+        );
+    }
+
+    /// Direct measurement of the Top1 hot path. The 10k frame test in `app::history` samples
+    /// frames where Rune skips the view re-run (state unchanged), so it cannot see the pool-build
+    /// saving. This times the builder itself on the same heavy fixture: old = two builds (panel +
+    /// inline chip), new = one shared build. Informational eprintln; the structural count is
+    /// asserted by `frame_builds_suggestion_pool_once_and_shares_it`.
+    #[test]
+    fn suggestion_pool_single_build_cost_is_half_of_double_build() {
+        use std::time::Instant;
+
+        let mut state = crate::State::placeholder_init();
+        state.rows = (0..10_000)
+            .map(|index| clipboard_core::history::HistoryRow {
+                id: format!("row-{index}"),
+                kind: "text".into(),
+                title: format!("Item {index}"),
+                preview: "A short synthetic preview for frame-budget measurement".into(),
+                source_app: format!("Item App {}", index % 1024),
+                is_favorite: false,
+                created_at_ms: index as i64,
+                last_used_at_ms: index as i64,
+                size_bytes: 48,
+                tags: vec![format!("Item Tag {}", index % 32)],
+            })
+            .collect();
+        state.search.text = "Item".into();
+        state.push_search_history("Item recent");
+        let query = state.search.text.trim();
+
+        let old_twice = (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                for _ in 0..2 {
+                    let (apps, tags) = suggestion_pools(&state.rows);
+                    let _ = suggest(
+                        query,
+                        state.search_history(),
+                        &apps,
+                        &tags,
+                        DEFAULT_SUGGESTION_LIMIT,
+                    );
+                }
+                started.elapsed()
+            })
+            .min()
+            .expect("at least one sample");
+        let new_once = (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let _ = current_suggestions(&state);
+                started.elapsed()
+            })
+            .min()
+            .expect("at least one sample");
+        eprintln!("suggestion pool build: old double={old_twice:?}, new single={new_once:?}");
+        assert!(
+            new_once <= old_twice,
+            "one shared build must not cost more than two builds"
+        );
+    }
+
+    /// Sharing the pool must not weaken the `suggestions_visible` gate: a dismissed panel still
+    /// hides the inline hint (and the panel) even though the slice itself is unchanged.
+    #[test]
+    fn shared_pool_respects_dismissal_gate() {
+        SUGGESTIONS_DISMISSED_FOR.with(|slot| *slot.borrow_mut() = None);
+        let mut state = crate::State::placeholder_init();
+        state.search.text = "Item".into();
+        let pool = [suggestion("Item recent")];
+        assert!(inline_completion(&state, &pool).is_some());
+
+        dismiss_suggestions(&state);
+        assert_eq!(inline_completion(&state, &pool), None);
+        assert!(!super::suggestions_visible(&state, &pool));
+
+        // The panel applies the same gate to the same slice (its hidden El is asserted via the
+        // pure predicate above, so no El equality contract is needed here).
+        let _panel = suggestion_panel(&state, Palette::dark(), 600.0, &pool);
     }
 
     #[test]

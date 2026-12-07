@@ -91,12 +91,13 @@ const DIRECT_DELETE_KEY: &str = "storage.directDelete";
 const NUMBER_TOKENS_KEY: &str = "theme.numberTokens";
 
 /// Maps an appearance font-slider inventory id to the `NumberTokens::apply` key that the view's
-/// `number_tokens` reads at render time. Only fields with a real `NumberTokens` slot are mapped:
-/// `font.search` has no token, so the search slider intentionally stays a plain settings value.
+/// `number_tokens` reads at render time. All six font sliders now have a `NumberTokens` slot,
+/// including `font.search` (`font-size-search`); `font.family` is a select, not a number token.
 /// Keys are the exact kebab-prefixed strings in `tokens.rs::NumberTokens::apply`.
 fn number_token_key(field_id: &str) -> Option<&'static str> {
     match field_id {
         "font.base" => Some("font-size-base"),
+        "font.search" => Some("font-size-search"),
         "font.secondary" => Some("font-size-secondary"),
         "font.tiny" => Some("font-size-tiny"),
         "font.card-title" => Some("font-size-cardTitle"),
@@ -111,6 +112,7 @@ fn number_token_key(field_id: &str) -> Option<&'static str> {
 fn valid_number_token(key: &str, value: f32) -> bool {
     const KNOWN: &[&str] = &[
         "font-size-base",
+        "font-size-search",
         "font-size-secondary",
         "font-size-tiny",
         "font-size-cardTitle",

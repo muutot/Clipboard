@@ -13,13 +13,15 @@
 //! path still consumes `palette::Palette`, so these items are exercised by unit tests until the
 //! view switches over. Keep the allow scoped to this module rather than the whole crate.
 //!
-//! Contract-parity note (2026-12-06): of the eight `NumberTokens` fields, four
+//! Contract-parity note (2026-12-07): of the nine `NumberTokens` fields, four
 //! (`font_size_base`, `font_size_tiny`, `font_size_small`, `radius_panel`) are defined but not
-//! consumed by the Rune render path as of 2026-12-06. They are kept for contract parity with
-//! `src/app.css`: removing them would drop the documented CSS-variable contract and break
-//! theme-pack compatibility. No synthetic render consumption is added for them; F50's real
-//! bindings cover `font_size_secondary`, `font_size_card_title`, `font_size_card_preview` and
-//! `density`.
+//! consumed by the Rune render path. They are kept for contract parity with `src/app.css`:
+//! removing them would drop the documented CSS-variable contract and break theme-pack
+//! compatibility. No synthetic render consumption is added for them. Real bindings cover
+//! `font_size_secondary`, `font_size_card_title`, `font_size_card_preview`, `density` and
+//! `font_size_search` (which drives `view::search::search_input_style`). `radius_panel` remains
+//! unconsumed: its candidate surfaces are hardcoded 7pt corners in four separate widgets, so
+//! wiring only one would desynchronise them, and the render files are outside this change's scope.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -220,6 +222,10 @@ pub struct NumberTokens {
     /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
     /// parity with `src/app.css` (`--font-size-base`).
     pub font_size_base: f32,
+    /// Search-input font size in points. Drives `view::search::search_input_style`; the 20.0
+    /// default matches both the released `SearchHeader.svelte` 20px input and the `font.search`
+    /// inventory default, so an uncustomised pack renders exactly as before.
+    pub font_size_search: f32,
     pub font_size_secondary: f32,
     /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
     /// parity with `src/app.css` (`--font-size-tiny`).
@@ -242,6 +248,7 @@ impl Default for NumberTokens {
     fn default() -> Self {
         Self {
             font_size_base: 14.0,
+            font_size_search: 20.0,
             font_size_secondary: 11.0,
             font_size_tiny: 10.0,
             font_size_card_title: 13.0,
@@ -260,6 +267,7 @@ impl NumberTokens {
         for (name, value) in overrides {
             let target = match name.as_str() {
                 "font-size-base" => &mut self.font_size_base,
+                "font-size-search" => &mut self.font_size_search,
                 "font-size-secondary" => &mut self.font_size_secondary,
                 "font-size-tiny" => &mut self.font_size_tiny,
                 "font-size-cardTitle" => &mut self.font_size_card_title,
@@ -445,6 +453,45 @@ mod tests {
             numbers.apply(&overrides),
             Err(TokenError::InvalidNumber(_))
         ));
+    }
+
+    #[test]
+    fn font_size_search_default_matches_released_search_header() {
+        // SearchHeader.svelte paints a 20px input, the font.search inventory default is 20, and
+        // the old Rune style hardcoded 20.0. An uncustomised pack must render byte-for-byte as
+        // before — not inherit font_size_base's 14.0.
+        assert_eq!(NumberTokens::default().font_size_search, 20.0);
+    }
+
+    #[test]
+    fn number_tokens_applies_font_size_search_and_round_trips_through_a_pack() {
+        let mut numbers = NumberTokens::default();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("font-size-search".to_owned(), 24.0);
+        numbers.apply(&overrides).expect("apply");
+        assert_eq!(numbers.font_size_search, 24.0);
+        assert_eq!(numbers.font_size_base, 14.0, "unrelated token unchanged");
+
+        // The exact apply key survives a ThemePack serialize/deserialize round trip.
+        let pack = ThemePack {
+            name: "search".into(),
+            colors: BTreeMap::new(),
+            numbers: overrides,
+        };
+        let json = serde_json::to_string(&pack).expect("serialize");
+        let loaded: ThemePack = serde_json::from_str(&json).expect("deserialize");
+        let mut applied = NumberTokens::default();
+        applied.apply(&loaded.numbers).expect("apply loaded pack");
+        assert_eq!(applied.font_size_search, 24.0);
+
+        // Same finite/positive gate as every other number token: a bad value never overwrites.
+        let mut bad = BTreeMap::new();
+        bad.insert("font-size-search".to_owned(), 0.0);
+        assert!(matches!(
+            applied.apply(&bad),
+            Err(TokenError::InvalidNumber(_))
+        ));
+        assert_eq!(applied.font_size_search, 24.0);
     }
 
     #[test]

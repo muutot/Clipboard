@@ -12,11 +12,10 @@ use clipboard_core::ignored_apps::is_ignored;
 use crate::State;
 use crate::app::setup::now_ms;
 
-/// F25 demo rule set. Hard-coded on purpose: the preview has no rule editor and no rules
-/// persistence (`tags.autoTagRules` exists only in the release's SettingsStore), so this is a
-/// preview of the core rule engine, not the release feature. A real implementation would load
-/// the ordered, persisted rules and would hand source-app / kind conditions to the engine's
-/// caller; those conditions are not modelled here.
+/// F25 fallback rule set. Used only when the user has saved no auto-tag rules: the ordered user
+/// rules from `State::load_auto_tag_rules` take priority for both new captures and the Retag
+/// action. Keeping this set as the empty-list fallback preserves the original preview demo
+/// behaviour and its unit tests; source-app / kind conditions are still not modelled here.
 ///
 /// Semantics differ from the release on two counts, deliberately:
 ///   * `apply_rules` folds case (case-insensitive), while `src-tauri/src/tags/mod.rs:22-62`
@@ -33,11 +32,28 @@ fn demo_auto_tag_rules() -> Vec<TagRule> {
     ]
 }
 
-/// Applies the demo rules to `text` and attaches each tag to `id`. `add_tag` is `INSERT OR IGNORE`,
+/// The rules actually applied to preview text: the user's persisted rules when present, the
+/// demo set only when none were saved. Shared by `run_capture_with_source` and
+/// `State::retag_existing_history` so the two paths cannot drift.
+pub(crate) fn effective_auto_tag_rules(state: &State) -> Vec<TagRule> {
+    let rules = state.load_auto_tag_rules();
+    if rules.is_empty() {
+        demo_auto_tag_rules()
+    } else {
+        rules
+    }
+}
+
+/// Applies `rules` to `text` and attaches each tag to `id`. `add_tag` is `INSERT OR IGNORE`,
 /// so a repeated capture of the same id never duplicates an association. Kept as a shared helper
 /// so the production path and the F25 unit tests exercise the exact same code.
-fn auto_tag_capture(store: &WriteStore, id: &str, text: &str) -> Result<Vec<String>, String> {
-    let tags = apply_rules(text, &demo_auto_tag_rules());
+fn auto_tag_capture(
+    store: &WriteStore,
+    id: &str,
+    text: &str,
+    rules: &[TagRule],
+) -> Result<Vec<String>, String> {
+    let tags = apply_rules(text, rules);
     for tag in &tags {
         store.add_tag(id, tag).map_err(|error| error.to_string())?;
     }
@@ -217,10 +233,12 @@ impl State {
             },
             outcome.id
         );
-        // F25 preview wiring: tag the captured row with the hard-coded demo rules. `ensure_writable`
-        // already gates this write (ADR-06: never the released database). `add_tag` is
-        // `INSERT OR IGNORE`, so a reused id keeps its original associations without duplicates.
-        let tags = auto_tag_capture(store, &outcome.id, &text)?;
+        // F25 preview wiring: tag the captured row with the user's saved rules (demo rules only
+        // as the empty-list fallback). `ensure_writable` already gates this write (ADR-06: never
+        // the released database). `add_tag` is `INSERT OR IGNORE`, so a reused id keeps its
+        // original associations without duplicates.
+        let rules = effective_auto_tag_rules(self);
+        let tags = auto_tag_capture(store, &outcome.id, &text, &rules)?;
         if tags.is_empty() {
             status.push_str("; no auto-tags");
         } else {
@@ -516,7 +534,8 @@ mod tests {
 
         // Two calls through the same helper (the production path) must leave one association.
         for _ in 0..2 {
-            let tags = super::auto_tag_capture(store, &seeded, text).expect("tag capture");
+            let tags = super::auto_tag_capture(store, &seeded, text, &super::demo_auto_tag_rules())
+                .expect("tag capture");
             assert_eq!(tags, vec!["task"]);
         }
         let tags = store.tags(&seeded).expect("read tags");
@@ -526,7 +545,8 @@ mod tests {
         // `reused` branch also leaves the tag set unchanged.
         let reused = store.capture(text, "Notepad", false).expect("reuse");
         assert!(!reused.inserted && reused.id == seeded);
-        let _ = super::auto_tag_capture(store, &reused.id, text).expect("retag reused id");
+        let _ = super::auto_tag_capture(store, &reused.id, text, &super::demo_auto_tag_rules())
+            .expect("retag reused id");
         assert_eq!(store.tags(&seeded).expect("read tags"), vec!["task"]);
     }
 
@@ -1071,5 +1091,113 @@ mod tests {
             .expect("stats");
         assert_eq!(stats.total_items, 1);
         assert_eq!(stats.deleted_items, 0);
+    }
+
+    /// A saved user rule replaces the demo set even when it triggers on the same text: only the
+    /// user's tag is written, and the demo `task` tag is never added.
+    #[test]
+    fn user_auto_tag_rules_override_demo_on_capture() {
+        let scratch = test_support::scratch("auto-tag-user-override");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(
+            state.add_auto_tag_rule("TODO", "user-task", super::MatchKind::Contains),
+            "user rule persisted"
+        );
+        assert_eq!(state.load_auto_tag_rules().len(), 1);
+
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed capture writes");
+        let report = state.last_action.clone().expect("status");
+        assert!(
+            report.contains("auto-tagged: user-task"),
+            "user tag wins: {report}"
+        );
+        assert!(
+            !report.contains("auto-tagged: task"),
+            "demo tag is not emitted: {report}"
+        );
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.title.contains("TODO"))
+            .expect("TODO capture is listed");
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&row.id)
+            .expect("read tags");
+        assert_eq!(tags, vec!["user-task"], "only the user tag is persisted");
+    }
+
+    /// No user rules saved: capture falls back to the F25 demo rules, so the pre-existing preview
+    /// behaviour and its tests are preserved.
+    #[test]
+    fn empty_user_auto_tag_rules_fall_back_to_demo_on_capture() {
+        let scratch = test_support::scratch("auto-tag-empty-fallback");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(
+            state.load_auto_tag_rules().is_empty(),
+            "no user rules on a fresh store"
+        );
+
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed capture writes");
+        let report = state.last_action.clone().expect("status");
+        assert!(
+            report.contains("auto-tagged: task"),
+            "demo fallback still fires: {report}"
+        );
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.title.contains("TODO"))
+            .expect("TODO capture is listed");
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&row.id)
+            .expect("read tags");
+        assert_eq!(tags, vec!["task"], "demo tag is persisted on the row");
+    }
+
+    /// A user rule that does not match suppresses the demo rules completely: with user rules
+    /// present, the demo set is not merged back in.
+    #[test]
+    fn non_matching_user_rules_disable_demo_tags() {
+        let scratch = test_support::scratch("auto-tag-user-no-match");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.add_auto_tag_rule("never-matches", "unused", super::MatchKind::Contains));
+
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed capture writes");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|report| report.contains("no auto-tags")),
+            "demo TODO rule is disabled: {:?}",
+            state.last_action
+        );
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&state.rows[0].id)
+            .expect("read tags");
+        assert!(tags.is_empty(), "no demo tag leaked onto the row");
     }
 }

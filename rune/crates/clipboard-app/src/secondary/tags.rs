@@ -6,18 +6,40 @@ use rune::tok::type_;
 use rune::{El, col, edit_access, row, text, text_input};
 
 use super::cards::small_button;
+use super::fields::{PRESET_COLORS, parse_color_or};
 use super::info::{setting_card_with, tag_count_label};
 use crate::State;
 use crate::palette::Palette;
 
-/// F23: global tag inventory with rename/delete CRUD for the `tags.manage` placeholder.
+/// One clickable preset swatch in a tag's colour palette. Reuses the shared preset list and the
+/// appearance fields' `parse_color_or` helper, so a malformed preset can never panic the view.
+fn tag_color_swatch(key: String, tag: String, color: &'static str, palette: Palette) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Set tag colour to {color}"))
+        .w(18.0)
+        .h(18.0)
+        .center()
+        .radius(4.0)
+        .fill(parse_color_or(color, palette.accent))
+        .border(1.0, palette.border_color)
+        .hover_fill(palette.hover_bg)
+        .on_press(move |state: &mut crate::State| {
+            if let Err(error) = state.set_tag_color(&tag, Some(color)) {
+                state.last_action = Some(format!("recolour failed: {error}"));
+            }
+        })
+}
+
+/// F23: global tag inventory with rename/delete/recolour CRUD for the `tags.manage` placeholder.
 ///
 /// The released app's TagManagementSettingsPanel loads `listAllTags()` (one row per distinct tag,
 /// with rename/delete/colour actions) from the shared store. The Rune `State` owns the preview
-/// `WriteStore`, so this card reads `WriteStore::all_tags()` and mounts real rename/delete buttons
-/// backed by `WriteStore::rename_tag` / `delete_tag` through `State` wrappers (ADR-06 gated).
-/// Rename uses an inline `DraftEdit` form like the F05 rule editor; recolour remains a documented
-/// gap (the released per-tag colour picker has no preview store column exposed here).
+/// `WriteStore`, so this card reads `WriteStore::all_tags()` and mounts real rename/delete/recolour
+/// buttons backed by `WriteStore::rename_tag` / `delete_tag` / `set_tag_color` through `State`
+/// wrappers (ADR-06 gated). Rename uses an inline `DraftEdit` form like the F05 rule editor;
+/// recolouring uses the shared preset palette from `secondary/fields.rs` (plus a Clear action).
 pub(super) fn tags_manage_card(
     state: &State,
     field: &clipboard_core::settings_inventory::FieldDef,
@@ -78,44 +100,82 @@ pub(super) fn tags_manage_card(
         for tag in tags {
             let rename_tag = tag.clone();
             let delete_tag = tag.clone();
-            body = body.child(
-                row()
-                    .key(format!("tags-manage-row-{tag}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(tag)
-                            .font(type_::LABEL)
-                            .color(palette.text_primary)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(small_button(
-                        format!("tags-manage-rename-{rename_tag}"),
-                        "Rename",
-                        palette,
-                        move |state: &mut crate::State| {
-                            if let Err(error) = state.begin_tag_rename(&rename_tag) {
-                                state.last_action = Some(format!("rename failed: {error}"));
-                            }
-                        },
-                        false,
-                    ))
-                    .child(small_button(
-                        format!("tags-manage-delete-{delete_tag}"),
-                        "Delete",
-                        palette,
-                        move |state: &mut crate::State| {
-                            if let Err(error) = state.delete_tag_global(&delete_tag) {
-                                state.last_action = Some(format!("delete failed: {error}"));
-                            }
-                        },
-                        false,
-                    )),
-            );
+            let palette_tag = tag.clone();
+            let clear_tag = tag.clone();
+            // Keep the original row key stable; the palette is an extra child row so a long tag
+            // name plus three actions never has to compete with the swatches for horizontal space.
+            let entry = col()
+                .key(format!("tags-manage-entry-{tag}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .key(format!("tags-manage-row-{tag}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(tag.clone())
+                                .font(type_::LABEL)
+                                .color(palette.text_primary)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(small_button(
+                            format!("tags-manage-rename-{rename_tag}"),
+                            "Rename",
+                            palette,
+                            move |state: &mut crate::State| {
+                                if let Err(error) = state.begin_tag_rename(&rename_tag) {
+                                    state.last_action = Some(format!("rename failed: {error}"));
+                                }
+                            },
+                            false,
+                        ))
+                        .child(small_button(
+                            format!("tags-manage-delete-{delete_tag}"),
+                            "Delete",
+                            palette,
+                            move |state: &mut crate::State| {
+                                if let Err(error) = state.delete_tag_global(&delete_tag) {
+                                    state.last_action = Some(format!("delete failed: {error}"));
+                                }
+                            },
+                            false,
+                        )),
+                );
+
+            // Preset palette + Clear. Eight 18px swatches plus gaps fit inside a 520px settings
+            // card, so this row never overflows; the label text below still uses `wrap()`.
+            let mut palette_row = row()
+                .key(format!("tags-manage-colors-{tag}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y();
+            for (index, color) in PRESET_COLORS.iter().copied().enumerate() {
+                palette_row = palette_row.child(tag_color_swatch(
+                    format!("tags-manage-color-{tag}-{index}"),
+                    palette_tag.clone(),
+                    color,
+                    palette,
+                ));
+            }
+            palette_row = palette_row.child(small_button(
+                format!("tags-manage-color-clear-{tag}"),
+                "Clear",
+                palette,
+                move |state: &mut crate::State| {
+                    if let Err(error) = state.set_tag_color(&clear_tag, None) {
+                        state.last_action = Some(format!("clear tag colour failed: {error}"));
+                    }
+                },
+                false,
+            ));
+            body = body.child(entry.child(palette_row));
         }
     }
 
@@ -169,7 +229,7 @@ pub(super) fn tags_manage_card(
     }
 
     body = body.child(
-        text("Recolouring is not available in the preview. Tags on individual items are shown as chips in the detail view.")
+        text("Recolouring is supported in the preview: pick a preset swatch above to set a tag's colour, or Clear to restore the default. Tags on individual items are shown as chips in the detail view.")
             .font(type_::LABEL)
             .color(palette.text_faint)
             .min_w(0.0)

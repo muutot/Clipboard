@@ -68,6 +68,15 @@ pub(crate) fn run_export(
     Ok(())
 }
 
+/// ADR-06 hard gate for the pre-GUI API. `Paths::data_root()` is the preview's own root by
+/// construction (`PREVIEW_IDENTIFIER`, or the explicit `CLIPBOARD_RUNE_DATA_DIR` override), while
+/// `existing_data_root()` is the released app's read-only data. Comparing the two keeps a
+/// misconfigured override fail-closed. No `State` exists yet at this point, so this root check is
+/// the pre-GUI equivalent of the UI's `use_preview` condition.
+fn api_write_capable(paths: &Paths) -> bool {
+    paths.data_root() != paths.existing_data_root()
+}
+
 /// Runs the three env/arg early-exit modes that must precede every GUI side effect, in the same
 /// order as before: health API, headless export, then `--cli`. Returns `true` when the mode
 /// handled the launch and `main` must return; `false` means continue into the normal GUI path.
@@ -76,15 +85,34 @@ fn run_pre_gui_exits() -> bool {
     // Opt-in loopback API (see api.rs). Runs before every GUI side effect and diverges (`-> !`):
     // the API owns this process, so no window, tray, shortcut or single-instance lock is created.
     if std::env::var_os("CLIPBOARD_RUNE_API_HEALTH").is_some() {
-        // Same root a normal launch uses (honours CLIPBOARD_RUNE_DATA_DIR). `data_root` is where
-        // the preview's own writable store lives; the API opens it read-only per request via
-        // `HistoryReader::open_file` and never writes to the released app's database.
-        let data_root = Paths::for_current_executable().data_root().to_path_buf();
+        // Same root a normal launch uses (honours CLIPBOARD_RUNE_DATA_DIR). `data_root` is the
+        // preview's own store; `existing_data_root` is the released app's read-only database.
+        let paths = Paths::for_current_executable();
+        let data_root = paths.data_root().to_path_buf();
         let history_path = data_root
             .join("storage")
             .join("database")
             .join("clipboard.sqlite3");
-        api::serve_api(api::ApiData::new(history_path));
+        if api_write_capable(&paths) {
+            // ADR-06: only the preview root ever reaches `WriteStore`. It is opened once and
+            // shared across the API worker threads (it owns a Mutex<Connection>).
+            match WriteStore::open(&data_root) {
+                Ok(store) => api::serve_api(api::ApiData::with_write_capability(
+                    history_path,
+                    Some(Arc::new(store)),
+                    true,
+                )),
+                Err(error) => {
+                    eprintln!("clipboard-rune API preview store failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            // Defensive fail-closed branch: an override collapsing the preview root onto the
+            // released root must never be handed a write handle. Reads still work; the API's
+            // three write routes answer 403.
+            api::serve_api(api::ApiData::new(history_path));
+        }
     }
 
     // A headless export runs before every GUI side effect: no app id, no single-instance claim, no
@@ -407,5 +435,19 @@ mod tests {
         let stats: serde_json::Value = serde_json::from_slice(&stats_bytes).expect("stats is JSON");
         assert_eq!(stats["total_items"], 2);
         assert_eq!(stats["deleted_items"], 0);
+    }
+
+    /// ADR-06 gate evidence: the write handle is armed for the preview root and withheld the
+    /// moment an override makes the preview root collapse onto the released app's root.
+    #[test]
+    fn api_write_capability_is_preview_only_and_fails_closed() {
+        let scratch = test_support::scratch("api-write-gate");
+        let preview = Paths::resolve(Some(scratch.clone()), None);
+        assert_ne!(preview.data_root(), preview.existing_data_root());
+        assert!(api_write_capable(&preview));
+
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch));
+        assert_eq!(collapsed.data_root(), collapsed.existing_data_root());
+        assert!(!api_write_capable(&collapsed));
     }
 }

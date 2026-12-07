@@ -940,6 +940,72 @@ mod tests {
         assert_10k_frame_budget_with_numbers(overrides);
     }
 
+    /// Top 1 perf gate: the same 10k/16ms budget with a NON-EMPTY query and a heavy suggestion
+    /// fixture. The two variants above use an empty query (and blank source_app/tags), where both
+    /// suggestion-pool builds short-circuit, so they never exercise the real hot path in
+    /// `view/search.rs`: `suggestion_pools`' O(k²) case-insensitive de-dup plus `suggest`'s full
+    /// candidate normalize/fold/BTreeSet/sort. Distinct app/tag values keep that de-dup honest;
+    /// the "Item" prefix keeps every candidate in the ranked result set so the panel and inline
+    /// completion actually mount. Same 3 warm-up frames + fastest-of-7 as the base variant —
+    /// filtering scheduler jitter, not relaxing the 16ms contract.
+    fn assert_10k_nonempty_suggestion_frame_budget() {
+        use std::time::Instant;
+
+        use rune::{Env, Runtime};
+
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.rows = (0..10_000)
+            .map(|index| HistoryRow {
+                id: format!("row-{index}"),
+                kind: "text".into(),
+                title: format!("Item {index}"),
+                preview: "A short synthetic preview for frame-budget measurement".into(),
+                source_app: format!("Item App {}", index % 1024),
+                is_favorite: false,
+                created_at_ms: index as i64,
+                last_used_at_ms: index as i64,
+                size_bytes: 48,
+                tags: vec![format!("Item Tag {}", index % 32)],
+            })
+            .collect();
+        state.search.text = "Item".into();
+        state.push_search_history("Item recent");
+
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let fastest = (0..7)
+            .map(|_| {
+                let started = Instant::now();
+                runtime.frame(1.0 / 60.0);
+                started.elapsed()
+            })
+            .min()
+            .expect("at least one sample");
+        eprintln!("10k non-empty-query suggestion frame fastest: {fastest:?}");
+
+        assert!(
+            fastest.as_millis() < 16,
+            "the fastest of 7 sampled 10,000-row non-empty-query frames took {fastest:?}; the M1 budget is 16 ms"
+        );
+    }
+
+    #[test]
+    fn ten_thousand_rows_with_suggestion_query_stay_within_a_frame_budget() {
+        assert_10k_nonempty_suggestion_frame_budget();
+    }
+
     /// F51: entering the preview view fills the statistics snapshot with real whole-database
     /// counts and the preview DB file's byte length, both taken off the render path in `refresh()`.
     /// The released read-only view must never publish a preview-store count as its own.

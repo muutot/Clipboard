@@ -4,16 +4,26 @@
 //! tray, shortcut or single-instance side effect. It runs in its own process (`-> !`) and never
 //! touches the OS clipboard, the UI `State`, or the released build's writable database.
 //!
-//! Data access: [`ApiData`] carries the preview database path. Every read opens a fresh
-//! `HistoryReader::open_file` connection (`SQLITE_OPEN_READ_ONLY` + `query_only`), so no
-//! connection is shared with the UI and no write is ever issued here.
+//! Data access: [`ApiData`] carries the preview database path and, only when the root is the
+//! preview's own (ADR-06), a shared `Arc<WriteStore>` plus a `writable` gate. Every read opens a
+//! fresh `HistoryReader::open_file` connection (`SQLITE_OPEN_READ_ONLY` + `query_only`), so no
+//! connection is shared with the UI. Writes go only through the preview `WriteStore`; the released
+//! database is never given a write handle.
 //!
-//! Endpoints (all `GET` except the `OPTIONS` preflight):
+//! Endpoints (all `GET`/`DELETE`/`POST` except the `OPTIONS` preflight):
 //! - `GET /health` — `{"status":"ok"}`; token-exempt, still Host/Origin gated.
 //! - `GET /items?limit=&offset=` — live rows (`HistoryReader::list`).
 //! - `GET /items/deleted?limit=&offset=` — soft-deleted rows (`HistoryReader::list_deleted`).
 //! - `GET /search?q=&limit=` — text query (`HistoryReader::list(Some(q))`).
 //! - `GET /export[?format=json]` — export-shaped JSON assembled from read-only rows.
+//! - `DELETE /items/{id}` — `WriteStore::soft_delete` (into the preview recycle bin).
+//! - `DELETE /items/{id}/permanent` — `WriteStore::delete_permanently`, recycle-bin rows only.
+//! - `POST /items/{id}/restore` — `WriteStore::restore` (out of the preview recycle bin).
+//!
+//! The three write endpoints reuse the exact same token/Host/Origin gate, byte cap, connection
+//! budget, timeouts and response writer as the reads. Without a token every non-health route is
+//! a 404; with `writable = false` (the released-library shape) every write route is a 403 before
+//! any id is touched. Success is `200 {"changed":true}`, matching the released API contract.
 //!
 //! Security surface ported from the released `cli/api/http.rs` (contract §6 item 6): loopback
 //! bind, Host whitelist, Origin rejection, constant-time Bearer comparison, duplicate
@@ -21,7 +31,9 @@
 //! 2s / write 30s / total-read 10s budgets, `transfer-encoding` and duplicate `content-length`
 //! rejection, and `OPTIONS` 204. When no token is configured only `/health` is exposed.
 //!
-//! Honest boundaries: `POST /paste` needs the privacy gate, `POST /copy/{id}` needs the UI-thread
+//! Honest boundaries: the write endpoints mutate **only the preview store** (ADR-06); they do not
+//! write the released app's database and there is no UI-invalidation callback in this headless
+//! process. `POST /paste` needs the privacy gate, `POST /copy/{id}` needs the UI-thread
 //! clipboard writer, and `GET /stats` is outside the released 10-endpoint contract — none are
 //! implemented here. The export document is a read-only reconstruction, not
 //! `WriteStore::export_all()` byte-for-byte (it uses the 2048-char `preview` column in place of
@@ -38,7 +50,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clipboard_core::history::{HistoryReader, HistoryRow};
-use clipboard_core::history_write::{EXPORT_SCHEMA_VERSION, WriteStore};
+use clipboard_core::history_write::{EXPORT_SCHEMA_VERSION, WriteError, WriteStore};
 use serde::Serialize;
 
 const HEALTH_BODY: &str = "{\"status\":\"ok\"}";
@@ -57,29 +69,27 @@ const MAX_READ_DURATION: Duration = Duration::from_secs(10);
 const DEFAULT_PAGE_SIZE: u32 = 100;
 const PAGE_SIZE_LIMIT: u32 = 500;
 
-/// Data-layer handle accepted by [`serve_api`]. Only `history_path` is used by the read-only
-/// endpoints; the two write-capability fields are kept in scheme-A shape for the deferred P2
-/// write-endpoint batch (`soft_delete` / `delete_permanently` / `restore`) so adding those
-/// endpoints later needs no signature change.
+/// Data-layer handle accepted by [`serve_api`]. Reads use `history_path` only; the write fields
+/// are the ADR-06 capability gate. `run_pre_gui_exits` passes `None`/`false` unless the resolved
+/// data root is provably the preview's own root, in which case it opens a shared `WriteStore`.
 pub struct ApiData {
     pub(crate) history_path: PathBuf,
-    #[allow(dead_code)]
+    /// Shared preview store. `WriteStore` owns a `Mutex<Connection>` that recovers from poisoning,
+    /// so `Arc<WriteStore>` is safe to share across the per-connection worker threads.
     pub(crate) store: Option<Arc<WriteStore>>,
-    #[allow(dead_code)]
+    /// ADR-06 gate: write routes answer 403 unless this is `true` **and** `store` is `Some`.
     pub(crate) writable: bool,
 }
 
 impl ApiData {
     /// Preview-only, read-only configuration: no writable store is opened and the write gate
-    /// stays closed. This is the shape `run_pre_gui_exits` constructs from `data_root`.
+    /// stays closed. This is the shape used for the released data root.
     pub(crate) fn new(history_path: PathBuf) -> Self {
         Self::with_write_capability(history_path, None, false)
     }
 
-    /// Full scheme-A shape: carries an optional shared `WriteStore` and a `writable` gate so the
-    /// deferred P2 write-endpoint batch can be added without changing `serve_api`'s signature.
-    /// The current read-only build always passes `None` / `false`.
-    #[allow(dead_code)]
+    /// Full scheme-A shape. Only the preview root may pass `Some(store)` together with
+    /// `writable = true`; any other combination fails closed at dispatch time.
     pub(crate) fn with_write_capability(
         history_path: PathBuf,
         store: Option<Arc<WriteStore>>,
@@ -423,6 +433,9 @@ enum Route {
     Deleted { limit: u32, offset: usize },
     Search { query: String, limit: u32 },
     Export,
+    SoftDelete { id: String },
+    PermanentDelete { id: String },
+    Restore { id: String },
     NotFound,
 }
 
@@ -489,6 +502,28 @@ fn classify(request: &HttpRequest) -> Result<Route, HttpResponse> {
             }
             Ok(Route::Export)
         }
+        // Write routes keep the released API's path shape. `${id}` must be one clean segment;
+        // a trailing `/permanent` or `/restore` selects the more specific action.
+        ("DELETE", path) if path.starts_with("/items/") => {
+            let rest = &path["/items/".len()..];
+            match rest.strip_suffix("/permanent") {
+                Some(id) => Ok(Route::PermanentDelete {
+                    id: parse_path_id(id)?,
+                }),
+                None => Ok(Route::SoftDelete {
+                    id: parse_path_id(rest)?,
+                }),
+            }
+        }
+        ("POST", path) if path.starts_with("/items/") => {
+            let rest = &path["/items/".len()..];
+            let id = rest
+                .strip_suffix("/restore")
+                .ok_or_else(|| error_response(404, "endpoint not found"))?;
+            Ok(Route::Restore {
+                id: parse_path_id(id)?,
+            })
+        }
         _ => Ok(Route::NotFound),
     }
 }
@@ -533,6 +568,16 @@ fn decode_component(value: &str) -> Result<String, ()> {
     String::from_utf8(decoded).map_err(|_| ())
 }
 
+/// Decode one path-segment item id. A bad percent escape, an empty id, an embedded separator or
+/// a control character is a 400 — never a silently broadened match against the database.
+fn parse_path_id(raw: &str) -> Result<String, HttpResponse> {
+    let id = decode_component(raw).map_err(|_| error_response(400, "invalid item id encoding"))?;
+    if id.is_empty() || id.contains('/') || id.chars().any(|character| character.is_control()) {
+        return Err(error_response(400, "invalid item id"));
+    }
+    Ok(id)
+}
+
 /// Open one short-lived read-only connection and turn a query error into a 500. Never creates
 /// the database: a missing file is an error, not an empty result.
 fn with_reader<F>(data: &ApiData, query: F) -> HttpResponse
@@ -543,6 +588,44 @@ where
         Ok(reader) => query(&reader).unwrap_or_else(|error| error_response(500, &error)),
         Err(error) => error_response(500, &error.to_string()),
     }
+}
+
+/// ADR-06 gate plus store lookup for the three write routes. A missing store, a closed gate, or
+/// both answer 403 before the id is used — the released data root never reaches a `WriteStore`.
+fn with_writer<F>(data: &ApiData, write: F) -> HttpResponse
+where
+    F: FnOnce(&WriteStore) -> Result<HttpResponse, WriteError>,
+{
+    if !data.writable {
+        return error_response(403, "write endpoints are disabled for this database");
+    }
+    match data.store.as_deref() {
+        Some(store) => write(store).unwrap_or_else(write_error_response),
+        None => error_response(403, "write endpoints are disabled for this database"),
+    }
+}
+
+fn write_error_response(error: WriteError) -> HttpResponse {
+    match error {
+        WriteError::Missing(_) => error_response(404, "item not found"),
+        other => error_response(500, &other.to_string()),
+    }
+}
+
+fn changed_response() -> HttpResponse {
+    json_response(200, &serde_json::json!({ "changed": true }))
+}
+
+/// `DELETE /items/{id}/permanent` mirrors the released recycle-bin action: only a soft-deleted
+/// row is eligible, even though the core `delete_permanently` also accepts live rows. Membership
+/// is checked on a fresh read-only connection so no mutable state is shared with the UI.
+/// `list_deleted` is capped at 500 rows, the same bound the read-side recycle-bin endpoint uses.
+fn deleted_item_exists(data: &ApiData, id: &str) -> Result<bool, String> {
+    let reader = HistoryReader::open_file(&data.history_path).map_err(|error| error.to_string())?;
+    let rows = reader
+        .list_deleted(None, PAGE_SIZE_LIMIT)
+        .map_err(|error| error.to_string())?;
+    Ok(rows.iter().any(|row| row.id == id))
 }
 
 /// Serialize history rows with only the fields `HistoryRow` exposes. Callers fetch `limit+offset`
@@ -573,6 +656,15 @@ fn dispatch(data: &ApiData, request: &HttpRequest) -> HttpResponse {
         Ok(route) => route,
         Err(response) => return response,
     };
+    // Fail closed before any lookup or mutation. A token-less write request is already a 404 from
+    // `authorize`, so a closed gate here is the only way to reach a write route with a bad shape.
+    if matches!(
+        &route,
+        Route::SoftDelete { .. } | Route::PermanentDelete { .. } | Route::Restore { .. }
+    ) && (!data.writable || data.store.is_none())
+    {
+        return error_response(403, "write endpoints are disabled for this database");
+    }
     match route {
         Route::Options => response(204, "", Vec::new()),
         Route::Health => response(200, JSON_CT, HEALTH_BODY.as_bytes().to_vec()),
@@ -629,6 +721,25 @@ fn dispatch(data: &ApiData, request: &HttpRequest) -> HttpResponse {
             });
             let body = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
             Ok(response(200, JSON_CT, body))
+        }),
+        Route::SoftDelete { id } => with_writer(data, |store| {
+            store.soft_delete(&id)?;
+            Ok(changed_response())
+        }),
+        Route::PermanentDelete { id } => {
+            match deleted_item_exists(data, &id) {
+                Ok(true) => {}
+                Ok(false) => return error_response(404, "deleted item not found"),
+                Err(error) => return error_response(500, &error),
+            }
+            with_writer(data, |store| {
+                store.delete_permanently(&id)?;
+                Ok(changed_response())
+            })
+        }
+        Route::Restore { id } => with_writer(data, |store| {
+            store.restore(&id)?;
+            Ok(changed_response())
         }),
         Route::NotFound => error_response(404, "endpoint not found"),
     }
@@ -726,6 +837,27 @@ mod tests {
         store.capture("beta", "test", false).expect("capture beta");
         drop(store);
         ApiData::new(root.join("storage/database/clipboard.sqlite3"))
+    }
+
+    /// Seeded preview store with the ADR-06 gate open. The root is a scratch dir, never real
+    /// AppData; the ids let a test drive exactly the rows the API is about to mutate.
+    fn seeded_writable_data(tag: &str) -> (ApiData, String, String) {
+        let root = crate::test_support::scratch(tag);
+        let store = Arc::new(WriteStore::open(&root).expect("open preview store"));
+        let alpha = store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+        let beta = store.capture("beta", "test", false).expect("capture beta");
+        let data = ApiData::with_write_capability(
+            root.join("storage/database/clipboard.sqlite3"),
+            Some(store),
+            true,
+        );
+        (data, alpha.id, beta.id)
+    }
+
+    fn rows(body: &[u8]) -> Vec<serde_json::Value> {
+        serde_json::from_slice(body).expect("row array JSON")
     }
 
     #[test]
@@ -1026,6 +1158,218 @@ mod tests {
             dispatch(&missing, &request("GET", "/items", &[])).status,
             500,
             "a missing database is never an empty success"
+        );
+    }
+
+    #[test]
+    fn classify_routes_the_three_write_endpoints() {
+        assert_eq!(
+            classify(&request("DELETE", "/items/text-abc", &[])).expect("soft delete"),
+            Route::SoftDelete {
+                id: "text-abc".into()
+            }
+        );
+        assert_eq!(
+            classify(&request("DELETE", "/items/text-abc/permanent", &[])).expect("permanent"),
+            Route::PermanentDelete {
+                id: "text-abc".into()
+            }
+        );
+        assert_eq!(
+            classify(&request("POST", "/items/text-abc/restore", &[])).expect("restore"),
+            Route::Restore {
+                id: "text-abc".into()
+            }
+        );
+        assert_eq!(
+            classify(&request("POST", "/items/a%20b/restore", &[])).expect("decoded id"),
+            Route::Restore { id: "a b".into() }
+        );
+    }
+
+    #[test]
+    fn write_endpoints_soft_delete_restore_and_permanently_delete() {
+        let (data, alpha, _beta) = seeded_writable_data("api-write-lifecycle");
+
+        let soft = dispatch(&data, &request("DELETE", &format!("/items/{alpha}"), &[]));
+        assert_eq!(soft.status, 200);
+        assert_eq!(soft.body.as_slice(), b"{\"changed\":true}");
+        let deleted = dispatch(&data, &request("GET", "/items/deleted", &[]));
+        assert_eq!(deleted.status, 200);
+        assert!(
+            rows(&deleted.body).iter().any(|row| row["id"] == alpha),
+            "soft-deleted row must be in the recycle bin"
+        );
+
+        let restored = dispatch(
+            &data,
+            &request("POST", &format!("/items/{alpha}/restore"), &[]),
+        );
+        assert_eq!(restored.status, 200);
+        let live = dispatch(&data, &request("GET", "/items", &[]));
+        assert!(
+            rows(&live.body).iter().any(|row| row["id"] == alpha),
+            "restored row must be live again"
+        );
+
+        // Back into the bin, then hard-delete from there.
+        assert_eq!(
+            dispatch(&data, &request("DELETE", &format!("/items/{alpha}"), &[])).status,
+            200
+        );
+        let permanent = dispatch(
+            &data,
+            &request("DELETE", &format!("/items/{alpha}/permanent"), &[]),
+        );
+        assert_eq!(permanent.status, 200);
+        assert_eq!(permanent.body.as_slice(), b"{\"changed\":true}");
+        let deleted = dispatch(&data, &request("GET", "/items/deleted", &[]));
+        assert!(
+            rows(&deleted.body).iter().all(|row| row["id"] != alpha),
+            "a permanently deleted row must be gone"
+        );
+
+        for (method, target) in [
+            ("DELETE", "/items/no-such-id"),
+            ("DELETE", "/items/no-such-id/permanent"),
+            ("POST", "/items/no-such-id/restore"),
+        ] {
+            assert_eq!(
+                dispatch(&data, &request(method, target, &[])).status,
+                404,
+                "{target} with a missing row must be 404"
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_delete_rejects_a_live_row() {
+        let (data, alpha, _beta) = seeded_writable_data("api-write-perm-scope");
+        let attempted = dispatch(
+            &data,
+            &request("DELETE", &format!("/items/{alpha}/permanent"), &[]),
+        );
+        assert_eq!(
+            attempted.status, 404,
+            "only recycle-bin rows are eligible for permanent delete"
+        );
+        let live = dispatch(&data, &request("GET", "/items", &[]));
+        assert!(
+            rows(&live.body).iter().any(|row| row["id"] == alpha),
+            "a rejected permanent delete must leave the live row untouched"
+        );
+    }
+
+    #[test]
+    fn write_endpoints_require_a_bearer_token() {
+        let (_data, alpha, _beta) = seeded_writable_data("api-write-auth");
+        let targets = [
+            ("DELETE", format!("/items/{alpha}")),
+            ("DELETE", format!("/items/{alpha}/permanent")),
+            ("POST", format!("/items/{alpha}/restore")),
+        ];
+        let secret = b"top-secret";
+        for (method, target) in &targets {
+            let host = ("Host", "127.0.0.1:9");
+            assert_eq!(
+                authorize(&request(method, target, &[host]), None, 9)
+                    .expect("no token")
+                    .status,
+                404,
+                "no token means the write route does not exist"
+            );
+            assert_eq!(
+                authorize(
+                    &request(method, target, &[host, ("Authorization", "Bearer wrong")]),
+                    Some(secret),
+                    9
+                )
+                .expect("wrong token")
+                .status,
+                401
+            );
+            assert!(
+                authorize(
+                    &request(
+                        method,
+                        target,
+                        &[host, ("Authorization", "Bearer top-secret")]
+                    ),
+                    Some(secret),
+                    9
+                )
+                .is_none(),
+                "a valid token must reach the write route"
+            );
+        }
+    }
+
+    #[test]
+    fn write_endpoints_fail_closed_on_a_read_only_or_missing_store() {
+        let (data, alpha, _beta) = seeded_writable_data("api-write-readonly");
+        let targets = [
+            ("DELETE", format!("/items/{alpha}")),
+            ("DELETE", format!("/items/{alpha}/permanent")),
+            ("POST", format!("/items/{alpha}/restore")),
+        ];
+        // This is the exact shape the released data root receives: no store, gate closed.
+        let released_shape = ApiData::new(data.history_path.clone());
+        for (method, target) in &targets {
+            assert_eq!(
+                dispatch(&released_shape, &request(method, target, &[])).status,
+                403,
+                "released-library shape must never write"
+            );
+        }
+        // A half-open capability (gate on, no handle) is not enough either.
+        let half_open = ApiData::with_write_capability(data.history_path.clone(), None, true);
+        assert_eq!(
+            dispatch(
+                &half_open,
+                &request("DELETE", &format!("/items/{alpha}"), &[])
+            )
+            .status,
+            403
+        );
+        let live = dispatch(&data, &request("GET", "/items", &[]));
+        assert!(
+            rows(&live.body).iter().any(|row| row["id"] == alpha),
+            "no rejected request may have touched the preview store"
+        );
+    }
+
+    #[test]
+    fn write_endpoints_reject_bad_ids_and_unknown_routes() {
+        let (data, alpha, _beta) = seeded_writable_data("api-write-ids");
+        for target in ["/items/", "/items/%ZZ", "/items/a%2Fb", "/items/%00"] {
+            assert_eq!(
+                dispatch(&data, &request("DELETE", target, &[])).status,
+                400,
+                "{target} must fail closed"
+            );
+        }
+        assert_eq!(
+            dispatch(&data, &request("POST", &format!("/items/{alpha}"), &[])).status,
+            404,
+            "POST /items/{{id}} is not a route"
+        );
+        assert_eq!(
+            dispatch(
+                &data,
+                &request("GET", &format!("/items/{alpha}/restore"), &[])
+            )
+            .status,
+            404,
+            "restore is POST-only"
+        );
+        assert_eq!(
+            dispatch(
+                &data,
+                &request("DELETE", &format!("/items/{alpha}/restore"), &[])
+            )
+            .status,
+            400,
+            "a second separator is a bad id, not a delete"
         );
     }
 }

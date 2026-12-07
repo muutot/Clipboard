@@ -24,6 +24,25 @@ pub(crate) const DEFAULT_DETAIL_DISPLAY_MODE: &str = "overlay";
 /// F16: the split option of `general.detailDisplayMode` (`settings-inventory.json:518`).
 pub(crate) const SPLIT_DETAIL_DISPLAY_MODE: &str = "split";
 
+/// F67: preview-owned settings-store keys for the named theme-preset library. `theme.presetNames`
+/// is the ordered index; each pack is stored as a JSON value under `theme.presets.<name>`. Both are
+/// unknown to the 163-field inventory, which keeps unknown keys on `load()`
+/// (`settings_inventory.rs:127-146`), so they survive a restart without touching the released
+/// config (ADR-06).
+pub(crate) const THEME_PRESET_NAMES_KEY: &str = "theme.presetNames";
+pub(crate) const THEME_PRESET_PREFIX: &str = "theme.presets.";
+/// F67: `SettingsState` has no free-text name draft field (`main.rs:185-202`), so presets use
+/// three fixed slots. Each pair is (store name, button label).
+pub(crate) static THEME_PRESET_SLOTS: [(&str, &str); 3] = [
+    ("Preset 1", "Save → Preset 1"),
+    ("Preset 2", "Save → Preset 2"),
+    ("Preset 3", "Save → Preset 3"),
+];
+
+fn theme_preset_key(name: &str) -> String {
+    format!("{THEME_PRESET_PREFIX}{name}")
+}
+
 impl State {
     /// F58: marks the first-run welcome as seen and persists it under the preview data root.
     /// Both the in-memory `PreviewConfig.general.onboarding_completed` field (read by the root
@@ -214,18 +233,174 @@ impl SettingsState {
         tx.copy_then(json, |_: &mut State, _, _| {});
         self.theme_status = Some("exported to clipboard".into());
     }
+
+    /// F67: reads the ordered index defensively. A non-array index, non-string entries and blank
+    /// names are skipped so a hand-edited store cannot inject invalid slot names.
+    fn theme_preset_names(&self) -> Vec<String> {
+        self.values
+            .get(THEME_PRESET_NAMES_KEY, &serde_json::json!([]))
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// F67: saves (or overwrites) a named preset from a `ThemePack` and persists it through the
+    /// same atomic settings save as the other preview-owned keys. Selector-like colour values are
+    /// rejected exactly like `apply_theme_json`; failures are reported via `theme_status`.
+    pub(crate) fn save_theme_preset(&mut self, name: &str, pack: &ThemePack) -> bool {
+        if name.trim().is_empty() {
+            self.theme_status = Some("preset name cannot be empty".into());
+            return false;
+        }
+        if pack.colors.values().any(|value| value.starts_with(".")) {
+            self.theme_status = Some("rejected: selector-like value".into());
+            return false;
+        }
+        let Ok(value) = serde_json::to_value(pack) else {
+            self.theme_status = Some("preset rejected: non-finite number".into());
+            return false;
+        };
+        let mut names = self.theme_preset_names();
+        if !names.iter().any(|existing| existing == name) {
+            names.insert(0, name.to_owned());
+        }
+        self.values
+            .set(THEME_PRESET_NAMES_KEY, serde_json::json!(names));
+        self.values.set(theme_preset_key(name), value);
+        match self.save() {
+            Ok(()) => {
+                self.theme_status = Some(format!("saved preset {name}"));
+                true
+            }
+            Err(error) => {
+                self.theme_status = Some(format!("preset save failed: {error}"));
+                false
+            }
+        }
+    }
+
+    /// F67: saves the active pack into a fixed slot. The UI has no free-text name field, so this
+    /// is the entry point used by the preset Save buttons.
+    pub(crate) fn save_current_theme_preset(&mut self, name: &str) -> bool {
+        let pack = self.theme_pack.clone();
+        self.save_theme_preset(name, &pack)
+    }
+
+    /// F67: reads a named preset without touching state. Missing, corrupt or selector-like packs
+    /// resolve to `None` (fail-closed), so a bad value can never reach the renderer.
+    pub(crate) fn load_theme_preset(&self, name: &str) -> Option<ThemePack> {
+        if name.trim().is_empty() {
+            return None;
+        }
+        let value = self.values.values.get(&theme_preset_key(name))?;
+        let pack: ThemePack = serde_json::from_value(value.clone()).ok()?;
+        if pack.colors.values().any(|value| value.starts_with(".")) {
+            return None;
+        }
+        Some(pack)
+    }
+
+    /// F67: names of stored presets with a valid pack. The ordered index is read first, then any
+    /// `theme.presets.*` key missing from it is appended, so a partially hand-edited index stays
+    /// usable. Bad index entries and bad packs are skipped rather than offered to the user.
+    pub(crate) fn list_theme_presets(&self) -> Vec<String> {
+        let mut names = self.theme_preset_names();
+        for key in self.values.values.keys() {
+            if let Some(name) = key.strip_prefix(THEME_PRESET_PREFIX)
+                && !name.trim().is_empty()
+                && !names.iter().any(|existing| existing == name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.retain(|name| self.load_theme_preset(name).is_some());
+        names
+    }
+
+    /// F67: installs a named preset as the active pack and refreshes the JSON editor from it, so
+    /// the visible editor matches what `State::palette` will paint on the next frame.
+    pub(crate) fn apply_theme_preset(&mut self, name: &str) -> bool {
+        match self.load_theme_preset(name) {
+            Some(pack) => {
+                let json = serde_json::to_string_pretty(&pack).unwrap_or_else(|_| "{}".into());
+                self.theme_json = TextEdit::new(json);
+                self.theme_pack = pack;
+                self.theme_status = Some(format!("applied preset {name}"));
+                true
+            }
+            None => {
+                self.theme_status = Some(format!("preset {name} missing or invalid"));
+                false
+            }
+        }
+    }
+
+    /// F67: removes a preset from both its dedicated key and the index, then persists. Deleting a
+    /// missing name is a no-op on the values but still saves and reports the outcome.
+    pub(crate) fn delete_theme_preset(&mut self, name: &str) -> bool {
+        let remaining: Vec<String> = self
+            .theme_preset_names()
+            .into_iter()
+            .filter(|existing| existing != name)
+            .collect();
+        if remaining.is_empty() {
+            self.values.values.remove(THEME_PRESET_NAMES_KEY);
+        } else {
+            self.values
+                .set(THEME_PRESET_NAMES_KEY, serde_json::json!(remaining));
+        }
+        self.values.values.remove(&theme_preset_key(name));
+        match self.save() {
+            Ok(()) => {
+                self.theme_status = Some(format!("deleted preset {name}"));
+                true
+            }
+            Err(error) => {
+                self.theme_status = Some(format!("preset delete failed: {error}"));
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY, ONBOARDING_COMPLETED_KEY,
-        SPLIT_DETAIL_DISPLAY_MODE,
+        SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, theme_preset_key,
     };
-    use crate::State;
+    use crate::{State, ThemePack};
     use clipboard_core::{Paths, PreviewConfig};
     use rune::TextEdit;
     use std::path::PathBuf;
+
+    fn preset_state(scratch: &std::path::Path) -> (State, Paths) {
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        (
+            State::new(PreviewConfig::default(), String::new(), data_root, &paths),
+            paths,
+        )
+    }
+
+    fn sample_pack(name: &str) -> ThemePack {
+        ThemePack {
+            name: name.to_owned(),
+            colors: [("bg".to_owned(), "#112233".to_owned())]
+                .into_iter()
+                .collect(),
+            ..ThemePack::default()
+        }
+    }
 
     #[test]
     fn text_editor_is_reused_and_cleared_between_fields() {
@@ -544,6 +719,199 @@ mod tests {
             std::fs::read(&released_conf).expect("read released conf"),
             released_bytes,
             "ADR-06: the released config was not written"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F67: named presets save/overwrite in order, load back intact, and Apply installs the pack
+    /// and refreshes the JSON editor so the editor matches what the next frame will paint.
+    #[test]
+    fn theme_presets_save_load_list_and_apply() {
+        let scratch = crate::test_support::scratch("preset-save-load");
+        let (mut state, _paths) = preset_state(&scratch);
+        assert_eq!(
+            THEME_PRESET_SLOTS.map(|(name, _)| name),
+            ["Preset 1", "Preset 2", "Preset 3"],
+            "fixed slot names are the UI contract"
+        );
+        assert!(state.settings.list_theme_presets().is_empty());
+
+        let first = sample_pack("first");
+        let second = sample_pack("second");
+        assert!(state.settings.save_theme_preset("Preset 1", &first));
+        assert!(state.settings.save_theme_preset("Preset 2", &second));
+        assert_eq!(
+            state.settings.list_theme_presets(),
+            vec!["Preset 2".to_owned(), "Preset 1".to_owned()],
+            "newest slot first"
+        );
+        assert_eq!(
+            state.settings.load_theme_preset("Preset 1"),
+            Some(first.clone())
+        );
+
+        let mut edited = first.clone();
+        edited.name = "edited".to_owned();
+        assert!(state.settings.save_theme_preset("Preset 1", &edited));
+        assert_eq!(
+            state.settings.list_theme_presets(),
+            vec!["Preset 2".to_owned(), "Preset 1".to_owned()],
+            "overwriting a slot must not duplicate it"
+        );
+        assert_eq!(
+            state.settings.load_theme_preset("Preset 1"),
+            Some(edited.clone())
+        );
+
+        assert!(state.settings.apply_theme_preset("Preset 1"));
+        assert_eq!(state.settings.theme_pack, edited);
+        assert!(
+            state.settings.theme_json.text.contains("edited"),
+            "JSON editor refreshed from the applied preset"
+        );
+        assert_eq!(
+            state.settings.theme_status.as_deref(),
+            Some("applied preset Preset 1")
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F67: presets survive a restart and unknown keys do not trigger validate_store warnings.
+    #[test]
+    fn theme_presets_survive_reload_without_validation_warnings() {
+        let scratch = crate::test_support::scratch("preset-reload");
+        let (mut state, paths) = preset_state(&scratch);
+        let pack = sample_pack("kept");
+        assert!(state.settings.save_theme_preset("Preset 3", &pack));
+
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(
+            reloaded.settings.list_theme_presets(),
+            vec!["Preset 3".to_owned()]
+        );
+        assert_eq!(reloaded.settings.load_theme_preset("Preset 3"), Some(pack));
+        assert!(
+            reloaded.settings.theme_status.is_none(),
+            "unknown preset keys are kept by validate_store, so no drop warning"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F67: bad index entries, corrupt packs, selector-like packs and orphaned keys are all
+    /// skipped; only valid presets are listed and applied.
+    #[test]
+    fn theme_presets_skip_bad_index_entries_and_bad_packs() {
+        let scratch = crate::test_support::scratch("preset-bad-values");
+        let (mut state, _paths) = preset_state(&scratch);
+        let valid = sample_pack("valid");
+        assert!(state.settings.save_theme_preset("Preset 1", &valid));
+
+        state.settings.values.set(
+            THEME_PRESET_NAMES_KEY,
+            serde_json::json!(["Preset 1", 42, "Preset 2", "Preset 3"]),
+        );
+        state.settings.values.set(
+            theme_preset_key("Preset 2"),
+            serde_json::json!({ "name": "bad", "colors": 7 }),
+        );
+        state.settings.values.set(
+            theme_preset_key("Preset 3"),
+            serde_json::json!("not a pack"),
+        );
+        let mut selector = valid.clone();
+        selector.colors.insert("bg".to_owned(), ".cls".to_owned());
+        state.settings.values.set(
+            theme_preset_key("Preset 4"),
+            serde_json::to_value(&selector).expect("serialize selector pack"),
+        );
+        let orphan = sample_pack("orphan");
+        state.settings.values.set(
+            theme_preset_key("Preset 5"),
+            serde_json::to_value(&orphan).expect("serialize orphan pack"),
+        );
+
+        assert_eq!(
+            state.settings.list_theme_presets(),
+            vec!["Preset 1".to_owned(), "Preset 5".to_owned()],
+            "index order first, then prefix orphans; invalid packs excluded"
+        );
+        assert_eq!(state.settings.load_theme_preset("Preset 2"), None);
+        assert_eq!(state.settings.load_theme_preset("Preset 3"), None);
+        assert_eq!(state.settings.load_theme_preset("Preset 4"), None);
+        assert!(!state.settings.apply_theme_preset("Preset 2"));
+        assert_eq!(
+            state.settings.theme_status.as_deref(),
+            Some("preset Preset 2 missing or invalid")
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F67: deleting a preset removes both the dedicated key and the index entry, persists across
+    /// a restart, and invalid save input (blank name / selector-like colour) never reaches the
+    /// store.
+    #[test]
+    fn theme_presets_delete_persists_and_save_rejects_invalid_input() {
+        let scratch = crate::test_support::scratch("preset-delete");
+        let (mut state, paths) = preset_state(&scratch);
+        assert!(
+            state
+                .settings
+                .save_theme_preset("Preset 1", &sample_pack("kept"))
+        );
+        assert!(
+            state
+                .settings
+                .save_theme_preset("Preset 2", &sample_pack("other"))
+        );
+
+        assert!(state.settings.delete_theme_preset("Preset 1"));
+        assert_eq!(
+            state.settings.list_theme_presets(),
+            vec!["Preset 2".to_owned()]
+        );
+        assert_eq!(state.settings.load_theme_preset("Preset 1"), None);
+        assert!(
+            !state
+                .settings
+                .values
+                .values
+                .contains_key(&theme_preset_key("Preset 1"))
+        );
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(THEME_PRESET_NAMES_KEY, &serde_json::json!([])),
+            serde_json::json!(["Preset 2"])
+        );
+
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(
+            reloaded.settings.list_theme_presets(),
+            vec!["Preset 2".to_owned()],
+            "a restart must not resurrect the deleted slot"
+        );
+
+        let mut bad = sample_pack("bad");
+        bad.colors.insert("bg".to_owned(), ".selector".to_owned());
+        assert!(!state.settings.save_theme_preset("   ", &sample_pack("x")));
+        assert!(!state.settings.save_theme_preset("Preset 3", &bad));
+        assert_eq!(
+            state.settings.list_theme_presets(),
+            vec!["Preset 2".to_owned()],
+            "rejected saves leave the library unchanged"
         );
         let _ = std::fs::remove_dir_all(&scratch);
     }

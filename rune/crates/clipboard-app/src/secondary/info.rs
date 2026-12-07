@@ -459,11 +459,26 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
                 .wrap(),
         )
         .child(
-            text("Captures still use the hard-coded write.rs demo rules; applying edited rules to existing history is not wired in this preview.")
+            text("User rules are applied to new captures; use the Retag action to apply them to existing preview rows.")
                 .font(type_::LABEL)
                 .color(palette.text_faint)
                 .min_w(0.0)
                 .wrap(),
+        )
+        .child(
+            row()
+                .key("auto-tag-retag-row")
+                .w_full()
+                .min_w(0.0)
+                .child(small_button(
+                    "auto-tag-retag",
+                    "Retag preview rows",
+                    palette,
+                    |state: &mut crate::State| {
+                        let _ = state.retag_existing_history();
+                    },
+                    false,
+                )),
         );
     setting_card_with("auto-tag-rules-info", body, palette)
 }

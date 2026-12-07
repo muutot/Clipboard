@@ -100,6 +100,46 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> 
             tx.focus_when_shown("m5-detail-find-input", true);
             true
         }
+        // USER_GUIDE:89 — `/` and Ctrl/Cmd+K focus the search box (`m1-search` is the text_input
+        // key in view/search.rs:439). Rune consumes a bare printable `/` inside a focused
+        // TextEdit before App::on_key (runtime/input/keys.rs:108-139,148), so a typed slash is
+        // never stolen; the `detail_open` guard additionally keeps the modal detail overlay from
+        // losing focus to the field behind it when focus sits on a non-text control. Ctrl/Cmd+K
+        // is a non-printing chord (input_handles = false for Command('k')), so it is claimed
+        // everywhere, including from a focused editor or the detail overlay. Same Tx API and
+        // ordering as the Ctrl+F branch above (agent-255).
+        _ if (matches!(&event.key, Key::Text(text) if text == "/")
+            && event.mods == rune::Mods::default()
+            && !state.detail_open)
+            || event.is_command('k') =>
+        {
+            tx.focus_when_shown("m1-search", true);
+            true
+        }
+        // USER_GUIDE:88 — Alt+V is the "open / close float window" entry. The preview retains the
+        // float window's live handle in `State::float_window` (main.rs:283, populated at
+        // setup.rs:267), so this opens the same window the tray "Quick panel" item opens
+        // (the `"float"` arm above); `WindowHandle::open()` shows/restores/activates it. Alt+V
+        // arrives as `Key::Text("v")` with only `mods.alt` set — the same shape as the
+        // Alt+1..7 / Alt+←→ branches below — so the guard excludes Cmd/Ctrl/Logo chords
+        // (notably AltGr = Ctrl+Alt) to avoid stealing those. Only the *show* half is bound:
+        // Rune's `WindowHandle` exposes no visibility query, so a real open/close toggle needs a
+        // State flag that lives in main.rs (out of this file's scope), and the global any-app
+        // registration likewise lives in main.rs; this is the main-window key path only. The
+        // chord is claimed unconditionally so it cannot fall through to Rune; `.open()` runs
+        // whenever the handle exists (always in the built app, `None` only in bare test States).
+        Key::Text(ref text)
+            if text == "v"
+                && event.mods.alt
+                && !event.mods.cmd
+                && !event.mods.ctrl
+                && !event.mods.logo =>
+        {
+            if let Some(window) = &state.float_window {
+                window.open();
+            }
+            true
+        }
         // F31: Escape peels one layer at a time — detail overlay, then multi-selection, then
         // the active list filter, and only on a completely pristine main view closes the window.
         // The detail overlay's own `on_escape` (view.rs detail_overlay) also calls close_detail,
@@ -615,6 +655,120 @@ mod tests {
             on_key(&mut state, &command_key('f', true), &mut tx),
             "mods.shift does not affect is_command matching"
         );
+    }
+
+    /// USER_GUIDE:89 — `/` and Ctrl/Cmd+K are the "focus search" chords. The slash is guarded by
+    /// bare modifiers and a closed detail overlay so typing in an editor (or while the modal
+    /// detail panel is up with focus on a non-text control) is never stolen; Ctrl/K is
+    /// non-printing and stays claimable in both places.
+    #[test]
+    fn on_key_focus_search_chords_claim_and_do_not_steal_typed_slash() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let mut tx = rune::Tx::default();
+        let slash = KeyEvent {
+            key: Key::Text("/".into()),
+            mods: rune::Mods::default(),
+        };
+
+        // Bare `/` on the main view claims the chord, as does Ctrl/Cmd+K (agent-255's Tx API).
+        assert!(on_key(&mut state, &slash, &mut tx));
+        assert!(on_key(&mut state, &command_key('k', false), &mut tx));
+
+        // With the detail overlay open, `/` must not yank focus out of the modal; Ctrl+K still
+        // claims because it is an explicit non-printing focus-search chord.
+        state.detail_open = true;
+        assert!(
+            !on_key(&mut state, &slash, &mut tx),
+            "slash in detail overlay"
+        );
+        assert!(
+            on_key(&mut state, &command_key('k', false), &mut tx),
+            "Ctrl+K from detail overlay"
+        );
+        state.detail_open = false;
+
+        // A modified slash is somebody else's chord / IME output; a plain letter is typed text.
+        let alt_slash = KeyEvent {
+            key: Key::Text("/".into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        let shift_slash = KeyEvent {
+            key: Key::Text("/".into()),
+            mods: rune::Mods {
+                shift: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(!on_key(&mut state, &alt_slash, &mut tx));
+        assert!(!on_key(&mut state, &shift_slash, &mut tx));
+        assert!(
+            !on_key(
+                &mut state,
+                &KeyEvent {
+                    key: Key::Text("k".into()),
+                    mods: rune::Mods::default(),
+                },
+                &mut tx
+            ),
+            "typed k is not a chord"
+        );
+    }
+
+    /// USER_GUIDE:88 — Alt+V is the float-window entry. The chord is claimed unconditionally
+    /// (production always has `State::float_window` set at setup.rs:267; `.open()` is the same path
+    /// the tray "Quick panel" item uses). Bare `v`, Ctrl/Cmd+V, AltGr (Ctrl+Alt+V) and other
+    /// Alt+letters must not be captured.
+    #[test]
+    fn on_key_alt_v_claims_float_entry_without_stealing_other_chords() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let mut tx = rune::Tx::default();
+        let alt_v = KeyEvent {
+            key: Key::Text("v".into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(on_key(&mut state, &alt_v, &mut tx), "Alt+V claimed");
+
+        // Bare v is typed text; Ctrl/Cmd+V is Rune's paste (deliberately unbound here); Ctrl+Alt
+        // is AltGr and must insert; another Alt letter is not ours.
+        assert!(!on_key(
+            &mut state,
+            &KeyEvent::from(Key::Text("v".into())),
+            &mut tx
+        ));
+        assert!(!on_key(&mut state, &command_key('v', false), &mut tx));
+        let altgr_v = KeyEvent {
+            key: Key::Text("v".into()),
+            mods: rune::Mods {
+                alt: true,
+                ctrl: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(!on_key(&mut state, &altgr_v, &mut tx));
+        let alt_w = KeyEvent {
+            key: Key::Text("w".into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(!on_key(&mut state, &alt_w, &mut tx));
     }
 
     #[test]

@@ -226,9 +226,11 @@ impl State {
     // `SettingsState::save`'s atomic temp-file rename. A malformed stored value is skipped, never
     // guessed, so a hand-edited settings file cannot inject a broken rule.
     //
-    // Honest boundary: this is rule CRUD + persistence only. Capture-time tagging still uses the
-    // hard-coded demo rules in `app/write.rs`, and applying edited rules to existing history is
-    // not wired here — both need files outside this change.
+    // Capture-time tagging now consumes `app::write::effective_auto_tag_rules`, which prefers the
+    // persisted rules saved here and falls back to the demo set only when the user has saved none;
+    // `retag_existing_history` below applies the same rules to the preview's existing live rows.
+    // Free-text editing of a single rule is still not offered — the card uses fixed presets because
+    // two extra State-owned `DraftEdit` fields (main.rs) are out of scope.
 
     /// Returns the ordered rules from the settings store. The preview mirror wins because it is
     /// the key that survives `SettingsState::load`; the release-shaped key is the fallback so a
@@ -286,6 +288,106 @@ impl State {
                 false
             }
         }
+    }
+
+    /// Re-applies the effective auto-tag rules (saved user rules, demo only when none are saved)
+    /// to every live row of the preview's **own** database. Ids come from `WriteStore::list_live`;
+    /// each row's full text is read through a read-only `HistoryReader` on the preview path and
+    /// passed to the pure core engine. `add_tag` is `INSERT OR IGNORE`, so a second run cannot
+    /// duplicate an association (idempotent). ADR-06: `ensure_writable` refuses the released
+    /// read-only database before any tag write is attempted. Returns the number of live rows for
+    /// which at least one rule matched — a row with no matching rule is left untouched and not
+    /// counted. Reported through `last_action` and refreshed like the other write actions.
+    pub(crate) fn retag_existing_history(&mut self) -> Result<u32, String> {
+        let result = self.retag_existing_history_inner();
+        match &result {
+            Ok(count) => {
+                self.last_action = Some(format!("retagged {count} preview row(s) with user rules"));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// Immutable half of [`Self::retag_existing_history`] so the store borrow ends before the
+    /// public method writes `last_action` and refreshes.
+    fn retag_existing_history_inner(&self) -> Result<u32, String> {
+        let store = self.ensure_writable()?;
+        let rules = crate::app::write::effective_auto_tag_rules(self);
+        let ids = store.list_live().map_err(|error| error.to_string())?;
+        let reader = clipboard_core::history::HistoryReader::open_file(&self.preview_database_path)
+            .map_err(|error| error.to_string())?;
+        let mut tagged_rows = 0u32;
+        for id in ids {
+            let Some(detail) = reader.detail(&id).map_err(|error| error.to_string())? else {
+                continue;
+            };
+            let tags = clipboard_core::auto_tag::apply_rules(&detail.text, &rules);
+            for tag in &tags {
+                store.add_tag(&id, tag).map_err(|error| error.to_string())?;
+            }
+            if !tags.is_empty() {
+                tagged_rows += 1;
+            }
+        }
+        Ok(tagged_rows)
+    }
+}
+
+impl State {
+    // ---- F23 second round: global tag colour (settings → tags.manage) ------------------------
+    //
+    // Kept in this module per the round-2 ownership split; Rust `impl` blocks are crate-wide, so
+    // the UI calls the same `State::set_tag_color` as the rename/delete wrappers in `app/tags.rs`.
+    // Like those wrappers, every write goes through `ensure_writable` (ADR-06: never the released
+    // read-only database) and reports the affected `tags` registry row count through `last_action`.
+    // Colour-format validation itself lives in the core `WriteStore::set_tag_color`.
+
+    /// Sets or clears the colour of a global tag in the preview store. `None` (or a blank string)
+    /// restores the default; `Some("#RRGGBB")` or a predefined colour name is validated by core.
+    /// Refuses in the released read-only view before touching the database.
+    pub(crate) fn set_tag_color(&mut self, tag: &str, color: Option<&str>) -> Result<u32, String> {
+        let result = self.ensure_writable().and_then(|store| {
+            store
+                .set_tag_color(tag, color)
+                .map_err(|error| error.to_string())
+        });
+        match &result {
+            Ok(changed) => {
+                let value = color.unwrap_or("default");
+                self.last_action =
+                    Some(format!("recoloured tag {tag} to {value}: {changed} tag(s)"));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        result
+    }
+}
+
+impl State {
+    // ---- F24 second round: tag-chip context-menu routing ------------------------------------
+    //
+    // A Rune popup menu has no text field, so the chip's `Rename tag` item hands the name to the
+    // existing inline rename form in `secondary::tags.rs` instead of painting a fake editor inside
+    // the chip. The ADR-06 gate is delegated to `begin_tag_rename`; opening the settings window is
+    // a no-op in headless tests (no handle), so the routing is testable without a GPU.
+
+    /// Seeds the global-tag rename draft for `tag`, navigates the settings window to the `tags`
+    /// registry section and opens it. Refuses in the released read-only view before either the
+    /// draft or the navigation changes, via `begin_tag_rename`'s `ensure_writable` gate.
+    pub(crate) fn open_tag_rename_in_settings(&mut self, tag: &str) -> Result<(), String> {
+        self.begin_tag_rename(tag)?;
+        let section = clipboard_core::settings_registry::sections()
+            .iter()
+            .position(|entry| entry.id == "tags")
+            .unwrap_or(0);
+        self.settings.section = section;
+        if let Some(handle) = &self.settings_window {
+            handle.open();
+        }
+        self.last_action = Some(format!("rename tag {tag} in Settings → Tags"));
+        Ok(())
     }
 }
 
@@ -599,6 +701,221 @@ mod tests {
                 .values
                 .contains_key(AUTO_TAG_RULES_KEY),
             "read-only inventory key is dropped on load (evidence for the mirror)"
+        );
+    }
+
+    /// Retag applies the saved user rules to every live preview row and is idempotent: a second run
+    /// re-applies the same rules, but `INSERT OR IGNORE` keeps one association per row and tag.
+    #[test]
+    fn retag_existing_history_applies_user_rules_and_is_idempotent() {
+        let scratch = test_support::scratch("auto-tag-retag");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        // Scope the immutable store borrow so the rule CRUD below can take `&mut state`.
+        let (todo, link, neutral) = {
+            let store = state.store.as_ref().expect("preview store");
+            (
+                store
+                    .capture("TODO: retag me", "test", false)
+                    .expect("todo row")
+                    .id,
+                store
+                    .capture("see https://example.com", "test", false)
+                    .expect("link row")
+                    .id,
+                store
+                    .capture("nothing relevant", "test", false)
+                    .expect("neutral row")
+                    .id,
+            )
+        };
+        // With a user rule saved, the demo set is *not* merged in: the `https://` row stays clean.
+        assert!(state.add_auto_tag_rule("TODO", "user-task", MatchKind::Contains));
+
+        let first = state.retag_existing_history().expect("retag");
+        assert_eq!(first, 1, "only the TODO row matched the user rule");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|report| report.contains("retagged 1")),
+            "reported: {:?}",
+            state.last_action
+        );
+        {
+            let store = state.store.as_ref().expect("preview store");
+            assert_eq!(store.tags(&todo).expect("tags"), vec!["user-task"]);
+            assert!(
+                store.tags(&link).expect("tags").is_empty(),
+                "demo link rule is suppressed by user rules"
+            );
+            assert!(store.tags(&neutral).expect("tags").is_empty());
+        }
+
+        let second = state.retag_existing_history().expect("retag again");
+        assert_eq!(
+            second, 1,
+            "the same row is reported on the idempotent rerun"
+        );
+        let store = state.store.as_ref().expect("preview store");
+        assert_eq!(
+            store.tags(&todo).expect("tags"),
+            vec!["user-task"],
+            "no duplicate association"
+        );
+        assert_eq!(
+            store.all_tags().expect("all tags"),
+            vec!["user-task"],
+            "global inventory still holds one tag"
+        );
+    }
+
+    /// ADR-06: retag in the released read-only view refuses before any tag write, reports the
+    /// error through `last_action`, and leaves both the released fixture and the preview store
+    /// byte-for-byte untouched.
+    #[test]
+    fn retag_existing_history_refuses_read_only_view() {
+        let scratch = test_support::scratch("auto-tag-retag-readonly");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(!state.use_preview, "starts in the released read-only view");
+        let released_db = scratch.join("released.sqlite3");
+        std::fs::write(&released_db, b"released fixture bytes").expect("write released fixture");
+        state.database_path = released_db.clone();
+        let before = std::fs::read(&released_db).expect("read fixture");
+
+        let error = state
+            .retag_existing_history()
+            .expect_err("read-only view refuses retag");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|report| report.contains("error:")),
+            "refusal is reported: {:?}",
+            state.last_action
+        );
+        assert_eq!(
+            std::fs::read(&released_db).unwrap_or_default(),
+            before,
+            "released database is byte-for-byte untouched"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .expect("preview store")
+                .all_tags()
+                .expect("preview tags")
+                .is_empty(),
+            "no tag was written to the preview store either"
+        );
+    }
+
+    /// F23 second round: the tag-colour wrapper obeys the ADR-06 read-only gate, reports the
+    /// affected registry row count, and surfaces core validation errors through `last_action`.
+    #[test]
+    fn set_tag_color_wrapper_gates_read_only_and_counts() {
+        let scratch = test_support::scratch("tag-colour-state");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Released read-only view: refused before any store write, surfaced through last_action.
+        assert!(
+            state.set_tag_color("work", Some("#1a6ae8")).is_err(),
+            "ADR-06 gate refuses the read-only view"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("error:") && s.contains("preview database")),
+            "reported: {:?}",
+            state.last_action
+        );
+
+        state.use_preview = true;
+        let store = state.store.as_ref().expect("preview store");
+        let a = store.capture("alpha", "test", false).expect("a").id;
+        store.add_tag(&a, "work").expect("tag");
+
+        assert_eq!(
+            state
+                .set_tag_color("work", Some("#1a6ae8"))
+                .expect("colour"),
+            1
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("recoloured tag work to #1a6ae8: 1")),
+            "reported: {:?}",
+            state.last_action
+        );
+
+        // Invalid colour is rejected by core and reported without changing the stored value.
+        assert!(state.set_tag_color("work", Some("rgb(1,2,3)")).is_err());
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("invalid tag colour")),
+            "reported: {:?}",
+            state.last_action
+        );
+
+        // A missing tag is a successful no-op returning 0.
+        assert_eq!(
+            state
+                .set_tag_color("missing", Some("#1a6ae8"))
+                .expect("absent"),
+            0
+        );
+    }
+
+    /// F24 second round: the chip's Rename item routes to the existing settings rename form.
+    /// The ADR-06 gate runs before any draft/navigation; in preview mode the draft is seeded with
+    /// the old name and the settings window is parked on the `tags` registry section.
+    #[test]
+    fn tag_chip_rename_routes_to_settings_behind_writable_gate() {
+        let scratch = test_support::scratch("tag-chip-rename");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Released read-only view: no draft, no navigation, error surfaced by the wrapper.
+        assert!(state.open_tag_rename_in_settings("work").is_err());
+        assert!(state.tag_draft.active_id().is_none());
+        assert_eq!(state.settings.section, 0, "gate precedes navigation");
+
+        state.use_preview = true;
+        state
+            .open_tag_rename_in_settings("work")
+            .expect("route to settings");
+        assert_eq!(state.tag_draft.active_id(), Some("work"));
+        assert_eq!(state.tag_draft.editor.text, "work");
+        let tags_section = clipboard_core::settings_registry::sections()
+            .iter()
+            .position(|entry| entry.id == "tags")
+            .expect("tags registry section");
+        assert_eq!(state.settings.section, tags_section);
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("rename tag work in Settings")),
+            "reported: {:?}",
+            state.last_action
         );
     }
 }
