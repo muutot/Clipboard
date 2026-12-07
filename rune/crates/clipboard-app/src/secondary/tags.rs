@@ -168,6 +168,9 @@ fn tags_bulk_bar(state: &State, palette: Palette) -> El {
         .min_w(0.0)
         .gap(4.0)
         .center_y()
+        // Like info.rs `auto-tag-add-presets`: the swatches + Clear colour button
+        // exceed the 520x400 settings-scroll width; wrap overflow instead of clipping.
+        .flex_wrap()
         .child(
             text("Colour all")
                 .font(type_::LABEL)
