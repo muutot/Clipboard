@@ -34,6 +34,12 @@ and text payloads. `npm run format:check` exit 1 was attributable only to the un
 `pnpm-lock.yaml`, not to HEAD content. Structural evidence is **not** human-visual or real-device
 proof; macOS/Linux, CI packaging, real OS clipboard and IME remain unverified (see Acceptance).
 
+> **Later gate-only runs:** subsequent local work raised the workspace suite to **398 tests
+> (143 app + 241+14 core)** with `fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0 at
+> later HEADs (through `e354b5de`, 134 commits past `v1.8.6`). Those runs verified source/tests only;
+> they are **not** a replacement for ROUND37_FINAL's 24-combination headless evidence, which
+> remains the last full runtime-structure verdict.
+
 ROUND36_FINAL (agent-241, 307 tests at `97f7ba45`) with its two explicitly-not-covered items
 (density+font-size 10k frame variant, F58 onboarding overlay) and ROUND35_FINAL (273 at
 `cfed9726`), FINAL3 (173 at `3865cd23`), plus older totals (128, 118, 115, 109, 97, 99, ...)
