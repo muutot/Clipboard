@@ -5,6 +5,33 @@ use rusqlite::params;
 use super::WriteError;
 use crate::history_write::WriteStore;
 
+/// Predefined colour names accepted by [`WriteStore::set_tag_color`] in addition to `#RRGGBB`.
+/// Matching is case-insensitive; the caller's trimmed spelling is what gets stored.
+const PREDEFINED_TAG_COLORS: &[&str] = &[
+    "red", "green", "blue", "yellow", "orange", "purple", "gray", "grey", "black", "white",
+];
+
+/// Validates a tag colour and returns its trimmed, storable form.
+///
+/// Contract: `Some("#RRGGBB")` — exactly six ASCII hex digits after a mandatory `#` — or a name
+/// from [`PREDEFINED_TAG_COLORS`] (case-insensitive). A blank value yields `Some("")`, i.e. the
+/// clear sentinel matching the `tags.color` column's `NOT NULL DEFAULT ''`. Anything else returns
+/// `None`, which the caller maps to [`WriteError::Invalid`] before any SQL is issued.
+fn validate_tag_color(color: &str) -> Option<&str> {
+    let trimmed = color.trim();
+    if trimmed.is_empty() {
+        return Some(trimmed);
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return (hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(trimmed);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    PREDEFINED_TAG_COLORS
+        .contains(&lowered.as_str())
+        .then_some(trimmed)
+}
+
 impl WriteStore {
     pub fn add_tag(&self, id: &str, tag: &str) -> Result<(), WriteError> {
         let tag = tag.trim();
@@ -160,6 +187,35 @@ impl WriteStore {
             .map_err(|error| WriteError::Query(error.to_string()))?;
         Ok(changed)
     }
+
+    /// Sets (or clears) the colour metadata of a global tag, returning the number of `tags`
+    /// registry rows changed — `0` when the tag is not registered. `None` (or a blank string)
+    /// clears the colour back to the column's `''` default; `Some` values are checked by
+    /// [`validate_tag_color`] and malformed formats are rejected with [`WriteError::Invalid`]
+    /// before any SQL runs.
+    ///
+    /// `tags.color` is the released build's per-tag colour metadata. This preview keeps it in the
+    /// local `tags` registry that [`Self::add_tag`] populates; the tag inventory is still derived
+    /// from live `item_tags`, so a colour change never adds or removes a tag from the list.
+    pub fn set_tag_color(&self, tag: &str, color: Option<&str>) -> Result<u32, WriteError> {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Err(WriteError::Invalid("empty tag name".into()));
+        }
+        let stored = match color {
+            None => "",
+            Some(value) => validate_tag_color(value)
+                .ok_or_else(|| WriteError::Invalid(format!("invalid tag colour: {value}")))?,
+        };
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE tags SET color = ?1 WHERE name = ?2",
+                params![stored, tag],
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(changed as u32)
+    }
 }
 
 #[cfg(test)]
@@ -294,5 +350,81 @@ mod tests {
         assert_eq!(store.delete_tag("missing").expect("missing"), 0);
         assert!(matches!(store.delete_tag(" "), Err(WriteError::Invalid(_))));
         assert_eq!(store.all_tags().expect("all_tags"), vec!["keep"]);
+    }
+
+    /// F23 second round: `set_tag_color` validates the `#RRGGBB` / predefined-name contract,
+    /// clears on `None`, returns 0 for an absent tag, and never persists a rejected value.
+    #[test]
+    fn set_tag_color_validates_stores_and_clears() {
+        let (_root, store) = store("set-tag-color");
+        let first = store.capture("alpha", "test", false).expect("capture");
+        store.add_tag(&first.id, "work").expect("tag");
+        store.add_tag(&first.id, "keep").expect("tag");
+
+        let read_color = |name: &str| -> String {
+            store
+                .conn()
+                .query_row("SELECT color FROM tags WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .expect("read colour")
+        };
+
+        // Valid hex is stored trimmed and exactly one registry row changes.
+        assert_eq!(
+            store
+                .set_tag_color("work", Some(" #1A6AE8 "))
+                .expect("set hex"),
+            1
+        );
+        assert_eq!(read_color("work"), "#1A6AE8");
+        assert_eq!(read_color("keep"), "", "an unrelated tag keeps its default");
+
+        // Predefined names are accepted case-insensitively, stored in the caller's spelling.
+        assert_eq!(
+            store.set_tag_color("work", Some("Red")).expect("set name"),
+            1
+        );
+        assert_eq!(read_color("work"), "Red");
+
+        // None and blank strings clear back to the NOT NULL DEFAULT '' sentinel.
+        assert_eq!(store.set_tag_color("work", None).expect("clear"), 1);
+        assert_eq!(read_color("work"), "");
+        assert_eq!(
+            store
+                .set_tag_color("work", Some("   "))
+                .expect("blank clear"),
+            1
+        );
+        assert_eq!(read_color("work"), "");
+
+        // Absent tag returns 0; blank tag names and malformed colours are rejected before SQL.
+        assert_eq!(
+            store
+                .set_tag_color("missing", Some("#1a6ae8"))
+                .expect("absent"),
+            0
+        );
+        assert!(matches!(
+            store.set_tag_color(" ", Some("#1a6ae8")),
+            Err(WriteError::Invalid(_))
+        ));
+        for bad in [
+            "rgb(1, 2, 3)",
+            "#12",
+            "#12345",
+            "not-a-colour",
+            "#gggggg",
+            "#",
+        ] {
+            assert!(
+                matches!(
+                    store.set_tag_color("work", Some(bad)),
+                    Err(WriteError::Invalid(_))
+                ),
+                "{bad} must be rejected"
+            );
+        }
+        assert_eq!(read_color("work"), "", "rejected writes never persist");
     }
 }
