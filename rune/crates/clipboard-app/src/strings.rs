@@ -13,17 +13,32 @@
 //! | app.noMatchRecordsHint    | 99    | 98       |
 //! | app.activateHint          | 100   | 99       |
 //! | app.historyEmpty          | 102   | 101      |
+//! | search.suggestionsLabel   | 765   | 733      |
+//! | storage.keyboardSwitchTab | 211   | 203      |
+//! | storage.captureTab        | 433   | 415      |
+//! | keyboard.refHideWindow    | 652   | 625      |
 //! | filter.all / text / link / image / file / favorite / deleted | 116–122 | 114–120 |
-//! | status.searching          | 171   | 169      |
-//! | status.recordCount        | 172   | 170      |
+//! | status.searching / recordCount | 171–172 | 169–170 |
+//! | storage.selected / pageSizeUnit | 341,1090 | 326,1044 |
 //! | toolbar.clearHistory/help/pinWindow/settings | 154–157 | 152–155 |
 //! | card.copy / favorite / unfavorite / delete / viewDetail / restore | 125–142 | 123–140 |
+//! | card.copyPath / edit / duplicateItem | 126,136,141 | 124,134,139 |
+//! | storage.open              | 539   | 515      |
+//! | actions.save / edit.save  | 741,903 | 709,869 |
+//! | edit.saveAsNew            | 906   | 872      |
+//! | general.on / off          | 1061–1062 | 1016–1017 |
+//! | storage.ocrModelApply / exportLabel | 439,395 | 421,377 |
+//! | storage.clearSettingsSearch | 564   | 540      |
+//! | storage.settingsSearchPlaceholder | 563 | 539      |
 //! | confirm.confirm / cancel  | 915–916 | 881–882 |
 //! | general.language          | 929   | 895      |
 //!
-//! Scope: this is deliberately **only** the dictionary + lookup layer. `view.rs`, `secondary.rs`
-//! and `view/ui_detail.rs` still paint their hardcoded English strings; routing them through
-//! `State::t` is a separate, larger change (see the handoff report's "UI 接线待办").
+//! Labels with no exact released counterpart ("No history", "History groups", "Quit", "Quick",
+//! "Copy as text", "Copy email/phone/IP/date/amount", "Browse…", "Not set",
+//! "No matching sections", "No settings matched", the keyboard hints) stay as English literals.
+//!
+//! F56 follow-up: view.rs, secondary.rs and view/ui_detail.rs route their matching hardcoded
+//! captions through `State::t`; unmatched captions remain English literals.
 
 /// Returns the localized text for `key` in `lang`.
 ///
@@ -63,6 +78,17 @@ fn match_en(key: &str) -> &'static str {
         "app.noMatchRecordsHint" => "Try different keywords or content type filters.",
         "app.activateHint" => "Use ↑ ↓ to navigate, Enter to paste",
         "app.historyEmpty" => "Clipboard history is empty. Copied content will appear here.",
+        // Search suggestion panel (en.ts:765 / zh-CN.ts:733 `search.suggestionsLabel`).
+        "search.suggestionsLabel" => "Search suggestions",
+        // Filter toolbar navigation group (en.ts:211 / zh-CN.ts:203 `storage.keyboardSwitchTab`).
+        "storage.keyboardSwitchTab" => "Switch",
+        // Filter toolbar aria group (en.ts:116 / zh-CN.ts:114 `filter.all` reused as "History groups"
+        // has no exact locale counterpart; kept untranslated — see the handoff report).
+        // Action bar entry points (en.ts:433 / zh-CN.ts:415 `storage.captureTab`,
+        // en.ts:652 / zh-CN.ts:625 `keyboard.refHideWindow`).
+        "storage.captureTab" => "Capture",
+        "keyboard.refHideWindow" => "Hide window",
+        // "Quit" and "Quick" have no exact released locale string, so they stay untranslated.
         // Filter chips.
         "filter.all" => "All",
         "filter.text" => "Text",
@@ -71,9 +97,14 @@ fn match_en(key: &str) -> &'static str {
         "filter.file" => "File",
         "filter.favorite" => "Favorites",
         "filter.deleted" => "Trash",
-        // Status bar.
+        // Status bar (en.ts:171 / zh-CN.ts:169 `status.searching` already present; the next three
+        // mirror en.ts:341 `storage.selected`, en.ts:1090 `storage.pageSizeUnit` = "items", and
+        // en.ts:100 `app.activateHint` = "Use ↑ ↓ to navigate, Enter to paste" — the exact
+        // "↑↓ navigate · Enter copies · Esc hides" form has no locale counterpart).
         "status.searching" => "Searching...",
         "status.recordCount" => "Records: {count}",
+        "storage.selected" => "selected",
+        "storage.pageSizeUnit" => "items",
         // Toolbar buttons.
         "toolbar.clearHistory" => "Clear history",
         "toolbar.help" => "Help",
@@ -86,6 +117,26 @@ fn match_en(key: &str) -> &'static str {
         "card.delete" => "Delete",
         "card.viewDetail" => "View Details",
         "card.restore" => "Restore",
+        // Detail copy/edit actions (en.ts:126,136,141,539 / zh-CN.ts:124,134,139,515).
+        "card.copyPath" => "Copy Path",
+        "card.edit" => "Edit",
+        "card.duplicateItem" => "Save as new entry",
+        "storage.open" => "Open",
+        // "Copy as text", "Copy email/phone/IP/date/amount" and "Copy path" (lower-cased)
+        // have no exact released locale values; those labels stay untranslated.
+        // Settings common actions (en.ts:741,903,906,1061-1062 / zh-CN.ts:709,869,872,1016-1017).
+        "actions.save" => "Save",
+        "edit.save" => "Save",
+        "edit.saveAsNew" => "Save as new",
+        "general.on" => "On",
+        "general.off" => "Off",
+        // Theme-pack action buttons (en.ts:439,395 / zh-CN.ts:421,377).
+        "storage.ocrModelApply" => "Apply",
+        "storage.exportLabel" => "Export",
+        "storage.clearSettingsSearch" => "Clear settings search",
+        "storage.settingsSearchPlaceholder" => "Search every setting",
+        // "Browse…", "Not set", "No matching sections", "No settings matched" have no exact
+        // released locale values; those labels stay untranslated.
         // Confirmation buttons.
         "confirm.confirm" => "Confirm",
         "confirm.cancel" => "Cancel",
@@ -109,6 +160,15 @@ fn match_zh(key: &str) -> &'static str {
         "app.noMatchRecordsHint" => "尝试更换关键字或内容类型。",
         "app.activateHint" => "使用 ↑ ↓ 选择，Enter 快速粘贴",
         "app.historyEmpty" => "剪贴板历史为空，复制内容后会出现在这里",
+        // Search suggestion panel (en.ts:765 / zh-CN.ts:733 `search.suggestionsLabel`).
+        "search.suggestionsLabel" => "搜索建议",
+        // Filter toolbar navigation group (en.ts:211 / zh-CN.ts:203 `storage.keyboardSwitchTab`).
+        "storage.keyboardSwitchTab" => "切换",
+        // Action bar entry points (en.ts:433 / zh-CN.ts:415 `storage.captureTab`,
+        // en.ts:652 / zh-CN.ts:625 `keyboard.refHideWindow`).
+        "storage.captureTab" => "采集",
+        "keyboard.refHideWindow" => "隐藏窗口",
+        // "Quit" and "Quick" have no exact released locale string, so they stay untranslated.
         // Filter chips.
         "filter.all" => "全部",
         "filter.text" => "文本",
@@ -120,6 +180,8 @@ fn match_zh(key: &str) -> &'static str {
         // Status bar.
         "status.searching" => "搜索中…",
         "status.recordCount" => "记录数: {count}",
+        "storage.selected" => "已选",
+        "storage.pageSizeUnit" => "条",
         // Toolbar buttons.
         "toolbar.clearHistory" => "清理记录",
         "toolbar.help" => "帮助",
@@ -132,6 +194,22 @@ fn match_zh(key: &str) -> &'static str {
         "card.delete" => "删除",
         "card.viewDetail" => "查看详情",
         "card.restore" => "恢复",
+        // Detail copy/edit actions (en.ts:126,136,141,539 / zh-CN.ts:124,134,139,515).
+        "card.copyPath" => "复制路径",
+        "card.edit" => "编辑",
+        "card.duplicateItem" => "另存为新条目",
+        "storage.open" => "打开",
+        // Settings common actions (en.ts:741,903,906,1061-1062 / zh-CN.ts:709,869,872,1016-1017).
+        "actions.save" => "保存",
+        "edit.save" => "保存",
+        "edit.saveAsNew" => "另存为新条目",
+        "general.on" => "开",
+        "general.off" => "关",
+        // Theme-pack action buttons.
+        "storage.ocrModelApply" => "应用",
+        "storage.exportLabel" => "导出",
+        "storage.clearSettingsSearch" => "清除设置搜索",
+        "storage.settingsSearchPlaceholder" => "搜索全部设置项",
         // Confirmation buttons.
         "confirm.confirm" => "确认",
         "confirm.cancel" => "取消",
@@ -184,6 +262,10 @@ mod tests {
             "Clipboard history is empty. Copied content will appear here.",
             "剪贴板历史为空，复制内容后会出现在这里",
         ),
+        ("search.suggestionsLabel", "Search suggestions", "搜索建议"),
+        ("storage.keyboardSwitchTab", "Switch", "切换"),
+        ("storage.captureTab", "Capture", "采集"),
+        ("keyboard.refHideWindow", "Hide window", "隐藏窗口"),
         ("filter.all", "All", "全部"),
         ("filter.text", "Text", "文本"),
         ("filter.link", "Link", "链接"),
@@ -193,6 +275,8 @@ mod tests {
         ("filter.deleted", "Trash", "回收站"),
         ("status.searching", "Searching...", "搜索中…"),
         ("status.recordCount", "Records: {count}", "记录数: {count}"),
+        ("storage.selected", "selected", "已选"),
+        ("storage.pageSizeUnit", "items", "条"),
         ("toolbar.clearHistory", "Clear history", "清理记录"),
         ("toolbar.help", "Help", "帮助"),
         ("toolbar.pinWindow", "Pin window", "固定窗口"),
@@ -203,6 +287,27 @@ mod tests {
         ("card.delete", "Delete", "删除"),
         ("card.viewDetail", "View Details", "查看详情"),
         ("card.restore", "Restore", "恢复"),
+        ("card.copyPath", "Copy Path", "复制路径"),
+        ("card.edit", "Edit", "编辑"),
+        ("card.duplicateItem", "Save as new entry", "另存为新条目"),
+        ("storage.open", "Open", "打开"),
+        ("actions.save", "Save", "保存"),
+        ("edit.save", "Save", "保存"),
+        ("edit.saveAsNew", "Save as new", "另存为新条目"),
+        ("general.on", "On", "开"),
+        ("general.off", "Off", "关"),
+        ("storage.ocrModelApply", "Apply", "应用"),
+        ("storage.exportLabel", "Export", "导出"),
+        (
+            "storage.clearSettingsSearch",
+            "Clear settings search",
+            "清除设置搜索",
+        ),
+        (
+            "storage.settingsSearchPlaceholder",
+            "Search every setting",
+            "搜索全部设置项",
+        ),
         ("confirm.confirm", "Confirm", "确认"),
         ("confirm.cancel", "Cancel", "取消"),
         ("general.language", "Language", "语言"),
@@ -210,16 +315,23 @@ mod tests {
 
     #[test]
     fn every_key_has_both_languages() {
-        assert_eq!(
-            CASES.len(),
-            30,
-            "dictionary stays at the minimal 30-key set"
-        );
+        assert_eq!(CASES.len(), 49, "dictionary stays at the pinned 49-key set");
         for &(key, en, zh) in CASES {
             assert_ne!(get("en", key), key, "English arm missing for {key}");
             assert_ne!(get("zh-CN", key), key, "Chinese arm missing for {key}");
             assert_ne!(en, key, "test fixture must be a real translation: {key}");
             assert_ne!(zh, key, "test fixture must be a real translation: {key}");
+        }
+    }
+
+    #[test]
+    fn added_keys_fall_back_to_english_for_unknown_languages() {
+        for lang in ["fr", "de-DE", "", "zhx", "system"] {
+            assert_eq!(get(lang, "storage.selected"), "selected", "lang={lang}");
+            assert_eq!(get(lang, "card.copyPath"), "Copy Path", "lang={lang}");
+            assert_eq!(get(lang, "edit.saveAsNew"), "Save as new", "lang={lang}");
+            assert_eq!(get(lang, "general.on"), "On", "lang={lang}");
+            assert_eq!(get(lang, "general.off"), "Off", "lang={lang}");
         }
     }
 
