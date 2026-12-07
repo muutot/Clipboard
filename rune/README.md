@@ -80,13 +80,12 @@ Remove-Item Env:CLIPBOARD_RUNE_DATA_DIR, Env:CLIPBOARD_RUNE_HEADLESS, Env:CLIPBO
 
 Notes, all backed by source/docs:
 
-- `CLIPBOARD_RUNE_HEADLESS=1` skips the single-instance lock (`crates/clipboard-app/src/main.rs:840-843`)
-  and makes both secondary windows visible so Rune's `--script` can address their keys
-  (`main.rs:932-952`, `main.rs:955-970`; the `visible: headless` lines are 949 and 965). A normal
-  launch starts with only the main window.
+- `CLIPBOARD_RUNE_HEADLESS=1` skips the single-instance lock (`app/setup.rs::run()`) and makes both
+  secondary windows visible so Rune's `--script` can address their keys (`visible: headless` in
+  `app/setup.rs::run()`). A normal launch starts with only the main window.
 - `CLIPBOARD_RUNE_FIXTURE_DB` is honoured **only** alongside `CLIPBOARD_RUNE_HEADLESS`, so a normal
-  launch can never be redirected to a different history file (`main.rs:181-189`; the same gate is
-  repeated by the CLI path at `cli.rs:162-170`).
+  launch can never be redirected to a different history file (`State::new()` in `app/history.rs`;
+  the same gate is repeated inline in `cli.rs`'s search command).
 - Rune tooling flags supported by the pinned revision include `--snap <png>`, `--tree <json>`,
   `--size WxH`, `--scale N`, `--theme light|dark`, `--settle`, `--script <file>`,
   `--until-idle T`, `--tree-at`, `--crop` (`dsh/rune-m5-verification.md:104`, upstream `tooling/args.rs`).
@@ -98,20 +97,20 @@ Notes, all backed by source/docs:
 - A plain `--release` binary silently ignores `--snap`/`--tree` (flags are compiled in only under
   `debug_assertions` or `rune/tooling`); use the debug build or `--features headless-tooling`
   (`crates/clipboard-app/Cargo.toml:14-19`, `docs/PERFORMANCE_RUNE.md` "Headless in release").
-- The main-window search box debounces input by 300 ms (`SEARCH_DEBOUNCE`,
-  `crates/clipboard-app/src/main.rs:50-53`): consecutive keystrokes collapse into one query after the
-  text holds still, so typing does not hit the database per key (`main.rs:936-958`). This applies to
-  the GUI search only; `--cli search` runs one query directly.
+- The main-window search box debounces input by 300 ms (`SEARCH_DEBOUNCE` in `main.rs`): consecutive
+  keystrokes collapse into one query after the text holds still, so typing does not hit the database
+  per key (`State::query_settled()` in `app/history.rs`). This applies to the GUI search only;
+  `--cli search` runs one query directly.
 
 ## 3. Read-only CLI (`--cli`)
 
 `clipboard-rune --cli <command> [args]` is a **local subset** of the released CLI
-contract (`cli.rs:1-13`, dispatch in `main.rs:827-834`). "Read-only" describes the **released**
+contract (`cli.rs`, dispatched from `app/setup.rs::run_pre_gui_exits()`). "Read-only" describes the **released**
 history DB: `list`/`search`/`stats`/`export` never write it. The round-37 `import` and
 `backup-create` subcommands do write — but only to the preview-owned store / a standalone
 metadata snapshot file, never the released DB. It runs before any GUI, window, event loop,
 config load, or single-instance claim — arguments are read straight from `std::env::args_os()`
-(`cli.rs:54-70`) and non-UTF-8 arguments are rejected, never panicking.
+(`cli::extract_cli_args()`) and non-UTF-8 arguments are rejected, never panicking.
 
 ```
 clipboard-rune --cli list [limit]                   # default limit 20
@@ -126,37 +125,39 @@ clipboard-rune --cli copy | paste | delete          # explicit "unsupported" dia
 
 `list` and `search` open the **released** history read-only through `HistoryReader` and print the
 **release-aligned** `[id] title - text` format, with text truncated to 80 Unicode scalars
-(`cli.rs:261-305`, mirroring `src-tauri/src/cli/mod.rs:188-207`). JSON Lines is no longer the
-default (`cli.rs:12-19`); the shape is ambiguous when a title itself contains `-`. `list`
+(`cli::print_list()` / `cli::print_search()`, mirroring `src-tauri/src/cli/mod.rs:188-207`). JSON Lines is no longer the
+default; the shape is ambiguous when a title itself contains `-`. `list`
 accepts a positional or `--limit` limit and `search` accepts `<query>`/`--query` plus a positional
-or `--limit` limit (`cli.rs:412-464`); positional limits are a Rune-specific difference. Both
-honour `CLIPBOARD_RUNE_FIXTURE_DB` only when `CLIPBOARD_RUNE_HEADLESS` is set (`cli.rs:307-319`).
+or `--limit` limit (`cli::parse()`); positional limits are a Rune-specific difference. Both
+honour `CLIPBOARD_RUNE_FIXTURE_DB` only when `CLIPBOARD_RUNE_HEADLESS` is set (inline gate in `cli.rs`).
 
-`stats` prints `total clipboard items: N` via `HistoryReader::item_count` (`cli.rs:279-291`). The
+`stats` prints `total clipboard items: N` via `HistoryReader::item_count` (`cli::print_stats()`). The
 default `export <path>` reuses `run_export()` and writes the preview-owned store's JSON snapshot
 plus a `<stem>.stats.json` sidecar; `--format csv|text`, `--favorite` and `--kind` route through the
-filtered writers (`cli.rs:143-253`) and force a matching `.csv`/`.txt` suffix. `copy`, `paste` and
-`delete` remain **unimplemented**: they return explicit gap diagnostics (`cli.rs:34-40,170-172`) —
+filtered writers (`cli::run_export_csv()` / `run_export_text()` / `run_export_json_filtered()`) and force a matching `.csv`/`.txt` suffix. `copy`, `paste` and
+`delete` remain **unimplemented**: they return explicit gap diagnostics (`cli::run()`) —
 `copy`/`paste` need a platform clipboard (and paste additionally the privacy gate) that Rune does
 not have; `delete` is impossible on a read-only DB. Unknown commands, malformed options and
-non-UTF-8 arguments fail closed with a non-zero exit (`main.rs:828-832`). No write command is faked.
+non-UTF-8 arguments fail closed with a non-zero exit (`app/setup.rs::run_pre_gui_exits()` and
+`cli::extract_cli_args()`). No write command is faked.
 ROUND35_FINAL (HEAD `cfed9726`) verified `stats` and `list` output against an isolated fixture
 (4/4 assertions); the `--format`/`--favorite`/`--kind` export options are **uncommitted round-36
-work** (UTs at `cli.rs:628-707`), pending re-verification.
+work** (UTs in `cli.rs`), pending re-verification.
 
 Round-37 additions (all **uncommitted working-tree work** — not in the ROUND36_FINAL 307-test
 verdict; UT evidence only, no runtime verification):
 
-- `import <path> [--format json|csv]`: `ImportFormat`/`parse_import` (`cli.rs:69-86,625-651`),
-  dispatches to `WriteStore::import_json`/`import_csv` (`cli.rs:301-318`). Default format is `json`;
+- `import <path> [--format json|csv]`: `ImportFormat` / `cli::parse_import()`,
+  dispatches via `cli::run_import()` to `WriteStore::import_json` / `import_csv`
+  (`history_write/import.rs`). Default format is `json`;
   `--format=csv` is accepted. Export-only filters (`--favorite`/`--kind`) and `--query`/`--limit`
-  are rejected on this path. UTs at `cli.rs:909-960`.
-- `backup-create <path>` / `backup-inspect <path>`: `parse_backup` (`cli.rs:653-674`) and runners
-  (`cli.rs:320-353`). **Honest boundary:** `backup-create` writes only an F61 stage-A **metadata
-  snapshot** (`backup.rs:31-46`: `backup_kind` + `item_count` + verbatim `items`/`tags`); it carries
+  are rejected on this path. UTs in `cli.rs`.
+- `backup-create <path>` / `backup-inspect <path>`: `cli::parse_backup()` and runners
+  `cli::run_backup_create()` / `cli::run_backup_inspect()`. **Honest boundary:** `backup-create`
+  writes only an F61 stage-A **metadata snapshot** (`clipboard-core/src/backup.rs::create_metadata_snapshot()`:
+  `backup_kind` + `item_count` + verbatim `items`/`tags`); it carries
   **no image/file resource bytes and cannot restore them**. `backup-inspect` only validates the
-  metadata and prints `backup_kind`/`item_count` — it never restores anything. The CLI output line
-  itself says `no resource bytes; not restorable` (`cli.rs:335-338`). UTs at `cli.rs:962-997`.
+  metadata and prints `backup_kind`/`item_count` — it never restores anything. UTs in `cli.rs`.
 
 ## 4. Fixture / manifest / packaging scripts
 
@@ -226,16 +227,16 @@ download is **not** claimed.
 
 ## 5. Environment variables
 
-| Variable                           | Source                                           | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ---------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CLIPBOARD_RUNE_DATA_DIR`          | `clipboard-core/src/paths.rs:29,43-44`           | Overrides the preview's own data root (`data_root`) only; the read-only released-data root is unchanged. Empty values are ignored (`.filter(                                                                                                                                                                                                                                                                                                                                                                                                                                         | value | !value.is_empty())`, `paths.rs:43`). For disposable profiles / gates; normal runs do not need it. |
-| `CLIPBOARD_RUNE_HEADLESS`          | `clipboard-app/src/main.rs:181-182,840-843`      | Presence (any value, e.g. `1`) skips the single-instance lock (`main.rs:840-843`), makes both secondary windows visible for `--script` (`main.rs:949,965`), and is required before `CLIPBOARD_RUNE_FIXTURE_DB` is honoured (`main.rs:181-182`; the CLI path repeats the gate at `cli.rs:163-164`). Normal launches keep the one-instance rule.                                                                                                                                                                                                                                       |
-| `CLIPBOARD_RUNE_FIXTURE_DB`        | `clipboard-app/src/main.rs:181-189`              | Path to a fixture SQLite DB used as the history source. **Only honoured when `CLIPBOARD_RUNE_HEADLESS` is also set** (`cli.rs:162-170` applies the same gate).                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `CLIPBOARD_RUNE_SHORTCUT`          | `clipboard-app/src/main.rs:878-879`              | Global show shortcut accelerator, read via `std::env::var` with default `Ctrl+Alt+Shift+C` (avoids the released app's `Alt+C`, which caused a fatal registration conflict).                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `CLIPBOARD_RUNE_EXPORT`            | `clipboard-app/src/main.rs:806,815-825`          | `CLIPBOARD_RUNE_EXPORT=<path>` exports the preview's own writable store (`WriteStore::export_all()`) as pretty JSON to `<path>` plus `WriteStore::stats()` to the sibling `<stem>.stats.json`, with no GUI, window, tray, shortcut or single-instance lock. Runs before all GUI setup; errors go to stderr and exit non-zero. Honours `CLIPBOARD_RUNE_DATA_DIR` for the source store (`main.rs:816-819`). Note the name is `CLIPBOARD_RUNE_EXPORT`, not bare `EXPORT`.                                                                                                               |
-| `CLIPBOARD_RUNE_API_HEALTH`        | `clipboard-app/src/api.rs:1-14,80-95`; `main.rs` | Presence (any value, e.g. `1`) starts a **minimal loopback health endpoint** before any GUI/tray/shortcut side effect: `GET /health` on `127.0.0.1:<dynamic port>` returns `{"status":"ok"}`, printing the bound port once to stdout. Loopback `Host` is required and `Origin` is rejected (403). This is **not** the released Local API — the other nine endpoints, POST/DELETE and the full security surface are deliberately out of scope (`api.rs:8-18`).                                                                                                                        |
-| `CLIPBOARD_RUNE_API_TOKEN`         | `clipboard-app/src/api.rs:12-14,25,85`           | When set, every non-`/health` endpoint on the loopback health server requires `Authorization: Bearer <token>` with a constant-time comparison: a missing/invalid token returns 401, a duplicate `Authorization` header 403; `GET /health` stays token-exempt. When unset, only `/health` is exposed (unchanged legacy behavior). **Uncommitted round-36 work** (not in the `cfed9726` 273-test verdict; UTs at `api.rs:223-245`), so treat it as pending re-verification.                                                                                                            |
-| `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` | `clipboard-app/src/main.rs:61-65,81-84,410-422`  | Local UTC offset **in minutes, east of UTC positive** (e.g. `480` = Asia/Shanghai) injected into date-phrase search so `昨天/今天/本周/...` resolve against local calendar day/month boundaries rather than the UTC frame. Parsed once per debounced refresh via `parse_tz_offset_minutes` (`main.rs:81-84`); **absent, blank or malformed values fall back to `0`**, preserving the historical UTC semantics. Committed at `5d009641` and wired into the GUI refresh path (`main.rs:410-422`); core offset-aware helper UTs at `history.rs:670-749`. No DST table — a fixed offset. |
+| Variable                           | Source                                                                                      | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CLIPBOARD_RUNE_DATA_DIR`          | `clipboard-core/src/paths.rs::DATA_DIR_OVERRIDE` / `Paths::for_current_executable()`        | Overrides the preview's own data root (`data_root`) only; the read-only released-data root is unchanged. Empty values are ignored. For disposable profiles / gates; normal runs do not need it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `CLIPBOARD_RUNE_HEADLESS`          | `clipboard-app/src/app/setup.rs::run()` + `app/history.rs::State::new()`                    | Presence (any value, e.g. `1`) skips the single-instance lock (`app/setup.rs::run()`), makes both secondary windows visible for `--script` (`visible: headless` in `app/setup.rs::run()`), and is required before `CLIPBOARD_RUNE_FIXTURE_DB` is honoured (`State::new()` in `app/history.rs`; the CLI path repeats the gate inline in `cli.rs`). Normal launches keep the one-instance rule.                                                                                                                                                                                                                                                                        |
+| `CLIPBOARD_RUNE_FIXTURE_DB`        | `clipboard-app/src/app/history.rs::State::new()`                                            | Path to a fixture SQLite DB used as the history source. **Only honoured when `CLIPBOARD_RUNE_HEADLESS` is also set** (the CLI path applies the same gate inline in `cli.rs`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `CLIPBOARD_RUNE_SHORTCUT`          | `clipboard-app/src/app/setup.rs::run()`                                                     | Global show shortcut accelerator, read via `std::env::var` with default `Ctrl+Alt+Shift+C` (avoids the released app's `Alt+C`, which caused a fatal registration conflict).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `CLIPBOARD_RUNE_EXPORT`            | `clipboard-app/src/app/setup.rs::run_pre_gui_exits()` / `run_export()`                      | `CLIPBOARD_RUNE_EXPORT=<path>` exports the preview's own writable store (`WriteStore::export_all()` in `history_write/export.rs`) as pretty JSON to `<path>` plus `WriteStore::stats()` (`history_write/stats.rs`) to the sibling `<stem>.stats.json`, with no GUI, window, tray, shortcut or single-instance lock. Runs before all GUI setup; errors go to stderr and exit non-zero. Honours `CLIPBOARD_RUNE_DATA_DIR` for the source store via `Paths::for_current_executable()`. Note the name is `CLIPBOARD_RUNE_EXPORT`, not bare `EXPORT`.                                                                                                                     |
+| `CLIPBOARD_RUNE_API_HEALTH`        | `clipboard-app/src/api.rs::serve_health()` / `app/setup.rs::run_pre_gui_exits()`            | Presence (any value, e.g. `1`) starts a **minimal loopback health endpoint** before any GUI/tray/shortcut side effect: `GET /health` on `127.0.0.1:<dynamic port>` returns `{"status":"ok"}`, printing the bound port once to stdout. Loopback `Host` is required and `Origin` is rejected (403). This is **not** the released Local API — the other nine endpoints, POST/DELETE and the full security surface are deliberately out of scope.                                                                                                                                                                                                                        |
+| `CLIPBOARD_RUNE_API_TOKEN`         | `clipboard-app/src/api.rs::TOKEN_ENV` / `token_eq()`                                        | When set, every non-`/health` endpoint on the loopback health server requires `Authorization: Bearer <token>` with a constant-time comparison (`token_eq()`): a missing/invalid token returns 401, a duplicate `Authorization` header 403; `GET /health` stays token-exempt. When unset, only `/health` is exposed (unchanged legacy behavior). **Uncommitted round-36 work** (not in the `cfed9726` 273-test verdict; UTs in `api.rs`), so treat it as pending re-verification.                                                                                                                                                                                     |
+| `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` | `main.rs::TZ_OFFSET_ENV` / `parse_tz_offset_minutes()` / `app/history.rs::State::refresh()` | Local UTC offset **in minutes, east of UTC positive** (e.g. `480` = Asia/Shanghai) injected into date-phrase search so `昨天/今天/本周/...` resolve against local calendar day/month boundaries rather than the UTC frame. Parsed once per debounced refresh via `parse_tz_offset_minutes()` (`main.rs`); **absent, blank or malformed values fall back to `0`**, preserving the historical UTC semantics. Committed at `5d009641` and wired into the GUI refresh path (`State::refresh()` in `app/history.rs`, calling `HistoryReader::list_filtered_at_offset()`); core offset-aware helper UTs in `clipboard-core/src/history.rs`. No DST table — a fixed offset. |
 
 ## 6. Suggested cleanups (recorded, **not** applied)
 
@@ -258,5 +259,5 @@ was changed. Do not act without a deliberate decision and re-verification.
 4. **Headless command templates in `dsh/rune-m3-verification.md` / `dsh/rune-m5-verification.md`
    predate the product fixes** (they still describe `single_instance` blocking headless and a
    tooling feature that must be added). Those gaps are already fixed in current source
-   (`main.rs:840-843`, `crates/clipboard-app/Cargo.toml:20`). Let the "dsh" notes serve as historical
+   (`app/setup.rs::run()`). Let the "dsh" notes serve as historical
    research; this README is the current-source command surface.

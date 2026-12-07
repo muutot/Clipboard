@@ -34,11 +34,11 @@ and text payloads. `npm run format:check` exit 1 was attributable only to the un
 `pnpm-lock.yaml`, not to HEAD content. Structural evidence is **not** human-visual or real-device
 proof; macOS/Linux, CI packaging, real OS clipboard and IME remain unverified (see Acceptance).
 
-> **Later gate-only runs:** subsequent local work raised the workspace suite to **398 tests
-> (143 app + 241+14 core)** with `fmt`/`clippy -D warnings`/`cargo test --workspace` all exit 0 at
-> later HEADs (through `e354b5de`, 134 commits past `v1.8.6`). Those runs verified source/tests only;
-> they are **not** a replacement for ROUND37_FINAL's 24-combination headless evidence, which
-> remains the last full runtime-structure verdict.
+> **Later gate-only runs:** subsequent local work and the module refactor raised the workspace
+> suite to **408 tests (151 app + 257 core)** with `fmt`/`clippy -D warnings`/`cargo test --workspace`
+> all exit 0 at later HEADs (through `4957dbe1`, 139 commits past `v1.8.6`). Those runs verified
+> source/tests only; they are **not** a replacement for ROUND37_FINAL's 24-combination headless
+> evidence, which remains the last full runtime-structure verdict.
 
 ROUND36_FINAL (agent-241, 307 tests at `97f7ba45`) with its two explicitly-not-covered items
 (density+font-size 10k frame variant, F58 onboarding overlay) and ROUND35_FINAL (273 at
@@ -288,19 +288,21 @@ dedup on `(kind, content_hash)` reuses a row and records reuse as `last_used_at_
 revives a soft-deleted row; a user-authored `customTitle` survives re-capture; favorites are
 monotonic on dedup but can be cleared explicitly; soft delete / restore; text edit; tags add/remove;
 invalid input and missing/deleted rows are errors. UI actions: Switch DB, Capture, Favorite,
-Delete, Restore — all refresh the list and report the outcome in the action bar. `export_all()`
-(`history_write.rs:344`) produces a read-only `version/schema_version/format/items/tags` JSON
-snapshot (soft-deleted rows excluded); `stats()` (`history_write.rs:474`) returns total/deleted/
-favorite counts and total bytes (i64). Neither is wired to a Tauri command, but the preview exposes
-a headless `CLIPBOARD_RUNE_EXPORT=<path>` entry (`main.rs:806,815-825`, `run_export` at `:766-804`)
-that writes the snapshot plus a sibling `<stem>.stats.json` with no GUI side effects and a non-zero
-exit on failure; it resolves the same `Paths::for_current_executable()` root as a normal launch, so
-`CLIPBOARD_RUNE_DATA_DIR` isolation is honoured.
+Delete, Restore — all refresh the list and report the outcome in the action bar.
+`WriteStore::export_all()` (`history_write/export.rs::export_all()`) produces a read-only
+`version/schema_version/format/items/tags` JSON snapshot (soft-deleted rows excluded);
+`WriteStore::stats()` (`history_write/stats.rs::stats()`) returns total/deleted/favorite counts and
+total bytes (i64). Neither is wired to a Tauri command, but the preview exposes a headless
+`CLIPBOARD_RUNE_EXPORT=<path>` entry (`app/setup.rs::run_export()`) that writes the snapshot plus a
+sibling `<stem>.stats.json` with no GUI side effects and a non-zero exit on failure; it resolves the
+same `Paths::for_current_executable()` root as a normal launch, so `CLIPBOARD_RUNE_DATA_DIR`
+isolation is honoured.
 
 - **F59 export formats — three data-layer formats now implemented (degraded, not equivalent).**
-  JSON is the `export_all()` snapshot above. `WriteStore::export_csv()` (`history_write.rs:424`,
-  `csv_field` at `:668`, UTs `:985,997,1006`) emits RFC 4180 CSV with commas/quotes/newlines/formula
-  prefixes escaped. `clipboard_core::export_text::render_plain_text()` (`export_text.rs:1-139`,
+  JSON is the `export_all()` snapshot above. `WriteStore::export_csv()`
+  (`history_write/export.rs::export_csv()`, with `csv_field` in `history_write/schema.rs::csv_field()`;
+  UTs in `history_write/export.rs`) emits RFC 4180 CSV with commas/quotes/newlines/formula prefixes
+  escaped. `clipboard_core::export_text::render_plain_text()` (`export_text.rs:1-139`,
   registered in `clipboard-core/src/lib.rs:9`) reproduces the release framing — lazy
   `\clipboard-plain-text-v1` header, `\n---\n` separator, `---`/`\` escaping (4 UTs at
   `export_text.rs:84-139`) — and adds a title line per record. **Gap (verdict at `cfed9726`):** none
@@ -308,30 +310,39 @@ exit on failure; it resolves the same `Paths::for_current_executable()` root as 
   `--cli export` wrote the JSON snapshot only, and there was no type/date/favorite filter or
   settings/action-bar export UI. Status stays `degraded`; do not read this as export parity.
   **Round-36 uncommitted work (pending re-verification):** `cli.rs:192-253` adds `export --format
-json|csv|text [--favorite] [--kind <kind>]` routed through `WriteStore::export_all_with_filter`
-  (`history_write.rs:413`) / `export_csv_with_filter` (`:513`), with UTs at `cli.rs:628-707` and
-  `history_write.rs:1277-1360`. These are source-only in the working tree, not in the 273-test verdict.
-- **F28 title rename (preview store only).** `WriteStore::rename_title()` (`history_write.rs:265`)
-  changes the title and flags `metadata_json.customTitle = 1` so re-capture preserves it (UT
-  `:849-880`); the UI draft editor is `State::begin/cancel/save_title_edit()` (`main.rs:485-520`)
-  with the `m5-title-rename` / `m5-title-editor` controls (`view/ui_detail.rs:127-155,159-194`), offered
-  only on the writable preview store — the released DB stays read-only per ADR-06. Save-as-new is
-  still missing as of the authoritative ROUND36_FINAL verdict, so F28 remains `degraded` there.
+json|csv|text [--favorite] [--kind <kind>]` routed through
+  `WriteStore::export_all_with_filter`
+  (`history_write/export.rs::export_all_with_filter()`) /
+  `WriteStore::export_csv_with_filter` (`history_write/export.rs::export_csv_with_filter()`), with UTs
+  in `cli.rs` and `history_write/export.rs`. These are source-only in the working tree, not in the
+  273-test verdict.
+- **F28 title rename (preview store only).** `WriteStore::rename_title()`
+  (`history_write/store.rs::rename_title()`) changes the title and flags
+  `metadata_json.customTitle = 1` so re-capture preserves it (UT in `history_write/store.rs`); the UI
+  draft editor is `State::begin_title_edit()` / `State::cancel_title_edit()` /
+  `State::save_title_edit()` (`app/detail.rs`), with the `m5-title-rename` / `m5-title-editor`
+  controls (`view/ui_detail/editors.rs`), offered only on the writable preview store — the released
+  DB stays read-only per ADR-06. Save-as-new is still missing as of the authoritative ROUND36_FINAL
+  verdict, so F28 remains `degraded` there.
 - **Round-37 in-flight write-path capabilities (uncommitted working tree; no runtime verification).**
   `git status` shows these as uncommitted tracked/untracked changes; they are **not** in the
-  307-test ROUND36_FINAL verdict: **F60 import** (`WriteStore::import_json`/`import_csv`,
-  `history_write.rs:853-861`, UTs `:2123-2240`), **F61 metadata-only backup** (new
-  `clipboard-core/src/backup.rs`, `create_metadata_snapshot`/`validate_metadata_snapshot` at
-  `:31-58`), **F28 save-as-new** (`WriteStore::save_as_new`, `history_write.rs:356`, UTs
-  `:1956-2116`, bare `m5-detail-save-as-new` at `view/ui_detail.rs:495`), and **F05 source-rule
-  CRUD** (`main.rs:541-641`, UTs `:3318-3401`). Source + unit tests only; do not claim verified.
+  307-test ROUND36_FINAL verdict: **F60 import** (`WriteStore::import_json` /
+  `WriteStore::import_csv`, `history_write/import.rs::import_json()` / `import_csv()`, UTs in that
+  module), **F61 metadata-only backup** (new `clipboard-core/src/backup.rs`,
+  `create_metadata_snapshot()` / `validate_metadata_snapshot()`), **F28 save-as-new**
+  (`WriteStore::save_as_new`, `history_write/store.rs::save_as_new()`, UTs in that module, bare
+  `m5-detail-save-as-new` in `view/ui_detail/actions.rs`), and **F05 source-rule CRUD**
+  (`app/source.rs::source_rules()` / `add_source_rule()` / `remove_source_rule()` /
+  `save_source_rule_edit()`, UTs in `app/source.rs`). Source + unit tests only; do not claim verified.
 - **Round-36 uncommitted write-path work (F27/F08/F23; pending re-verification).** In the working
-  tree only, `WriteStore::delete_permanently` / `empty_recycle_bin` (`history_write.rs:248,274`)
-  add the real hard-delete escapes (live row, recycle row and empty-bin, cascading `item_tags`,
-  gated by `ensure_writable` in `main.rs:823-859`); `auto_retention_after_capture()`
-  (`main.rs:612`, called at `:746,779`) makes a successful preview capture apply storage-limit
-  retention automatically with a read-only-view guard; `all_tags()` (`history_write.rs:385`)
-  exposes the cross-item DISTINCT tag inventory for the settings card (`secondary.rs:1328-1342`).
+  tree only, `WriteStore::delete_permanently` / `empty_recycle_bin`
+  (`history_write/store.rs::delete_permanently()` / `empty_recycle_bin()`) add the real hard-delete
+  escapes (live row, recycle row and empty-bin, cascading `item_tags`, gated by
+  `State::ensure_writable()` in `app/write.rs`); `State::auto_retention_after_capture()`
+  (`app/storage.rs`) makes a successful preview capture apply storage-limit retention automatically
+  with a read-only-view guard; `WriteStore::all_tags()` (`history_write/tags.rs::all_tags()`)
+  exposes the cross-item DISTINCT tag inventory for the settings card
+  (`secondary/tags.rs::tags_manage_card()`).
   Source + unit tests only — **not committed, not covered by the 273-test verdict**.
 
 **Unverified / out of scope.** Real clipboard listening and self-trigger suppression (platform
@@ -461,11 +472,13 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   writes only an **F61 metadata-only snapshot** (`clipboard-core/src/backup.rs:31-58`) — no image/file
   resource bytes and **not restorable**; `backup-inspect` only validates metadata. Both are source
   - UTs only, do not claim verified. The `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` env (committed at
-    `5d009641`) is wired into date-phrase search (`main.rs:410-422`) but got no dedicated headless
-    runtime check.
-    **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite`
-    (`main.rs:199-226,341-346`, `view.rs:40,894-902`) narrows the list across all storage kinds;
-    ROUND35_FINAL verified the tab and favorite-row star keys structurally (19-combination batch).
+    `5d009641`) is parsed by `parse_tz_offset_minutes()` (`main.rs`) and injected into date-phrase
+    search via `State::refresh()` (`app/history.rs`), but got no dedicated headless runtime check.
+    **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite` is
+    driven by `HistoryFilterKind::Favorite` (`main.rs`) and rendered by
+    `view/filter.rs::filter_toolbar()`; `State::refresh()` (`app/history.rs`) narrows the list across
+    all storage kinds via the `favorite_only` parameter. ROUND35_FINAL verified the tab and
+    favorite-row star keys structurally (19-combination batch).
 
 **Unverified.** Tray icon activation: `Shell_NotifyIconW` error 5 under the sandbox; windows are
 opened via tray menu in code, but that click path needs a normal desktop session. Login item is
@@ -526,36 +539,42 @@ image preview and deterministic headless fixture.
   `list_filtered_at_offset` (`history.rs:129-160,466-599`) accept a caller-injected local UTC offset
   (e.g. `+480`) and compute local-calendar day/month boundaries, matching the release's
   `startOfDay`/`startOfMonth` with a fixed offset (no DST table); UTs at `history.rs:670-749`.
-  **Remaining gap (within the `cfed9726` verdict):** the GUI refresh path still calls
-  `reader.list_filtered(...)` (`main.rs:323-350`), i.e. the UTC-frame wrapper — no caller injects the
-  local offset, so the runtime window is still offset by the machine timezone and no Chinese word
-  segmentation exists. The core capability is verified; the wired local-timezone behaviour is not.
+  **Wired path (current source):** the GUI refresh (`State::refresh()` in `app/history.rs`) reads
+  `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` via `parse_tz_offset_minutes()` and calls
+  `HistoryReader::list_filtered_at_offset()` (`clipboard-core/src/history.rs`), so the caller-injected
+  offset now reaches the runtime query; the bare `list_filtered()` UTC wrapper remains only on the
+  CLI path. **Remaining gap:** no automatic local-offset detection (a user who never sets the env
+  var keeps UTC, so phrases can be off by the machine offset) and no Chinese word segmentation.
+  There is still no dedicated headless runtime check of the injected-offset behaviour.
 - **F02 date/currency recognition + quick action (committed at `cfed9726`, `9282f188`).**
   `clipboard_core::content::detect_date_or_currency()` / `ValueKind` (`content.rs:282-332,441-470`)
   recognise a standalone date (`2024-01-15`, `2024/1/5`, `2024年01月05日`, `DD/MM/YYYY` with
   calendar-validity checks) or currency (`¥ $ € £` and `USD/CNY/EUR/GBP/JPY` prefix or suffix),
   rejecting malformed/ambiguous values (UTs `content.rs:780-877`). The plain-text detail layers a
-  quick action via `view/ui_detail.rs:451-452,641-689`: a date gets "Copy date", a currency gets
-  "Copy amount", both copying the trimmed text with `copied date`/`copied amount` feedback
-  (UTs `ui_detail.rs:967-984`). Bare dates/currency stay plain text, not a new presentation type.
+  quick action via `view/ui_detail/presentation.rs::value_copy_label()` /
+  `value_copy_feedback()`: a date gets "Copy date", a currency gets "Copy amount", both copying the
+  trimmed text with `copied date`/`copied amount` feedback (UTs in `view/ui_detail/presentation.rs`).
+  Bare dates/currency stay plain text, not a new presentation type.
   ROUND35_FINAL exercised both value-combinations structurally (currency/date fixture rows,
   `m5-value-copy` + Copy amount/date in the 19-combination batch).
 - **F16 detail overlay (degraded).** The detail panel is now a Tauri-parity **right-anchored 75%
   overlay popup** rather than a permanent split column: the list owns the full width and
-  `m1-detail-overlay-hidden` replaces the overlay when closed (`view.rs:95-119`), the panel is the
-  root's last child so it paints above normal flow (`view.rs:677-711`, `m1-detail-close` at `:739`),
-  and Esc/click-outside first dismiss it before the window hides (`main.rs:1126-1137`). FINAL3
+  the `m1-detail-overlay-hidden` key replaces the overlay when closed (`view.rs::view()`), the panel
+  is the root's last child so it paints above normal flow (`view/detail.rs::detail_overlay()`,
+  `m1-detail-close` in `view/detail.rs`), and `app/input.rs::on_key()` peels Esc one layer at a time
+  (detail overlay → selection → filter → window hide). FINAL3
   verified at 730×700: default full width with no permanent detail, click → overlay panel
   `[182.5,0,547.5,700]` with left 25% visible, Close and Esc both dismiss; 8/8 tree assertions PASS.
   **Gap:** only the overlay mode exists — side-by-side split mode and slide-in animation are not
   implemented, so this stays `degraded`.
 - **F14 search-suggestion UI (degraded).** Pure model `clipboard_core::search_suggestions::suggest()`
   (`search_suggestions.rs:1-163`, 8-cap, case-folded dedupe) is wired into a window-clamped dropdown
-  `m1-search-suggestions` (`view.rs:202-248`) with click-to-accept and Esc light-dismiss. FINAL3
-  runtime: tap `m1-search` → type `fix` produced `m1-search-suggestions` + `m1-suggestion-fixture`;
-  empty query shows `m1-search-suggestions-hidden`. **Gap:** `State` exposes no search-history or tag
-  pool (`view.rs:217-220` passes empty slices), and Tab/→/↑↓ keyboard navigation + inline suffix
-  completion are absent — not equivalent.
+  `m1-search-suggestions` (`view/search.rs::suggestion_panel()`) with click-to-accept and Esc
+  light-dismiss. FINAL3 runtime: tap `m1-search` → type `fix` produced `m1-search-suggestions` +
+  `m1-suggestion-fixture`; empty query shows `m1-search-suggestions-hidden`. **Current source:** the
+  dropdown now feeds real pools — `view/search.rs::suggestion_pools()` derives app/tag pools from
+  loaded rows and `State::search_history()` supplies recent applied queries. **Remaining gap:** no
+  Tab/→/↑↓ keyboard navigation or inline suffix completion — not equivalent.
 - **Theme toggle + settings-search empty state (runtime verified).** FINAL3 tapped `m1-theme-toggle`
   and saw root fill flip dark↔light with the button label following (in-memory only, config not
   immediately persisted); typing `zzzznotfound` into `settings-search` produced

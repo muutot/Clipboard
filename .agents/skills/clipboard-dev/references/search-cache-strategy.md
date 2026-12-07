@@ -155,8 +155,9 @@ debounced path. Changing the value re-runs the search effect via
 The independent `rune/` spike does not share the release cache described above. As of 2026-12-06
 (agent-171), its main window debounces the search query by `SEARCH_DEBOUNCE` = 300 ms, mirroring the
 release `searchDebounceMs` default: `State::query_settled` restarts the quiet period on each new
-trimmed text and queries only once the text has held still (`rune/crates/clipboard-app/src/main.rs:50-53,936-958`,
-with UTs at `:1675-1738`; `Tx::wake_after` keeps the event loop alive until the deadline). It has
+trimmed text and queries only once the text has held still (`SEARCH_DEBOUNCE` in
+`rune/crates/clipboard-app/src/main.rs`; `State::query_settled()` in `app/history.rs`, with UTs there;
+`Tx::wake_after` in `app/input.rs` keeps the event loop alive until the deadline). It has
 **no result cache** — no Tantivy ID cache, result cache, or frontend spare cache; each settled query
 opens a read-only SQLite connection and scans (`dsh/rune-search-cache-design.md:11-17,51-80`). The
 released build, by contrast, keeps the layered result/ID caches above with request-generation stale
