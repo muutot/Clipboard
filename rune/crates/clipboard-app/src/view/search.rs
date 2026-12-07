@@ -201,6 +201,13 @@ fn suggestion_row(suggestion: &Suggestion, palette: Palette, active: bool) -> El
         )
 }
 
+/// Full Tauri `SearchHeader.svelte` font stack. `Family::Named(&'static str)` accepts a
+/// comma-separated CSS family list (`rune-core/src/tok.rs:30-33`): Cascadia Code first, then the
+/// released app's fallbacks through `sans-serif`, so a machine without Cascadia Code still gets
+/// the same face chain as the web build instead of Rune's sans slot. BRAND/filter styles are
+/// untouched — only the search field uses this stack.
+pub(super) const SEARCH_FONT_STACK: &str = "\"Cascadia Code\", \"SFMono-Regular\", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Microsoft YaHei\", sans-serif";
+
 /// Search-field style. Released `SearchHeader.svelte` sets a 20px / weight 350
 /// `Cascadia Code` input (letter-spacing -0.4px) in a 38px band; previously the
 /// Rune header reused `type_::TITLE` (13pt / 600). Struct update keeps the rest of
@@ -210,7 +217,7 @@ fn search_input_style() -> TextStyle {
     TextStyle {
         size: 20.0,
         weight: 350.0,
-        family: rune::tok::Family::Named("Cascadia Code"),
+        family: rune::tok::Family::Named(SEARCH_FONT_STACK),
         tracking: -0.4,
         ..type_::TITLE
     }
@@ -418,9 +425,9 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
 #[cfg(test)]
 mod tests {
     use super::{
-        SUGGESTION_ACTIVE_INDEX, SuggestionKeyAction, apply_suggestion, classify_suggestion_key,
-        dismiss_suggestions, display_source, resolve_display_source, search_input_style,
-        search_input_width, step_active_index, suggestion_pools,
+        SEARCH_FONT_STACK, SUGGESTION_ACTIVE_INDEX, SuggestionKeyAction, apply_suggestion,
+        classify_suggestion_key, dismiss_suggestions, display_source, resolve_display_source,
+        search_input_style, search_input_width, step_active_index, suggestion_pools,
     };
     use clipboard_core::source_map::SourceRule;
     use rune::tok::{Family, type_};
@@ -557,7 +564,13 @@ mod tests {
         let style = search_input_style();
         assert_eq!(style.size, 20.0);
         assert_eq!(style.weight, 350.0);
-        assert_eq!(style.family, Family::Named("Cascadia Code"));
+        // The full Tauri family stack, not a single family: every fallback from
+        // SearchHeader.svelte must be present in order (tok.rs Named accepts a CSS list).
+        assert_eq!(style.family, Family::Named(SEARCH_FONT_STACK));
+        assert_eq!(
+            SEARCH_FONT_STACK,
+            "\"Cascadia Code\", \"SFMono-Regular\", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Microsoft YaHei\", sans-serif"
+        );
         assert_eq!(style.tracking, -0.4);
         assert_eq!(style.variations, type_::TITLE.variations);
         assert_eq!(style.italic, type_::TITLE.italic);

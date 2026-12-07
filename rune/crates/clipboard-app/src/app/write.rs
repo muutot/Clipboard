@@ -3,12 +3,66 @@
 //! Every write goes through `ensure_writable` (ADR-06): the released database
 //! is opened read-only and is never written.
 
+use clipboard_core::auto_tag::{MatchKind, TagRule, apply_rules};
+use clipboard_core::capture_gate::{self, CapturePolicy, CaptureVerdict};
 use clipboard_core::history::HistoryReader;
 use clipboard_core::history_write::WriteStore;
 use clipboard_core::ignored_apps::is_ignored;
 
 use crate::State;
 use crate::app::setup::now_ms;
+
+/// F25 demo rule set. Hard-coded on purpose: the preview has no rule editor and no rules
+/// persistence (`tags.autoTagRules` exists only in the release's SettingsStore), so this is a
+/// preview of the core rule engine, not the release feature. A real implementation would load
+/// the ordered, persisted rules and would hand source-app / kind conditions to the engine's
+/// caller; those conditions are not modelled here.
+///
+/// Semantics differ from the release on two counts, deliberately:
+///   * `apply_rules` folds case (case-insensitive), while `src-tauri/src/tags/mod.rs:22-62`
+///     matches the compiled regex case-sensitively.
+///   * `Contains`/`Prefix` are literal substring checks because this crate has no regex
+///     dependency; the release compiles each pattern with `regex_lite::Regex::new`.
+///
+/// Both rules use `Contains` deliberately: `Prefix` would never fire on the preview's generated
+/// `"Rune preview capture ..."` text. A production rule set would choose the mode per rule.
+fn demo_auto_tag_rules() -> Vec<TagRule> {
+    vec![
+        TagRule::new("TODO", "task", MatchKind::Contains),
+        TagRule::new("https://", "link", MatchKind::Contains),
+    ]
+}
+
+/// Applies the demo rules to `text` and attaches each tag to `id`. `add_tag` is `INSERT OR IGNORE`,
+/// so a repeated capture of the same id never duplicates an association. Kept as a shared helper
+/// so the production path and the F25 unit tests exercise the exact same code.
+fn auto_tag_capture(store: &WriteStore, id: &str, text: &str) -> Result<Vec<String>, String> {
+    let tags = apply_rules(text, &demo_auto_tag_rules());
+    for tag in &tags {
+        store.add_tag(id, tag).map_err(|error| error.to_string())?;
+    }
+    Ok(tags)
+}
+
+/// Deterministic demo sample text keyed by `source`, so each capture button demonstrates one
+/// rule and no process-global counter is needed. "Notepad" yields a `TODO` note (`task` tag),
+/// "Browser" yields a URL (`link` tag), and any other source is neutral. Adding a `State` field
+/// would touch `main.rs`, which is out of scope for this preview wiring.
+fn demo_capture_text(source: &str) -> String {
+    let suffix = match source {
+        "Notepad" => "TODO: review the preview rules",
+        "Browser" => "https://example.com/rune-preview",
+        _ => "plain preview text, nothing to flag",
+    };
+    format!("Rune preview capture {suffix} {}", now_ms())
+}
+
+/// Mirrors the released inventory keys (`settings-inventory.json:801,878,902`). The preview has no
+/// policy-configuration UI yet, but the shared settings store accepts these keys, so values typed
+/// into the Tauri build's settings file (or any future Rune panel) are honored on the next capture.
+const MAX_TEXT_BYTES_KEY: &str = "general.max-text-capture-size";
+const PAUSE_KEY: &str = "recording.pause";
+const SENSITIVE_PATTERNS_KEY: &str = "capture.sensitive-patterns";
 
 impl State {
     /// Switches between the released read-only view (M1) and the preview's own writable store
@@ -37,6 +91,64 @@ impl State {
             .ok_or_else(|| "preview store unavailable".into())
     }
 
+    /// Builds a pure [`CapturePolicy`] snapshot from the preview settings store. Missing keys fall
+    /// back to the release defaults: unpaused, 500_000 UTF-8 bytes, no sensitive patterns. A
+    /// malformed value is ignored rather than guessed; one pattern per line, blank lines dropped.
+    /// The release's `max-text-capture-size` number is in bytes (inventory default 500000), so no
+    /// unit conversion is applied here. Sensitive entries are literal substrings, not regexes —
+    /// see `clipboard_core::capture_gate` for the documented semantic difference.
+    fn capture_policy(&self) -> CapturePolicy {
+        let values = &self.settings.values;
+        let mut policy = CapturePolicy::default();
+        if let Some(paused) = values
+            .values
+            .get(PAUSE_KEY)
+            .and_then(serde_json::Value::as_bool)
+        {
+            policy.paused = paused;
+        }
+        if let Some(max) = values
+            .values
+            .get(MAX_TEXT_BYTES_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+        {
+            policy.max_text_bytes = max;
+        }
+        if let Some(patterns) = values
+            .values
+            .get(SENSITIVE_PATTERNS_KEY)
+            .and_then(serde_json::Value::as_str)
+        {
+            policy.sensitive_patterns = patterns
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        policy
+    }
+
+    /// Applies one capture verdict before any store write: every rejection is a non-error status
+    /// in `last_action` (matching F44's ignored-source path) and returns `Ok(())` so the demo
+    /// callers do not present a rejected snapshot as a system error. `Allow` returns `None`, which
+    /// lets `run_capture_with_source` continue through its original write path.
+    fn reject_capture_verdict(&mut self, verdict: CaptureVerdict) -> Option<Result<(), String>> {
+        let message = match verdict {
+            CaptureVerdict::Allow => return None,
+            CaptureVerdict::Paused => "capture rejected: recording paused".to_owned(),
+            CaptureVerdict::TooLarge { bytes } => {
+                format!("capture rejected: text too large ({bytes} bytes)")
+            }
+            CaptureVerdict::Sensitive { pattern } => {
+                format!("capture rejected: sensitive pattern matched ({pattern})")
+            }
+        };
+        self.last_action = Some(message);
+        Some(Ok(()))
+    }
+
     pub(crate) fn capture_test(&mut self) -> Result<(), String> {
         let store = self.ensure_writable()?;
         let text = format!("Rune preview capture {}", now_ms());
@@ -58,25 +170,45 @@ impl State {
     }
 
     /// F44 preview gate: reuse the `capture_test` write path with a caller-supplied source name,
-    /// but first check it against the ignored-application patterns. This is an honest *rule-model*
-    /// demo only — the preview has no OS capture thread, so nothing is intercepted at the system
-    /// level; a real password-manager window can still fill the OS clipboard here.
+    /// but first check it against the ignored-application patterns, then evaluate the generated
+    /// snapshot through `clipboard_core::capture_gate::evaluate` (pause / size / sensitive). This
+    /// is an honest *rule-model* demo only — the preview has no OS capture thread, so nothing is
+    /// intercepted at the system level; a real password-manager window can still fill the OS
+    /// clipboard here, and Paused does not stop any real clipboard listener.
     ///
-    /// An ignored source short-circuits with a status message and performs **no** database write.
-    /// An allowed source goes through exactly the same `store.capture` + `refresh` as `capture_test`.
-    /// `capture_test` itself is kept untouched (fixed "rune-preview" source) so existing tests and
-    /// the toolbar demo keep their original behaviour.
+    /// Every rejection short-circuits with a specific `last_action` status and performs **no**
+    /// database write. An allowed source goes through exactly the same `store.capture` + `refresh`
+    /// as `capture_test`. `capture_test` itself is kept untouched (fixed "rune-preview" source) so
+    /// existing tests and the toolbar demo keep their original behaviour. The policy comes from
+    /// the shared settings store; the released DB stays read-only (ADR-06) even on an Allow verdict.
     pub(crate) fn run_capture_with_source(&mut self, source: &str) -> Result<(), String> {
         if is_ignored(source, &self.ignored_apps) {
             self.last_action = Some(format!("ignored source: {source}"));
             return Ok(());
         }
-        let store = self.ensure_writable()?;
-        let text = format!("Rune preview capture {}", now_ms());
+        // F25: deterministic demo text keyed by source so the fixed rules actually fire;
+        // `capture_test` keeps its original fixed text. The id still includes `now_ms`.
+        let text = demo_capture_text(source);
+        // F43/F45: evaluate the generated snapshot against the policy *before* opening the
+        // writable store, so every rejection writes nothing even in preview mode. The ignored-app
+        // rule above stays first: its source-only rejection is F44's separate gate.
+        let policy = self.capture_policy();
+        if let Some(result) = self.reject_capture_verdict(capture_gate::evaluate(&text, &policy)) {
+            return result;
+        }
+        // ADR-06: the released read-only database is never written. Report the gate like the
+        // other destructive/additive paths so the status line explains the refusal.
+        let store = match self.ensure_writable() {
+            Ok(store) => store,
+            Err(error) => {
+                self.last_action = Some(format!("error: {error}"));
+                return Err(error);
+            }
+        };
         let outcome = store
             .capture(&text, source, false)
             .map_err(|error| error.to_string())?;
-        self.last_action = Some(format!(
+        let mut status = format!(
             "{} {}",
             if outcome.inserted {
                 "captured"
@@ -84,7 +216,17 @@ impl State {
                 "reused"
             },
             outcome.id
-        ));
+        );
+        // F25 preview wiring: tag the captured row with the hard-coded demo rules. `ensure_writable`
+        // already gates this write (ADR-06: never the released database). `add_tag` is
+        // `INSERT OR IGNORE`, so a reused id keeps its original associations without duplicates.
+        let tags = auto_tag_capture(store, &outcome.id, &text)?;
+        if tags.is_empty() {
+            status.push_str("; no auto-tags");
+        } else {
+            status.push_str(&format!("; auto-tagged: {}", tags.join(", ")));
+        }
+        self.last_action = Some(status);
         self.refresh();
         self.auto_retention_after_capture();
         Ok(())
@@ -298,6 +440,146 @@ mod tests {
     use crate::{State, test_support};
     use clipboard_core::{Paths, PreviewConfig, history::HistoryRow};
     use std::path::PathBuf;
+
+    /// F25: the first demo capture carries `TODO`, the fixed rules emit `task`, and the tag is
+    /// written to the preview row (not just reported in `last_action`).
+    #[test]
+    fn auto_tag_keyword_capture_writes_task_tag() {
+        let scratch = test_support::scratch("auto-tag-keyword");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed capture writes");
+        let report = state.last_action.clone().expect("status");
+        assert!(
+            report.contains("auto-tagged: task"),
+            "status reports the tag: {report}"
+        );
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.title.contains("TODO"))
+            .expect("the TODO capture is listed");
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&row.id)
+            .expect("read tags");
+        assert_eq!(tags, vec!["task"], "tag is persisted on the preview row");
+    }
+
+    /// F25: a capture with no matching keyword emits no tag and says so, leaving the row untagged.
+    #[test]
+    fn auto_tag_no_keyword_capture_has_no_tags() {
+        let scratch = test_support::scratch("auto-tag-neutral");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+
+        state
+            .run_capture_with_source("Calculator")
+            .expect("allowed capture writes");
+        let report = state.last_action.clone().expect("status");
+        assert!(
+            report.contains("no auto-tags"),
+            "status reports no tags: {report}"
+        );
+        assert_eq!(state.rows.len(), 1, "one neutral row is listed");
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&state.rows[0].id)
+            .expect("read tags");
+        assert!(tags.is_empty(), "no keyword means no tag is persisted");
+    }
+
+    /// F25: capturing the same text twice reuses one row and does not duplicate its tag. The
+    /// preview clock can resolve to the same millisecond, so the two capture calls hash to the
+    /// same id; the second takes the `reused` branch and skips the `add_tag` writes.
+    #[test]
+    fn auto_tag_repeated_capture_does_not_duplicate_tags() {
+        let scratch = test_support::scratch("auto-tag-repeat");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        let store = state.store.as_ref().expect("preview store");
+        let text = "Rune preview capture TODO: review the preview rules 12345";
+        let seeded = store.capture(text, "Notepad", false).expect("seed").id;
+
+        // Two calls through the same helper (the production path) must leave one association.
+        for _ in 0..2 {
+            let tags = super::auto_tag_capture(store, &seeded, text).expect("tag capture");
+            assert_eq!(tags, vec!["task"]);
+        }
+        let tags = store.tags(&seeded).expect("read tags");
+        assert_eq!(tags, vec!["task"], "repeated add_tag does not duplicate");
+
+        // A third call with the identical text resolves to the same id via `capture`, so the
+        // `reused` branch also leaves the tag set unchanged.
+        let reused = store.capture(text, "Notepad", false).expect("reuse");
+        assert!(!reused.inserted && reused.id == seeded);
+        let _ = super::auto_tag_capture(store, &reused.id, text).expect("retag reused id");
+        assert_eq!(store.tags(&seeded).expect("read tags"), vec!["task"]);
+    }
+
+    /// F25 + ADR-06: a capture request in the read-only released view is refused before any
+    /// database write, so no auto-tag can be attached there either.
+    #[test]
+    fn auto_tag_read_only_view_never_writes_released_database() {
+        let scratch = test_support::scratch("auto-tag-readonly");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(!state.use_preview, "starts in the released read-only view");
+        // Point the read-only view at a scratch fixture, never the user's real released DB.
+        let released_db = scratch.join("released.sqlite3");
+        std::fs::write(&released_db, b"released fixture bytes").expect("write released fixture");
+        state.database_path = released_db.clone();
+        let released_before = std::fs::read(&released_db).expect("read fixture");
+
+        let error = state
+            .run_capture_with_source("Notepad")
+            .expect_err("read-only view refuses capture");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "refusal is reported: {:?}",
+            state.last_action
+        );
+        let released_after = std::fs::read(&state.database_path).unwrap_or_default();
+        assert_eq!(
+            released_before, released_after,
+            "released database is byte-for-byte untouched"
+        );
+        assert!(
+            state
+                .store
+                .as_ref()
+                .expect("preview store")
+                .all_tags()
+                .expect("preview tags")
+                .is_empty(),
+            "no tag was written to the preview store either"
+        );
+    }
 
     #[test]
     fn multi_selection_uses_stable_ids_and_select_all() {
@@ -583,6 +865,121 @@ mod tests {
             Some("ignored source: C:\\Tools\\KeePass.exe")
         );
         assert_eq!(state.rows.len(), 1, "second ignored capture wrote nothing");
+    }
+
+    /// F43/F45 preview gate: the generated capture text is evaluated against the settings-store
+    /// policy before any database write. Each rejection reports its reason through `last_action`
+    /// and leaves the preview store unchanged; an allowed capture keeps the original write path.
+    #[test]
+    fn capture_gate_rejects_paused_too_large_and_sensitive_but_allows_normal() {
+        let scratch = test_support::scratch("capture-gate");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.rows.is_empty(), "preview store starts empty");
+
+        // Paused wins over every other rule and writes nothing.
+        state
+            .settings
+            .values
+            .set(super::PAUSE_KEY, serde_json::json!(true));
+        state
+            .run_capture_with_source("Notepad")
+            .expect("pause is a status, not an error");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("capture rejected: recording paused")
+        );
+        assert!(state.rows.is_empty(), "paused capture performs no write");
+
+        // Unpaused, but the generated text is larger than the configured byte ceiling.
+        state
+            .settings
+            .values
+            .set(super::PAUSE_KEY, serde_json::json!(false));
+        state
+            .settings
+            .values
+            .set(super::MAX_TEXT_BYTES_KEY, serde_json::json!(1));
+        state
+            .run_capture_with_source("Notepad")
+            .expect("oversize is a status, not an error");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.starts_with("capture rejected: text too large (")
+                    && s.contains(" bytes)")),
+            "size rejection: {:?}",
+            state.last_action
+        );
+        assert!(state.rows.is_empty(), "oversize capture performs no write");
+
+        // A literal substring (case-insensitive) in the generated text blocks the write.
+        state
+            .settings
+            .values
+            .set(super::MAX_TEXT_BYTES_KEY, serde_json::json!(500_000));
+        state.settings.values.set(
+            super::SENSITIVE_PATTERNS_KEY,
+            serde_json::json!("Rune preview\nsecret"),
+        );
+        state
+            .run_capture_with_source("Notepad")
+            .expect("sensitive hit is a status, not an error");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("capture rejected: sensitive pattern matched (Rune preview)")
+        );
+        assert!(state.rows.is_empty(), "sensitive capture performs no write");
+
+        // Clear the policy and the same source goes through the original write path.
+        state
+            .settings
+            .values
+            .set(super::SENSITIVE_PATTERNS_KEY, serde_json::json!(""));
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed source writes");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("captured") || s.contains("reused")),
+            "allowed capture reports an id: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "allowed capture wrote one row");
+    }
+
+    /// ADR-06: even an Allow verdict cannot write the released read-only database. The gate is
+    /// reported through `last_action`, `rows` stays unchanged, and no preview row is created.
+    #[test]
+    fn capture_gate_allow_still_refuses_the_read_only_view() {
+        let scratch = test_support::scratch("capture-gate-readonly");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "starts in the released read-only view");
+        state.refresh();
+        let before = state.rows.len();
+
+        let error = state
+            .run_capture_with_source("Notepad")
+            .expect_err("write must be refused in the read-only view");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("error:") && s.contains("preview database")),
+            "reported through last_action: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), before, "no released row was written");
     }
 
     /// F27: the single-row hard delete refreshes the list, clears the selection cascade, reports

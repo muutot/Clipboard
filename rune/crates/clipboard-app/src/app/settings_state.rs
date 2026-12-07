@@ -6,6 +6,53 @@ use rune::TextEdit;
 
 use crate::{SettingsState, State, ThemePack};
 
+/// F58: preview-owned settings-store key for persisted onboarding completion. Deliberately not
+/// the inventory field `general.replay-onboarding` (`control: "custom"`, read-only in the released
+/// settings UI): `SettingsInventory::validate_store` keeps unknown keys, so this dedicated key
+/// survives every `load()` and never collides with a generated field id. Mirrors the released
+/// camelCase `general.onboardingCompleted` without ever writing the released config (ADR-06).
+pub(crate) const ONBOARDING_COMPLETED_KEY: &str = "general.onboardingCompleted";
+
+impl State {
+    /// F58: marks the first-run welcome as seen and persists it under the preview data root.
+    /// Both the in-memory `PreviewConfig.general.onboarding_completed` field (read by the root
+    /// view gate) and the dedicated settings-store key are updated, so a restart that reloads
+    /// either source keeps the overlay hidden. ADR-06: only the preview-owned settings store is
+    /// written (via `SettingsState::save`'s atomic temp-file rename); the released
+    /// `conf/conf.json` is never touched. The in-memory flag flips even if the save fails,
+    /// matching the optimistic behaviour of the other settings controls; the outcome is reported
+    /// through `last_action`.
+    pub(crate) fn complete_onboarding(&mut self) {
+        self.config.general.onboarding_completed = true;
+        self.settings
+            .values
+            .set(ONBOARDING_COMPLETED_KEY, serde_json::Value::Bool(true));
+        match self.settings.save() {
+            Ok(()) => {
+                self.last_action = Some("onboarding completed".to_owned());
+            }
+            Err(error) => {
+                self.last_action = Some(format!("onboarding save failed: {error}"));
+            }
+        }
+    }
+
+    /// F58: authoritative gate for the first-run overlay. The released config is read-only and
+    /// may already carry `onboardingCompleted: true`; the preview store carries the value this
+    /// build wrote via `complete_onboarding`. Either source being true keeps the overlay hidden,
+    /// and `SettingsState::load` restores the preview-store key on every startup, so a restart
+    /// after dismissal never shows the welcome again — without writing the released config.
+    pub(crate) fn onboarding_completed(&self) -> bool {
+        self.config.general.onboarding_completed
+            || self
+                .settings
+                .values
+                .get(ONBOARDING_COMPLETED_KEY, &serde_json::Value::Bool(false))
+                .as_bool()
+                .unwrap_or(false)
+    }
+}
+
 impl SettingsState {
     /// Opens the shared text editor on one text setting. The inventory default is used when the
     /// field has never been overridden; the editor is bound to `TextEdit` in the view, so IME
@@ -89,6 +136,7 @@ impl SettingsState {
 
 #[cfg(test)]
 mod tests {
+    use super::ONBOARDING_COMPLETED_KEY;
     use crate::State;
     use clipboard_core::{Paths, PreviewConfig};
     use rune::TextEdit;
@@ -127,5 +175,109 @@ mod tests {
         state.settings.cancel_text_edit();
         assert!(state.settings.text_draft.active_id().is_none());
         assert!(state.settings.text_draft.editor.text.is_empty());
+    }
+
+    /// F58: dismissing onboarding must flip the in-memory gate, persist under the preview root
+    /// (atomic settings save + dedicated key), report the outcome, and keep the released config
+    /// byte-for-byte untouched (ADR-06).
+    #[test]
+    fn complete_onboarding_persists_under_preview_root_without_touching_released_config() {
+        let scratch = crate::test_support::scratch("onboarding-complete");
+        // Pin both roots inside scratch so the "released config" fixture is a safe local file,
+        // never the real AppData config (Paths::resolve with no exe dir would use that path).
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        assert!(
+            !state.onboarding_completed(),
+            "first run must show the overlay"
+        );
+
+        // Seed a released config so the "not written" assertion is meaningful rather than
+        // comparing two missing files.
+        let released_conf = paths.existing_config_file();
+        std::fs::create_dir_all(released_conf.parent().unwrap()).expect("create released conf dir");
+        let released_bytes = br#"{ "general": { "theme": "dark" } }"#;
+        std::fs::write(&released_conf, released_bytes).expect("write released conf");
+
+        state.complete_onboarding();
+
+        assert!(
+            state.config.general.onboarding_completed,
+            "in-memory field flipped"
+        );
+        assert!(state.onboarding_completed(), "gate now hides the overlay");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("onboarding completed"),
+            "outcome reported through the shared status surface"
+        );
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(ONBOARDING_COMPLETED_KEY, &serde_json::json!(false)),
+            serde_json::json!(true),
+            "persisted under the dedicated settings-store key"
+        );
+        let settings_path = paths.data_root().join("conf").join("settings.json");
+        assert!(
+            settings_path.is_file(),
+            "atomic save landed under the preview root"
+        );
+        assert!(
+            !settings_path.with_extension("json.tmp").exists(),
+            "no temp file left"
+        );
+        assert_eq!(
+            std::fs::read(&released_conf).expect("read released conf"),
+            released_bytes,
+            "ADR-06: the released config was not written"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F58: a fresh State starting from a first-run config must hide the overlay after reloading
+    /// the persisted preview-store key — the restart never shows the welcome again.
+    #[test]
+    fn onboarding_gate_stays_hidden_after_reload() {
+        let scratch = crate::test_support::scratch("onboarding-reload");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        state.complete_onboarding();
+
+        // Simulate a restart: a fresh State with the same first-run config (field still false)
+        // and the persisted settings store on disk.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert!(
+            !reloaded.config.general.onboarding_completed,
+            "released config still says first run"
+        );
+        assert!(
+            reloaded.onboarding_completed(),
+            "persisted preview-store key keeps the overlay hidden after restart"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

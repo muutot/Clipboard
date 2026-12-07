@@ -106,6 +106,25 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 }
             },
         ))
+        // F59 GUI export entry. Rune has no save-file dialog, so this reuses `crate::run_export`
+        // to write the JSON snapshot to the fixed default path `<preview data root>/export.json`
+        // — the same root `CLIPBOARD_RUNE_EXPORT` / `--cli export` use (ADR-06: preview store only).
+        // No fake file picker is mounted; the resulting path is reported through `last_action`.
+        .child(action_button(
+            "m2-export",
+            state.t("storage.exportLabel"),
+            palette,
+            move |state, _| {
+                let root = std::path::PathBuf::from(state.data_root.as_str());
+                let out_path = root.join("export.json");
+                match crate::run_export(&root, &out_path) {
+                    Ok(()) => {
+                        state.last_action = Some(format!("Exported to {}", out_path.display()))
+                    }
+                    Err(error) => state.report(Err(error)),
+                }
+            },
+        ))
         // F27 destructive actions live only in the filter toolbar now (agent-283 migration):
         // mounting them here too would duplicate `m2-delete-forever` / `m2-empty-recycle` keys
         // in one frame and trigger Rune duplicate-key warnings. The callbacks are unchanged there,

@@ -69,11 +69,13 @@ fn sized(base: TextStyle, size: f32, line_height: f32) -> TextStyle {
     }
 }
 
-// F58: view-local dismissal for the first-run welcome overlay. `State` has no onboarding field
-// (main.rs is not owned here), so a per-thread flag is the minimal way to give a real desktop user
-// an *escapable* welcome layer. It is intentionally NOT persisted: a restart shows it again until
-// the full State + config write-back closes the loop. Any window on this UI thread dismissing it
-// hides it for all shared-State windows, which matches the released app's single overlay.
+// F58: view-local *immediate* hide for the first-run welcome overlay. Persistence now lives in
+// `State::complete_onboarding` (settings_state.rs), which flips `config.general.onboarding_completed`
+// and writes it to the preview-owned settings store. This per-thread flag is kept only so the
+// overlay vanishes on the very next frame, before the next `State` rebuild; the persisted field is
+// the authoritative gate across restarts. `CLIPBOARD_RUNE_REPLAY_ONBOARDING` forces the overlay
+// back even under `CLIPBOARD_RUNE_HEADLESS`, for verification of the persisted gate / a future
+// settings "Replay onboarding" entry (GUI owner: M3).
 thread_local! {
     static ONBOARDING_DISMISSED: Cell<bool> = const { Cell::new(false) };
 }
@@ -82,6 +84,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let alpha = state.config.general.window_transparency as f32 / 100.0;
     let (window_w, _) = cx.window_size();
+    // F16: split mode is a view-local switch (debt: belongs in State + general.detailDisplayMode).
+    // Narrow windows force the overlay fallback, and — mirroring Tauri's
+    // `detailDisplayMode === "split" && detailItem != null` — the two-column grid only applies
+    // while a detail is open. Default (off) keeps the original single-row list + overlay untouched.
+    let split = detail::split_active(window_w) && state.detail_open && state.detail.is_some();
 
     col()
         .key("m1-root")
@@ -90,7 +97,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .fill(palette.bg_app.alpha(alpha))
         .child(search::search_header(state, palette, window_w))
         .child(filter::filter_toolbar(state, palette, cx.system_dark()))
-        .child(
+        .child(if split {
+            // Tauri `.main-content.split-detail` (page.svelte:2687-2695): two grid columns,
+            // list in column 1 (auto-placed) and the detail pane in column 2 via grid_place.
             row()
                 .key("m1-main")
                 .w_full()
@@ -99,29 +108,44 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .gap(10.0)
                 .px(11.0)
                 .py(6.0)
-                // Tauri default (non-split): the list owns the full width; the detail panel is
-                // an overlay popup, not a permanent split column.
-                .child(list::history_list(state, palette)),
-        )
+                .grid_columns(detail::split_tracks(window_w).as_slice())
+                .child(list::history_list(state, palette))
+                .child(detail::detail_split_pane(state, palette, cx))
+        } else {
+            // Tauri default (non-split): the list owns the full width; the detail panel is
+            // an overlay popup, not a permanent split column. Byte-identical to the original.
+            row()
+                .key("m1-main")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .px(11.0)
+                .py(6.0)
+                .child(list::history_list(state, palette))
+        })
         .child(chrome::action_bar(state, palette))
         .child(chrome::status_bar(state, palette))
         // Tauri `DetailPanel` (non-split) is an absolutely positioned right-side popup over the
         // list: 75% width, left border, shadow, z-index 52, with an `onclose` control. Render it
         // last on the root so it paints above the normal flow; Rune's out-of-flow `pin` children
         // draw in tree order, so this layer sits over the full-window content. The list stays
-        // visible under the remaining 25% on the left.
-        .child(if state.detail_open && state.detail.is_some() {
+        // visible under the remaining 25% on the left. Suppressed while split mode is active.
+        .child(if !split && state.detail_open && state.detail.is_some() {
             detail::detail_overlay(state, palette, cx)
         } else {
             el().key("m1-detail-overlay-hidden")
         })
         // F58: first-run welcome overlay. Root-last so it paints above the detail overlay too.
-        // Dismissable in-view (thread_local flag); NOT persisted — a restart shows it again until
-        // main.rs owns the State field + config write-back. The headless switch is the same env var
-        // main.rs uses, so snapshot/tree baselines stay uncontaminated without a State field.
+        // Gate = persisted `config.general.onboarding_completed` (set by `complete_onboarding`,
+        // reloaded at startup) AND the per-thread immediate-hide flag. `CLIPBOARD_RUNE_HEADLESS`
+        // suppresses it for snapshot/tree baselines; `CLIPBOARD_RUNE_REPLAY_ONBOARDING` overrides
+        // that suppression so headless checks can force the overlay back and verify the persisted
+        // gate (a GUI "Replay onboarding" entry belongs to the M3 settings owner, not this root).
         .child(
-            if !state.config.general.onboarding_completed
-                && std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_none()
+            if (std::env::var_os("CLIPBOARD_RUNE_REPLAY_ONBOARDING").is_some()
+                || (!state.onboarding_completed()
+                    && std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_none()))
                 && !ONBOARDING_DISMISSED.with(Cell::get)
             {
                 onboarding_overlay(palette)
@@ -131,21 +155,21 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         )
 }
 
-/// F58 static first-run welcome overlay (honest minimal slice).
+/// F58 static first-run welcome overlay.
 ///
 /// Mirrors `detail_overlay`'s modal + hit + pinned-panel pattern: a scrim keeps the main window
-/// inert and a centered panel carries the welcome copy. It is deliberately **non-interactive**:
-/// A real "Dismiss" button flips the view-local `ONBOARDING_DISMISSED` flag so a desktop user is
-/// never trapped behind the overlay. This is intentionally NOT persisted: `onboardingCompleted`
-/// write-back needs `main.rs`/`config.rs`, which this module does not own. The full six-step wizard,
-/// focus trap and keyboard gate are likewise deferred to the `State` owner.
+/// inert and a centered panel carries the welcome copy. Both the scrim click and the "Dismiss"
+/// button call `State::complete_onboarding` (persisting the flag to the preview-owned settings
+/// store) and flip the view-local `ONBOARDING_DISMISSED` flag for an immediate hide on the next
+/// frame. The full six-step wizard and focus trap are deferred to the M3 settings owner.
 fn onboarding_overlay(palette: Palette) -> El {
     el().key("m1-onboarding-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .fill(palette.modal_scrim)
-        .modal(true, |_: &mut State| {
+        .modal(true, |state: &mut State| {
+            state.complete_onboarding();
             ONBOARDING_DISMISSED.with(|flag| flag.set(true));
         })
         .hit()
@@ -175,7 +199,7 @@ fn onboarding_overlay(palette: Palette) -> El {
                         .color(palette.text_secondary),
                 )
                 .child(
-                    text("Dismissal is session-only: the welcome returns on restart until onboardingCompleted is persisted.")
+                    text("Dismissing saves your choice on this device, so the welcome will not return.")
                         .key("m1-onboarding-note")
                         .color(palette.text_muted),
                 )
@@ -184,7 +208,8 @@ fn onboarding_overlay(palette: Palette) -> El {
                         "m1-onboarding-dismiss",
                         "Dismiss",
                         palette,
-                        |_: &mut State, _: &mut rune::Tx| {
+                        |state: &mut State, _: &mut rune::Tx| {
+                            state.complete_onboarding();
                             ONBOARDING_DISMISSED.with(|flag| flag.set(true));
                         },
                     )

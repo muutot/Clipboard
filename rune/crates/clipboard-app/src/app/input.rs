@@ -600,6 +600,22 @@ mod tests {
         assert!(!state.detail_open);
     }
 
+    /// Ctrl+V is deliberately not bound: the preview has no platform clipboard read, so a paste
+    /// chord must fall through to Rune rather than pretending to capture text. The capture-gate
+    /// decision layer lives in `State::run_capture_with_source`, not in this key handler.
+    #[test]
+    fn on_key_does_not_bind_ctrl_v() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let mut tx = rune::Tx::default();
+        assert!(!on_key(&mut state, &command_key('v', false), &mut tx));
+        assert!(state.last_action.is_none(), "no fake capture status");
+    }
+
     #[test]
     fn on_key_routes_copy_and_delete() {
         let scratch = test_support::scratch("on-key-copy-delete");

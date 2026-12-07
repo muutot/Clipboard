@@ -9,6 +9,31 @@ use super::info::{info_card, info_card_parts, setting_card_with};
 use crate::State;
 use crate::palette::Palette;
 
+/// F61 stage A: file name of the local metadata-only snapshot inside the preview data root.
+const BACKUP_SNAPSHOT_FILE: &str = "rune-backup-v1.json";
+
+/// Honest, read-only preview line for the backup card. The snapshot carries no resource bytes,
+/// is not the released app's `.clipbackup`, and `inspect` only validates metadata; none of these
+/// facts may be softened into a restore promise. Kept as a pure formatter for a focused UT.
+fn backup_snapshot_preview_line(summary: Option<(String, usize)>) -> String {
+    match summary {
+        Some((kind, count)) => format!("backup_kind: {kind}, item_count: {count}"),
+        None => "No local metadata snapshot".to_owned(),
+    }
+}
+
+/// Read the local snapshot through the same `Paths` resolver the CLI uses, but strictly read-only:
+/// a missing, unreadable, malformed or unvalidated file is reported as no snapshot rather than a
+/// fabricated one. `snapshot_summary` fail-closes on anything `validate_metadata_snapshot` rejects.
+fn local_backup_snapshot_summary() -> Option<(String, usize)> {
+    let path = clipboard_core::Paths::for_current_executable()
+        .data_root()
+        .join(BACKUP_SNAPSHOT_FILE);
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    clipboard_core::backup::snapshot_summary(&value)
+}
+
 pub(super) fn small_button(
     key: impl Into<String>,
     label: &str,
@@ -212,29 +237,78 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
     )
 }
 
-/// F59 export capability card (read-only). The data layer exists in `clipboard-core`
-/// (`WriteStore::export_all` / `export_csv` in `history_write.rs`, `render_plain_text` in
-/// `export_text.rs`), but the Rune GUI has no output-path picker, so there is no button here that
-/// pretends to export a file. The only proven preview surfaces are headless: the
-/// `CLIPBOARD_RUNE_EXPORT=<path>` env mode dumps the store's own JSON snapshot plus a sibling
-/// `<stem>.stats.json` before any GUI side effect (`main.rs:1089-1127,1142-1152`; README.md:205),
-/// and `--cli export <path>` reuses the same `run_export()` (`cli.rs:111-114`; README.md:113,122-123).
-/// CSV and plain-text renderers are implemented and unit-tested but carry no UI or headless entry
-/// point yet. Type/date/favorite filtering and an action-bar export UI likewise need new `State`
-/// methods and an output path, which are outside this preview. Stating that here is more honest
-/// than a fake "export" button.
+/// F59 export capability card (read-only). The GUI has one honest entry: the main-window
+/// `m2-export` action-bar button writes the JSON snapshot to `<preview data root>/export.json`
+/// through `crate::run_export` — the same root `CLIPBOARD_RUNE_EXPORT=<path>` and
+/// `--cli export <path>` use (ADR-06, preview store only). Rune has no save-file dialog, so there
+/// is deliberately no path picker here; the other formats and filters below are **CLI only** and
+/// are documented rather than faked as buttons.
 pub(super) fn export_info_card(_state: &State, palette: Palette) -> El {
     info_card(
         "export-info",
         "export-info-body",
-        "Export (data layer ready, no UI entry)",
-        "JSON / CSV / plain-text exporters are implemented in the core crate. The preview can \\
-         only dump a JSON snapshot headlessly via CLIPBOARD_RUNE_EXPORT=<path> or \\
-         --cli export <path> (no GUI window, no path picker). CSV and plain-text have data-layer \\
-         renderers but no preview entry point. Filtering by type / date / favorite and an \\
-         action-bar export UI are not wired into the preview: a UI file export needs an output \\
-         path and new State methods, which are outside this build.",
+        "Export (formats & filters)",
+        "GUI button (main window, m2-export): writes a JSON snapshot to \\
+         <preview data root>/export.json via the same run_export used by CLIPBOARD_RUNE_EXPORT \\
+         and --cli export (preview store only, ADR-06). Rune has no file picker, so the output \\
+         path is fixed to that default; the resulting path is shown in the status bar. \
+         Formats: JSON (default, plus a <stem>.stats.json sidecar), CSV, plain text (TXT). \
+         Filters: favorites-only (--favorite) and type/kind (--kind text|link|image|file); no \\
+         date-range filter is implemented. CLI only; no file picker in preview: \
+         --cli export [--format json|csv|text] [--favorite] [--kind <kind>] <path>. \\
+         CSV and plain-text renderers exist in the core crate but have no GUI button here.",
         4.0,
         palette,
     )
+}
+
+/// F61 stage A: read-only preview of a local metadata-only snapshot. If `rune-backup-v1.json`
+/// exists under the preview data root and passes metadata validation, its `backup_kind` and
+/// `item_count` are shown; otherwise the card says "No local metadata snapshot". There is no
+/// restore button: the snapshot holds no image/file resource bytes, is not the released app's
+/// `.clipbackup`, and the CLI `backup-inspect` only validates metadata — it cannot recover
+/// resource bytes. The description text states those limits verbatim rather than implying a
+/// usable backup.
+pub(super) fn backup_info_card(_state: &State, palette: Palette) -> El {
+    let line = backup_snapshot_preview_line(local_backup_snapshot_summary());
+    setting_card_with(
+        "backup-info",
+        info_card_parts(
+            "Backup (metadata-only preview, not restorable)",
+            "A local rune-backup-v1.json snapshot is shown only when its metadata validates. \\
+             It carries no image/file resource bytes, is not the released app's .clipbackup, \\
+             and inspect only validates metadata — it cannot restore or recover resource bytes.",
+            palette,
+        )
+        .key("backup-info-body")
+        .gap(6.0)
+        .child(
+            text(line)
+                .key("backup-info-preview")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        ),
+        palette,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_preview_reports_kind_and_count() {
+        let line = backup_snapshot_preview_line(Some(("metadata-only".to_owned(), 3)));
+        assert_eq!(line, "backup_kind: metadata-only, item_count: 3");
+    }
+
+    #[test]
+    fn backup_preview_is_honest_without_a_snapshot() {
+        assert_eq!(
+            backup_snapshot_preview_line(None),
+            "No local metadata snapshot"
+        );
+    }
 }

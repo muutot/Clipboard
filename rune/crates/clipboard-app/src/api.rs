@@ -1,28 +1,97 @@
-//! Minimal, opt-in loopback health endpoint for the Rune preview.
+//! Opt-in loopback API for the Rune preview: a small, dependency-free HTTP/1.1 server.
 //!
-//! This is deliberately NOT the released build's Local API (`cli/api/`). Only `GET /health` is
-//! implemented, using `std::net::TcpListener` with a hand-written HTTP/1.1 response — no HTTP
-//! server crate is introduced. It is enabled solely by `CLIPBOARD_RUNE_API_HEALTH=1` and runs
-//! before any GUI/tray/shortcut side effect.
+//! Enabled by `CLIPBOARD_RUNE_API_HEALTH=1`, started from `run_pre_gui_exits()` before any GUI,
+//! tray, shortcut or single-instance side effect. It runs in its own process (`-> !`) and never
+//! touches the OS clipboard, the UI `State`, or the released build's writable database.
 //!
-//! Security scope (subset of the released contract in `dsh/rune-cli-contract.md:37-41`):
-//! - binds loopback only (`127.0.0.1`, dynamic port);
-//! - rejects requests whose `Host` is not `127.0.0.1:<port>` / `localhost:<port>` (403);
-//! - rejects any request carrying `Origin` (403).
-//! - when `CLIPBOARD_RUNE_API_TOKEN` is set, non-`/health` endpoints require
-//!   `Authorization: Bearer <token>` with a constant-time comparison (401/403);
-//!   when it is unset, only `GET /health` is exposed (unchanged legacy behavior).
-//!   The other nine endpoints, POST/DELETE, 4 MiB body cap and connection/socket timeouts are
-//!   intentionally out of scope: they require the full security-surface port in the contract
-//!   (§2, §6 item 6) and State/AppHandle injection for data access, which this standalone
-//!   function does not have.
+//! Data access: [`ApiData`] carries the preview database path. Every read opens a fresh
+//! `HistoryReader::open_file` connection (`SQLITE_OPEN_READ_ONLY` + `query_only`), so no
+//! connection is shared with the UI and no write is ever issued here.
+//!
+//! Endpoints (all `GET` except the `OPTIONS` preflight):
+//! - `GET /health` — `{"status":"ok"}`; token-exempt, still Host/Origin gated.
+//! - `GET /items?limit=&offset=` — live rows (`HistoryReader::list`).
+//! - `GET /items/deleted?limit=&offset=` — soft-deleted rows (`HistoryReader::list_deleted`).
+//! - `GET /search?q=&limit=` — text query (`HistoryReader::list(Some(q))`).
+//! - `GET /export[?format=json]` — export-shaped JSON assembled from read-only rows.
+//!
+//! Security surface ported from the released `cli/api/http.rs` (contract §6 item 6): loopback
+//! bind, Host whitelist, Origin rejection, constant-time Bearer comparison, duplicate
+//! `Authorization` rejection, 4 MiB request cap, 32 concurrent connections (503 beyond), read
+//! 2s / write 30s / total-read 10s budgets, `transfer-encoding` and duplicate `content-length`
+//! rejection, and `OPTIONS` 204. When no token is configured only `/health` is exposed.
+//!
+//! Honest boundaries: `POST /paste` needs the privacy gate, `POST /copy/{id}` needs the UI-thread
+//! clipboard writer, and `GET /stats` is outside the released 10-endpoint contract — none are
+//! implemented here. The export document is a read-only reconstruction, not
+//! `WriteStore::export_all()` byte-for-byte (it uses the 2048-char `preview` column in place of
+//! full `text_content`).
 
+use std::collections::HashMap;
 use std::env;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use clipboard_core::history::{HistoryReader, HistoryRow};
+use clipboard_core::history_write::{EXPORT_SCHEMA_VERSION, WriteStore};
+use serde::Serialize;
 
 const HEALTH_BODY: &str = "{\"status\":\"ok\"}";
 const TOKEN_ENV: &str = "CLIPBOARD_RUNE_API_TOKEN";
+const JSON_CT: &str = "application/json; charset=utf-8";
+/// Read-only reconstruction of the preview export document's `format` marker. The core constant
+/// `EXPORT_FORMAT` is `pub(in crate::history_write)`, so the label is repeated here rather than
+/// widening the core crate's visibility for an API-only concern.
+const EXPORT_FORMAT_LABEL: &str = "clipboard-rune-preview";
+
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_READ_DURATION: Duration = Duration::from_secs(10);
+const DEFAULT_PAGE_SIZE: u32 = 100;
+const PAGE_SIZE_LIMIT: u32 = 500;
+
+/// Data-layer handle accepted by [`serve_api`]. Only `history_path` is used by the read-only
+/// endpoints; the two write-capability fields are kept in scheme-A shape for the deferred P2
+/// write-endpoint batch (`soft_delete` / `delete_permanently` / `restore`) so adding those
+/// endpoints later needs no signature change.
+pub struct ApiData {
+    pub(crate) history_path: PathBuf,
+    #[allow(dead_code)]
+    pub(crate) store: Option<Arc<WriteStore>>,
+    #[allow(dead_code)]
+    pub(crate) writable: bool,
+}
+
+impl ApiData {
+    /// Preview-only, read-only configuration: no writable store is opened and the write gate
+    /// stays closed. This is the shape `run_pre_gui_exits` constructs from `data_root`.
+    pub(crate) fn new(history_path: PathBuf) -> Self {
+        Self::with_write_capability(history_path, None, false)
+    }
+
+    /// Full scheme-A shape: carries an optional shared `WriteStore` and a `writable` gate so the
+    /// deferred P2 write-endpoint batch can be added without changing `serve_api`'s signature.
+    /// The current read-only build always passes `None` / `false`.
+    #[allow(dead_code)]
+    pub(crate) fn with_write_capability(
+        history_path: PathBuf,
+        store: Option<Arc<WriteStore>>,
+        writable: bool,
+    ) -> Self {
+        Self {
+            history_path,
+            store,
+            writable,
+        }
+    }
+}
 
 /// A parsed, minimal request line: method and raw target.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,15 +121,15 @@ fn host_is_loopback(host: &str, port: u16) -> bool {
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
 }
 
-/// Constant-time equality: accumulate XOR over all bytes (including the length delta) so a
-/// mismatch never short-circuits on the first differing byte. Zero external dependency —
-/// `subtle` is not in this crate's dependencies (`clipboard-app/Cargo.toml`), and adding one
-/// is out of scope for this file-only change.
+/// Constant-time equality: iterate over `max(left, right)` bytes, folding a length difference
+/// into the accumulator instead of returning early. This mirrors the released
+/// `constant_time_eq` (`cli/api/http.rs:279-288`); no `subtle` dependency is needed because
+/// `clipboard-app/Cargo.toml` intentionally stays dependency-light.
 fn token_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
-    let n = a.len().min(b.len());
-    for i in 0..n {
-        diff |= (a[i] ^ b[i]) as usize;
+    let max = a.len().max(b.len());
+    for i in 0..max {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
     diff == 0
 }
@@ -75,123 +144,589 @@ fn bearer_token(value: &str) -> Option<&str> {
     match value.get(.."Bearer ".len()) {
         Some(head) if head.eq_ignore_ascii_case("Bearer ") => {
             let token = &value["Bearer ".len()..];
-            // Reject empty explicitly instead of relying on `trim()` having eaten the space:
-            // `token_eq(b"", b"")` would otherwise authorize a misconfigured empty secret.
+            // Reject empty explicitly: `token_eq(b"", b"")` would otherwise authorize a
+            // misconfigured empty secret.
             (!token.is_empty()).then_some(token)
         }
         _ => None,
     }
 }
 
-/// Serve `GET /health` on `127.0.0.1:0`, print the bound port once, then block forever.
-/// Called from `main()` when `CLIPBOARD_RUNE_API_HEALTH=1` is present.
-pub fn serve_health() -> ! {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback health listener");
-    let port = listener.local_addr().expect("health listener addr").port();
-    let token = env::var_os(TOKEN_ENV).map(|v| v.to_string_lossy().into_owned().into_bytes());
-    println!("clipboard-rune health API listening on 127.0.0.1:{port}");
+/// Serve the API on `127.0.0.1:0`, print the bound port once, then block forever.
+/// Called from `run_pre_gui_exits()` when `CLIPBOARD_RUNE_API_HEALTH=1` is present.
+pub fn serve_api(data: ApiData) -> ! {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback API listener");
+    let port = listener.local_addr().expect("API listener addr").port();
+    let token = Arc::new(
+        env::var_os(TOKEN_ENV).map(|value| value.to_string_lossy().into_owned().into_bytes()),
+    );
+    let data = Arc::new(data);
+    let active = Arc::new(AtomicUsize::new(0));
+    println!("clipboard-rune API listening on 127.0.0.1:{port}");
     let _ = std::io::stdout().flush();
 
     loop {
         match listener.accept() {
-            Ok((stream, _peer)) => handle_connection(stream, port, token.as_deref()),
+            Ok((stream, _peer)) => {
+                // Reserve the slot atomically: a check-then-add could overshoot under bursts.
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let mut stream = stream;
+                    write_response(
+                        &mut stream,
+                        &error_response(503, "too many concurrent connections"),
+                    );
+                    continue;
+                }
+                let counter = Arc::clone(&active);
+                let data = Arc::clone(&data);
+                let token = Arc::clone(&token);
+                let spawned = thread::Builder::new()
+                    .name("clipboard-rune-api-conn".to_owned())
+                    .spawn(move || {
+                        let _slot = ConnectionSlot(counter);
+                        handle_connection(stream, port, data.as_ref(), token.as_ref().as_deref());
+                    });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
             Err(_) => continue,
         }
     }
 }
 
-/// Handle one connection with `Connection: close`: read one request line + headers, then answer.
-/// `token` is the configured Bearer secret; when `None`, only `/health` is served.
-fn handle_connection(stream: TcpStream, port: u16, token: Option<&[u8]>) {
+/// Decrements the connection counter when a worker exits (including on panic).
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+impl HttpRequest {
+    /// Case-insensitive lookup returning the first matching header value.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadError {
+    TooLarge,
+    Timeout,
+    Malformed(&'static str),
+}
+
+impl ReadError {
+    fn status(&self) -> u16 {
+        match self {
+            Self::TooLarge => 413,
+            Self::Timeout => 408,
+            Self::Malformed(_) => 400,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::TooLarge => "request is too large",
+            Self::Timeout => "request read timed out",
+            Self::Malformed(message) => message,
+        }
+    }
+}
+
+/// Read one request with a hard byte cap and an overall deadline. Socket-level read/write
+/// timeouts are set separately on the `TcpStream`; this deadline also bounds a drip-feed client
+/// that resets the per-read timeout on every chunk. Mirrors the released `read_request_with_deadline`.
+fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ReadError> {
+    read_request_with_limit(reader, deadline, MAX_REQUEST_BYTES)
+}
+
+fn read_request_with_limit<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<HttpRequest, ReadError> {
+    let mut bytes = Vec::new();
+    let header_end;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ReadError::Timeout);
+        }
+        let mut chunk = [0u8; 4096];
+        let read = reader
+            .read(&mut chunk)
+            .map_err(|_| ReadError::Malformed("failed to read request"))?;
+        if read == 0 {
+            return Err(ReadError::Malformed("client closed before sending headers"));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() > max_bytes {
+            return Err(ReadError::TooLarge);
+        }
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            header_end = position + 4;
+            break;
+        }
+    }
+
+    let head = std::str::from_utf8(&bytes[..header_end])
+        .map_err(|_| ReadError::Malformed("request headers are not UTF-8"))?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or(ReadError::Malformed("missing request line"))?;
+    let RequestLine { method, target } =
+        parse_request_line(request_line).ok_or(ReadError::Malformed("invalid request line"))?;
+
+    let mut headers = Vec::new();
+    let mut content_length = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let (name, raw_value) = line
+            .split_once(':')
+            .ok_or(ReadError::Malformed("invalid request header"))?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        {
+            return Err(ReadError::Malformed("invalid request header name"));
+        }
+        let value = raw_value.trim();
+        // Never guess a body boundary from conflicting framing: fail closed instead.
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ReadError::Malformed("transfer-encoding is not supported"));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(ReadError::Malformed("duplicate content-length"));
+            }
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ReadError::Malformed("invalid content-length"));
+            }
+            content_length = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| ReadError::Malformed("invalid content-length"))?,
+            );
+        }
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+
+    let content_length = content_length.unwrap_or(0);
+    if content_length > max_bytes {
+        return Err(ReadError::TooLarge);
+    }
+    // No endpoint accepts a request body; read and discard it so the byte cap still applies and
+    // a small POST does not see a reset mid-send.
+    while bytes.len() < header_end + content_length {
+        if Instant::now() >= deadline {
+            return Err(ReadError::Timeout);
+        }
+        let mut chunk = [0u8; 4096];
+        let read = reader
+            .read(&mut chunk)
+            .map_err(|_| ReadError::Malformed("failed to read request body"))?;
+        if read == 0 {
+            return Err(ReadError::Malformed(
+                "client closed before sending the body",
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() > max_bytes {
+            return Err(ReadError::TooLarge);
+        }
+    }
+
+    Ok(HttpRequest {
+        method,
+        target,
+        headers,
+    })
+}
+
+/// Loopback/auth gate applied before any routing. `token == None` exposes only `/health`.
+fn authorize(request: &HttpRequest, token: Option<&[u8]>, port: u16) -> Option<HttpResponse> {
+    if request.header("origin").is_some() {
+        return Some(error_response(
+            403,
+            "cross-origin browser requests are not allowed",
+        ));
+    }
+    if !request
+        .header("host")
+        .is_some_and(|host| host_is_loopback(host, port))
+    {
+        return Some(error_response(
+            403,
+            "host header must target the loopback API",
+        ));
+    }
+    if route_path(&request.target) == "/health" {
+        return None; // token-exempt, but still Host/Origin gated
+    }
+    let expected = match token {
+        Some(expected) => expected,
+        None => return Some(error_response(404, "endpoint not found")),
+    };
+    let mut authorizations = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let first = authorizations.next();
+    if first.is_none() || authorizations.next().is_some() {
+        return Some(error_response(
+            401,
+            "missing or duplicate Authorization header",
+        ));
+    }
+    let authorized = first
+        .and_then(|(_, value)| bearer_token(value.trim()))
+        .is_some_and(|provided| token_eq(provided.as_bytes(), expected));
+    if !authorized {
+        return Some(error_response(401, "missing or invalid bearer token"));
+    }
+    None
+}
+
+fn route_path(target: &str) -> &str {
+    target.split('?').next().unwrap_or("")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Options,
+    Health,
+    Items { limit: u32, offset: usize },
+    Deleted { limit: u32, offset: usize },
+    Search { query: String, limit: u32 },
+    Export,
+    NotFound,
+}
+
+/// Pure route classification. Malformed or empty inputs fail closed with a 400 rather than
+/// silently broadening a query (for example an empty `/search?q=` must not dump all history).
+fn classify(request: &HttpRequest) -> Result<Route, HttpResponse> {
+    if request.method == "OPTIONS" {
+        return Ok(Route::Options);
+    }
+    let (path, raw_query) = request
+        .target
+        .split_once('?')
+        .unwrap_or((request.target.as_str(), ""));
+    let query = parse_query(raw_query).map_err(|_| error_response(400, "invalid query string"))?;
+
+    let limit = |default: u32| -> Result<u32, HttpResponse> {
+        match query.get("limit") {
+            None => Ok(default),
+            Some(raw) => raw
+                .parse::<u32>()
+                .ok()
+                .filter(|value| *value > 0)
+                .map(|value| value.clamp(1, PAGE_SIZE_LIMIT))
+                .ok_or_else(|| error_response(400, "invalid limit parameter")),
+        }
+    };
+    let offset = || -> Result<usize, HttpResponse> {
+        match query.get("offset") {
+            None => Ok(0),
+            Some(raw) => raw
+                .parse::<usize>()
+                .map_err(|_| error_response(400, "invalid offset parameter")),
+        }
+    };
+
+    match (request.method.as_str(), path) {
+        ("GET", "/health") => Ok(Route::Health),
+        ("GET", "/items") => Ok(Route::Items {
+            limit: limit(DEFAULT_PAGE_SIZE)?,
+            offset: offset()?,
+        }),
+        ("GET", "/items/deleted") => Ok(Route::Deleted {
+            limit: limit(DEFAULT_PAGE_SIZE)?,
+            offset: offset()?,
+        }),
+        ("GET", "/search") => {
+            let search = query.get("q").cloned().unwrap_or_default();
+            if search.trim().is_empty() {
+                return Err(error_response(400, "query parameter q must not be empty"));
+            }
+            Ok(Route::Search {
+                query: search,
+                limit: limit(DEFAULT_PAGE_SIZE)?,
+            })
+        }
+        ("GET", "/export") => {
+            if let Some(format) = query.get("format")
+                && format != "json"
+            {
+                return Err(error_response(
+                    400,
+                    "only format=json is available in the Rune preview",
+                ));
+            }
+            Ok(Route::Export)
+        }
+        _ => Ok(Route::NotFound),
+    }
+}
+
+/// Form-style query parsing: `+` is a space, `%XX` is percent-decoded, and a malformed component
+/// is rejected instead of being treated as absent (matching the released `parse_query`).
+fn parse_query(raw: &str) -> Result<HashMap<String, String>, ()> {
+    let mut parsed = HashMap::new();
+    for part in raw.split('&').filter(|part| !part.is_empty()) {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        parsed.insert(
+            decode_component(&key.replace('+', " "))?,
+            decode_component(&value.replace('+', " "))?,
+        );
+    }
+    Ok(parsed)
+}
+
+fn decode_component(value: &str) -> Result<String, ()> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let (high, low) = bytes
+                    .get(index + 1)
+                    .copied()
+                    .zip(bytes.get(index + 2).copied())
+                    .ok_or(())?;
+                let high = (high as char).to_digit(16).ok_or(())?;
+                let low = (low as char).to_digit(16).ok_or(())?;
+                decoded.push((high * 16 + low) as u8);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| ())
+}
+
+/// Open one short-lived read-only connection and turn a query error into a 500. Never creates
+/// the database: a missing file is an error, not an empty result.
+fn with_reader<F>(data: &ApiData, query: F) -> HttpResponse
+where
+    F: FnOnce(&HistoryReader) -> Result<HttpResponse, String>,
+{
+    match HistoryReader::open_file(&data.history_path) {
+        Ok(reader) => query(&reader).unwrap_or_else(|error| error_response(500, &error)),
+        Err(error) => error_response(500, &error.to_string()),
+    }
+}
+
+/// Serialize history rows with only the fields `HistoryRow` exposes. Callers fetch `limit+offset`
+/// rows from the reader, so skipping `offset` here yields a correct page of at most `limit` rows
+/// despite Rune's list query having no native OFFSET parameter.
+fn json_rows(rows: &[HistoryRow], offset: usize) -> Vec<serde_json::Value> {
+    rows.iter()
+        .skip(offset)
+        .map(|row| {
+            serde_json::json!({
+                "id": row.id,
+                "kind": row.kind,
+                "title": row.title,
+                "preview": row.preview,
+                "source_app": row.source_app,
+                "is_favorite": row.is_favorite,
+                "created_at_ms": row.created_at_ms,
+                "last_used_at_ms": row.last_used_at_ms,
+                "size_bytes": row.size_bytes,
+                "tags": row.tags,
+            })
+        })
+        .collect()
+}
+
+fn dispatch(data: &ApiData, request: &HttpRequest) -> HttpResponse {
+    let route = match classify(request) {
+        Ok(route) => route,
+        Err(response) => return response,
+    };
+    match route {
+        Route::Options => response(204, "", Vec::new()),
+        Route::Health => response(200, JSON_CT, HEALTH_BODY.as_bytes().to_vec()),
+        Route::Items { limit, offset } => with_reader(data, |reader| {
+            // Fetch limit+offset rows so `offset` skips real rows rather than shrinking the
+            // page after SQL already truncated it. PAGE_SIZE_LIMIT bounds the reader query.
+            let fetch = (limit as usize)
+                .saturating_add(offset)
+                .min(PAGE_SIZE_LIMIT as usize) as u32;
+            let rows = reader
+                .list(None, false, fetch)
+                .map_err(|error| error.to_string())?;
+            Ok(json_response(200, &json_rows(&rows, offset)))
+        }),
+        Route::Deleted { limit, offset } => with_reader(data, |reader| {
+            let fetch = (limit as usize)
+                .saturating_add(offset)
+                .min(PAGE_SIZE_LIMIT as usize) as u32;
+            let rows = reader
+                .list_deleted(None, fetch)
+                .map_err(|error| error.to_string())?;
+            Ok(json_response(200, &json_rows(&rows, offset)))
+        }),
+        Route::Search { query, limit } => with_reader(data, |reader| {
+            let rows = reader
+                .list(Some(&query), false, limit)
+                .map_err(|error| error.to_string())?;
+            Ok(json_response(200, &json_rows(&rows, 0)))
+        }),
+        Route::Export => with_reader(data, |reader| {
+            let rows = reader
+                .list(None, false, PAGE_SIZE_LIMIT)
+                .map_err(|error| error.to_string())?;
+            let mut tags = serde_json::Map::new();
+            for row in &rows {
+                if !row.tags.is_empty() {
+                    tags.insert(
+                        row.id.clone(),
+                        serde_json::Value::Array(
+                            row.tags
+                                .iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+            let document = serde_json::json!({
+                "version": EXPORT_SCHEMA_VERSION,
+                "format": EXPORT_FORMAT_LABEL,
+                "items": json_rows(&rows, 0),
+                "tags": tags,
+            });
+            let body = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+            Ok(response(200, JSON_CT, body))
+        }),
+        Route::NotFound => error_response(404, "endpoint not found"),
+    }
+}
+
+/// Handle one connection with `Connection: close`: bounded read, auth gate, route, write.
+fn handle_connection(stream: TcpStream, port: u16, data: &ApiData, token: Option<&[u8]>) {
+    let mut stream = stream;
+    // Accepted sockets may inherit the listener's nonblocking flag on Windows.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(clone) => clone,
         Err(_) => return,
     });
-    let mut response = String::new();
-
-    let mut line = String::new();
-    let parsed = match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => parse_request_line(&line),
+    let deadline = Instant::now() + MAX_READ_DURATION;
+    let result = match read_request(&mut reader, deadline) {
+        Ok(request) => match authorize(&request, token, port) {
+            Some(rejection) => rejection,
+            None => dispatch(data, &request),
+        },
+        Err(error) => error_response(error.status(), error.message()),
     };
-
-    match parsed {
-        Some(RequestLine { method, target }) => {
-            // Reject browser-style cross-origin requests before any route handling.
-            let mut origin = false;
-            let mut host = String::new();
-            let mut authorization: Option<String> = None;
-            let mut auth_duplicate = false;
-            loop {
-                let mut header = String::new();
-                match reader.read_line(&mut header) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                if header == "\r\n" || header == "\n" {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':') {
-                    if name.eq_ignore_ascii_case("origin") {
-                        origin = true;
-                    } else if name.eq_ignore_ascii_case("host") {
-                        host = value.trim().to_owned();
-                    } else if name.eq_ignore_ascii_case("authorization") {
-                        if authorization.is_some() {
-                            auth_duplicate = true;
-                        } else {
-                            authorization = Some(value.trim().to_owned());
-                        }
-                    }
-                }
-            }
-
-            if origin || !host_is_loopback(&host, port) {
-                response.push_str(&response_head(403, "Forbidden", 0));
-            } else if method == "GET" && target == "/health" {
-                // `/health` stays token-exempt in both modes (zero regression).
-                response.push_str(&response_head(200, "OK", HEALTH_BODY.len()));
-                response.push_str(HEALTH_BODY);
-            } else if let Some(expected) = token {
-                // Token configured: every non-health endpoint requires a valid Bearer token.
-                let authorized = !auth_duplicate
-                    && authorization
-                        .as_deref()
-                        .and_then(bearer_token)
-                        .is_some_and(|provided| token_eq(provided.as_bytes(), expected));
-                if authorized {
-                    // Route not implemented in this minimal subset; authentication passed.
-                    response.push_str(&response_head(404, "Not Found", 0));
-                } else {
-                    response.push_str(&response_head(401, "Unauthorized", 0));
-                }
-            } else {
-                // No token configured: only `/health` is exposed, as before.
-                response.push_str(&response_head(404, "Not Found", 0));
-            }
-        }
-        None => response.push_str(&response_head(400, "Bad Request", 0)),
-    }
-
-    let mut stream = stream;
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
-    // Drain any unread body so a peer writing a small POST does not see a reset mid-send.
-    let mut sink = [0u8; 4096];
-    while reader.read(&mut sink).unwrap_or(0) > 0 {}
+    write_response(&mut stream, &result);
 }
 
-fn response_head(status: u16, reason: &str, content_length: usize) -> String {
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
-    )
+fn response(status: u16, content_type: &'static str, body: Vec<u8>) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type,
+        body,
+    }
+}
+
+fn json_response<T: Serialize>(status: u16, value: &T) -> HttpResponse {
+    match serde_json::to_vec(value) {
+        Ok(body) => response(status, JSON_CT, body),
+        Err(error) => error_response(500, &error.to_string()),
+    }
+}
+
+fn error_response(status: u16, message: &str) -> HttpResponse {
+    json_response(status, &serde_json::json!({ "error": message }))
+}
+
+fn write_response(stream: &mut TcpStream, result: &HttpResponse) {
+    let reason = match result.status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Response",
+    };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+        result.status,
+        reason,
+        result.content_type,
+        result.body.len()
+    );
+    let _ = stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(&result.body));
+    let _ = stream.flush();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        HEALTH_BODY, RequestLine, bearer_token, host_is_loopback, parse_request_line, token_eq,
-    };
+    use super::*;
+
+    fn request(method: &str, target: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            target: target.to_owned(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn seeded_data(tag: &str) -> ApiData {
+        let root = crate::test_support::scratch(tag);
+        let store = WriteStore::open(&root).expect("open preview store");
+        store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+        store.capture("beta", "test", false).expect("capture beta");
+        drop(store);
+        ApiData::new(root.join("storage/database/clipboard.sqlite3"))
+    }
 
     #[test]
     fn parses_get_health_request_line() {
@@ -234,6 +769,7 @@ mod tests {
         assert!(!token_eq(b"", b"x"));
         assert!(token_eq(b"", b""));
         assert!(!token_eq(b"abcdef", b"abcdeg"));
+        assert!(!token_eq(b"same", b"same-extra"));
     }
 
     #[test]
@@ -254,8 +790,242 @@ mod tests {
             "whitespace-only token is invalid"
         );
         assert_eq!(bearer_token("Bearer  abc"), Some(" abc"));
-        // Malicious non-ASCII header must not panic on a mid-char slice.
         assert_eq!(bearer_token("Beareré abc"), None);
         assert_eq!(bearer_token("Beareréabc"), None);
+    }
+
+    #[test]
+    fn authorize_exempts_only_health_and_rejects_bad_host_origin() {
+        let health = request("GET", "/health", &[]);
+        // No token configured: health is open (still Host/Origin gated).
+        assert!(
+            authorize(
+                &request("GET", "/health", &[("Host", "127.0.0.1:9")]),
+                None,
+                9
+            )
+            .is_none()
+        );
+        assert!(
+            !health
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        );
+        assert_eq!(authorize(&health, None, 9).expect("host gate").status, 403);
+        let spoofed = request("GET", "/health", &[("Host", "example.com:9")]);
+        assert_eq!(authorize(&spoofed, None, 9).expect("host gate").status, 403);
+        let cross_origin = request(
+            "GET",
+            "/health",
+            &[("Host", "127.0.0.1:9"), ("Origin", "http://evil")],
+        );
+        assert_eq!(
+            authorize(&cross_origin, None, 9)
+                .expect("origin gate")
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn authorize_requires_single_valid_bearer_for_data_endpoints() {
+        let host = ("Host", "localhost:9");
+        let items = |auth: Option<&[(&str, &str)]>| {
+            let mut headers = vec![host];
+            if let Some(auth) = auth {
+                headers.extend(auth.iter().copied());
+            }
+            request("GET", "/items", &headers)
+        };
+        // No token configured: only /health is exposed.
+        assert_eq!(
+            authorize(&items(None), None, 9).expect("no token").status,
+            404
+        );
+        let secret = b"top-secret";
+        assert_eq!(
+            authorize(&items(None), Some(secret), 9)
+                .expect("missing auth")
+                .status,
+            401
+        );
+        assert_eq!(
+            authorize(
+                &items(Some(&[("Authorization", "Bearer wrong")])),
+                Some(secret),
+                9
+            )
+            .expect("wrong token")
+            .status,
+            401
+        );
+        assert!(
+            authorize(
+                &items(Some(&[("Authorization", "bearer top-secret")])),
+                Some(secret),
+                9
+            )
+            .is_none()
+        );
+        // Duplicate Authorization must never be accepted, even when one copy is correct.
+        assert_eq!(
+            authorize(
+                &items(Some(&[
+                    ("Authorization", "Bearer top-secret"),
+                    ("authorization", "Bearer top-secret"),
+                ])),
+                Some(secret),
+                9
+            )
+            .expect("duplicate auth")
+            .status,
+            401
+        );
+    }
+
+    #[test]
+    fn classify_routes_data_endpoints_and_fails_closed_on_bad_input() {
+        assert_eq!(
+            classify(&request("OPTIONS", "/items", &[])).expect("options"),
+            Route::Options
+        );
+        assert_eq!(
+            classify(&request("GET", "/health", &[])).expect("health"),
+            Route::Health
+        );
+        assert_eq!(
+            classify(&request("GET", "/items?limit=2&offset=3", &[])).expect("items"),
+            Route::Items {
+                limit: 2,
+                offset: 3
+            }
+        );
+        assert_eq!(
+            classify(&request("GET", "/items/deleted", &[])).expect("deleted"),
+            Route::Deleted {
+                limit: DEFAULT_PAGE_SIZE,
+                offset: 0
+            }
+        );
+        assert_eq!(
+            classify(&request("GET", "/search?q=a%20b&limit=7", &[])).expect("search"),
+            Route::Search {
+                query: "a b".into(),
+                limit: 7
+            }
+        );
+        assert_eq!(
+            classify(&request("GET", "/export?format=json", &[])).expect("export"),
+            Route::Export
+        );
+        assert_eq!(
+            classify(&request("POST", "/items", &[])).expect("unknown"),
+            Route::NotFound
+        );
+
+        // Empty / invalid input is rejected rather than broadening the query.
+        for target in [
+            "/search",
+            "/search?q=",
+            "/search?q=%20%20",
+            "/items?limit=0",
+            "/items?limit=abc",
+            "/items?offset=abc",
+            "/items?q=%ZZ",
+            "/export?format=csv",
+        ] {
+            assert_eq!(
+                classify(&request("GET", target, &[]))
+                    .expect_err("should fail closed")
+                    .status,
+                400,
+                "target {target} must be rejected"
+            );
+        }
+        // A limit above the cap is clamped, not rejected.
+        assert_eq!(
+            classify(&request("GET", "/items?limit=99999", &[])).expect("clamped"),
+            Route::Items {
+                limit: PAGE_SIZE_LIMIT,
+                offset: 0
+            }
+        );
+    }
+
+    #[test]
+    fn read_request_enforces_cap_and_rejects_conflicting_framing() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let valid = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n";
+        let parsed = read_request_with_limit(&mut &valid[..], deadline, 4096).expect("valid read");
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.target, "/health");
+        assert_eq!(parsed.header("host"), Some("127.0.0.1:9"));
+
+        assert_eq!(
+            read_request_with_limit(&mut &valid[..], deadline, 8).unwrap_err(),
+            ReadError::TooLarge
+        );
+        let transfer =
+            b"GET /items HTTP/1.1\r\nHost: 127.0.0.1:9\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            read_request_with_limit(&mut &transfer[..], deadline, 4096).unwrap_err(),
+            ReadError::Malformed("transfer-encoding is not supported")
+        );
+        let duplicate = b"POST /paste HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx";
+        assert_eq!(
+            read_request_with_limit(&mut &duplicate[..], deadline, 4096).unwrap_err(),
+            ReadError::Malformed("duplicate content-length")
+        );
+        let oversized_body =
+            b"POST /paste HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 99999\r\n\r\n";
+        assert_eq!(
+            read_request_with_limit(&mut &oversized_body[..], deadline, 4096).unwrap_err(),
+            ReadError::TooLarge
+        );
+    }
+
+    #[test]
+    fn dispatch_reads_live_deleted_search_and_export_from_a_fresh_reader() {
+        let data = seeded_data("api-dispatch");
+        let live = dispatch(&data, &request("GET", "/items", &[]));
+        assert_eq!(live.status, 200);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&live.body).expect("live JSON");
+        assert_eq!(rows.len(), 2);
+
+        let paged = dispatch(&data, &request("GET", "/items?limit=1&offset=1", &[]));
+        assert_eq!(paged.status, 200);
+        let paged: Vec<serde_json::Value> =
+            serde_json::from_slice(&paged.body).expect("paged JSON");
+        assert_eq!(paged.len(), 1, "offset is applied after the SQL limit");
+
+        let deleted = dispatch(&data, &request("GET", "/items/deleted", &[]));
+        assert_eq!(deleted.status, 200);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&deleted.body).expect("deleted JSON");
+        assert!(rows.is_empty());
+
+        let search = dispatch(&data, &request("GET", "/search?q=alpha", &[]));
+        assert_eq!(search.status, 200);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&search.body).expect("search JSON");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["preview"], "alpha");
+
+        let exported = dispatch(&data, &request("GET", "/export", &[]));
+        assert_eq!(exported.status, 200);
+        let document: serde_json::Value =
+            serde_json::from_slice(&exported.body).expect("export JSON");
+        assert_eq!(document["format"], EXPORT_FORMAT_LABEL);
+        assert_eq!(document["items"].as_array().expect("items").len(), 2);
+        assert!(document["tags"].is_object());
+
+        let missing =
+            ApiData::new(crate::test_support::scratch("api-missing").join("nope.sqlite3"));
+        assert_eq!(
+            dispatch(&missing, &request("GET", "/items", &[])).status,
+            500,
+            "a missing database is never an empty success"
+        );
     }
 }

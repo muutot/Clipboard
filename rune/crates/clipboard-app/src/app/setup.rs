@@ -73,9 +73,18 @@ pub(crate) fn run_export(
 /// handled the launch and `main` must return; `false` means continue into the normal GUI path.
 /// Failures keep their original stderr message and `process::exit(1)` — they never fall through.
 fn run_pre_gui_exits() -> bool {
-    // Opt-in minimal loopback health API (see api.rs). Runs before every GUI side effect.
+    // Opt-in loopback API (see api.rs). Runs before every GUI side effect and diverges (`-> !`):
+    // the API owns this process, so no window, tray, shortcut or single-instance lock is created.
     if std::env::var_os("CLIPBOARD_RUNE_API_HEALTH").is_some() {
-        api::serve_health(); // diverges (`-> !`): the health server runs until the process ends
+        // Same root a normal launch uses (honours CLIPBOARD_RUNE_DATA_DIR). `data_root` is where
+        // the preview's own writable store lives; the API opens it read-only per request via
+        // `HistoryReader::open_file` and never writes to the released app's database.
+        let data_root = Paths::for_current_executable().data_root().to_path_buf();
+        let history_path = data_root
+            .join("storage")
+            .join("database")
+            .join("clipboard.sqlite3");
+        api::serve_api(api::ApiData::new(history_path));
     }
 
     // A headless export runs before every GUI side effect: no app id, no single-instance claim, no
