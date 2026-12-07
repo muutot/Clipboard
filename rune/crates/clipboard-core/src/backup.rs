@@ -85,6 +85,19 @@ pub fn validate_metadata_snapshot(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Extract the display summary `(backup_kind, item_count)` from a validated metadata snapshot.
+///
+/// Returns `None` for anything [`validate_metadata_snapshot`] rejects, so a caller can never render
+/// a summary (and imply a usable snapshot) from malformed or inconsistent metadata. This is a pure
+/// read of the already-validated value: it does no I/O and does not claim resource bytes or a
+/// restore path — the snapshot still cannot recover image/file bytes.
+pub fn snapshot_summary(value: &Value) -> Option<(String, usize)> {
+    validate_metadata_snapshot(value).ok()?;
+    let kind = value.get(BACKUP_KIND_KEY)?.as_str()?.to_owned();
+    let count = usize::try_from(value.get(ITEM_COUNT_KEY)?.as_u64()?).ok()?;
+    Some((kind, count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +196,49 @@ mod tests {
         // snapshot that passes validation with a zero count.
         let snapshot = create_metadata_snapshot(&json!({"version": 1}));
         assert!(validate_metadata_snapshot(&snapshot).is_err());
+    }
+
+    #[test]
+    fn snapshot_summary_returns_kind_and_count_for_valid_snapshot() {
+        let snapshot = create_metadata_snapshot(&sample_export());
+        assert_eq!(
+            snapshot_summary(&snapshot),
+            Some((BACKUP_KIND_METADATA_ONLY.to_owned(), 2))
+        );
+
+        let empty = create_metadata_snapshot(&json!({"items": [], "tags": {}}));
+        assert_eq!(
+            snapshot_summary(&empty),
+            Some((BACKUP_KIND_METADATA_ONLY.to_owned(), 0))
+        );
+    }
+
+    #[test]
+    fn snapshot_summary_is_none_for_invalid_or_unvalidated_metadata() {
+        // A bare export document (no backup_kind) must not yield a summary.
+        assert_eq!(snapshot_summary(&sample_export()), None);
+
+        let valid = create_metadata_snapshot(&sample_export());
+
+        let mut mismatch = valid.clone();
+        mismatch[ITEM_COUNT_KEY] = json!(99);
+        assert_eq!(snapshot_summary(&mismatch), None);
+
+        let mut wrong_kind = valid.clone();
+        wrong_kind[BACKUP_KIND_KEY] = json!("full");
+        assert_eq!(snapshot_summary(&wrong_kind), None);
+
+        let mut missing_kind = valid;
+        missing_kind
+            .as_object_mut()
+            .unwrap()
+            .remove(BACKUP_KIND_KEY);
+        assert_eq!(snapshot_summary(&missing_kind), None);
+
+        // Pure function: the input value is untouched.
+        let original = create_metadata_snapshot(&sample_export());
+        let inspected = original.clone();
+        let _ = snapshot_summary(&inspected);
+        assert_eq!(inspected, original);
     }
 }

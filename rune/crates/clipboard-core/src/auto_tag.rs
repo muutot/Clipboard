@@ -54,8 +54,10 @@ impl TagRule {
 /// (every string contains, and starts with, the empty string). Duplicate tags
 /// keep the first matching rule's position, mirroring the release's
 /// `!tags.iter().any(...)` guard
-/// (`src-tauri/src/tags/mod.rs:56`). Zero I/O: no logging, no capture, no
-/// state; a skipped/invalid rule belongs to the caller in this pure model.
+/// (`src-tauri/src/tags/mod.rs:56`); when two rules share the same `tag`, the
+/// tag is emitted at most once even if both match. Zero I/O: no logging, no
+/// capture, no state; a skipped/invalid rule belongs to the caller in this pure
+/// model.
 pub fn apply_rules(text: &str, rules: &[TagRule]) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tags: Vec<String> = Vec::new();
@@ -145,6 +147,36 @@ mod tests {
             apply_rules("alpha beta", &rules),
             vec!["both".to_owned(), "other".to_owned()]
         );
+    }
+
+    /// A rule whose own tag is repeated emits that tag only once. Callers such as the preview
+    /// capture wiring rely on this instead of de-duplicating the returned slice themselves.
+    #[test]
+    fn repeated_rule_tag_is_emitted_once() {
+        let rules = rules(&[
+            ("TODO", "task", MatchKind::Contains),
+            ("fixme", "task", MatchKind::Contains),
+            ("TODO", "link", MatchKind::Contains),
+        ]);
+        // TODO fires rules 1 and 3 (task + link), fixme fires rule 2 (task, already present).
+        assert_eq!(
+            apply_rules("TODO: fixme", &rules),
+            vec!["task".to_owned(), "link".to_owned()]
+        );
+    }
+
+    /// Distinct matching rules emit each tag once, in rule order.
+    #[test]
+    fn multiple_matching_rules_emit_distinct_tags_in_order() {
+        let rules = rules(&[
+            ("TODO", "task", MatchKind::Contains),
+            ("https://", "link", MatchKind::Contains),
+        ]);
+        assert_eq!(
+            apply_rules("TODO: read https://example.com", &rules),
+            vec!["task".to_owned(), "link".to_owned()]
+        );
+        assert!(apply_rules("nothing special", &rules).is_empty());
     }
 
     #[test]
