@@ -20,6 +20,7 @@ path = "src/main.rs"
 headless-tooling = ["rune/tooling"]
 
 [dependencies]
+chrono.workspace = true
 clipboard-core.workspace = true
 rune.workspace = true
 rune-kit = { workspace = true, features = ["markdown"] }

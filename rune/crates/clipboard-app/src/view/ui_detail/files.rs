@@ -8,18 +8,48 @@ use crate::palette::Palette;
 
 /// F20: text-only preview whitelist. Mirrors the released app's
 /// `src/lib/components/detail/DetailFilePreview.svelte:19-51` extension set (a leading dot and
-/// ASCII case are accepted too). Only these extensions are ever read from `originalPath`;
-/// everything else stays metadata-only, so a binary capture can never be decoded into the pane.
+/// ASCII case are accepted too). Members here are previewed without any content sniffing, which
+/// keeps the legacy path byte-for-byte; non-members can still qualify through `mime_type` or the
+/// bounded head sniff in `is_preview_candidate`, but never bypass the binary checks in
+/// `preview_text_file`.
+/// `tsv` is the one text extension the released set omits but still decodes as text; adding it is
+/// additive only. Every other whitelist member is unchanged (zero regression).
 const PREVIEW_TEXT_EXTENSIONS: &[&str] = &[
     "c", "cc", "conf", "cpp", "css", "csv", "h", "hpp", "html", "htm", "ini", "java", "js", "json",
-    "jsx", "log", "md", "mjs", "py", "rs", "sh", "sql", "svg", "toml", "ts", "tsx", "txt", "vue",
-    "xml", "yaml", "yml",
+    "jsx", "log", "md", "mjs", "py", "rs", "sh", "sql", "svg", "toml", "ts", "tsx", "tsv", "txt",
+    "vue", "xml", "yaml", "yml",
 ];
+
+/// Released MIME gate (`DetailFilePreview.svelte:64-80`): `text/*` plus the five `application/*`
+/// text types the released app treats as previewable. Keeping the same set means we do not need a
+/// system MIME database or a new dependency.
+const PREVIEW_TEXT_MIME_TYPES: &[&str] = &[
+    "application/json",
+    "application/javascript",
+    "application/xml",
+    "application/yaml",
+    "application/toml",
+];
+
+/// UTF-8 BOM, stripped before decoding so it never renders as a phantom first character.
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// How many leading bytes are sniffed for an unknown extension. Deliberately small: a non-text
+/// capture costs one bounded prefix read, never a 512 KiB read, and the full decode gate still
+/// applies in `preview_text_file`.
+const SNIFF_BYTES: usize = 4 * 1024;
 
 /// F20: hard caps for the preview. `PREVIEW_MAX_BYTES` bounds what is read into memory (one extra
 /// byte is read to detect truncation); `PREVIEW_MAX_LINES` bounds what is rendered. A file whose
-/// metadata already exceeds the byte cap is skipped without being opened at all.
-const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+/// metadata already exceeds the byte cap never has its body decoded: an unknown extension may
+/// still cost a 4 KiB head sniff, but the full read is skipped.
+///
+/// The byte cap now matches the released `FILE_PREVIEW_LIMIT = 512 * 1024`
+/// (`src/lib/utils/content/file-preview.ts:1`). The line cap stays at 20: there is no headless
+/// evidence in this round for rendering more lines at 520/720 px, and raising it would trade a
+/// known-good layout for an unverified one. Reading is triggered by building the detail preview
+/// (user opens a file item), not by a per-frame decode; the extra cap keeps the rendered body small.
+const PREVIEW_MAX_BYTES: usize = 512 * 1024;
 const PREVIEW_MAX_LINES: usize = 20;
 
 /// Extension gate for F20. Case-insensitive and tolerant of a leading `.` because released rows
@@ -30,6 +60,58 @@ pub(super) fn is_previewable_extension(extension: &str) -> bool {
         .trim_start_matches('.')
         .to_ascii_lowercase();
     PREVIEW_TEXT_EXTENSIONS.contains(&extension.as_str())
+}
+
+/// MIME gate for F20, mirroring the released app's `isTextFile` check. Case/whitespace tolerant
+/// because `mimeType` comes from external `metadata_json` and is not normalised on the wire.
+pub(super) fn is_previewable_mime(mime_type: &str) -> bool {
+    let mime = mime_type.trim().to_ascii_lowercase();
+    mime.starts_with("text/") || PREVIEW_TEXT_MIME_TYPES.contains(&mime.as_str())
+}
+
+/// Content sniffing without a MIME database: a UTF-8 BOM or ordinary bytes with no NUL control
+/// character and valid UTF-8 is text; NUL (UTF-16/32, executables, images) or invalid UTF-8 is
+/// binary. An incomplete multibyte scalar at the very end is accepted — that is a truncation
+/// boundary, not binary content. Pure over bytes so it is directly unit-testable.
+pub(super) fn looks_like_text(bytes: &[u8]) -> bool {
+    let bytes = if bytes.starts_with(UTF8_BOM) {
+        &bytes[UTF8_BOM.len()..]
+    } else {
+        bytes
+    };
+    if bytes.is_empty() || bytes.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(error) => error.error_len().is_none() && error.valid_up_to() > 0,
+    }
+}
+
+/// Reads only the leading `SNIFF_BYTES` of `path` to decide whether an unknown extension is text.
+/// Any I/O or decode failure is a silent "not a candidate" — never an error surfaced to the user.
+pub(super) fn sniff_text_prefix(path: &str) -> bool {
+    if path.trim().is_empty() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut limited = std::io::Read::take(file, SNIFF_BYTES as u64);
+    let mut bytes = Vec::with_capacity(512);
+    if std::io::Read::read_to_end(&mut limited, &mut bytes).is_err() {
+        return false;
+    }
+    looks_like_text(&bytes)
+}
+
+/// Single gate used by the preview row: the legacy extension whitelist (zero regression), the
+/// captured MIME type, or a text-looking head of the file. Binary content is still rejected by
+/// `preview_text_file`, so this gate can never turn a binary capture into a rendered preview.
+pub(super) fn is_preview_candidate(entry: &clipboard_core::file_entries::FileEntry) -> bool {
+    is_previewable_extension(&entry.extension)
+        || is_previewable_mime(&entry.mime_type)
+        || sniff_text_prefix(&entry.original_path)
 }
 
 /// F20: reads at most `max_lines` lines of a text file, capped at `max_bytes` bytes.
@@ -50,17 +132,28 @@ pub(super) fn preview_text_file(path: &str, max_bytes: usize, max_lines: usize) 
     if bytes.len() > max_bytes {
         bytes.truncate(max_bytes);
     }
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
+    let bytes = if bytes.starts_with(UTF8_BOM) {
+        &bytes[UTF8_BOM.len()..]
+    } else {
+        &bytes[..]
+    };
+    // A NUL byte means binary even when every byte happens to be valid UTF-8 (UTF-16/32,
+    // executables, images). Never decode it into replacement glyphs.
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
         Err(error) => {
-            let utf8 = error.utf8_error();
             // Forgive only an incomplete multibyte sequence at the truncation boundary; real
             // binary data stays a silent "no preview" instead of becoming replacement glyphs.
-            if utf8.error_len().is_some() || utf8.valid_up_to() == 0 {
+            if error.error_len().is_some() || error.valid_up_to() == 0 {
                 return None;
             }
-            let valid = utf8.valid_up_to();
-            String::from_utf8(error.into_bytes()[..valid].to_vec()).ok()?
+            let valid = error.valid_up_to();
+            std::str::from_utf8(&bytes[..valid])
+                .expect("valid UTF-8 prefix")
+                .to_owned()
         }
     };
     if text.is_empty() {
@@ -137,8 +230,9 @@ pub(super) fn file_list(
                 .child(text(trailing).font(type_::LABEL).color(palette.text_muted)),
         );
 
-        // F20: text-file content preview. Gated on the extension whitelist, the declared size and
-        // the path from `metadata_json` only; every failure path is a silent metadata-only row.
+        // F20: text-file content preview. Gated on the extension whitelist / captured MIME type /
+        // text-looking head bytes, the declared size and the path from `metadata_json` only; every
+        // failure path is a silent metadata-only row.
         children.push(file_content_preview(entry, index, palette));
     }
     if entries.len() > MAX_FILES {
@@ -168,7 +262,7 @@ pub(super) fn file_content_preview(
     palette: Palette,
 ) -> El {
     let key = format!("m5-file-{index}-preview");
-    if !is_previewable_extension(&entry.extension) {
+    if !is_preview_candidate(entry) {
         return el().key(format!("{key}-hidden"));
     }
     if entry.size_bytes as usize > PREVIEW_MAX_BYTES {
@@ -279,6 +373,174 @@ mod tests {
         );
         assert_eq!(preview_text_file(&binary.to_string_lossy(), 1024, 20), None);
         assert_eq!(preview_text_file(&empty.to_string_lossy(), 1024, 20), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_extension_whitelist_keeps_the_released_set_and_adds_tsv() {
+        for extension in [
+            "txt", "md", "json", "rs", "py", "toml", "yaml", "yml", "log", "conf", "ini", "csv",
+            "tsv",
+        ] {
+            assert!(is_previewable_extension(extension), "{extension}");
+        }
+        assert!(is_previewable_extension(".TXT"));
+        assert!(!is_previewable_extension("png"));
+        assert!(!is_previewable_extension("exe"));
+        assert!(!is_previewable_extension(""));
+    }
+
+    #[test]
+    fn preview_mime_gate_matches_the_released_app() {
+        for mime in [
+            "text/plain",
+            "TEXT/MARKDOWN",
+            " text/csv ",
+            "application/json",
+            "application/javascript",
+            "application/xml",
+            "application/yaml",
+            "application/toml",
+        ] {
+            assert!(is_previewable_mime(mime), "{mime}");
+        }
+        for mime in [
+            "",
+            "image/png",
+            "application/octet-stream",
+            "application/pdf",
+            "application/x-yaml",
+        ] {
+            assert!(!is_previewable_mime(mime), "{mime}");
+        }
+    }
+
+    #[test]
+    fn content_sniff_distinguishes_text_from_binary() {
+        assert!(looks_like_text(b"plain text\nsecond line"));
+        assert!(looks_like_text(&[
+            0xEF, 0xBB, 0xBF, b'h', b'e', b'l', b'l', b'o'
+        ]));
+        // A BOM-only file has no content; a scalar cut at the sniff boundary is still text.
+        assert!(!looks_like_text(UTF8_BOM));
+        assert!(!looks_like_text(b""));
+        assert!(looks_like_text(&[b'a', 0xC3]));
+        // NUL or invalid UTF-8 means binary, even for a whitelisted extension.
+        assert!(!looks_like_text(&[b'a', 0x00, b'b']));
+        assert!(!looks_like_text(&[0xff, 0xfe, 0x00, b'a']));
+        assert!(!looks_like_text(&[0xff, 0xfe, 0x41, 0x00]));
+        assert!(!looks_like_text(&[0xff]));
+    }
+
+    #[test]
+    fn sniff_text_prefix_is_bounded_and_silent_on_failures() {
+        let dir = crate::test_support::scratch("f20-preview-sniff");
+        let text_head = dir.join("head.dat");
+        let mut payload = vec![b'a'; SNIFF_BYTES];
+        payload.extend_from_slice(&[0x00, 0xff]); // binary after the sniff window
+        std::fs::write(&text_head, &payload).expect("write fixture");
+        assert!(sniff_text_prefix(&text_head.to_string_lossy()));
+
+        let binary_head = dir.join("binary.dat");
+        std::fs::write(&binary_head, [0xff, 0xfe, 0x00, b'a']).expect("write fixture");
+        assert!(!sniff_text_prefix(&binary_head.to_string_lossy()));
+        assert!(!sniff_text_prefix(""));
+        assert!(!sniff_text_prefix(
+            &dir.join("missing.dat").to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_candidate_uses_extension_mime_or_content_sniff() {
+        let dir = crate::test_support::scratch("f20-preview-candidate");
+        let text = dir.join("payload.dat");
+        std::fs::write(&text, "header=1\nvalue=2").expect("write fixture");
+        let binary = dir.join("payload.bin");
+        std::fs::write(&binary, [0x00, 0x01, 0x02, 0xff]).expect("write fixture");
+
+        let make = |path: &std::path::Path, extension: &str, mime: &str| {
+            clipboard_core::file_entries::FileEntry {
+                name: "payload".into(),
+                extension: extension.into(),
+                mime_type: mime.into(),
+                size_bytes: 16,
+                storage_path: String::new(),
+                original_path: path.to_string_lossy().into_owned(),
+                content_hash: String::new(),
+                copied: false,
+            }
+        };
+
+        assert!(is_preview_candidate(&make(&text, "txt", ""))); // whitelist path, no I/O needed
+        assert!(is_preview_candidate(&make(
+            &dir.join("missing.txt"),
+            "txt",
+            ""
+        ))); // zero regression: whitelist does not require a live path
+        assert!(is_preview_candidate(&make(&text, "dat", "text/plain"))); // MIME path
+        assert!(is_preview_candidate(&make(&text, "dat", ""))); // sniff fallback
+        assert!(!is_preview_candidate(&make(&binary, "bin", "")));
+        assert!(!is_preview_candidate(&make(&binary, "bin", "image/png")));
+        assert!(!is_preview_candidate(&make(
+            &dir.join("missing.dat"),
+            "dat",
+            ""
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_text_file_strips_bom_and_rejects_nul() {
+        let dir = crate::test_support::scratch("f20-preview-bom");
+        let bom = dir.join("bom.txt");
+        std::fs::write(&bom, [0xEF, 0xBB, 0xBF, b'h', b'e', b'l', b'l', b'o'])
+            .expect("write fixture");
+        assert_eq!(
+            preview_text_file(&bom.to_string_lossy(), 1024, 20),
+            Some("hello".into())
+        );
+        let nul = dir.join("nul.txt");
+        std::fs::write(&nul, [b'a', 0x00, b'b']).expect("write fixture");
+        assert_eq!(preview_text_file(&nul.to_string_lossy(), 1024, 20), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_caps_match_the_released_512_kib_limit() {
+        assert_eq!(PREVIEW_MAX_BYTES, 512 * 1024);
+        assert_eq!(PREVIEW_MAX_LINES, 20);
+        let dir = crate::test_support::scratch("f20-preview-cap");
+        let path = dir.join("large.txt");
+        std::fs::write(&path, vec![b'x'; PREVIEW_MAX_BYTES + 128]).expect("write fixture");
+        let preview = preview_text_file(
+            &path.to_string_lossy(),
+            PREVIEW_MAX_BYTES,
+            PREVIEW_MAX_LINES,
+        )
+        .expect("preview");
+        assert_eq!(preview.len(), PREVIEW_MAX_BYTES);
+        assert!(!preview.contains('…'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_line_cap_stays_at_twenty() {
+        let dir = crate::test_support::scratch("f20-preview-lines");
+        let path = dir.join("lines.txt");
+        let body = (1..=25)
+            .map(|number| format!("line {number}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, body).expect("write fixture");
+        let preview = preview_text_file(
+            &path.to_string_lossy(),
+            PREVIEW_MAX_BYTES,
+            PREVIEW_MAX_LINES,
+        )
+        .expect("preview");
+        assert!(preview.ends_with("\n…"));
+        assert_eq!(preview.lines().count(), PREVIEW_MAX_LINES + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

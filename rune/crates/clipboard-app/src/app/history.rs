@@ -18,7 +18,7 @@ use rune::TextEdit;
 
 use crate::{
     DraftEdit, HistoryFilterKind, MediaState, PAGE_SIZE, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
-    SettingsState, State, TZ_OFFSET_ENV, filter_rows_by_tag, parse_tz_offset_minutes, strings,
+    SettingsState, State, effective_tz_offset_minutes, filter_rows_by_tag, strings,
     tokens::ThemePack,
 };
 
@@ -158,14 +158,14 @@ impl State {
                     // F26: the Favorite filter narrows list_filtered through its existing
                     // favorite_only parameter; Recycle is the only deleted-rows filter.
                     let favorite_only = self.active_filter == HistoryFilterKind::Favorite;
-                    // F11: read the caller-injected local UTC offset once per refresh and pass it
-                    // to the offset-aware entry point. `std` cannot obtain the Windows local UTC
-                    // offset, so the environment is the explicit, honest injection channel; a
-                    // refresh is infrequent (debounced by 300 ms) so a single env read costs
-                    // nothing measurable. Offset 0 reproduces `list_filtered` exactly (core UT
-                    // `list_filtered_at_offset_applies_local_window_to_created_at`), so non-date
-                    // queries and unset-offset users keep byte-for-byte behaviour.
-                    let offset_minutes = parse_tz_offset_minutes(std::env::var(TZ_OFFSET_ENV).ok());
+                    // F11: resolve the local UTC offset once per refresh and pass it to the
+                    // offset-aware entry point. `effective_tz_offset_minutes()` keeps an explicit
+                    // env override first, then falls back to chrono's safe `Local` detection (a
+                    // fixed offset with no DST table, matching core's `parse_relative_date_at`).
+                    // A refresh is infrequent (debounced by 300 ms), so the single env read plus
+                    // `Local::now()` probe cost nothing measurable. A non-date query is unaffected
+                    // by the offset; the core path still uses the same UTC-frame semantics.
+                    let offset_minutes = effective_tz_offset_minutes();
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|elapsed| elapsed.as_millis() as i64)
@@ -456,8 +456,9 @@ impl State {
 mod tests {
     use crate::{
         DEFAULT_HEIGHT, DEFAULT_WIDTH, HistoryFilterKind, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
-        State, filter_rows_by_tag, parse_tz_offset_minutes, test_support,
+        State, effective_tz_offset_from, filter_rows_by_tag, test_support,
     };
+    use chrono::{Local, Offset};
     use clipboard_core::{
         Paths, PreviewConfig, history::HistoryRow, history_write::WriteStore,
         settings_inventory::SettingsInventory,
@@ -698,17 +699,41 @@ mod tests {
         assert!(HistoryFilterKind::Recycle.include_deleted());
     }
 
-    /// F11: the injected local UTC offset is parsed strictly and always falls back to the UTC
-    /// frame. Tested through the pure helper so parallel tests never race on `std::env::set_var`.
+    /// F11: an explicit env override always wins; unset/blank/malformed values fall back to the
+    /// injected local provider (NOT 0). Tested through the pure helper so parallel tests never
+    /// race on `std::env::set_var`, and a valid env proves the local probe is never consulted.
     #[test]
-    fn tz_offset_minutes_parsing_falls_back_to_utc() {
-        assert_eq!(parse_tz_offset_minutes(Some("480".into())), 480);
-        assert_eq!(parse_tz_offset_minutes(Some("-300".into())), -300);
-        assert_eq!(parse_tz_offset_minutes(Some("  60  ".into())), 60);
-        assert_eq!(parse_tz_offset_minutes(None), 0);
-        assert_eq!(parse_tz_offset_minutes(Some(String::new())), 0);
-        assert_eq!(parse_tz_offset_minutes(Some("not-a-number".into())), 0);
-        assert_eq!(parse_tz_offset_minutes(Some("1.5".into())), 0);
+    fn effective_tz_offset_prefers_env_and_falls_back_to_local() {
+        let local = || 330_i64; // a non-zero machine offset (e.g. Asia/Kolkata)
+        assert_eq!(effective_tz_offset_from(Some("480".into()), local), 480);
+        assert_eq!(effective_tz_offset_from(Some("-300".into()), local), -300);
+        assert_eq!(effective_tz_offset_from(Some("  60  ".into()), || 999), 60);
+        // A valid env must not even probe the local clock (no `Local::now()` on the hot path).
+        assert_eq!(
+            effective_tz_offset_from(Some("480".into()), || panic!("local probe must not run")),
+            480
+        );
+        // Unset / blank / malformed -> local fallback, never the old UTC-frame 0.
+        assert_eq!(effective_tz_offset_from(None, local), 330);
+        assert_eq!(effective_tz_offset_from(Some(String::new()), local), 330);
+        assert_eq!(effective_tz_offset_from(Some("   ".into()), local), 330);
+        assert_eq!(
+            effective_tz_offset_from(Some("not-a-number".into()), local),
+            330
+        );
+        assert_eq!(effective_tz_offset_from(Some("1.5".into()), local), 330);
+    }
+
+    /// F11: the real provider used by `effective_tz_offset_minutes()` returns a plausible fixed
+    /// UTC offset in minutes. Kept free of process env so parallel tests cannot race; the wide
+    /// range only rejects a broken unit (seconds instead of minutes) or an absurd value.
+    #[test]
+    fn detected_local_offset_is_within_a_sane_range() {
+        let minutes = i64::from(Local::now().offset().fix().local_minus_utc() / 60);
+        assert!(
+            (-720..=840).contains(&minutes),
+            "local UTC offset {minutes} minutes is outside the real-world range"
+        );
     }
 
     /// F11: refresh() goes through the offset-aware query even with the default offset. This

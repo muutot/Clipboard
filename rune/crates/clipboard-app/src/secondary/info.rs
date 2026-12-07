@@ -532,9 +532,12 @@ pub(super) fn autostart_info_card(state: &State, palette: Palette) -> El {
 pub(super) fn ignored_apps_card(state: &State, palette: Palette) -> El {
     let apps = state.ignored_apps().join(", ");
     let description = format!("{}: {}", state.t("capture.ignoredApps"), apps);
+    // Released label "Ignored Applications" (capture.title) with the preview-only qualifier kept
+    // as an English suffix; the El key and card layout are unchanged.
+    let title = format!("{} (preview gate)", state.t("capture.title"));
     setting_card_with(
         "ignored-apps-preview",
-        info_card_parts("Ignored applications (preview gate)", &description, palette)
+        info_card_parts(&title, &description, palette)
             .key("ignored-apps-body")
             .gap(6.0)
             .child(

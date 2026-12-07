@@ -247,19 +247,19 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
 /// `--cli export <path>` use (ADR-06, preview store only). Rune has no save-file dialog, so there
 /// is deliberately no path picker here; the other formats and filters below are **CLI only** and
 /// are documented rather than faked as buttons.
-pub(super) fn export_info_card(_state: &State, palette: Palette) -> El {
+pub(super) fn export_info_card(state: &State, palette: Palette) -> El {
     info_card(
         "export-info",
         "export-info-body",
-        "Export (formats & filters)",
+        &format!("{} (formats & filters)", state.t("storage.exportLabel")),
         "GUI button (main window, m2-export): writes a JSON snapshot to \\
          <preview data root>/export.json via the same run_export used by CLIPBOARD_RUNE_EXPORT \\
          and --cli export (preview store only, ADR-06). Rune has no file picker, so the output \\
          path is fixed to that default; the resulting path is shown in the status bar. \
          Formats: JSON (default, plus a <stem>.stats.json sidecar), CSV, plain text (TXT). \
-         Filters: favorites-only (--favorite) and type/kind (--kind text|link|image|file); no \\
-         date-range filter is implemented. CLI only; no file picker in preview: \
-         --cli export [--format json|csv|text] [--favorite] [--kind <kind>] <path>. \\
+         Filters: favorites-only (--favorite), type/kind (--kind text|link|image|file); date \\
+         range (--from/--to) supported in CLI only (UTC epoch ms or YYYY-MM-DD, half-open [from,to)); no GUI date picker in Rune. CLI only; no file picker in preview: \
+         --cli export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <ms|date>] [--to <ms|date>] <path>. \\
          CSV and plain-text renderers exist in the core crate but have no GUI button here.",
         4.0,
         palette,
@@ -308,7 +308,7 @@ pub(super) fn replay_onboarding_card(state: &State, palette: Palette) -> El {
     setting_card_with(
         "replay-onboarding",
         info_card_parts(
-            "Replay onboarding (User Guide)",
+            &format!("Replay onboarding ({})", state.t("general.replayOnboarding")),
             "Reset the first-run welcome; requires a window restart to take effect if the session flag is set.",
             palette,
         )
@@ -316,7 +316,7 @@ pub(super) fn replay_onboarding_card(state: &State, palette: Palette) -> El {
         .gap(6.0)
         .child(small_button(
             "replay-onboarding-button",
-            "Replay onboarding",
+            state.t("general.replayOnboardingAction"),
             palette,
             |state: &mut crate::State| {
                 // Success and error text are both reported through `last_action`.

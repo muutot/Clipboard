@@ -163,7 +163,7 @@ pub(super) fn color_value(state: &State, body: &str, query: &str, palette: Palet
         move |_state: &mut State, tx: &mut Tx| {
             tx.copy_then(copy_value.clone(), |state: &mut State, result, _| {
                 if result.is_err() {
-                    state.last_action = Some("error: clipboard copy failed".into());
+                    state.last_action = Some(format!("error: {}", state.t("toast.copyFailed")));
                 } else {
                     state.last_action = Some("copied color".into());
                 }
@@ -214,7 +214,8 @@ pub(super) fn link_value(state: &State, url: &str, query: &str, palette: Palette
                     move |_state: &mut State, tx: &mut Tx| {
                         tx.copy_then(copy_url.clone(), |state: &mut State, result, _| {
                             if result.is_err() {
-                                state.last_action = Some("error: clipboard copy failed".into());
+                                state.last_action =
+                                    Some(format!("error: {}", state.t("toast.copyFailed")));
                             } else {
                                 state.last_action = Some("copied link".into());
                             }
@@ -245,7 +246,7 @@ pub(super) fn contact_value(kind: ContactKind, body: &str, query: &str, palette:
             move |_state: &mut State, tx: &mut Tx| {
                 tx.copy_then(copy_value.clone(), move |state: &mut State, result, _| {
                     if result.is_err() {
-                        state.last_action = Some("error: clipboard copy failed".into());
+                        state.last_action = Some(format!("error: {}", state.t("toast.copyFailed")));
                     } else {
                         state.last_action = Some(feedback.into());
                     }
@@ -303,7 +304,7 @@ pub(super) fn dated_value(kind: ValueKind, body: &str, query: &str, palette: Pal
             move |_state: &mut State, tx: &mut Tx| {
                 tx.copy_then(copy_value.clone(), move |state: &mut State, result, _| {
                     if result.is_err() {
-                        state.last_action = Some("error: clipboard copy failed".into());
+                        state.last_action = Some(format!("error: {}", state.t("toast.copyFailed")));
                     } else {
                         state.last_action = Some(feedback.into());
                     }

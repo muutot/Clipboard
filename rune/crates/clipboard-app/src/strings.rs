@@ -32,9 +32,11 @@
 //! | storage.settingsSearchPlaceholder | 563 | 539      |
 //! | confirm.confirm / cancel  | 915–916 | 881–882 |
 //! | general.language          | 929   | 895      |
+//! | general.replayOnboarding / replayOnboardingAction | 992,995 | 955,957 |
 //! | tags.autoTagTitle         | 1291  | 1235     |
-//! | capture.ignoredApps       | 702   | 673      |
+//! | capture.title / ignoredApps | 696,702 | 668,673 |
 //! | general.sortRemoveRule    | 1059  | 1014     |
+//! | toast.copyFailed          | 784   | 752      |
 //!
 //! Labels with no exact released counterpart ("No history", "History groups", "Quit", "Quick",
 //! "Copy as text", "Copy email/phone/IP/date/amount", "Browse…", "Not set",
@@ -46,6 +48,17 @@
 //! `general.sortRemoveRule` and the already-registered `general.on`/`general.off`); every other
 //! preview-specific caption in those two files has no exact released counterpart and stays an
 //! English literal.
+//!
+//! Round-3 settings/detail pass: the four canonical released labels that do match captions in
+//! those files are now registered — `capture.title` (en.ts:696 / zh-CN.ts:668, the released
+//! "Ignored Applications" card title behind the preview's "(preview gate)" qualifier),
+//! `general.replayOnboarding` + `general.replayOnboardingAction` (en.ts:992,995 /
+//! zh-CN.ts:955,957, the "User Guide" field label and "Replay" button) and `toast.copyFailed`
+//! (en.ts:784 / zh-CN.ts:752, the canonical failed-copy status). The existing
+//! `storage.exportLabel` is reused for the preview's "Export (formats & filters)" title.
+//! Every other caption in these three files (statistics provenance, backup/retention
+//! descriptions, OCR/HTML/RTF downgrades, contact/date quick-copy labels, …) still has no exact
+//! released counterpart and stays an English literal.
 
 /// Returns the localized text for `key` in `lang`.
 ///
@@ -149,10 +162,19 @@ fn match_en(key: &str) -> &'static str {
         "confirm.cancel" => "Cancel",
         // Language setting label itself (so the selector can be localized too).
         "general.language" => "Language",
+        // Replay-onboarding card (en.ts:992,995 / zh-CN.ts:955,957): the released field label is
+        // "User Guide" and its action button is "Replay".
+        "general.replayOnboarding" => "User Guide",
+        "general.replayOnboardingAction" => "Replay",
+        // Canonical failed-copy status (en.ts:784 / zh-CN.ts:752 `toast.copyFailed`), used by the
+        // detail quick-actions after a clipboard write fails.
+        "toast.copyFailed" => "Copy failed",
         // Auto-tag rules card title (en.ts:1291 / zh-CN.ts:1235 `tags.autoTagTitle`) and the
         // ignored-applications description prefix (en.ts:702 / zh-CN.ts:673 `capture.ignoredApps`),
         // and the auto-tag rule Remove button (en.ts:1059 / zh-CN.ts:1014 `general.sortRemoveRule`).
         "tags.autoTagTitle" => "Auto-tag rules",
+        // Released ignored-applications card title (en.ts:696 / zh-CN.ts:668 `capture.title`).
+        "capture.title" => "Ignored Applications",
         "capture.ignoredApps" => "Currently ignored",
         "general.sortRemoveRule" => "Remove",
         // Unknown keys fall back to an empty string: this function returns `&'static str`,
@@ -228,9 +250,16 @@ fn match_zh(key: &str) -> &'static str {
         "confirm.cancel" => "取消",
         // Language setting label itself (so the selector can be localized too).
         "general.language" => "语言",
+        // Replay-onboarding card (zh-CN.ts:955,957 / en.ts:992,995).
+        "general.replayOnboarding" => "新手导引",
+        "general.replayOnboardingAction" => "重新观看",
+        // Canonical failed-copy status (zh-CN.ts:752 / en.ts:784 `toast.copyFailed`).
+        "toast.copyFailed" => "复制失败",
         // Auto-tag rules card title (en.ts:1291 / zh-CN.ts:1235 `tags.autoTagTitle`) and the
         // ignored-applications description prefix (en.ts:702 / zh-CN.ts:673 `capture.ignoredApps`).
         "tags.autoTagTitle" => "自动标签规则",
+        // Released ignored-applications card title (zh-CN.ts:668 / en.ts:696 `capture.title`).
+        "capture.title" => "忽略的应用",
         "capture.ignoredApps" => "已忽略的应用",
         "general.sortRemoveRule" => "移除",
         _ => "",
@@ -329,14 +358,18 @@ mod tests {
         ("confirm.confirm", "Confirm", "确认"),
         ("confirm.cancel", "Cancel", "取消"),
         ("general.language", "Language", "语言"),
+        ("general.replayOnboarding", "User Guide", "新手导引"),
+        ("general.replayOnboardingAction", "Replay", "重新观看"),
+        ("toast.copyFailed", "Copy failed", "复制失败"),
         ("tags.autoTagTitle", "Auto-tag rules", "自动标签规则"),
+        ("capture.title", "Ignored Applications", "忽略的应用"),
         ("capture.ignoredApps", "Currently ignored", "已忽略的应用"),
         ("general.sortRemoveRule", "Remove", "移除"),
     ];
 
     #[test]
     fn every_key_has_both_languages() {
-        assert_eq!(CASES.len(), 52, "dictionary stays at the pinned 52-key set");
+        assert_eq!(CASES.len(), 56, "dictionary stays at the pinned 56-key set");
         for &(key, en, zh) in CASES {
             assert_ne!(get("en", key), key, "English arm missing for {key}");
             assert_ne!(get("zh-CN", key), key, "Chinese arm missing for {key}");
@@ -378,6 +411,53 @@ mod tests {
                 "lang={lang}"
             );
             assert_eq!(get(lang, "general.sortRemoveRule"), "Remove", "lang={lang}");
+        }
+    }
+
+    /// Round-3 keys: values are verbatim from en.ts:696/992/995/784 and
+    /// zh-CN.ts:668/955/957/752. Unknown/system languages must fall back to the English source.
+    #[test]
+    fn round3_settings_and_detail_keys_translate_and_fall_back() {
+        assert_eq!(get("en", "capture.title"), "Ignored Applications");
+        assert_eq!(get("zh-CN", "capture.title"), "忽略的应用");
+        assert_eq!(get("en", "general.replayOnboarding"), "User Guide");
+        assert_eq!(get("zh-CN", "general.replayOnboarding"), "新手导引");
+        assert_eq!(get("en", "general.replayOnboardingAction"), "Replay");
+        assert_eq!(get("zh-CN", "general.replayOnboardingAction"), "重新观看");
+        assert_eq!(get("en", "toast.copyFailed"), "Copy failed");
+        assert_eq!(get("zh-CN", "toast.copyFailed"), "复制失败");
+
+        for lang in ["zh", "zh-CN", "zh-cn", "zh_CN", "zh-Hans"] {
+            assert_eq!(get(lang, "capture.title"), "忽略的应用", "lang={lang}");
+            assert_eq!(
+                get(lang, "general.replayOnboarding"),
+                "新手导引",
+                "lang={lang}"
+            );
+            assert_eq!(
+                get(lang, "general.replayOnboardingAction"),
+                "重新观看",
+                "lang={lang}"
+            );
+            assert_eq!(get(lang, "toast.copyFailed"), "复制失败", "lang={lang}");
+        }
+        for lang in ["en", "system", "fr", "de-DE", "", "zhx"] {
+            assert_eq!(
+                get(lang, "capture.title"),
+                "Ignored Applications",
+                "lang={lang}"
+            );
+            assert_eq!(
+                get(lang, "general.replayOnboarding"),
+                "User Guide",
+                "lang={lang}"
+            );
+            assert_eq!(
+                get(lang, "general.replayOnboardingAction"),
+                "Replay",
+                "lang={lang}"
+            );
+            assert_eq!(get(lang, "toast.copyFailed"), "Copy failed", "lang={lang}");
         }
     }
 

@@ -20,6 +20,7 @@ mod test_support;
 mod tokens;
 mod view;
 
+use chrono::{Local, Offset};
 use clipboard_core::PreviewConfig;
 use clipboard_core::history::{HistoryDetail, HistoryRow};
 use clipboard_core::history_write::{StoreStats, WriteStore};
@@ -55,19 +56,15 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// Used when the settings store has no override for either key.
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 const DEFAULT_MAX_ITEM_COUNT: u32 = 10_000;
-/// F11: name of the optional local UTC offset injected into date-phrase queries. The Rune app
-/// cannot read the Windows local UTC offset through `std`, so a caller (user/CI) supplies it as
-/// `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` (minutes east of UTC, e.g. 480 for Asia/Shanghai). When
-/// absent or malformed it defaults to 0, which keeps the historical UTC-frame semantics.
+/// F11: name of the optional local UTC offset injected into date-phrase queries. A caller
+/// (user/CI) can still supply it as `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` (minutes east of UTC,
+/// e.g. 480 for Asia/Shanghai) to override auto-detection. When absent or malformed, the app
+/// falls back to the machine's current local UTC offset via chrono's safe `Local` API.
 ///
-/// Known gap (P2, deliberately not closed here): there is NO automatic local-offset detection.
-/// A real desktop user who never sets this env var keeps the UTC frame, so date phrases can be
-/// off by the local offset (e.g. 8 h in Asia/Shanghai). Auto-detection on Windows would require
-/// `GetTimeZoneInformation` through `extern "system"` + `unsafe`, but this crate declares
-/// `#![forbid(unsafe_code)]` (line 9) and this change is scoped to main.rs only, so the FFI route
-/// (方案 A) is declined in favour of reporting the gap. Closing it needs either a settings-window
-/// "UTC offset (minutes)" control (secondary.rs, out of scope) or a scoped `unsafe` allowance plus
-/// a Win32 `TIME_ZONE_INFORMATION` binding; either way the offset is a fixed value with no DST table.
+/// The local offset is a *fixed* value sampled at query time: there is no DST table, matching
+/// core's `parse_relative_date_at` semantics (`core/history.rs:518,521`, fixed-offset window).
+/// chrono is a direct dependency (`clipboard-app/Cargo.toml:23`), so this stays pure Rust with no
+/// `unsafe` despite the crate-level `#![forbid(unsafe_code)]` (line 9).
 const TZ_OFFSET_ENV: &str = "CLIPBOARD_RUNE_TZ_OFFSET_MINUTES";
 /// F14: number of recent *applied* search queries retained for the suggestion pool. The released
 /// app keeps 8 (`src/lib/utils/search/search-history.ts:7`), but this preview deliberately keeps
@@ -124,12 +121,27 @@ fn valid_number_token(key: &str, value: f32) -> bool {
     KNOWN.contains(&key) && value.is_finite() && value > 0.0
 }
 
-/// Parses the injected local UTC offset once per refresh. Pure over its input so it can be unit
-/// tested without touching the process environment (whose mutation is racy under parallel tests).
-/// `None`/blank/invalid values fall back to `0`, matching `list_filtered`'s UTC frame.
-fn parse_tz_offset_minutes(raw: Option<String>) -> i64 {
+/// Strictly parses an injected offset: a trimmed integer means the caller explicitly overrode
+/// auto-detection; anything else (`None`/blank/malformed) is `None` so the caller falls back to
+/// the local offset. Pure over its input so UTs never touch the racy process environment.
+fn parse_tz_offset_minutes_strict(raw: Option<String>) -> Option<i64> {
     raw.and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(0)
+}
+
+/// Resolves the effective local UTC offset (minutes east of UTC): a valid env value wins; when the
+/// env is unset or malformed the `local_provider` supplies the machine's current offset. Pure over
+/// its inputs, so UTs inject a stub provider instead of depending on the host timezone or env.
+fn effective_tz_offset_from(raw: Option<String>, local_provider: impl FnOnce() -> i64) -> i64 {
+    parse_tz_offset_minutes_strict(raw).unwrap_or_else(local_provider)
+}
+
+/// Production entry point used by `refresh()`: env override first, otherwise chrono's safe local
+/// offset. `FixedOffset::local_minus_utc()` returns *seconds*, hence the `/ 60` to minutes; no
+/// `unsafe`, no FFI, so it is compatible with `#![forbid(unsafe_code)]`.
+fn effective_tz_offset_minutes() -> i64 {
+    effective_tz_offset_from(std::env::var(TZ_OFFSET_ENV).ok(), || {
+        i64::from(Local::now().offset().fix().local_minus_utc() / 60)
+    })
 }
 
 /// F24: applies the active tag-chip filter to freshly queried rows. Exact, case-sensitive match

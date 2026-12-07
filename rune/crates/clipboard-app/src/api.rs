@@ -41,9 +41,10 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -51,10 +52,18 @@ use std::time::{Duration, Instant};
 
 use clipboard_core::history::{HistoryReader, HistoryRow};
 use clipboard_core::history_write::{EXPORT_SCHEMA_VERSION, WriteError, WriteStore};
+use clipboard_core::settings::SettingsStore;
 use serde::Serialize;
 
 const HEALTH_BODY: &str = "{\"status\":\"ok\"}";
 const TOKEN_ENV: &str = "CLIPBOARD_RUNE_API_TOKEN";
+/// Dedicated preview settings-store keys (F05/F25/F58 precedent): deliberately absent from the
+/// 163-field inventory, so `SettingsInventory::validate_store` keeps them on every `load()`.
+/// They live in `<preview data root>/conf/settings.json` — the same file the settings window
+/// uses (`app/history.rs:109`) — never the released `conf/api.token` / `conf/api.port` files.
+const TOKEN_KEY: &str = "api.token";
+const PORT_KEY: &str = "api.port";
+const SETTINGS_RELATIVE_PATH: &str = "conf/settings.json";
 const JSON_CT: &str = "application/json; charset=utf-8";
 /// Read-only reconstruction of the preview export document's `format` marker. The core constant
 /// `EXPORT_FORMAT` is `pub(in crate::history_write)`, so the label is repeated here rather than
@@ -79,28 +88,99 @@ pub struct ApiData {
     pub(crate) store: Option<Arc<WriteStore>>,
     /// ADR-06 gate: write routes answer 403 unless this is `true` **and** `store` is `Some`.
     pub(crate) writable: bool,
+    /// Bearer token loaded from the preview settings store. `CLIPBOARD_RUNE_API_TOKEN` still
+    /// overrides it at serve time (env first). `None` means only `/health` is exposed.
+    pub(crate) token: Option<String>,
+    /// Fixed loopback port loaded from the preview settings store. `0` means OS-assigned
+    /// (the historical behaviour); `api_port_from_value` guarantees any nonzero value is in 1..=65535.
+    pub(crate) port: u16,
 }
 
 impl ApiData {
     /// Preview-only, read-only configuration: no writable store is opened and the write gate
-    /// stays closed. This is the shape used for the released data root.
+    /// stays closed. This is the shape used for the released data root. Kept as a convenience
+    /// constructor for callers/tests that do not read persisted connection settings.
+    #[allow(dead_code)]
     pub(crate) fn new(history_path: PathBuf) -> Self {
         Self::with_write_capability(history_path, None, false)
     }
 
     /// Full scheme-A shape. Only the preview root may pass `Some(store)` together with
-    /// `writable = true`; any other combination fails closed at dispatch time.
+    /// `writable = true`; any other combination fails closed at dispatch time. Callers that do
+    /// not read settings keep the historical token-less, ephemeral-port behaviour.
+    #[allow(dead_code)]
     pub(crate) fn with_write_capability(
         history_path: PathBuf,
         store: Option<Arc<WriteStore>>,
         writable: bool,
     ) -> Self {
+        Self::with_connection_config(history_path, store, writable, None, 0)
+    }
+
+    /// Full shape used by `run_pre_gui_exits`: adds the two persisted connection settings read
+    /// from the preview-owned settings store. The write capability stays a separate ADR-06 gate.
+    pub(crate) fn with_connection_config(
+        history_path: PathBuf,
+        store: Option<Arc<WriteStore>>,
+        writable: bool,
+        token: Option<String>,
+        port: u16,
+    ) -> Self {
         Self {
             history_path,
             store,
             writable,
+            token,
+            port,
         }
     }
+}
+
+/// Decode a persisted token: only a non-blank string counts. Kept byte-for-byte (no trimming) so
+/// a deliberately spaced secret still matches what `bearer_token` extracts from the header.
+pub(crate) fn api_token_from_value(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Decode a persisted port: only `1..=65535` is a fixed bind. Everything else (missing,
+/// non-numeric, zero, negative, oversized) falls back to `0` = OS-assigned ephemeral, preserving
+/// the historical behaviour of a hand-edited or first-run settings store.
+pub(crate) fn api_port_from_value(value: Option<&serde_json::Value>) -> u16 {
+    value
+        .and_then(serde_json::Value::as_u64)
+        .filter(|port| *port > 0 && *port <= u16::MAX as u64)
+        .map(|port| port as u16)
+        .unwrap_or(0)
+}
+
+/// Read the two dedicated preview settings keys from `<data_root>/conf/settings.json`. A missing
+/// or unreadable file is normal and yields `(None, 0)`. ADR-06: this is the preview's own store;
+/// the released `conf/api.token` and `conf/api.port` files are never read or written here.
+pub(crate) fn read_api_config(data_root: &Path) -> (Option<String>, u16) {
+    let Ok(bytes) = std::fs::read(data_root.join(SETTINGS_RELATIVE_PATH)) else {
+        return (None, 0);
+    };
+    let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes) else {
+        return (None, 0);
+    };
+    (
+        api_token_from_value(store.values.get(TOKEN_KEY)),
+        api_port_from_value(store.values.get(PORT_KEY)),
+    )
+}
+
+/// Env wins over the store; a blank env value is treated as unset so "empty token means /health
+/// only" holds for both sources. The resulting bytes are what `token_eq` compares with the Bearer
+/// credential.
+fn resolve_token(env_token: Option<OsString>, store_token: Option<String>) -> Option<Vec<u8>> {
+    env_token
+        .map(|value| value.to_string_lossy().into_owned())
+        .filter(|token| !token.trim().is_empty())
+        .or(store_token)
+        .map(String::into_bytes)
 }
 
 /// A parsed, minimal request line: method and raw target.
@@ -162,14 +242,17 @@ fn bearer_token(value: &str) -> Option<&str> {
     }
 }
 
-/// Serve the API on `127.0.0.1:0`, print the bound port once, then block forever.
+/// Serve the API on `127.0.0.1:<port>` (a fixed port when configured, otherwise OS-assigned),
+/// print the bound port once, then block forever.
 /// Called from `run_pre_gui_exits()` when `CLIPBOARD_RUNE_API_HEALTH=1` is present.
 pub fn serve_api(data: ApiData) -> ! {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback API listener");
+    // A configured, in-range port is honoured; `0` keeps the historical ephemeral bind.
+    let bind_port = if data.port > 0 { data.port } else { 0 };
+    let listener = TcpListener::bind(("127.0.0.1", bind_port)).expect("bind loopback API listener");
     let port = listener.local_addr().expect("API listener addr").port();
-    let token = Arc::new(
-        env::var_os(TOKEN_ENV).map(|value| value.to_string_lossy().into_owned().into_bytes()),
-    );
+    // `CLIPBOARD_RUNE_API_TOKEN` still overrides the store (env first), preserving the legacy
+    // contract; a blank token from either source leaves only `/health` exposed.
+    let token = Arc::new(resolve_token(env::var_os(TOKEN_ENV), data.token.clone()));
     let data = Arc::new(data);
     let active = Arc::new(AtomicUsize::new(0));
     println!("clipboard-rune API listening on 127.0.0.1:{port}");
@@ -1370,6 +1453,102 @@ mod tests {
             .status,
             400,
             "a second separator is a bad id, not a delete"
+        );
+    }
+
+    // ---- F64 config wiring: dedicated preview keys, env precedence, fail-closed binds ----
+
+    fn resolved(token: Option<Vec<u8>>) -> Option<String> {
+        token.map(|bytes| String::from_utf8(bytes).expect("utf8 token"))
+    }
+
+    /// A store serialized in `SettingsState::save` shape (`{"values":{...}}`) is read back from a
+    /// scratch preview root; no real conf file is written.
+    #[test]
+    fn read_api_config_uses_dedicated_preview_settings_keys() {
+        let root = crate::test_support::scratch("api-config-store");
+        let mut store = SettingsStore::default();
+        store.set(TOKEN_KEY, serde_json::json!("store-secret"));
+        store.set(PORT_KEY, serde_json::json!(45123));
+        let conf = root.join("conf");
+        std::fs::create_dir_all(&conf).expect("create scratch conf");
+        std::fs::write(
+            conf.join("settings.json"),
+            serde_json::to_vec_pretty(&store).expect("serialize store"),
+        )
+        .expect("write scratch settings store");
+
+        let (token, port) = read_api_config(&root);
+        assert_eq!(
+            token.as_deref(),
+            Some("store-secret"),
+            "store token takes effect"
+        );
+        assert_eq!(port, 45123, "store port takes effect");
+    }
+
+    #[test]
+    fn env_token_overrides_the_store_token() {
+        assert_eq!(
+            resolved(resolve_token(
+                Some(OsString::from("env-secret")),
+                Some("store-secret".to_owned())
+            ))
+            .as_deref(),
+            Some("env-secret"),
+            "env wins over the store"
+        );
+        assert_eq!(
+            resolved(resolve_token(None, Some("store-secret".to_owned()))).as_deref(),
+            Some("store-secret"),
+            "store is the fallback when env is absent"
+        );
+        assert_eq!(
+            resolved(resolve_token(
+                Some(OsString::from("   ")),
+                Some("store-secret".to_owned())
+            ))
+            .as_deref(),
+            Some("store-secret"),
+            "a blank env value is treated as unset, not as a credential"
+        );
+    }
+
+    #[test]
+    fn invalid_ports_fall_back_to_an_ephemeral_bind() {
+        assert_eq!(api_port_from_value(None), 0, "missing port = dynamic");
+        assert_eq!(api_port_from_value(Some(&serde_json::json!(0))), 0);
+        assert_eq!(api_port_from_value(Some(&serde_json::json!(-1))), 0);
+        assert_eq!(api_port_from_value(Some(&serde_json::json!(70000))), 0);
+        assert_eq!(api_port_from_value(Some(&serde_json::json!("8080"))), 0);
+        assert_eq!(api_port_from_value(Some(&serde_json::json!(1))), 1);
+        assert_eq!(api_port_from_value(Some(&serde_json::json!(65535))), 65535);
+    }
+
+    #[test]
+    fn blank_token_exposes_health_only() {
+        assert_eq!(api_token_from_value(None), None);
+        assert_eq!(api_token_from_value(Some(&serde_json::json!(""))), None);
+        assert_eq!(api_token_from_value(Some(&serde_json::json!("   "))), None);
+        assert_eq!(
+            api_token_from_value(Some(&serde_json::json!("  secret  "))).as_deref(),
+            Some("  secret  "),
+            "a non-blank token is preserved byte-for-byte"
+        );
+
+        let token = resolve_token(None, api_token_from_value(Some(&serde_json::json!("   "))));
+        assert!(token.is_none(), "a blank store token is no token at all");
+        let no_token = token.as_deref();
+        let health = request("GET", "/health", &[("Host", "127.0.0.1:9")]);
+        assert!(
+            authorize(&health, no_token, 9).is_none(),
+            "health stays open"
+        );
+        let items = request("GET", "/items", &[("Host", "127.0.0.1:9")]);
+        assert_eq!(
+            authorize(&items, no_token, 9).expect("no token").status,
+            404,
+            "every non-health route is hidden without a token"
         );
     }
 }

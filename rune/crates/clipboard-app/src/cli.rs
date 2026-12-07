@@ -1,11 +1,22 @@
 //! Pure command-line dispatch for the Rune preview (`clipboard-rune --cli <command> [args]`).
 //!
-//! This is a **local, read-only subset** of the released CLI contract documented in
+//! This is a **local, mostly read-only subset** of the released CLI contract documented in
 //! `dsh/rune-cli-contract.md`: `list`, `search`, `stats` (count of live items via
 //! `HistoryReader::item_count`) and `export` (json/csv/text snapshot with optional
-//! `--favorite` / `--kind` filters). The default json path reuses the headless export path.
-//! `copy`, `paste` and `delete` route to an "unsupported" diagnostic instead of being faked:
-//! `copy`/`paste` need a platform clipboard and `paste` additionally needs the privacy gate
+//! `--favorite` / `--kind` / `--from` / `--to` filters). The default json path reuses the headless
+//! export path. `--from`/`--to` accept UTC epoch milliseconds or `YYYY-MM-DD` (midnight UTC) and
+//! use a half-open `[from, to)` interval; the calendar form is parsed with `chrono`.
+//! Two preview-only write-side commands are also closed locally:
+//! - `get <id> [--output-path PATH]` exports one live row's **full text** from the preview store
+//!   to stdout (or a file). It is named `get` rather than `copy` on purpose: the released `copy`
+//!   writes the OS clipboard (`dsh/rune-cli-contract.md:19,98`), which Rune has no adapter for.
+//!   Printing the text is only the data-export half of that contract; the platform half stays a
+//!   declared gap. `copy` keeps an "unsupported" diagnostic that points here.
+//! - `delete <id> [--permanent]` soft-deletes a live row, or hard-deletes a row **already in the
+//!   recycle bin** when `--permanent` is given (`WriteStore::list_deleted` gate). Both refuse the
+//!   released app's read-only root via the same predicate as `app/setup.rs::api_write_capable`.
+//!
+//! `paste` needs platform clipboard read AND the privacy gate
 //! (`dsh/rune-cli-contract.md:56-70`), neither of which exists in Rune. `backup-create` and
 //! `backup-inspect` implement only the F61 stage-A **metadata snapshot** (`dsh/rune-backup-contract.md`
 //! §4): they never carry image/file resource bytes and never claim to restore them. No GUI, window
@@ -20,6 +31,7 @@
 //! with one deliberate Rune difference: `list [limit]` and `search <query> [limit]` accept a
 //! positional limit (the release build only accepts `--limit`).
 
+use chrono::NaiveDate;
 use std::path::PathBuf;
 
 use clipboard_core::Paths;
@@ -35,14 +47,15 @@ const DEFAULT_LIST_LIMIT: u32 = 20;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
 const COPY_UNSUPPORTED: &str = "copy unsupported: writing the system clipboard needs a platform \
-     adapter that Rune does not have (dsh/rune-cli-contract.md:98)";
+     adapter that Rune does not have (dsh/rune-cli-contract.md:98); use `get <id>` to export one \
+     row's text instead";
 const PASTE_UNSUPPORTED: &str = "paste unsupported: needs platform clipboard read AND the privacy \
      gate (capture pause, sensitive patterns, max_text_capture_bytes); Rune has no execution \
      switch for either (dsh/rune-cli-contract.md:56-70,100)";
-const DELETE_UNSUPPORTED: &str = "delete unsupported: the Rune CLI subset is read-only; the \
-     released database is opened with SQLITE_OPEN_READ_ONLY (history.rs:57-63)";
+const PREVIEW_ROOT_DENIED: &str = "ADR-06: refused - the released data root is read-only; \
+     --cli get/delete only run against the preview data root";
 
-const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|copy|paste|delete>";
+const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|copy|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
 
 /// Export format selected by `export --format`. Defaults to `Json` for backwards compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +114,8 @@ pub(crate) enum Command {
         format: ExportFormat,
         favorite_only: bool,
         kind: Option<String>,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
     },
     Import {
         path: PathBuf,
@@ -112,9 +127,18 @@ pub(crate) enum Command {
     BackupInspect {
         path: PathBuf,
     },
+    /// Export one live row's full text: the honest preview-only half of the released `copy`.
+    Get {
+        id: String,
+        output_path: Option<PathBuf>,
+    },
+    /// Soft-delete a live row, or hard-delete a recycle-bin row with `--permanent`.
+    Delete {
+        id: String,
+        permanent: bool,
+    },
     Copy,
     Paste,
-    Delete,
 }
 
 /// Read the process arguments and return the tail after `--cli`. Returns `None` when this is a
@@ -138,9 +162,9 @@ pub(crate) fn extract_cli_args() -> Option<Vec<String>> {
     Some(parsed)
 }
 
-/// Parse `list/search/stats/export/import/backup-create/backup-inspect/copy/paste/delete` and their
-/// options. Unknown commands and malformed options return `Err`, which `main` renders on stderr
-/// with a non-zero exit status.
+/// Parse `list/search/stats/export/import/backup-create/backup-inspect/get/delete/copy/paste` and
+/// their options. Unknown commands and malformed options return `Err`, which `main` renders on
+/// stderr with a non-zero exit status.
 pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
     let Some((name, rest)) = args.split_first() else {
         return Err(format!("missing command; {USAGE}"));
@@ -158,7 +182,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
         "import" => parse_import(rest),
         "backup-create" => parse_backup(rest, "backup-create"),
         "backup-inspect" => parse_backup(rest, "backup-inspect"),
-        // Still validate options, but never pretend these writes are supported.
+        "get" => parse_get(rest),
+        "delete" => parse_delete(rest),
+        // Still validate options, but never pretend these platform writes are supported.
         "copy" => {
             let flags = collect(rest)?;
             reject_export_flags(&flags, "copy")?;
@@ -168,11 +194,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
             let flags = collect(rest)?;
             reject_export_flags(&flags, "paste")?;
             Ok(Command::Paste)
-        }
-        "delete" => {
-            let flags = collect(rest)?;
-            reject_export_flags(&flags, "delete")?;
-            Ok(Command::Delete)
         }
         other => Err(format!("unknown command '{other}'; {USAGE}")),
     }
@@ -189,31 +210,55 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             format,
             favorite_only,
             kind,
+            from_ms,
+            to_ms,
         } => {
             let data_root = Paths::for_current_executable().data_root().to_path_buf();
             // The exact default invocation keeps the headless path (JSON + `<stem>.stats.json`)
             // byte-for-byte. Any format or filter change takes the dedicated writers below.
-            if format == ExportFormat::Json && !favorite_only && kind.is_none() {
+            // A date bound must also bypass that path or it would be silently ignored.
+            if format == ExportFormat::Json
+                && !favorite_only
+                && kind.is_none()
+                && from_ms.is_none()
+                && to_ms.is_none()
+            {
                 return crate::run_export(&data_root, &path);
             }
             match format {
-                ExportFormat::Json => {
-                    run_export_json_filtered(&data_root, &path, favorite_only, kind.as_deref())
-                }
-                ExportFormat::Csv => {
-                    run_export_csv(&data_root, &path, favorite_only, kind.as_deref())
-                }
-                ExportFormat::Text => {
-                    run_export_text(&data_root, &path, favorite_only, kind.as_deref())
-                }
+                ExportFormat::Json => run_export_json_filtered(
+                    &data_root,
+                    &path,
+                    favorite_only,
+                    kind.as_deref(),
+                    from_ms,
+                    to_ms,
+                ),
+                ExportFormat::Csv => run_export_csv(
+                    &data_root,
+                    &path,
+                    favorite_only,
+                    kind.as_deref(),
+                    from_ms,
+                    to_ms,
+                ),
+                ExportFormat::Text => run_export_text(
+                    &data_root,
+                    &path,
+                    favorite_only,
+                    kind.as_deref(),
+                    from_ms,
+                    to_ms,
+                ),
             }
         }
         Command::Import { path, format } => run_import(&path, format),
         Command::BackupCreate { path } => run_backup_create(&path),
         Command::BackupInspect { path } => run_backup_inspect(&path),
+        Command::Get { id, output_path } => run_get(&id, output_path.as_deref()),
+        Command::Delete { id, permanent } => run_delete(&id, permanent),
         Command::Copy => Err(COPY_UNSUPPORTED.to_owned()),
         Command::Paste => Err(PASTE_UNSUPPORTED.to_owned()),
-        Command::Delete => Err(DELETE_UNSUPPORTED.to_owned()),
     }
 }
 
@@ -223,7 +268,74 @@ fn filtered_store(data_root: &std::path::Path) -> Result<WriteStore, String> {
     WriteStore::open(data_root).map_err(|error| error.to_string())
 }
 
-/// Writes `bytes` to `path`, creating parent directories first. Shared by the three writers.
+/// ADR-06 gate shared by both write-side commands: the resolved root must be the preview's own,
+/// never the released app's read-only root. Reuses the exact predicate the pre-GUI API uses.
+fn preview_write_root(paths: &Paths) -> Result<PathBuf, String> {
+    if !crate::app::setup::api_write_capable(paths) {
+        return Err(PREVIEW_ROOT_DENIED.to_owned());
+    }
+    Ok(paths.data_root().to_path_buf())
+}
+
+/// `get <id> [--output-path PATH]`: export one live row's full text. No OS clipboard write is
+/// attempted — that is the released `copy` platform half, which Rune has no adapter for.
+fn run_get(id: &str, output_path: Option<&std::path::Path>) -> Result<(), String> {
+    let root = preview_write_root(&Paths::for_current_executable())?;
+    run_get_at(&root, id, output_path)
+}
+
+/// File/DB half of `get`, parameterised by `data_root` so UTs use a disposable preview store
+/// without mutating process-global env vars (same shape as `app/setup.rs::run_export`).
+fn run_get_at(
+    data_root: &std::path::Path,
+    id: &str,
+    output_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let reader = HistoryReader::open(data_root).map_err(|error| error.to_string())?;
+    let detail = reader
+        .detail(id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("no live item {id}"))?;
+    match output_path {
+        Some(path) => {
+            write_export(path, detail.text.as_bytes())?;
+            println!("exported item {id} to {}", path.display());
+        }
+        None => println!("{}", detail.text),
+    }
+    Ok(())
+}
+
+/// `delete <id> [--permanent]`: soft-delete by default; `--permanent` hard-deletes only a row
+/// already in the preview recycle bin, matching the released `DELETE /items/{id}/permanent`.
+fn run_delete(id: &str, permanent: bool) -> Result<(), String> {
+    let root = preview_write_root(&Paths::for_current_executable())?;
+    run_delete_at(&root, id, permanent)
+}
+
+fn run_delete_at(data_root: &std::path::Path, id: &str, permanent: bool) -> Result<(), String> {
+    let store = filtered_store(data_root)?;
+    if permanent {
+        let recycled = store.list_deleted().map_err(|error| error.to_string())?;
+        if !recycled.iter().any(|candidate| candidate == id) {
+            return Err(format!(
+                "no recycle-bin item {id}; --permanent only deletes soft-deleted rows"
+            ));
+        }
+        store
+            .delete_permanently(id)
+            .map_err(|error| error.to_string())?;
+        println!("permanently deleted item: {id}");
+    } else {
+        // `soft_delete` rejects missing and already-soft-deleted ids via `WriteError::Missing`.
+        store.soft_delete(id).map_err(|error| error.to_string())?;
+        println!("deleted item: {id}");
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `path`, creating parent directories first. Shared by the export writers and
+/// `get --output-path`.
 fn write_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -238,10 +350,12 @@ fn run_export_json_filtered(
     path: &std::path::Path,
     favorite_only: bool,
     kind: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
 ) -> Result<(), String> {
     let store = filtered_store(data_root)?;
     let export = store
-        .export_all_with_filter(kind, favorite_only)
+        .export_all_with_date_filter(kind, favorite_only, from_ms, to_ms)
         .map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec_pretty(&export).map_err(|error| error.to_string())?;
     write_export(path, &bytes)?;
@@ -256,9 +370,11 @@ fn run_export_csv(
     path: &std::path::Path,
     favorite_only: bool,
     kind: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
 ) -> Result<(), String> {
     let csv = filtered_store(data_root)?
-        .export_csv_with_filter(kind, favorite_only)
+        .export_csv_with_date_filter(kind, favorite_only, from_ms, to_ms)
         .map_err(|error| error.to_string())?;
     let path = with_extension(path, "csv");
     write_export(&path, csv.as_bytes())?;
@@ -274,9 +390,11 @@ fn run_export_text(
     path: &std::path::Path,
     favorite_only: bool,
     kind: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
 ) -> Result<(), String> {
     let export = filtered_store(data_root)?
-        .export_all_with_filter(kind, favorite_only)
+        .export_all_with_date_filter(kind, favorite_only, from_ms, to_ms)
         .map_err(|error| error.to_string())?;
     let entries: Vec<(String, String)> = export["items"]
         .as_array()
@@ -439,6 +557,8 @@ struct Flags {
     format: Option<String>,
     favorite: bool,
     kind: Option<String>,
+    from: Option<i64>,
+    to: Option<i64>,
     positionals: Vec<String>,
 }
 
@@ -446,13 +566,17 @@ impl Flags {
     /// True when any export-only flag was supplied; non-export commands reject these so adding
     /// the flags to the shared scanner does not silently widen their accepted grammar.
     fn has_export_flags(&self) -> bool {
-        self.format.is_some() || self.favorite || self.kind.is_some()
+        self.format.is_some()
+            || self.favorite
+            || self.kind.is_some()
+            || self.from.is_some()
+            || self.to.is_some()
     }
 
     /// Import shares `--format` with export by contract (`USAGE`: `import <path> [--format
     /// json|csv]`), so only the filters remain export-only for that subcommand.
     fn has_export_only_filters(&self) -> bool {
-        self.favorite || self.kind.is_some()
+        self.favorite || self.kind.is_some() || self.from.is_some() || self.to.is_some()
     }
 }
 
@@ -470,6 +594,22 @@ fn reject_export_only_filters(flags: &Flags, command: &str) -> Result<(), String
     } else {
         Ok(())
     }
+}
+
+/// Parses an export date bound: a UTC epoch `i64` millisecond value, or a `YYYY-MM-DD` calendar
+/// date interpreted as midnight UTC. The calendar form uses `chrono` (a workspace dependency of
+/// this crate); malformed values are rejected rather than silently guessed.
+fn parse_boundary(value: &str, name: &str) -> Result<i64, String> {
+    if let Ok(millis) = value.parse::<i64>() {
+        return Ok(millis);
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|datetime| datetime.and_utc().timestamp_millis())
+        .ok_or_else(|| {
+            format!("{name} must be UTC epoch milliseconds or YYYY-MM-DD (got '{value}')")
+        })
 }
 
 /// Option scan mirrors `src-tauri/src/cli/args.rs:63-106`: `--name value`, `--name=value`, `--`
@@ -524,6 +664,8 @@ fn collect(rest: &[String]) -> Result<Flags, String> {
                 "output-path" => set_once(&mut flags.output_path, value, "--output-path")?,
                 "format" => set_once(&mut flags.format, value, "--format")?,
                 "kind" => set_once(&mut flags.kind, value, "--kind")?,
+                "from" => set_once(&mut flags.from, parse_boundary(&value, "--from")?, "--from")?,
+                "to" => set_once(&mut flags.to, parse_boundary(&value, "--to")?, "--to")?,
                 other => return Err(format!("unknown option --{other}")),
             }
         } else if token.starts_with('-') {
@@ -633,6 +775,8 @@ fn parse_export(rest: &[String]) -> Result<Command, String> {
         format,
         favorite_only: flags.favorite,
         kind,
+        from_ms: flags.from,
+        to_ms: flags.to,
     })
 }
 
@@ -662,6 +806,66 @@ fn parse_import(rest: &[String]) -> Result<Command, String> {
     Ok(Command::Import {
         path: PathBuf::from(path),
         format,
+    })
+}
+
+/// Resolves the single item id for `get`/`delete`. Mirrors the released copy/delete contract that
+/// accepts either `--query ITEM_ID` or one positional (`dsh/rune-cli-contract.md:19,21`).
+fn one_id(flags: &Flags, command: &str) -> Result<String, String> {
+    let positional = one_positional(&flags.positionals, "id")?;
+    match (flags.query.as_deref(), positional) {
+        (Some(_), Some(_)) => Err(format!("{command} accepts only one id")),
+        (Some(id), None) => Ok(id.to_owned()),
+        (None, Some(id)) => Ok(id),
+        (None, None) => Err(format!("{command} requires <id>")),
+    }
+}
+
+/// Parses `get <id> [--output-path PATH]`. `--query <id>` is accepted as the released copy/delete
+/// alias; export filters and limits are rejected so the grammar cannot silently widen.
+fn parse_get(rest: &[String]) -> Result<Command, String> {
+    let flags = collect(rest)?;
+    reject_export_flags(&flags, "get")?;
+    if flags.limit.is_some() {
+        return Err("get does not accept --limit".to_owned());
+    }
+    Ok(Command::Get {
+        id: one_id(&flags, "get")?,
+        output_path: flags.output_path.map(PathBuf::from),
+    })
+}
+
+/// Parses `delete <id> [--permanent]`. `--permanent` is a valueless flag stripped before the
+/// shared scanner so it cannot steal the positional id; a duplicate, `--permanent=value`, or a
+/// flag after `--` is rejected instead of being silently ignored.
+fn parse_delete(rest: &[String]) -> Result<Command, String> {
+    let mut permanent = false;
+    let mut scanned = Vec::with_capacity(rest.len());
+    let mut terminated = false;
+    for token in rest {
+        if !terminated && token == "--" {
+            terminated = true;
+            scanned.push(token.clone());
+        } else if !terminated && token == "--permanent" {
+            if permanent {
+                return Err("--permanent given more than once".to_owned());
+            }
+            permanent = true;
+        } else {
+            scanned.push(token.clone());
+        }
+    }
+    let flags = collect(&scanned)?;
+    reject_export_flags(&flags, "delete")?;
+    if flags.limit.is_some() {
+        return Err("delete does not accept --limit".to_owned());
+    }
+    if flags.output_path.is_some() {
+        return Err("delete does not accept --output-path".to_owned());
+    }
+    Ok(Command::Delete {
+        id: one_id(&flags, "delete")?,
+        permanent,
     })
 }
 
@@ -795,6 +999,8 @@ mod tests {
                 format: ExportFormat::Json,
                 favorite_only: false,
                 kind: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(
@@ -804,6 +1010,8 @@ mod tests {
                 format: ExportFormat::Json,
                 favorite_only: false,
                 kind: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert!(parse(&args(&["export"])).is_err());
@@ -812,9 +1020,117 @@ mod tests {
             Command::Copy
         );
         assert_eq!(parse(&args(&["paste"])).unwrap(), Command::Paste);
-        assert_eq!(parse(&args(&["delete", "id"])).unwrap(), Command::Delete);
+        assert_eq!(
+            parse(&args(&["delete", "id"])).unwrap(),
+            Command::Delete {
+                id: "id".into(),
+                permanent: false,
+            }
+        );
         assert!(parse(&args(&["bogus"])).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn get_and_delete_route_id_and_permanent_flag() {
+        assert_eq!(
+            parse(&args(&["get", "text-abc"])).unwrap(),
+            Command::Get {
+                id: "text-abc".into(),
+                output_path: None,
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "get",
+                "--query",
+                "text-abc",
+                "--output-path",
+                "one.txt"
+            ]))
+            .unwrap(),
+            Command::Get {
+                id: "text-abc".into(),
+                output_path: Some(PathBuf::from("one.txt")),
+            }
+        );
+        assert_eq!(
+            parse(&args(&["delete", "--query", "text-abc", "--permanent"])).unwrap(),
+            Command::Delete {
+                id: "text-abc".into(),
+                permanent: true,
+            }
+        );
+        // Missing/duplicate id and flags that would silently widen either grammar.
+        assert!(parse(&args(&["get"])).is_err());
+        assert!(parse(&args(&["delete"])).is_err());
+        assert!(parse(&args(&["get", "a", "b"])).is_err());
+        assert!(parse(&args(&["get", "a", "--query", "b"])).is_err());
+        assert!(parse(&args(&["delete", "--permanent"])).is_err());
+        assert!(parse(&args(&["delete", "a", "--permanent", "--permanent"])).is_err());
+        assert!(parse(&args(&["delete", "--permanent=true", "a"])).is_err());
+        assert!(parse(&args(&["delete", "a", "--permanent", "--", "b"])).is_err());
+        assert!(parse(&args(&["get", "a", "--permanent"])).is_err());
+        assert!(parse(&args(&["get", "a", "--limit", "2"])).is_err());
+        assert!(parse(&args(&["delete", "a", "--output-path", "x"])).is_err());
+        assert!(parse(&args(&["delete", "a", "--format", "csv"])).is_err());
+    }
+
+    #[test]
+    fn preview_write_root_gate_rejects_the_released_root() {
+        use crate::test_support;
+        let scratch = test_support::scratch("cli-preview-root-gate");
+        let preview = Paths::resolve(Some(scratch.clone()), None);
+        assert_ne!(preview.data_root(), preview.existing_data_root());
+        assert_eq!(
+            preview_write_root(&preview).unwrap(),
+            preview.data_root().to_path_buf()
+        );
+
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch));
+        assert_eq!(collapsed.data_root(), collapsed.existing_data_root());
+        let error = preview_write_root(&collapsed).expect_err("released root refused");
+        assert!(error.contains("ADR-06"), "unexpected gate error: {error}");
+    }
+
+    #[test]
+    fn get_exports_one_row_and_delete_soft_then_hard_deletes_in_preview_store() {
+        use crate::test_support;
+        let scratch = test_support::scratch("cli-get-delete");
+        let root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(root.clone()));
+        let store = WriteStore::open(paths.data_root()).expect("open preview store");
+        let first = store
+            .capture("cli body", "test", false)
+            .expect("capture first");
+
+        // `get` reads the row's full text (not the 80-char preview) and can write it to a file.
+        let out = scratch.join("nested").join("one.txt");
+        run_get_at(paths.data_root(), &first.id, Some(&out)).expect("get to file");
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("file exists"),
+            "cli body"
+        );
+        assert!(run_get_at(paths.data_root(), "no-such-id", None).is_err());
+
+        // Default `delete` soft-deletes: the row leaves the live list and enters the bin.
+        run_delete_at(paths.data_root(), &first.id, false).expect("soft delete");
+        assert!(!store.list_live().expect("live").contains(&first.id));
+        assert!(store.list_deleted().expect("deleted").contains(&first.id));
+        // Soft-deleting the same id again is an error, not a silent no-op.
+        assert!(run_delete_at(paths.data_root(), &first.id, false).is_err());
+
+        // `--permanent` refuses a live row, then hard-deletes the recycled one.
+        let second = store
+            .capture("second body", "test", false)
+            .expect("capture second");
+        let error = run_delete_at(paths.data_root(), &second.id, true)
+            .expect_err("live row cannot be permanently deleted");
+        assert!(error.contains("recycle-bin"), "unexpected error: {error}");
+        store.soft_delete(&second.id).expect("soft delete second");
+        run_delete_at(paths.data_root(), &second.id, true).expect("permanent delete");
+        assert!(!store.list_deleted().expect("deleted").contains(&second.id));
+        assert!(run_delete_at(paths.data_root(), &second.id, true).is_err());
     }
 
     fn export_of(values: &[&str]) -> Command {
@@ -832,6 +1148,8 @@ mod tests {
                 format: ExportFormat::Json,
                 favorite_only: false,
                 kind: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(
@@ -841,6 +1159,8 @@ mod tests {
                 format: ExportFormat::Csv,
                 favorite_only: false,
                 kind: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(
@@ -850,6 +1170,8 @@ mod tests {
                 format: ExportFormat::Text,
                 favorite_only: false,
                 kind: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(ExportFormat::parse("json").unwrap(), ExportFormat::Json);
@@ -881,6 +1203,8 @@ mod tests {
                 format: ExportFormat::Json,
                 favorite_only: true,
                 kind: None,
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(
@@ -890,6 +1214,8 @@ mod tests {
                 format: ExportFormat::Json,
                 favorite_only: false,
                 kind: Some("link".into()),
+                from_ms: None,
+                to_ms: None,
             }
         );
         assert_eq!(
@@ -899,6 +1225,8 @@ mod tests {
                 format: ExportFormat::Csv,
                 favorite_only: true,
                 kind: Some("text".into()),
+                from_ms: None,
+                to_ms: None,
             }
         );
         // Repeat rejects and a valueless `--favorite` must not steal the path.
@@ -910,6 +1238,56 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn export_parses_date_bounds_in_both_forms_and_rejects_invalid_values() {
+        assert_eq!(
+            export_of(&["--from", "1000", "--to=2000", "out.json"]),
+            Command::Export {
+                path: PathBuf::from("out.json"),
+                format: ExportFormat::Json,
+                favorite_only: false,
+                kind: None,
+                from_ms: Some(1000),
+                to_ms: Some(2000),
+            }
+        );
+        assert_eq!(
+            export_of(&["--favorite", "--kind", "link", "--from=-1000", "out"]),
+            Command::Export {
+                path: PathBuf::from("out"),
+                format: ExportFormat::Json,
+                favorite_only: true,
+                kind: Some("link".into()),
+                from_ms: Some(-1000),
+                to_ms: None,
+            }
+        );
+        assert_eq!(parse_boundary("0", "--from").unwrap(), 0);
+        // YYYY-MM-DD is midnight UTC: 1970-01-02 = 86_400_000 ms, 2026-01-01 = 1_767_225_600_000 ms.
+        assert_eq!(parse_boundary("1970-01-02", "--from").unwrap(), 86_400_000);
+        assert_eq!(
+            parse_boundary("2026-01-01", "--to").unwrap(),
+            1_767_225_600_000
+        );
+        assert!(matches!(
+            parse(&args(&["export", "--from", "2026-01-01", "out"])).unwrap(),
+            Command::Export {
+                from_ms: Some(1_767_225_600_000),
+                ..
+            }
+        ));
+        // Malformed values are rejected rather than guessed.
+        assert!(parse(&args(&["export", "--to", "abc", "out"])).is_err());
+        assert!(parse(&args(&["export", "--from", "2026-13-40", "out"])).is_err());
+        assert!(parse(&args(&["export", "--from", "1", "--from", "2", "out"])).is_err());
+        assert!(parse(&args(&["export", "--to=1", "--to=2", "out"])).is_err());
+        // Date bounds stay export-only filters, like --favorite/--kind.
+        assert!(parse(&args(&["list", "--from", "1"])).is_err());
+        assert!(parse(&args(&["search", "x", "--to", "1"])).is_err());
+        assert!(parse(&args(&["import", "--from", "1", "in"])).is_err());
+        assert!(parse(&args(&["copy", "--to", "1"])).is_err());
     }
 
     #[test]

@@ -68,12 +68,13 @@ pub(crate) fn run_export(
     Ok(())
 }
 
-/// ADR-06 hard gate for the pre-GUI API. `Paths::data_root()` is the preview's own root by
-/// construction (`PREVIEW_IDENTIFIER`, or the explicit `CLIPBOARD_RUNE_DATA_DIR` override), while
-/// `existing_data_root()` is the released app's read-only data. Comparing the two keeps a
+/// ADR-06 hard gate for the pre-GUI API and the `--cli` write commands. `Paths::data_root()` is the
+/// preview's own root by construction (`PREVIEW_IDENTIFIER`, or the explicit `CLIPBOARD_RUNE_DATA_DIR`
+/// override), while `existing_data_root()` is the released app's read-only data. Comparing the two keeps a
 /// misconfigured override fail-closed. No `State` exists yet at this point, so this root check is
-/// the pre-GUI equivalent of the UI's `use_preview` condition.
-fn api_write_capable(paths: &Paths) -> bool {
+/// the pre-GUI equivalent of the UI's `use_preview` condition. `cli.rs` reuses the same predicate
+/// before opening `WriteStore` for `get`/`delete`.
+pub(crate) fn api_write_capable(paths: &Paths) -> bool {
     paths.data_root() != paths.existing_data_root()
 }
 
@@ -93,14 +94,22 @@ fn run_pre_gui_exits() -> bool {
             .join("storage")
             .join("database")
             .join("clipboard.sqlite3");
+        // F64: read the two dedicated keys from the preview-owned settings store before any GUI
+        // side effect. `CLIPBOARD_RUNE_API_TOKEN` still overrides the token inside `serve_api`;
+        // a missing/invalid port keeps the historical OS-assigned bind. ADR-06: this reads the
+        // preview `<data_root>/conf/settings.json`, never the released `conf/api.token` or
+        // `conf/api.port` files.
+        let (token, port) = api::read_api_config(&data_root);
         if api_write_capable(&paths) {
             // ADR-06: only the preview root ever reaches `WriteStore`. It is opened once and
             // shared across the API worker threads (it owns a Mutex<Connection>).
             match WriteStore::open(&data_root) {
-                Ok(store) => api::serve_api(api::ApiData::with_write_capability(
+                Ok(store) => api::serve_api(api::ApiData::with_connection_config(
                     history_path,
                     Some(Arc::new(store)),
                     true,
+                    token,
+                    port,
                 )),
                 Err(error) => {
                     eprintln!("clipboard-rune API preview store failed: {error}");
@@ -110,8 +119,14 @@ fn run_pre_gui_exits() -> bool {
         } else {
             // Defensive fail-closed branch: an override collapsing the preview root onto the
             // released root must never be handed a write handle. Reads still work; the API's
-            // three write routes answer 403.
-            api::serve_api(api::ApiData::new(history_path));
+            // three write routes answer 403. The connection settings still apply to the bind.
+            api::serve_api(api::ApiData::with_connection_config(
+                history_path,
+                None,
+                false,
+                token,
+                port,
+            ));
         }
     }
 
