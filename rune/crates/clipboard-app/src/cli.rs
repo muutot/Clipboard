@@ -756,6 +756,7 @@ mod tests {
             created_at_ms: 0,
             last_used_at_ms: 0,
             size_bytes: 0,
+            tags: Vec::new(),
         }
     }
 
