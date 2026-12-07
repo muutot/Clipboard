@@ -354,7 +354,7 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
     let rules = state.load_auto_tag_rules();
     let mut body = info_card_parts(
         state.t("tags.autoTagTitle"),
-        "Release: ordered regex rules edited in Tags → Auto-tag rules. Preview: rules are stored in the settings store and matched by the core engine.",
+        "Release: ordered regex rules edited in Tags → Auto-tag rules. Preview: rules live in the settings store; Contains/Prefix keep literal case-insensitive semantics while Regex matches case-sensitively like the release.",
         palette,
     )
     .key("auto-tag-rules-info-body")
@@ -408,7 +408,7 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
 
     body = body
         .child(
-            text("Add preset rule — free-text pattern/tag editing needs two State draft fields (main.rs), which is out of scope here.")
+            text("Add preset rule — pattern/tag/kind are offered as fixed presets; free-text editing needs two State draft fields (main.rs), which is out of scope here.")
                 .font(type_::LABEL)
                 .color(palette.text_muted)
                 .min_w(0.0)
@@ -420,9 +420,9 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
-                // Three preset buttons exceed the 352pt settings-scroll at the declared
-                // 520x400 minimum (setup.rs:315); wrap the overflow onto a second line
-                // instead of pushing the third button past the window edge.
+                // Four preset buttons (three literal + one regex) exceed the 352pt
+                // settings-scroll at the declared 520x400 minimum (setup.rs:315); `flex_wrap`
+                // puts the overflow on a second line instead of pushing a button past the edge.
                 .flex_wrap()
                 .child(small_button(
                     "auto-tag-add-todo-task",
@@ -450,10 +450,19 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
                         state.add_auto_tag_rule("NOTE", "note", MatchKind::Prefix);
                     },
                     false,
+                ))
+                .child(small_button(
+                    "auto-tag-add-todo-fixme-regex",
+                    "TODO|FIXME → task (regex)",
+                    palette,
+                    |state: &mut crate::State| {
+                        state.add_auto_tag_rule("TODO|FIXME", "task", MatchKind::Regex);
+                    },
+                    false,
                 )),
         )
         .child(
-            text("Boundary: preview matching is case-insensitive Contains/Prefix on literal text, not the release's case-sensitive regex; source-app and type conditions are not modelled.")
+            text("Boundary: Contains/Prefix stay case-insensitive literal checks; the Regex preset uses regex_lite case-sensitively like the release (invalid patterns are skipped). Kind here is preset-only, not free-form; source-app and type conditions are not modelled.")
                 .font(type_::LABEL)
                 .color(palette.text_faint)
                 .min_w(0.0)

@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clipboard_core::history::HistoryReader;
+use clipboard_core::history::{HistoryReader, HistoryRow};
 use clipboard_core::history_write::{ImportReport, WriteStore};
 use clipboard_core::ignored_apps::default_password_manager_apps;
 use clipboard_core::settings::SettingsStore;
@@ -30,6 +30,34 @@ fn format_import_report(report: &ImportReport) -> String {
         "imported {}, skipped {}, failed {}",
         report.imported, report.skipped, report.failed
     )
+}
+
+/// Optional, preview-only relevance ordering for `refresh()`.
+///
+/// An unset/blank/unknown value means OFF, so an unconfigured launch keeps the SQL recency order
+/// byte-for-byte (zero regression). `1`/`true`/`on`/`yes` opt in. A process env var is used so
+/// `State` — which is defined in `main.rs`, outside this change — needs no new field. The ranker
+/// itself is core's approximate in-page scorer: it does NOT claim release BM25 parity.
+pub(crate) fn effective_sort_relevance_from(value: Option<&str>) -> bool {
+    let normalized = value.unwrap_or("").trim().to_ascii_lowercase();
+    matches!(normalized.as_str(), "1" | "true" | "on" | "yes")
+}
+
+const SORT_RELEVANCE_ENV: &str = "CLIPBOARD_RUNE_SORT_RELEVANCE";
+
+/// Pure ordering step for `refresh()`. With the switch off the SQL recency order is returned
+/// unchanged; with it on, core's approximate ranker reorders the already fetched page. Kept out
+/// of the database path so both branches are unit-testable without a fixture database.
+fn order_rows_for_refresh(
+    mut rows: Vec<HistoryRow>,
+    query: Option<&str>,
+    sort_by_relevance: bool,
+) -> Vec<HistoryRow> {
+    if sort_by_relevance {
+        let terms = clipboard_core::history::relevance_terms(query);
+        clipboard_core::history::sort_by_relevance(&mut rows, &terms, true);
+    }
+    rows
 }
 
 impl State {
@@ -137,6 +165,7 @@ impl State {
             tag_filter: None,
             update_manifest: None,
             update_status: None,
+            onboarding_step: Some(0),
         };
         // F55: try the local `data_root/conf/latest.json` once at startup. Missing file is the
         // normal case; a malformed file is reported through `update_status` and never panics.
@@ -194,7 +223,16 @@ impl State {
                         self.history_error = None;
                         // F24: the tag filter is applied in memory after the core query, so the
                         // read-only SQL contract and the two shared column lists stay untouched.
-                        self.rows = filter_rows_by_tag(rows, self.tag_filter.as_deref());
+                        // Optional approximate relevance ordering runs AFTER tag filtering and is
+                        // OFF by default, so the SQL `ORDER BY last_used_at_ms DESC, id DESC`
+                        // remains the order a normal launch sees (zero recency regression).
+                        let sort_env = std::env::var(SORT_RELEVANCE_ENV).ok();
+                        let sort_by_relevance = effective_sort_relevance_from(sort_env.as_deref());
+                        self.rows = order_rows_for_refresh(
+                            filter_rows_by_tag(rows, self.tag_filter.as_deref()),
+                            query,
+                            sort_by_relevance,
+                        );
                         // Drop checked ids that no longer exist in the refreshed list (e.g. rows
                         // removed by a batch delete) so the toolbar badge never promises more than
                         // the batch actions can actually act on.
@@ -514,7 +552,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::format_import_report;
+    use super::{effective_sort_relevance_from, format_import_report, order_rows_for_refresh};
     use crate::cli::ImportFormat;
     use crate::{
         DEFAULT_HEIGHT, DEFAULT_WIDTH, HistoryFilterKind, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
@@ -1401,5 +1439,60 @@ mod tests {
             state.last_action
         );
         assert!(state.rows.is_empty(), "no fabricated rows");
+    }
+
+    #[test]
+    fn relevance_sort_switch_defaults_off_and_only_explicit_values_opt_in() {
+        assert!(!effective_sort_relevance_from(None));
+        assert!(!effective_sort_relevance_from(Some("")));
+        assert!(!effective_sort_relevance_from(Some("   ")));
+        assert!(!effective_sort_relevance_from(Some("recency")));
+        assert!(!effective_sort_relevance_from(Some("maybe")));
+        for on in ["1", "true", "TRUE", " on ", "yes"] {
+            assert!(effective_sort_relevance_from(Some(on)), "{on} must opt in");
+        }
+    }
+
+    /// The row-order step is pure: default off leaves SQL recency intact, opt-in reorders by the
+    /// core approximate score, and an empty query is a no-op even when the switch is on.
+    #[test]
+    fn refresh_row_order_keeps_recency_by_default_and_reorders_when_opted_in() {
+        let row = |id: &str, title: &str, preview: &str| HistoryRow {
+            id: id.into(),
+            kind: "text".into(),
+            title: title.into(),
+            preview: preview.into(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 100,
+            last_used_at_ms: 100,
+            size_bytes: 0,
+            tags: Vec::new(),
+        };
+        // A synthetic page already narrowed by SQL: "recent" first, "older" second.
+        let rows = || {
+            vec![
+                row("recent", "unrelated", "plain"),
+                row("older", "alpha note", "alpha"),
+            ]
+        };
+        let ids =
+            |rows: Vec<HistoryRow>| -> Vec<String> { rows.into_iter().map(|row| row.id).collect() };
+
+        assert_eq!(
+            ids(order_rows_for_refresh(rows(), Some("alpha"), false)),
+            vec!["recent", "older"],
+            "switch off: recency order untouched"
+        );
+        assert_eq!(
+            ids(order_rows_for_refresh(rows(), None, true)),
+            vec!["recent", "older"],
+            "no query: nothing to rank"
+        );
+        assert_eq!(
+            ids(order_rows_for_refresh(rows(), Some("alpha"), true)),
+            vec!["older", "recent"],
+            "switch on: relevance order changes"
+        );
     }
 }

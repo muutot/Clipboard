@@ -13,6 +13,11 @@ use crate::{SettingsState, State, ThemePack};
 /// camelCase `general.onboardingCompleted` without ever writing the released config (ADR-06).
 pub(crate) const ONBOARDING_COMPLETED_KEY: &str = "general.onboardingCompleted";
 
+/// F58 six-step guide: number of steps in the state-driven first-run walkthrough. The view's
+/// `ONBOARDING_STEPS` copy table is length-checked against this in its unit tests, so a stray
+/// extra/missing step cannot desync the step index from the visible content.
+pub(crate) const ONBOARDING_STEP_COUNT: usize = 6;
+
 /// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
 /// Tauri config name rather than the inventory field `general.detail-display-mode`
 /// (`control: "select"`, read-only in the released settings UI): a separate key survives
@@ -53,6 +58,10 @@ impl State {
     /// matching the optimistic behaviour of the other settings controls; the outcome is reported
     /// through `last_action`.
     pub(crate) fn complete_onboarding(&mut self) {
+        // F58 six-step: Skip / last-step Next / scrim / Escape all close the State-owned step, so
+        // the root view gate hides the overlay on the next frame without a view-local thread_local
+        // and without needing a window restart.
+        self.onboarding_step = None;
         self.config.general.onboarding_completed = true;
         self.settings
             .values
@@ -82,6 +91,39 @@ impl State {
                 .unwrap_or(false)
     }
 
+    /// F58 six-step: the State-owned current step (`None` = overlay closed, `Some(0..6)` = the
+    /// visible guide step). The root view gate reads this instead of the old view-local
+    /// `ONBOARDING_DISMISSED` thread_local, so a settings-window replay reopens the guide in the
+    /// live session and Skip/finish closes it on the following frame.
+    pub(crate) fn onboarding_step(&self) -> Option<usize> {
+        self.onboarding_step
+    }
+
+    /// Advances one step. On the last step (`ONBOARDING_STEP_COUNT - 1`) Next finishes onboarding:
+    /// persisted gate flips, the State step clears, and the overlay disappears. A closed guide is
+    /// a no-op (the key layer/buttons are gone with the overlay, but defensive anyway).
+    pub(crate) fn onboarding_next(&mut self) {
+        match self.onboarding_step {
+            Some(step) if step + 1 < ONBOARDING_STEP_COUNT => {
+                self.onboarding_step = Some(step + 1);
+            }
+            Some(_) => self.complete_onboarding(),
+            None => {}
+        }
+    }
+
+    /// Steps back, clamped at the first step (mirrors the released guide's disabled Back button).
+    pub(crate) fn onboarding_prev(&mut self) {
+        if let Some(step) = self.onboarding_step {
+            self.onboarding_step = Some(step.min(ONBOARDING_STEP_COUNT - 1).saturating_sub(1));
+        }
+    }
+
+    /// Skip guide: the same terminal action as finishing — persist completion and close the step.
+    pub(crate) fn onboarding_skip(&mut self) {
+        self.complete_onboarding();
+    }
+
     /// F58 follow-up: re-arm the first-run welcome from the settings window (inventory
     /// `general.replay-onboarding`, label "User Guide"). Writes the dedicated preview key back to
     /// `false` — rather than deleting it — so `validate_store` keeps it and `onboarding_completed`
@@ -89,11 +131,11 @@ impl State {
     /// temp-file rename; and reports the outcome via `last_action`. ADR-06: the released config is
     /// never written.
     ///
-    /// Gap (not owned here): `view.rs` caches a session-only `ONBOARDING_DISMISSED` thread_local
-    /// that also gates the overlay. This method cannot reset it, so on a live session the welcome
-    /// stays hidden until the window is restarted; the settings card description states that
-    /// honestly instead of promising an immediate replay.
+    /// Re-arming also resets the State-owned `onboarding_step` to `Some(0)`: the settings window
+    /// and main window share one `State`, so the guide reopens live on the next frame instead of
+    /// waiting for a window restart (the old `view.rs` thread_local could not be reached here).
     pub(crate) fn replay_onboarding(&mut self) {
+        self.onboarding_step = Some(0);
         self.config.general.onboarding_completed = false;
         self.settings
             .values
@@ -374,7 +416,8 @@ impl SettingsState {
 mod tests {
     use super::{
         DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY, ONBOARDING_COMPLETED_KEY,
-        SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, theme_preset_key,
+        ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY,
+        THEME_PRESET_SLOTS, theme_preset_key,
     };
     use crate::{State, ThemePack};
     use clipboard_core::{Paths, PreviewConfig};
@@ -459,6 +502,11 @@ mod tests {
             !state.onboarding_completed(),
             "first run must show the overlay"
         );
+        assert_eq!(
+            state.onboarding_step(),
+            Some(0),
+            "first run opens the guide at step 0"
+        );
 
         // Seed a released config so the "not written" assertion is meaningful rather than
         // comparing two missing files.
@@ -469,6 +517,11 @@ mod tests {
 
         state.complete_onboarding();
 
+        assert_eq!(
+            state.onboarding_step(),
+            None,
+            "State step closed immediately"
+        );
         assert!(
             state.config.general.onboarding_completed,
             "in-memory field flipped"
@@ -560,6 +613,7 @@ mod tests {
         // Start from the dismissed state so "replay" is meaningful.
         state.complete_onboarding();
         assert!(state.onboarding_completed(), "seeded as dismissed");
+        assert_eq!(state.onboarding_step(), None, "seeded with the step closed");
 
         // Seed a released config carrying onboardingCompleted: true so the "gate now false" and
         // "not written" assertions are meaningful: that file must neither keep the overlay hidden
@@ -571,6 +625,11 @@ mod tests {
 
         state.replay_onboarding();
 
+        assert_eq!(
+            state.onboarding_step(),
+            Some(0),
+            "replay reopens at step 0 in the live shared State (no window restart)"
+        );
         assert!(
             !state.config.general.onboarding_completed,
             "in-memory field cleared back to first run"
@@ -620,6 +679,58 @@ mod tests {
             !reloaded.onboarding_completed(),
             "reloaded gate is false — welcome returns after restart"
         );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F58 six-step: the State-owned step advances one at a time, Back clamps at step 0, the last
+    /// Next finishes onboarding (clear the step + persist the gate), and Skip is the same terminal
+    /// action from any intermediate step.
+    #[test]
+    fn onboarding_steps_advance_back_clamp_finish_and_skip() {
+        let scratch = crate::test_support::scratch("onboarding-steps");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        state.replay_onboarding();
+        assert_eq!(state.onboarding_step(), Some(0));
+
+        state.onboarding_prev();
+        assert_eq!(
+            state.onboarding_step(),
+            Some(0),
+            "Back clamps at the first step"
+        );
+
+        for expected in 1..ONBOARDING_STEP_COUNT {
+            state.onboarding_next();
+            assert_eq!(
+                state.onboarding_step(),
+                Some(expected),
+                "Next advances exactly one step"
+            );
+        }
+
+        // The last Next is Finish: it clears the State step and persists the gate.
+        state.onboarding_next();
+        assert_eq!(state.onboarding_step(), None, "finish closes the overlay");
+        assert!(state.onboarding_completed(), "finish persists the gate");
+        assert_eq!(state.last_action.as_deref(), Some("onboarding completed"));
+
+        // Skip from an intermediate step closes with the same terminal state.
+        state.replay_onboarding();
+        state.onboarding_next();
+        assert_eq!(state.onboarding_step(), Some(1));
+        state.onboarding_skip();
+        assert_eq!(state.onboarding_step(), None, "Skip closes the overlay");
+        assert!(state.onboarding_completed(), "Skip persists the gate");
+        assert_eq!(state.last_action.as_deref(), Some("onboarding completed"));
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

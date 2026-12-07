@@ -4,7 +4,7 @@
 //! is opened read-only and is never written.
 
 use clipboard_core::auto_tag::{MatchKind, TagRule, apply_rules};
-use clipboard_core::capture_gate::{self, CapturePolicy, CaptureVerdict};
+use clipboard_core::capture_gate::{self, CapturePolicy, CaptureVerdict, SensitiveMatchMode};
 use clipboard_core::history::HistoryReader;
 use clipboard_core::history_write::WriteStore;
 use clipboard_core::ignored_apps::is_ignored;
@@ -17,17 +17,15 @@ use crate::app::setup::now_ms;
 /// action. Keeping this set as the empty-list fallback preserves the original preview demo
 /// behaviour and its unit tests; source-app / kind conditions are still not modelled here.
 ///
-/// Semantics differ from the release on two counts, deliberately:
-///   * `apply_rules` folds case (case-insensitive), while `src-tauri/src/tags/mod.rs:22-62`
-///     matches the compiled regex case-sensitively.
-///   * `Contains`/`Prefix` are literal substring checks because this crate has no regex
-///     dependency; the release compiles each pattern with `regex_lite::Regex::new`.
-///
-/// Both rules use `Contains` deliberately: `Prefix` would never fire on the preview's generated
-/// `"Rune preview capture ..."` text. A production rule set would choose the mode per rule.
+/// The first rule is a `Regex` demo (`TODO|FIXME`) that reproduces the release's
+/// `regex_lite::Regex::new` matching case-sensitively; an invalid pattern is skipped fail-closed
+/// by the core engine. The second stays `Contains` as a literal example, proving regex and literal
+/// rules coexist in one ordered set. `Contains`/`Prefix` keep their original case-insensitive
+/// literal semantics — zero regression for existing callers. A `Prefix` demo would never fire on
+/// the preview's generated `"Rune preview capture ..."` text.
 fn demo_auto_tag_rules() -> Vec<TagRule> {
     vec![
-        TagRule::new("TODO", "task", MatchKind::Contains),
+        TagRule::new("TODO|FIXME", "task", MatchKind::Regex),
         TagRule::new("https://", "link", MatchKind::Contains),
     ]
 }
@@ -111,11 +109,18 @@ impl State {
     /// back to the release defaults: unpaused, 500_000 UTF-8 bytes, no sensitive patterns. A
     /// malformed value is ignored rather than guessed; one pattern per line, blank lines dropped.
     /// The release's `max-text-capture-size` number is in bytes (inventory default 500000), so no
-    /// unit conversion is applied here. Sensitive entries are literal substrings, not regexes —
-    /// see `clipboard_core::capture_gate` for the documented semantic difference.
+    /// unit conversion is applied here. Sensitive entries are compiled as case-sensitive
+    /// `regex_lite` regexes (`SensitiveMatchMode::Regex`), matching the released build's
+    /// `regex_lite::Regex::new`; an invalid pattern is skipped fail-closed by the core engine.
     fn capture_policy(&self) -> CapturePolicy {
         let values = &self.settings.values;
-        let mut policy = CapturePolicy::default();
+        // F45: the released build compiles sensitive patterns with `regex_lite::Regex::new`
+        // (`state.rs:25,33,61`). Default settings-supplied patterns to regex mode so the preview
+        // decodes the same values the same way; invalid patterns stay fail-closed in `evaluate`.
+        let mut policy = CapturePolicy {
+            sensitive_mode: SensitiveMatchMode::Regex,
+            ..CapturePolicy::default()
+        };
         if let Some(paused) = values
             .values
             .get(PAUSE_KEY)
@@ -936,7 +941,8 @@ mod tests {
         );
         assert!(state.rows.is_empty(), "oversize capture performs no write");
 
-        // A literal substring (case-insensitive) in the generated text blocks the write.
+        // Plain patterns are regexes now (F45); these two have no metacharacters, so the first
+        // hit still reports "Rune preview" exactly as before.
         state
             .settings
             .values
@@ -1199,5 +1205,186 @@ mod tests {
             .tags(&state.rows[0].id)
             .expect("read tags");
         assert!(tags.is_empty(), "no demo tag leaked onto the row");
+    }
+
+    /// F45: settings-supplied sensitive patterns are compiled as case-sensitive regexes. A regex
+    /// metacharacter pattern really rejects a capture (the old Literal default could not).
+    #[test]
+    fn sensitive_regex_valid_pattern_rejects_capture() {
+        let scratch = test_support::scratch("sensitive-regex-hit");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        state.settings.values.set(
+            super::SENSITIVE_PATTERNS_KEY,
+            serde_json::json!("Rune preview [a-z]+"),
+        );
+        assert_eq!(
+            state.capture_policy().sensitive_mode,
+            clipboard_core::capture_gate::SensitiveMatchMode::Regex,
+            "settings patterns default to regex mode"
+        );
+
+        state
+            .run_capture_with_source("Notepad")
+            .expect("regex hit is a status, not an error");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("capture rejected: sensitive pattern matched (Rune preview [a-z]+)")
+        );
+        assert!(
+            state.rows.is_empty(),
+            "regex-sensitive capture writes nothing"
+        );
+    }
+
+    /// F45: an invalid regex never rejects (fail-closed) and does not stop later valid patterns.
+    #[test]
+    fn sensitive_regex_invalid_pattern_is_skipped_fail_closed() {
+        let scratch = test_support::scratch("sensitive-regex-invalid");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+
+        // "([" is invalid → skipped; "Rune preview" after it still rejects.
+        state.settings.values.set(
+            super::SENSITIVE_PATTERNS_KEY,
+            serde_json::json!("([\nRune preview"),
+        );
+        state
+            .run_capture_with_source("Notepad")
+            .expect("valid pattern after invalid still rejects");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("capture rejected: sensitive pattern matched (Rune preview)")
+        );
+
+        // An all-invalid set allows the same capture through (no panic, no false rejection).
+        state
+            .settings
+            .values
+            .set(super::SENSITIVE_PATTERNS_KEY, serde_json::json!("([\n["));
+        state
+            .run_capture_with_source("Notepad")
+            .expect("invalid-only set allows");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("captured")),
+            "invalid-only set allows: {:?}",
+            state.last_action
+        );
+    }
+
+    /// F45: regex matching is case-sensitive (release parity). Lowercase "rune preview" misses
+    /// the generated "Rune preview ..." text; an inline (?i) flag opts back in.
+    #[test]
+    fn sensitive_regex_is_case_sensitive() {
+        let scratch = test_support::scratch("sensitive-regex-case");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+
+        state.settings.values.set(
+            super::SENSITIVE_PATTERNS_KEY,
+            serde_json::json!("rune preview"),
+        );
+        state
+            .run_capture_with_source("Notepad")
+            .expect("case-mismatched regex misses");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("captured")),
+            "lowercase pattern misses uppercase text: {:?}",
+            state.last_action
+        );
+
+        state.settings.values.set(
+            super::SENSITIVE_PATTERNS_KEY,
+            serde_json::json!("(?i)rune preview"),
+        );
+        state
+            .run_capture_with_source("Notepad")
+            .expect("inline case-insensitive flag hits");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("capture rejected: sensitive pattern matched ((?i)rune preview)")
+        );
+    }
+
+    /// F25 + F45: a saved Regex rule really tags captures on the production path, and its
+    /// `MatchKind::Regex` survives a settings save/load roundtrip (preview mirror key).
+    #[test]
+    fn regex_auto_tag_rule_tags_capture_and_survives_reload() {
+        let scratch = test_support::scratch("auto-tag-regex-roundtrip");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.add_auto_tag_rule(
+            "TODO|FIXME",
+            "regex-task",
+            clipboard_core::auto_tag::MatchKind::Regex
+        ));
+
+        state
+            .run_capture_with_source("Notepad")
+            .expect("allowed capture writes");
+        let report = state.last_action.clone().expect("status");
+        assert!(
+            report.contains("auto-tagged: regex-task"),
+            "regex rule fired on capture: {report}"
+        );
+        let row = state
+            .rows
+            .iter()
+            .find(|row| row.title.contains("TODO"))
+            .expect("TODO capture is listed");
+        let tags = state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .tags(&row.id)
+            .expect("read tags");
+        assert_eq!(
+            tags,
+            vec!["regex-task"],
+            "regex tag is persisted on the row"
+        );
+
+        // A fresh State over the same settings store reloads the rule with its Regex kind.
+        let mut reloaded = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        reloaded.settings.load();
+        assert_eq!(
+            reloaded.load_auto_tag_rules(),
+            vec![clipboard_core::auto_tag::TagRule::new(
+                "TODO|FIXME",
+                "regex-task",
+                clipboard_core::auto_tag::MatchKind::Regex
+            )],
+            "regex kind survives the save/load roundtrip"
+        );
+        // The reloaded rule still behaves as a regex on the capture path.
+        reloaded.use_preview = true;
+        reloaded.refresh();
+        reloaded
+            .run_capture_with_source("Notepad")
+            .expect("reloaded capture writes");
+        let reloaded_report = reloaded.last_action.clone().expect("status");
+        assert!(
+            reloaded_report.contains("auto-tagged: regex-task"),
+            "reloaded regex rule still fires: {reloaded_report}"
+        );
     }
 }

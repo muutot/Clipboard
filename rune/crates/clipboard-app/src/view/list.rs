@@ -147,6 +147,15 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
         })
 }
 
+/// Exact meta-line text of a history row: `kind · resolved source`. Extracted from `history_row`
+/// so the displayed bytes are unit-testable without mounting a Rune tree, and so the `Cow` fast
+/// path in `display_source` is exercised by the same code the frame uses. `format!` still writes
+/// one `String` (Rune `text()` always owns), but the resolver no longer allocates an intermediate
+/// `String` for the common no-rules case.
+fn row_meta_source_text(kind: &str, source_app: &str, state: &State) -> String {
+    format!("{kind} · {}", display_source(source_app, state))
+}
+
 fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El {
     let Some(history_row_ref) = state.rows.get(index) else {
         return el().key("m1-row-missing");
@@ -293,10 +302,10 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
                 .center_y()
                 .child(
                     row_text(
-                        &format!(
-                            "{} · {}",
-                            history_row_ref.kind,
-                            display_source(&history_row_ref.source_app, state)
+                        &row_meta_source_text(
+                            &history_row_ref.kind,
+                            &history_row_ref.source_app,
+                            state,
                         ),
                         meta_font,
                         palette.text_faint,
@@ -566,8 +575,9 @@ pub(super) fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ROW_TAG_CHIP_LIMIT, TagChipMenuAction, parse_tag_chip_menu_id, row_tag_chip_key,
-        row_text_line, row_type_badge_color, tag_chip_popup_menu,
+        ROW_TAG_CHIP_LIMIT, TagChipMenuAction, display_source, parse_tag_chip_menu_id,
+        row_meta_source_text, row_tag_chip_key, row_text_line, row_type_badge_color,
+        tag_chip_popup_menu,
     };
     use rune::PopupEntry;
 
@@ -687,6 +697,39 @@ mod tests {
             assert_eq!(hex("html"), hex("text"));
             assert_eq!(hex(""), hex("text"));
         }
+    }
+
+    #[test]
+    fn row_meta_source_text_is_byte_identical_with_and_without_rules() {
+        // The meta line is built for every visible row on every frame. Extracting it makes the
+        // exact displayed string testable: no rules / a miss / a hit must render exactly as the
+        // old `format!("{} · {}", kind, display_source(...))` did, and the common path borrows.
+        let mut state = crate::State::placeholder_init();
+        assert_eq!(
+            row_meta_source_text("link", "VS Code", &state),
+            "link · VS Code"
+        );
+        assert!(matches!(
+            display_source("VS Code", &state),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        state.source_rules = vec![clipboard_core::source_map::SourceRule::domain(
+            "example.com",
+            "Example",
+        )];
+        assert_eq!(
+            row_meta_source_text("link", "docs.example.com", &state),
+            "link · Example"
+        );
+        assert_eq!(
+            row_meta_source_text("link", "notexample.com", &state),
+            "link · notexample.com"
+        );
+        assert!(matches!(
+            display_source("notexample.com", &state),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]

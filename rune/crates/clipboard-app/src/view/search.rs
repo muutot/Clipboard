@@ -3,6 +3,7 @@
 //! Split out of `view.rs` (§2.3 refactor): everything here is pure logic or view-local state
 //! belonging to the search band. The dismissal `thread_local` lives beside its consumers.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 
 use clipboard_core::history::HistoryRow;
@@ -80,21 +81,24 @@ fn step_active_index(index: usize, delta: isize, len: usize) -> usize {
 
 /// Apply the released app's ordered source-mapping rules to a raw source name. The rule slice is
 /// passed explicitly so the same path is unit-testable with real rules independent of `State`.
-/// Domain rules match exact / `.` subdomain suffix, keyword rules use case-insensitive substring
-/// containment, and the first hit wins (`source_map.rs:68-90`).
-pub(super) fn resolve_display_source(
-    raw: &str,
+/// Domain rules match exact / `.` subdomain suffix, keyword rules use case-sensitive substring
+/// containment, and the first hit wins (`source_map.rs:71-100`). Returns `Cow::Borrowed(raw)` on
+/// no match (zero allocation on the per-frame path) and `Cow::Owned(replacement)` on a hit.
+pub(super) fn resolve_display_source<'a>(
+    raw: &'a str,
     rules: &[clipboard_core::source_map::SourceRule],
-) -> String {
+) -> Cow<'a, str> {
     clipboard_core::source_map::resolve_source(raw, rules)
 }
 
 /// Display path for every `source_app` in the UI (list rows and detail meta). F05: the rules now
 /// live in `State` (`main.rs`), loaded from the settings store and editable through
-/// `State::add_source_rule` / `remove_source_rule`. With no rules the core resolver returns the
-/// raw name verbatim, so an untouched profile renders byte-for-byte as before. Kept non-`pub`
-/// but reachable from the `ui_detail` child module via `super::search::display_source`.
-pub(super) fn display_source(raw: &str, state: &State) -> String {
+/// `State::add_source_rule` / `remove_source_rule`. With no rules the core resolver borrows the
+/// raw name verbatim, so an untouched profile renders byte-for-byte as before with no per-row
+/// allocation. Kept non-`pub` but reachable from the `ui_detail` child module via
+/// `super::search::display_source`; `rune::text` accepts `impl Into<String>`, so the detail pane
+/// needs no `.into_owned()` call (the non-per-frame conversion is owned there either way).
+pub(super) fn display_source<'a>(raw: &'a str, state: &State) -> Cow<'a, str> {
     resolve_display_source(raw, state.source_rules())
 }
 
@@ -528,12 +532,13 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SUGGESTION_LIMIT, INLINE_SUFFIX_HIDDEN_KEY, INLINE_SUFFIX_KEY, SEARCH_FONT_STACK,
-        SUGGESTION_ACTIVE_INDEX, SUGGESTION_BUILD_COUNT, SUGGESTIONS_DISMISSED_FOR, Suggestion,
-        SuggestionKeyAction, SuggestionKind, apply_suggestion, classify_suggestion_key,
-        current_suggestions, dismiss_suggestions, display_source, inline_completion, inline_suffix,
-        resolve_display_source, search_input_style, search_input_width, step_active_index, suggest,
-        suggestion_panel, suggestion_pools,
+        Cow, DEFAULT_SUGGESTION_LIMIT, INLINE_SUFFIX_HIDDEN_KEY, INLINE_SUFFIX_KEY,
+        SEARCH_FONT_STACK, SUGGESTION_ACTIVE_INDEX, SUGGESTION_BUILD_COUNT,
+        SUGGESTIONS_DISMISSED_FOR, Suggestion, SuggestionKeyAction, SuggestionKind,
+        apply_suggestion, classify_suggestion_key, current_suggestions, dismiss_suggestions,
+        display_source, inline_completion, inline_suffix, resolve_display_source,
+        search_input_style, search_input_width, step_active_index, suggest, suggestion_panel,
+        suggestion_pools,
     };
     use crate::palette::Palette;
     use clipboard_core::source_map::SourceRule;
@@ -604,6 +609,54 @@ mod tests {
             "GH PRs"
         );
         assert_eq!(resolve_display_source("mozilla.org", &rules), "mozilla.org");
+    }
+
+    #[test]
+    fn display_source_borrows_raw_when_no_rule_matches() {
+        // The list meta line calls this for every visible row on every frame: with no rules the
+        // Cow must borrow the row's own `source_app` bytes — zero allocation on the hot path.
+        let state = state_with_source_rules(Vec::new());
+        let raw = "docs.example.com/a/long/source/name";
+        let resolved = display_source(raw, &state);
+        assert!(matches!(resolved, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(resolved.as_ptr(), raw.as_ptr()));
+        assert_eq!(resolved, raw);
+
+        let with_rules =
+            state_with_source_rules(vec![SourceRule::domain("example.com", "Example")]);
+        let missed_raw = "mozilla.org/a/long/source/name";
+        let missed = display_source(missed_raw, &with_rules);
+        assert!(matches!(missed, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(missed.as_ptr(), missed_raw.as_ptr()));
+        assert_eq!(missed, missed_raw);
+    }
+
+    #[test]
+    fn display_source_owns_replacement_on_a_rule_hit() {
+        // A matching rule yields `Cow::Owned(replacement)` through the same wrapper the list and
+        // detail panes use; the pass-through text stays byte-identical.
+        let state = state_with_source_rules(vec![
+            SourceRule::domain("example.com", "Example"),
+            SourceRule::keyword("Pull Request", "GitHub PRs"),
+        ]);
+        let by_domain = display_source("docs.example.com", &state);
+        assert!(matches!(by_domain, Cow::Owned(_)));
+        assert_eq!(by_domain, "Example");
+        let by_keyword = display_source("Fix login Pull Request #42", &state);
+        assert!(matches!(by_keyword, Cow::Owned(_)));
+        assert_eq!(by_keyword, "GitHub PRs");
+        assert_eq!(display_source("VS Code", &state), "VS Code");
+
+        // The explicit-rules wrapper follows the same two-path contract.
+        let rules = [SourceRule::domain("example.com", "Example")];
+        assert!(matches!(
+            resolve_display_source("docs.example.com", &rules),
+            Cow::Owned(_)
+        ));
+        assert!(matches!(
+            resolve_display_source("mozilla.org", &rules),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

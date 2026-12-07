@@ -339,6 +339,11 @@ struct State {
     /// manifest here never means "an online update is available". Populated at startup by
     /// `load_local_update_manifest`; `None` with an `update_status` explains every failure path.
     pub update_manifest: Option<Manifest>,
+    /// F58 six-step guide: `None` = overlay closed; `Some(0..6)` = the visible step of the
+    /// first-run walkthrough. State-owned (shared by main and settings windows) so "Replay
+    /// onboarding" reopens it live and Skip/finish closes it on the next frame, replacing the old
+    /// view-local `ONBOARDING_DISMISSED` thread_local that required a window restart to re-arm.
+    onboarding_step: Option<usize>,
     /// F55: human-readable outcome of the local manifest load (`local manifest vX.Y.Z`,
     /// `no local manifest`, or a parse/validation error). Shared status surface, like `last_action`.
     pub update_status: Option<String>,

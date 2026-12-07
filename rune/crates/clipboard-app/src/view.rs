@@ -19,12 +19,11 @@ mod search;
 mod ui_detail;
 mod widgets;
 
-use std::cell::Cell;
-
 use rune::tok::{TextStyle, type_};
-use rune::{Cx, El, col, el, row, text};
+use rune::{Cx, El, Key, col, el, row, text};
 
 use crate::State;
+use crate::app::settings_state::ONBOARDING_STEP_COUNT;
 use crate::palette::Palette;
 use crate::tokens::NumberTokens;
 
@@ -69,15 +68,45 @@ fn sized(base: TextStyle, size: f32, line_height: f32) -> TextStyle {
     }
 }
 
-// F58: view-local *immediate* hide for the first-run welcome overlay. Persistence now lives in
-// `State::complete_onboarding` (settings_state.rs), which flips `config.general.onboarding_completed`
-// and writes it to the preview-owned settings store. This per-thread flag is kept only so the
-// overlay vanishes on the very next frame, before the next `State` rebuild; the persisted field is
-// the authoritative gate across restarts. `CLIPBOARD_RUNE_REPLAY_ONBOARDING` forces the overlay
-// back even under `CLIPBOARD_RUNE_HEADLESS`, for verification of the persisted gate / a future
-// settings "Replay onboarding" entry (GUI owner: M3).
-thread_local! {
-    static ONBOARDING_DISMISSED: Cell<bool> = const { Cell::new(false) };
+/// F58 six-step first-run guide copy, one `(title, body)` per `State::onboarding_step` index.
+/// Condensed from the released locale `src/lib/i18n/locales/en.ts:1339-1396`
+/// (`onboarding.steps.<key>.desc` + `.points`, keys welcome/search/cards/organize/privacy/power).
+/// This preview's `strings.rs` has no onboarding dictionary keys and only three files are in scope
+/// for this pass, so the copy is deliberately English instead of inventing a locale lookup.
+const ONBOARDING_STEPS: [(&str, &str); ONBOARDING_STEP_COUNT] = [
+    (
+        "Welcome to Clipboard",
+        "A clipboard manager that runs quietly in the background. Any text, image or file you copy is recorded automatically; press Alt+C any time to show or hide the window. All data stays on this device.",
+    ),
+    (
+        "Find anything fast",
+        "The search box sits at the top of the window; just start typing once it appears. Multi-keyword matching ignores word order, natural-language dates such as \"yesterday\" filter the list, and Enter pastes the selected item into the previous window.",
+    ),
+    (
+        "What you can do with an item",
+        "Every record is a card. Click to select and double-click to paste; Ctrl+C copies, Ctrl+G favorites, Ctrl+T adds a tag. Space opens the detail panel with editing, OCR and tags.",
+    ),
+    (
+        "Groups, filters, and tags",
+        "Alt+1~7 switch groups: All / Text / Link / Image / File / Favorite / Recycle Bin. The toolbar filters by source app and date, and clicking a tag chip filters by that tag.",
+    ),
+    (
+        "Privacy stays yours",
+        "Pause capture or enable local-only mode from Settings → Privacy. Password managers can be ignored automatically, and regex rules skip sensitive content before it reaches the database.",
+    ),
+    (
+        "Power features when you need them",
+        "Image OCR makes text inside pictures searchable, Alt+V opens the float panel, JSON/CSV import and export live in settings, and optional S3 encrypted sync plus a local CLI/HTTP API are available.",
+    ),
+];
+
+/// Pure form of the root overlay gate. `step_open` comes from `State::onboarding_step`, which
+/// replaced the old view-local `ONBOARDING_DISMISSED` thread_local (a replay could not reset it,
+/// so re-watching required a window restart). The persisted completion gate and the two env
+/// switches keep their exact prior meaning: headless suppresses, replay overrides both headless
+/// and completion.
+fn onboarding_gate(step_open: bool, completed: bool, replay: bool, headless: bool) -> bool {
+    step_open && (replay || (!completed && !headless))
 }
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -137,41 +166,71 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else {
             el().key("m1-detail-overlay-hidden")
         })
-        // F58: first-run welcome overlay. Root-last so it paints above the detail overlay too.
-        // Gate = persisted `config.general.onboarding_completed` (set by `complete_onboarding`,
-        // reloaded at startup) AND the per-thread immediate-hide flag. `CLIPBOARD_RUNE_HEADLESS`
-        // suppresses it for snapshot/tree baselines; `CLIPBOARD_RUNE_REPLAY_ONBOARDING` overrides
-        // that suppression so headless checks can force the overlay back and verify the persisted
-        // gate (a GUI "Replay onboarding" entry belongs to the M3 settings owner, not this root).
+        // F58 six-step: State-owned `onboarding_step` (Some(0) set by `replay_onboarding`, None by
+        // `complete_onboarding`) plus the original persisted/headless/replay gate. No view-local
+        // thread_local remains, so a settings replay reopens the guide in the live session.
         .child(
-            if (std::env::var_os("CLIPBOARD_RUNE_REPLAY_ONBOARDING").is_some()
-                || (!state.onboarding_completed()
-                    && std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_none()))
-                && !ONBOARDING_DISMISSED.with(Cell::get)
-            {
-                onboarding_overlay(palette)
+            if onboarding_gate(
+                state.onboarding_step().is_some(),
+                state.onboarding_completed(),
+                std::env::var_os("CLIPBOARD_RUNE_REPLAY_ONBOARDING").is_some(),
+                std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_some(),
+            ) {
+                onboarding_overlay(state, palette, window_w)
             } else {
                 el().key("m1-onboarding-overlay-hidden")
             },
         )
 }
 
-/// F58 static first-run welcome overlay.
+fn onboarding_prev_click(state: &mut State, _: &mut rune::Tx) {
+    state.onboarding_prev();
+}
+
+fn onboarding_next_click(state: &mut State, _: &mut rune::Tx) {
+    state.onboarding_next();
+}
+
+fn onboarding_skip_click(state: &mut State, _: &mut rune::Tx) {
+    state.onboarding_skip();
+}
+
+/// F58 six-step first-run guide, driven entirely by `State::onboarding_step`.
 ///
-/// Mirrors `detail_overlay`'s modal + hit + pinned-panel pattern: a scrim keeps the main window
-/// inert and a centered panel carries the welcome copy. Both the scrim click and the "Dismiss"
-/// button call `State::complete_onboarding` (persisting the flag to the preview-owned settings
-/// store) and flip the view-local `ONBOARDING_DISMISSED` flag for an immediate hide on the next
-/// frame. The full six-step wizard and focus trap are deferred to the M3 settings owner.
-fn onboarding_overlay(palette: Palette) -> El {
+/// Mirrors `detail_overlay`'s modal + hit + pinned-panel pattern. `El::modal` already traps focus
+/// and makes the background inert (Rune `el/focus.rs:671`) and its built-in Escape dismissal calls
+/// `complete_onboarding` — that is the keyboard Skip path. A `key_layer` claims Left/Up = Back and
+/// Right/Down = Next before the window's `on_key`; the three buttons give pointer/Tab users the
+/// same actions. Persistence stays in the preview-owned settings store (ADR-06): the released
+/// config is never written. Panel width is clamped to the window so 520/720 do not overflow.
+fn onboarding_overlay(state: &State, palette: Palette, window_w: f32) -> El {
+    let step = state
+        .onboarding_step()
+        .unwrap_or(0)
+        .min(ONBOARDING_STEP_COUNT - 1);
+    let (title, body) = ONBOARDING_STEPS[step];
+    let is_last = step + 1 == ONBOARDING_STEP_COUNT;
+    let panel_w = (window_w - 48.0).clamp(240.0, 560.0);
+
     el().key("m1-onboarding-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .fill(palette.modal_scrim)
         .modal(true, |state: &mut State| {
+            // Escape / outside click: Skip means the same terminal action as finishing.
             state.complete_onboarding();
-            ONBOARDING_DISMISSED.with(|flag| flag.set(true));
+        })
+        .key_layer(|state: &mut State, event, _tx| match event.key {
+            Key::Left | Key::Up => {
+                state.onboarding_prev();
+                true
+            }
+            Key::Right | Key::Down => {
+                state.onboarding_next();
+                true
+            }
+            _ => false,
         })
         .hit()
         .child(
@@ -179,7 +238,7 @@ fn onboarding_overlay(palette: Palette) -> El {
                 .key("m1-onboarding-overlay-panel")
                 .pin(None, None, None, None)
                 .center()
-                .w(560.0)
+                .w(panel_w)
                 .max_w(560.0)
                 .px(24.0)
                 .py(20.0)
@@ -189,33 +248,70 @@ fn onboarding_overlay(palette: Palette) -> El {
                 .border(1.0, palette.border_color)
                 .shadow(0.0, 32.0, palette.bg_app.alpha(0.5))
                 .child(
-                    text("Welcome to Clipboard preview")
+                    text("Getting Started")
+                        .key("m1-onboarding-eyebrow")
+                        .font(type_::LABEL)
+                        .color(palette.text_muted),
+                )
+                .child(
+                    text(title)
                         .key("m1-onboarding-title")
                         .font(type_::TITLE)
                         .color(palette.text_primary),
                 )
                 .child(
-                    text("Clipboard records what you copy, searches it locally, and keeps it on this device.")
-                        .key("m1-onboarding-body")
-                        .color(palette.text_secondary),
-                )
-                .child(
-                    text("Dismissing saves your choice on this device, so the welcome will not return.")
-                        .key("m1-onboarding-note")
+                    text(format!("{}/{}", step + 1, ONBOARDING_STEP_COUNT))
+                        .key("m1-onboarding-progress")
+                        .font(type_::LABEL)
                         .color(palette.text_muted),
                 )
                 .child(
-                    button(
-                        "m1-onboarding-dismiss",
-                        "Dismiss",
-                        palette,
-                        |state: &mut State, _: &mut rune::Tx| {
-                            state.complete_onboarding();
-                            ONBOARDING_DISMISSED.with(|flag| flag.set(true));
-                        },
-                    )
-                    .h(28.0)
-                    .px(10.0),
+                    text(body)
+                        .key("m1-onboarding-body")
+                        .color(palette.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    text("Settings -> General -> User Guide replays this guide. Data stays on this device.")
+                        .key("m1-onboarding-note")
+                        .color(palette.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .key("m1-onboarding-actions")
+                        .gap(8.0)
+                        .child(
+                            button(
+                                "m1-onboarding-prev",
+                                "Back",
+                                palette,
+                                onboarding_prev_click,
+                            )
+                            .disabled(step == 0)
+                            .h(28.0)
+                            .px(10.0),
+                        )
+                        .child(
+                            button(
+                                "m1-onboarding-next",
+                                if is_last { "Get started" } else { "Next" },
+                                palette,
+                                onboarding_next_click,
+                            )
+                            .h(28.0)
+                            .px(10.0),
+                        )
+                        .child(
+                            button(
+                                "m1-onboarding-dismiss",
+                                "Skip guide",
+                                palette,
+                                onboarding_skip_click,
+                            )
+                            .h(28.0)
+                            .px(10.0),
+                        ),
                 ),
         )
 }
@@ -249,7 +345,11 @@ fn short_data_root(data_root: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROW_HEIGHT_BASE, row_line_height, short_data_root, sized, virtual_row_height};
+    use super::{
+        ONBOARDING_STEPS, ROW_HEIGHT_BASE, onboarding_gate, row_line_height, short_data_root,
+        sized, virtual_row_height,
+    };
+    use crate::app::settings_state::ONBOARDING_STEP_COUNT;
     use crate::tokens::NumberTokens;
     use rune::tok::type_;
 
@@ -293,6 +393,44 @@ mod tests {
         assert_eq!(defaults.font_size_card_title, 13.0);
         assert_eq!(defaults.font_size_card_preview, 11.0);
         assert_eq!(defaults.font_size_secondary, 11.0);
+    }
+
+    /// F58 six-step: the root gate is a pure function of the State-owned step plus the original
+    /// persisted/headless/replay inputs. Headless suppression and the replay override are byte-for-
+    /// byte the old semantics; a closed State step wins over every env override.
+    #[test]
+    fn onboarding_gate_keeps_headless_replay_and_state_semantics() {
+        assert!(
+            onboarding_gate(true, false, false, false),
+            "first run shows"
+        );
+        assert!(
+            !onboarding_gate(true, false, false, true),
+            "headless suppresses"
+        );
+        assert!(
+            onboarding_gate(true, true, true, true),
+            "replay overrides headless and completion"
+        );
+        assert!(
+            !onboarding_gate(true, true, false, false),
+            "completed hides"
+        );
+        assert!(
+            !onboarding_gate(false, false, true, true),
+            "closed State step wins even over replay"
+        );
+    }
+
+    /// F58 six-step: the copy table must have exactly one non-empty title/body per State step, so a
+    /// step index can never land out of bounds or render an empty page.
+    #[test]
+    fn onboarding_copy_covers_every_state_step() {
+        assert_eq!(ONBOARDING_STEPS.len(), ONBOARDING_STEP_COUNT);
+        for (title, body) in ONBOARDING_STEPS {
+            assert!(!title.trim().is_empty());
+            assert!(!body.trim().is_empty());
+        }
     }
 
     #[test]

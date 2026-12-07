@@ -30,6 +30,12 @@
 //! release-aligned. Parsing mirrors the released `src-tauri/src/cli/args.rs:30-212` where it fits,
 //! with one deliberate Rune difference: `list [limit]` and `search <query> [limit]` accept a
 //! positional limit (the release build only accepts `--limit`).
+//!
+//! `search` also accepts an opt-in `--sort relevance`, OFF by default so the plain recency order
+//! is byte-for-byte unchanged. It only reorders the rows already fetched by `list_filtered`, using
+//! core's approximate title/text/source TF + first-position scorer. The released build ranks BM25
+//! over a whitespace-joined N-gram index, so neither the scores nor the order are guaranteed to
+//! match it; this flag does NOT claim F10 ranking equivalence.
 
 use chrono::NaiveDate;
 use std::path::PathBuf;
@@ -55,7 +61,7 @@ const PASTE_UNSUPPORTED: &str = "paste unsupported: needs platform clipboard rea
 const PREVIEW_ROOT_DENIED: &str = "ADR-06: refused - the released data root is read-only; \
      --cli get/delete only run against the preview data root";
 
-const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|copy|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
+const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit] [--sort recency|relevance]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|copy|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
 
 /// Export format selected by `export --format`. Defaults to `Json` for backwards compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +143,8 @@ pub(crate) enum Command {
     Search {
         query: String,
         limit: u32,
+        /// Opt-in approximate relevance ordering; false keeps the SQL recency order.
+        sort_relevance: bool,
     },
     Stats,
     Export {
@@ -233,7 +241,11 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     match parse(args)? {
         Command::List { limit } => print_list(limit),
-        Command::Search { query, limit } => print_search(&query, limit),
+        Command::Search {
+            query,
+            limit,
+            sort_relevance,
+        } => print_search(&query, limit, sort_relevance),
         Command::Stats => print_stats(),
         Command::Export {
             path,
@@ -536,12 +548,27 @@ fn print_list(limit: u32) -> Result<(), String> {
     print_rows(rows)
 }
 
-fn print_search(query: &str, limit: u32) -> Result<(), String> {
+/// Pure ordering step for `search`. Default off keeps the SQL recency order byte-for-byte; opt-in
+/// applies core's approximate in-page ranker. Kept out of `print_search` so both branches are
+/// unit-testable without a database. This is NOT release BM25 parity (see module docs).
+fn order_search_rows(
+    mut rows: Vec<HistoryRow>,
+    query: &str,
+    sort_relevance: bool,
+) -> Vec<HistoryRow> {
+    if sort_relevance {
+        let terms = clipboard_core::history::relevance_terms(Some(query));
+        clipboard_core::history::sort_by_relevance(&mut rows, &terms, true);
+    }
+    rows
+}
+
+fn print_search(query: &str, limit: u32, sort_relevance: bool) -> Result<(), String> {
     let reader = HistoryReader::open_file(&database_path()?).map_err(|error| error.to_string())?;
     let rows = reader
         .list_filtered(Some(query), false, None, limit)
         .map_err(|error| error.to_string())?;
-    print_rows(rows)
+    print_rows(order_search_rows(rows, query, sort_relevance))
 }
 
 /// `total clipboard items: N` with the same query and wording as the release CLI
@@ -590,6 +617,8 @@ fn database_path() -> Result<PathBuf, String> {
 struct Flags {
     query: Option<String>,
     limit: Option<u32>,
+    /// `--sort recency|relevance`, accepted only by `search`; defaults to recency.
+    sort: Option<String>,
     output_path: Option<String>,
     format: Option<String>,
     favorite: bool,
@@ -600,11 +629,13 @@ struct Flags {
 }
 
 impl Flags {
-    /// True when any export-only flag was supplied; non-export commands reject these so adding
-    /// the flags to the shared scanner does not silently widen their accepted grammar.
+    /// True when a flag belonging to another command was supplied. Non-export commands reject
+    /// these so the shared scanner does not silently widen their grammar; `search` consumes
+    /// `--sort` before calling this guard because that flag does belong to `search`.
     fn has_export_flags(&self) -> bool {
         self.format.is_some()
             || self.favorite
+            || self.sort.is_some()
             || self.kind.is_some()
             || self.from.is_some()
             || self.to.is_some()
@@ -613,7 +644,11 @@ impl Flags {
     /// Import shares `--format` with export by contract (`USAGE`: `import <path> [--format
     /// json|csv]`), so only the filters remain export-only for that subcommand.
     fn has_export_only_filters(&self) -> bool {
-        self.favorite || self.kind.is_some() || self.from.is_some() || self.to.is_some()
+        self.favorite
+            || self.sort.is_some()
+            || self.kind.is_some()
+            || self.from.is_some()
+            || self.to.is_some()
     }
 }
 
@@ -698,6 +733,7 @@ fn collect(rest: &[String]) -> Result<Flags, String> {
                     }
                     set_once(&mut flags.limit, parsed, "--limit")?;
                 }
+                "sort" => set_once(&mut flags.sort, value, "--sort")?,
                 "output-path" => set_once(&mut flags.output_path, value, "--output-path")?,
                 "format" => set_once(&mut flags.format, value, "--format")?,
                 "kind" => set_once(&mut flags.kind, value, "--kind")?,
@@ -757,6 +793,20 @@ fn parse_list(rest: &[String]) -> Result<Command, String> {
 
 fn parse_search(rest: &[String]) -> Result<Command, String> {
     let mut flags = collect(rest)?;
+    // `--sort` is search-only: consume and validate it before the shared guard so a legal
+    // search flag is not rejected as an export flag. Absent means recency (zero regression).
+    let sort_relevance = match flags.sort.take() {
+        None => false,
+        Some(value) => match value.as_str() {
+            "relevance" => true,
+            "recency" => false,
+            other => {
+                return Err(format!(
+                    "unknown --sort value '{other}'; expected recency or relevance"
+                ));
+            }
+        },
+    };
     reject_export_flags(&flags, "search")?;
     if flags.output_path.is_some() {
         return Err("search does not accept --output-path".to_owned());
@@ -784,7 +834,11 @@ fn parse_search(rest: &[String]) -> Result<Command, String> {
     if limit == 0 {
         return Err("limit must be a positive integer".to_owned());
     }
-    Ok(Command::Search { query, limit })
+    Ok(Command::Search {
+        query,
+        limit,
+        sort_relevance,
+    })
 }
 
 fn parse_export(rest: &[String]) -> Result<Command, String> {
@@ -794,6 +848,9 @@ fn parse_export(rest: &[String]) -> Result<Command, String> {
     }
     if flags.limit.is_some() {
         return Err("export does not accept --limit".to_owned());
+    }
+    if flags.sort.is_some() {
+        return Err("export does not accept --sort".to_owned());
     }
     let positional = one_positional(&flags.positionals, "path")?;
     let path = match (flags.output_path, positional) {
@@ -914,6 +971,9 @@ fn parse_backup(rest: &[String], command: &str) -> Result<Command, String> {
     if flags.query.is_some() || flags.limit.is_some() {
         return Err(format!("{command} does not accept --query or --limit"));
     }
+    if flags.sort.is_some() {
+        return Err(format!("{command} does not accept --sort"));
+    }
     let positional = one_positional(&flags.positionals, "path")?;
     let path = match (flags.output_path, positional) {
         (Some(path), None) => path,
@@ -964,26 +1024,102 @@ mod tests {
             parse(&args(&["search", "alpha"])).unwrap(),
             Command::Search {
                 query: "alpha".into(),
-                limit: 50
+                limit: 50,
+                sort_relevance: false,
             }
         );
         assert_eq!(
             parse(&args(&["search", "alpha", "9"])).unwrap(),
             Command::Search {
                 query: "alpha".into(),
-                limit: 9
+                limit: 9,
+                sort_relevance: false,
             }
         );
         assert_eq!(
             parse(&args(&["search", "--query", "alpha", "--limit=3"])).unwrap(),
             Command::Search {
                 query: "alpha".into(),
-                limit: 3
+                limit: 3,
+                sort_relevance: false,
             }
         );
         assert!(parse(&args(&["search"])).is_err());
         assert!(parse(&args(&["search", "a", "--query", "b"])).is_err());
         assert!(parse(&args(&["search", "a", "1", "2"])).is_err());
+    }
+
+    #[test]
+    fn search_sort_flag_defaults_to_recency_and_accepts_relevance() {
+        assert_eq!(
+            parse(&args(&["search", "alpha"])).unwrap(),
+            Command::Search {
+                query: "alpha".into(),
+                limit: 50,
+                sort_relevance: false,
+            }
+        );
+        assert_eq!(
+            parse(&args(&["search", "alpha", "--sort", "relevance"])).unwrap(),
+            Command::Search {
+                query: "alpha".into(),
+                limit: 50,
+                sort_relevance: true,
+            }
+        );
+        assert_eq!(
+            parse(&args(&["search", "alpha", "--sort=recency"])).unwrap(),
+            Command::Search {
+                query: "alpha".into(),
+                limit: 50,
+                sort_relevance: false,
+            }
+        );
+        assert!(parse(&args(&["search", "alpha", "--sort", "bm25"])).is_err());
+        assert!(parse(&args(&["search", "alpha", "--sort"])).is_err());
+        assert!(
+            parse(&args(&[
+                "search",
+                "alpha",
+                "--sort",
+                "relevance",
+                "--sort",
+                "recency"
+            ]))
+            .is_err()
+        );
+        // Search-only flag: other commands must reject it, not silently ignore it.
+        assert!(parse(&args(&["list", "--sort", "relevance"])).is_err());
+        assert!(parse(&args(&["export", "--sort", "relevance", "out.json"])).is_err());
+    }
+
+    /// Default off keeps SQL recency exactly; opt-in reorders the same page by core's approximate
+    /// score; an empty query is a no-op even with the flag on.
+    #[test]
+    fn search_row_order_defaults_to_recency_and_reorders_on_opt_in() {
+        let rows = || {
+            vec![
+                row("recent", "unrelated", "plain"),
+                row("older", "alpha note", "alpha"),
+            ]
+        };
+        let ids =
+            |rows: Vec<HistoryRow>| -> Vec<String> { rows.into_iter().map(|row| row.id).collect() };
+        assert_eq!(
+            ids(order_search_rows(rows(), "alpha", false)),
+            vec!["recent", "older"],
+            "default off: recency untouched"
+        );
+        assert_eq!(
+            ids(order_search_rows(rows(), "alpha", true)),
+            vec!["older", "recent"],
+            "opt-in: relevance order changes"
+        );
+        assert_eq!(
+            ids(order_search_rows(rows(), "", true)),
+            vec!["recent", "older"],
+            "empty query: nothing to rank"
+        );
     }
 
     fn row(id: &str, title: &str, preview: &str) -> HistoryRow {
