@@ -419,6 +419,10 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
+                // Three preset buttons exceed the 352pt settings-scroll at the declared
+                // 520x400 minimum (setup.rs:315); wrap the overflow onto a second line
+                // instead of pushing the third button past the window edge.
+                .flex_wrap()
                 .child(small_button(
                     "auto-tag-add-todo-task",
                     "TODO → task",
