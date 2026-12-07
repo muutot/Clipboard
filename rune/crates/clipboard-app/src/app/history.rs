@@ -1,0 +1,1046 @@
+//! History query, debounce, filtering and shared selection navigation.
+//!
+//! Split out of `main.rs`. `State::new` embeds the settings inventory JSON at
+//! compile time (one directory deeper than in the root file).
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clipboard_core::history::HistoryReader;
+use clipboard_core::history_write::WriteStore;
+use clipboard_core::ignored_apps::default_password_manager_apps;
+use clipboard_core::settings::SettingsStore;
+use clipboard_core::settings_inventory::SettingsInventory;
+use clipboard_core::settings_search::SearchIndex;
+use clipboard_core::{Paths, PreviewConfig};
+use rune::TextEdit;
+
+use crate::{
+    DraftEdit, HistoryFilterKind, MediaState, PAGE_SIZE, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
+    SettingsState, State, TZ_OFFSET_ENV, filter_rows_by_tag, parse_tz_offset_minutes, strings,
+    tokens::ThemePack,
+};
+
+impl State {
+    /// F56: translate `key` into the active interface language. Thin wrapper over the pure
+    /// dictionary so view code can call `state.t("filter.all")` without importing `strings`.
+    /// Returns a `&'static str`, so callers can pass it straight to Rune's text widgets.
+    pub(crate) fn t(&self, key: &str) -> &'static str {
+        strings::get(&self.language, key)
+    }
+
+    pub(crate) fn new(
+        config: PreviewConfig,
+        config_source: String,
+        data_root: PathBuf,
+        paths: &Paths,
+    ) -> Self {
+        // Headless verification needs to inject a fixture database with all ten content types.
+        // An explicit override is accepted only alongside the headless switch, so a normal launch
+        // can never be tricked into reading a different user's history.
+        let database_path = if std::env::var_os("CLIPBOARD_RUNE_HEADLESS").is_some()
+            && let Some(fixture) = std::env::var_os("CLIPBOARD_RUNE_FIXTURE_DB")
+        {
+            PathBuf::from(fixture)
+        } else {
+            paths
+                .existing_data_root()
+                .join("storage/database/clipboard.sqlite3")
+        };
+        let preview_database_path = paths.data_root().join("storage/database/clipboard.sqlite3");
+        let store = WriteStore::open(paths.data_root()).ok();
+        // Parse the embedded inventory once; both the search index and the field schema need it,
+        // and serde_json over 79 KB is not free even at startup.
+        let inventory = SettingsInventory::from_json(
+            include_str!("../../../../assets/settings-inventory.json").as_bytes(),
+        )
+        .unwrap_or_default();
+        let search_entries = if inventory.sections.is_empty() {
+            SearchIndex::from_sections(clipboard_core::settings_registry::sections()).entries
+        } else {
+            inventory.search_entries()
+        };
+        // F56: capture the persisted language before `config` moves into `Self`; `strings::get`
+        // treats `system`/unknown tags as English until OS-locale detection is wired in a later pass.
+        let language = config.general.language.clone();
+        let mut state = Self {
+            config,
+            config_source,
+            data_root: data_root.display().to_string(),
+            language,
+            search: TextEdit::new(""),
+            database_path,
+            rows: Vec::new(),
+            selected: None,
+            selected_ids: HashSet::new(),
+            detail: None,
+            detail_open: false,
+            history_error: None,
+            applied_query: String::new(),
+            pending_query: None,
+            query_changed_at: None,
+            search_history: Vec::new(),
+            preview_database_path,
+            store,
+            use_preview: false,
+            stats_snapshot: None,
+            db_file_size_bytes: None,
+            direct_delete: false,
+            last_action: None,
+            ignored_apps: default_password_manager_apps(),
+            handle: None,
+            shortcut_status: None,
+            settings_window: None,
+            float_window: None,
+            detail_draft: DraftEdit::default(),
+            title_draft: DraftEdit::default(),
+            detail_find: TextEdit::new(""),
+            source_rules: Vec::new(),
+            source_pattern_draft: DraftEdit::default(),
+            source_replacement_draft: DraftEdit::default(),
+            source_rule_keyword: false,
+            tag_draft: DraftEdit::default(),
+            settings: SettingsState {
+                section: 0,
+                query: TextEdit::new(""),
+                values: SettingsStore::default(),
+                path: paths.data_root().join("conf").join("settings.json"),
+                theme_json: TextEdit::new("{}"),
+                theme_pack: ThemePack::default(),
+                theme_status: None,
+                // 163 entries extracted from the released Svelte settings system (29 sections,
+                // 135 search templates). Embedded at compile time: no runtime file dependency.
+                index: SearchIndex::new(search_entries),
+                inventory,
+                text_draft: DraftEdit::default(),
+            },
+            media: MediaState {
+                image_cache: None,
+                image_waker: None,
+                preview_image: None,
+                image_status: None,
+                files: Vec::new(),
+            },
+            active_filter: HistoryFilterKind::All,
+            tag_filter: None,
+            update_manifest: None,
+            update_status: None,
+        };
+        // F55: try the local `data_root/conf/latest.json` once at startup. Missing file is the
+        // normal case; a malformed file is reported through `update_status` and never panics.
+        state.load_local_update_manifest();
+        state.refresh();
+        state
+    }
+
+    /// Re-reads the list from the released database. Cheap at M1: one short-lived read-only
+    /// connection and at most 500 rows. Full bodies are loaded only on selection.
+    pub(crate) fn refresh(&mut self) {
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        match HistoryReader::open_file(path) {
+            Err(error) => {
+                self.rows.clear();
+                self.clear_selection_cascade();
+                self.history_error = Some(error.to_string());
+            }
+            Ok(reader) => {
+                let query = self.search.text.trim();
+                let query = if query.is_empty() { None } else { Some(query) };
+                let result = if self.active_filter.include_deleted() {
+                    reader.list_deleted(query, PAGE_SIZE)
+                } else {
+                    // F26: the Favorite filter narrows list_filtered through its existing
+                    // favorite_only parameter; Recycle is the only deleted-rows filter.
+                    let favorite_only = self.active_filter == HistoryFilterKind::Favorite;
+                    // F11: read the caller-injected local UTC offset once per refresh and pass it
+                    // to the offset-aware entry point. `std` cannot obtain the Windows local UTC
+                    // offset, so the environment is the explicit, honest injection channel; a
+                    // refresh is infrequent (debounced by 300 ms) so a single env read costs
+                    // nothing measurable. Offset 0 reproduces `list_filtered` exactly (core UT
+                    // `list_filtered_at_offset_applies_local_window_to_created_at`), so non-date
+                    // queries and unset-offset users keep byte-for-byte behaviour.
+                    let offset_minutes = parse_tz_offset_minutes(std::env::var(TZ_OFFSET_ENV).ok());
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_millis() as i64)
+                        .unwrap_or(0);
+                    reader.list_filtered_at_offset(
+                        query,
+                        favorite_only,
+                        self.active_filter.storage_kind(),
+                        PAGE_SIZE,
+                        now_ms,
+                        offset_minutes,
+                    )
+                };
+                match result {
+                    Ok(rows) => {
+                        self.history_error = None;
+                        // F24: the tag filter is applied in memory after the core query, so the
+                        // read-only SQL contract and the two shared column lists stay untouched.
+                        self.rows = filter_rows_by_tag(rows, self.tag_filter.as_deref());
+                        // Drop checked ids that no longer exist in the refreshed list (e.g. rows
+                        // removed by a batch delete) so the toolbar badge never promises more than
+                        // the batch actions can actually act on.
+                        let rows = &self.rows;
+                        let ids = &mut self.selected_ids;
+                        ids.retain(|id| rows.iter().any(|row| row.id == *id));
+                        // Keep the selection when it still names the same row.
+                        if let Some(index) = self.selected
+                            && self.rows.get(index).is_none()
+                        {
+                            self.clear_selection_cascade();
+                        }
+                    }
+                    Err(error) => {
+                        self.history_error = Some(error.to_string());
+                        self.rows.clear();
+                        self.clear_selection_cascade();
+                    }
+                }
+            }
+        }
+        // Store the same trimmed value the query used, not the raw text: leading/trailing-space
+        // edits then compare equal in `query_changed` and never schedule a redundant refresh.
+        let applied = self.search.text.trim().to_owned();
+        // F14: record the query only when it actually changes, so a refresh triggered by a filter
+        // toggle or a write action does not reshuffle the recent pool. An empty query is not a
+        // search term and is never recorded. `push_search_history` owns dedup and the cap.
+        if applied != self.applied_query {
+            self.push_search_history(&applied);
+        }
+        self.applied_query = applied;
+        self.pending_query = None;
+        self.query_changed_at = None;
+        // F51: refresh the statistics snapshot off the render path. `refresh()` is already a
+        // debounced/infrequent path (settled search, filters, writes), so neither the whole-
+        // database `stats()` SQL query nor the file metadata read ever runs per frame.
+        self.refresh_store_stats();
+    }
+
+    /// F51: refresh the two local statistics facts for the panel.
+    ///
+    /// Whole-database counts (`stats_snapshot`) come only from the preview `WriteStore`: the
+    /// released database is opened read-only and the preview store must never point at it
+    /// (ADR-06). In the released view the previous preview snapshot is left untouched and labelled
+    /// as preview data by the card, rather than being silently relabelled as released data.
+    ///
+    /// The file byte length is a pure `std::fs::metadata` read — no connection, no write, no lock —
+    /// so it is safe in either view. Preview mode reports `preview_database_path`; the released
+    /// read-only view reports `database_path` (the file it is actually listing). Both probes fail
+    /// soft to `None`, which the card reports as unavailable instead of fabricating a number.
+    pub(crate) fn refresh_store_stats(&mut self) {
+        if self.use_preview {
+            self.stats_snapshot = self.store.as_ref().and_then(|store| store.stats().ok());
+        }
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        self.db_file_size_bytes = std::fs::metadata(path).ok().map(|metadata| metadata.len());
+    }
+
+    pub(crate) fn select(&mut self, index: usize) {
+        if index >= self.rows.len() {
+            return;
+        }
+        self.selected = Some(index);
+        let id = self.rows[index].id.clone();
+        self.load_detail(&id);
+        // Tauri parity: selecting a row opens the overlay detail panel (default non-split mode).
+        self.detail_open = true;
+        self.refresh_image_preview();
+    }
+
+    /// Selects by stable id, which is what virtualized row handlers must use: an index is only
+    /// where a row sat when the handler was built.
+    pub(crate) fn select_by_id(&mut self, id: &str) {
+        let Some(index) = self.rows.iter().position(|row| row.id == id) else {
+            return;
+        };
+        self.selected = Some(index);
+        self.load_detail(id);
+        // Tauri parity: selecting a row opens the overlay detail panel (default non-split mode).
+        self.detail_open = true;
+        self.refresh_image_preview();
+    }
+
+    pub(crate) fn load_detail(&mut self, id: &str) {
+        let path = if self.use_preview {
+            &self.preview_database_path
+        } else {
+            &self.database_path
+        };
+        self.detail = match HistoryReader::open_file(path) {
+            Ok(reader) => match reader.detail(id) {
+                Ok(detail) => detail,
+                Err(error) => {
+                    self.history_error = Some(error.to_string());
+                    None
+                }
+            },
+            Err(error) => {
+                self.history_error = Some(error.to_string());
+                None
+            }
+        };
+        self.media.files = self
+            .detail
+            .as_ref()
+            .map(|detail| {
+                clipboard_core::file_entries::parse_file_entries(detail.metadata_json.as_deref())
+            })
+            .unwrap_or_default();
+    }
+
+    pub(crate) fn selected_id(&self) -> Result<String, String> {
+        let index = self.selected.ok_or_else(|| "no row selected".to_owned())?;
+        self.rows
+            .get(index)
+            .map(|row| row.id.clone())
+            .ok_or_else(|| "selected row is gone".to_owned())
+    }
+
+    /// Moves the selection by `delta`, clamped to the loaded page.
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let current = self.selected.map_or(-1, |index| index as isize);
+        let next = (current + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        self.select(next);
+    }
+
+    pub(crate) fn placeholder_init() -> Self {
+        Self::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        )
+    }
+
+    /// Classification signals for the selected row, for the detail pane's ten-type rendering.
+    pub(crate) fn content_signals(&self) -> clipboard_core::content::ContentSignals {
+        use clipboard_core::content::ContentSignals;
+        let Some(detail) = &self.detail else {
+            return ContentSignals::default();
+        };
+        let files = &self.media.files;
+        let kind = clipboard_core::file_entries::FileSetKind::classify(files, &detail.title);
+        ContentSignals {
+            storage_kind: match detail.kind.as_str() {
+                "link" => "link",
+                "image" => "image",
+                "file" => "file",
+                _ => "text",
+            },
+            has_html: detail.has_html,
+            has_rtf: detail.has_rtf,
+            file_count: files.len(),
+            is_folder: kind == clipboard_core::file_entries::FileSetKind::Folder,
+        }
+    }
+
+    /// Changes the Toolbar group filter and refreshes the list. No-op when unchanged.
+    pub(crate) fn set_filter(&mut self, filter: HistoryFilterKind) {
+        if self.active_filter == filter {
+            return;
+        }
+        self.active_filter = filter;
+        self.clear_selection_cascade();
+        self.refresh();
+    }
+
+    /// F24: toggles the tag-chip filter. Pressing the active tag's chip again clears the filter;
+    /// pressing a different tag switches to it. Each change resets selection and refreshes the
+    /// list, matching `set_filter`'s cascade semantics.
+    pub(crate) fn toggle_tag_filter(&mut self, tag: &str) {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return;
+        }
+        let next = if self.tag_filter.as_deref() == Some(tag) {
+            None
+        } else {
+            Some(tag.to_owned())
+        };
+        if next == self.tag_filter {
+            return;
+        }
+        self.tag_filter = next;
+        self.clear_selection_cascade();
+        self.refresh();
+    }
+
+    /// F24: removes the active tag filter. No-op when none is set.
+    /// Reserved for an explicit "clear filter" UI control; the current chip UI clears the filter
+    /// by pressing the active chip again (`toggle_tag_filter`), so no production caller exists yet.
+    #[allow(dead_code)]
+    pub(crate) fn clear_tag_filter(&mut self) {
+        if self.tag_filter.take().is_some() {
+            self.clear_selection_cascade();
+            self.refresh();
+        }
+    }
+
+    /// F24: read-only view of the active tag filter, for the view to mark the active chip.
+    pub(crate) fn tag_filter(&self) -> Option<&str> {
+        self.tag_filter.as_deref()
+    }
+
+    /// True when the trimmed text differs from the last query actually applied. Comparing the
+    /// trimmed values (not the raw `TextEdit`) is what removes the no-op leading/trailing-space
+    /// queries agent-165 flagged: `'x'` and `' x '` are the same database query.
+    pub(crate) fn query_changed(&self) -> bool {
+        self.applied_query != self.search.text.trim()
+    }
+
+    /// Called by the per-frame `poll`. Records a newly changed query with its first-seen time and
+    /// returns true only when that text has held still for `SEARCH_DEBOUNCE`. Continued edits
+    /// *restart* the window (`query_changed_at` is refreshed only when the trimmed text differs
+    /// from `pending_query`), so a burst of N keystrokes collapses into a single `refresh()`.
+    /// No blocking: this only reads `Instant::now()` and compares strings; the expensive DB work
+    /// stays in the caller, and only on the one frame where the quiet period expires.
+    pub(crate) fn query_settled(&mut self, now: Instant) -> bool {
+        if !self.query_changed() {
+            self.pending_query = None;
+            self.query_changed_at = None;
+            return false;
+        }
+        let trimmed = self.search.text.trim();
+        let restarted = self.pending_query.as_deref() != Some(trimmed);
+        if restarted {
+            self.pending_query = Some(trimmed.to_owned());
+            self.query_changed_at = Some(now);
+        }
+        let changed_at = self
+            .query_changed_at
+            .expect("pending query has a timestamp");
+        now.duration_since(changed_at) >= SEARCH_DEBOUNCE
+    }
+
+    /// F14: prepend a newly applied query to the recent-search pool. Dedup is case-insensitive
+    /// (matching `search-history.ts:57-61`), so re-running "Rust" after "rust" moves the single
+    /// entry to the front rather than duplicating it; blank terms are ignored. The list is capped
+    /// at `SEARCH_HISTORY_LIMIT` (20), newest first. Pure over `self.search_history`, so the rule
+    /// is unit-tested directly without touching the database or the UI.
+    pub(crate) fn push_search_history(&mut self, term: &str) {
+        let term = term.trim();
+        if term.is_empty() {
+            return;
+        }
+        let key = term.to_lowercase();
+        self.search_history
+            .retain(|entry| entry.to_lowercase() != key);
+        self.search_history.insert(0, term.to_owned());
+        self.search_history.truncate(SEARCH_HISTORY_LIMIT);
+    }
+
+    /// F14: read-only view of recent applied queries for `suggestion_panel`'s history pool. The
+    /// released app persists this list in localStorage; this preview intentionally keeps it in
+    /// memory only (no file writes outside the preview settings store), so it resets on restart.
+    pub(crate) fn search_history(&self) -> &[String] {
+        &self.search_history
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        DEFAULT_HEIGHT, DEFAULT_WIDTH, HistoryFilterKind, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
+        State, filter_rows_by_tag, parse_tz_offset_minutes, test_support,
+    };
+    use clipboard_core::{
+        Paths, PreviewConfig, history::HistoryRow, history_write::WriteStore,
+        settings_inventory::SettingsInventory,
+    };
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn embedded_inventory_covers_all_sections_and_fields() {
+        let inventory = SettingsInventory::from_json(
+            include_str!("../../../../assets/settings-inventory.json").as_bytes(),
+        )
+        .expect("embedded inventory parses");
+        assert_eq!(inventory.sections.len(), 29);
+        assert_eq!(inventory.search_entries().len(), 163);
+        assert!(
+            inventory.section("capture_source").is_some(),
+            "search-only section included"
+        );
+        assert!(
+            inventory.section("sync_s3").is_some(),
+            "panel-extracted sync section included"
+        );
+    }
+
+    #[test]
+    fn content_signals_uses_the_shared_file_set_classifier() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert_eq!(
+            state.content_signals().file_count,
+            0,
+            "no selection is a neutral signal"
+        );
+
+        state.detail = Some(clipboard_core::history::HistoryDetail {
+            title: "My Folder/".into(),
+            text: String::new(),
+            source_app: String::new(),
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            kind: "file".into(),
+            resource_path: String::new(),
+            has_html: false,
+            has_rtf: false,
+            metadata_json: Some(r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#.into()),
+            size_bytes: 0,
+        });
+        state.media.files = clipboard_core::file_entries::parse_file_entries(Some(
+            r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#,
+        ));
+        let signals = state.content_signals();
+        assert_eq!(signals.file_count, 1);
+        assert!(
+            signals.is_folder,
+            "folder flag comes from FileSetKind, not a second heuristic"
+        );
+        assert_eq!(signals.storage_kind, "file");
+    }
+
+    #[test]
+    fn search_changes_are_detected_by_poll() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.applied_query = state.search.text.trim().to_owned();
+        assert!(!state.query_changed(), "no change: no query");
+        state.search.text = "hello".into();
+        assert!(
+            state.query_changed(),
+            "changed text still needs a query (now after the debounce quiet period)"
+        );
+    }
+
+    /// F14: recent queries dedup case-insensitively, newest first, and blank terms are ignored.
+    #[test]
+    fn search_history_dedups_case_insensitively_and_skips_blank() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert!(state.search_history().is_empty(), "default pool is empty");
+
+        state.push_search_history("Rust");
+        state.push_search_history("go");
+        state.push_search_history(" rust "); // trims + dedups the earlier "Rust"
+        state.push_search_history(""); // blank is ignored
+        state.push_search_history("   "); // whitespace-only is ignored
+
+        assert_eq!(
+            state.search_history(),
+            &["rust".to_owned(), "go".to_owned()],
+            "case-insensitive re-entry moves the single term to the front"
+        );
+    }
+
+    /// F14: the recent-query pool is capped at `SEARCH_HISTORY_LIMIT` (20), keeping the newest.
+    #[test]
+    fn search_history_is_capped_at_twenty() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        for i in 0..(SEARCH_HISTORY_LIMIT + 5) {
+            state.push_search_history(&format!("term-{i}"));
+        }
+        let history = state.search_history();
+        assert_eq!(history.len(), SEARCH_HISTORY_LIMIT);
+        assert_eq!(history.first().unwrap(), "term-24");
+        assert_eq!(history.last().unwrap(), "term-5");
+    }
+
+    /// The core 300 ms guarantee: a single keystroke must NOT query on the next frame, and must
+    /// query once the text has held still for the full window. Uses injected `Instant`s (no
+    /// `sleep`, no frame loop), so the result is deterministic on any machine.
+    #[test]
+    fn search_query_is_debounced_by_300ms() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let start = Instant::now();
+        state.search.text = "hello".into();
+
+        assert!(!state.query_settled(start), "first frame: no query");
+        assert!(state.query_changed(), "the edit is still pending");
+        assert!(
+            !state.query_settled(start + SEARCH_DEBOUNCE - Duration::from_millis(1)),
+            "299 ms after the edit: still no query"
+        );
+        assert!(
+            state.query_settled(start + SEARCH_DEBOUNCE),
+            "exactly 300 ms after the edit: query now settles"
+        );
+
+        // Applying the query clears the pending state, so the same text never re-fires.
+        state.refresh();
+        state.search.text = "hello".into();
+        assert!(
+            !state.query_settled(start + SEARCH_DEBOUNCE + Duration::from_millis(1)),
+            "no pending query after one was applied"
+        );
+    }
+
+    /// Continuous typing restarts the window: every fresh keystroke keeps the query pending, and
+    /// only the last one is applied once 300 ms of quiet have elapsed. This is the N -> 1 collapse.
+    #[test]
+    fn rapid_edits_restart_the_debounce_window() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let start = Instant::now();
+        for (index, text) in ["h", "he", "hel", "hell", "hello"].iter().enumerate() {
+            state.search.text = (*text).into();
+            let at = start + Duration::from_millis(100 * index as u64);
+            assert!(
+                !state.query_settled(at),
+                "keystroke {text} at {} ms must not query yet",
+                100 * index
+            );
+        }
+        let last_edit = start + Duration::from_millis(400);
+        assert!(
+            !state.query_settled(last_edit + SEARCH_DEBOUNCE - Duration::from_millis(1)),
+            "299 ms after the last keystroke: still pending"
+        );
+        assert!(
+            state.query_settled(last_edit + SEARCH_DEBOUNCE),
+            "300 ms after the last keystroke: exactly one query settles"
+        );
+    }
+
+    /// Agent-165's trim finding: changing only leading/trailing whitespace must not be treated as
+    /// a new query (the SQL is identical), even mid-debounce.
+    #[test]
+    fn whitespace_only_edits_do_not_restart_or_trigger_a_query() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let start = Instant::now();
+        state.search.text = "hello".into();
+        assert!(!state.query_settled(start), "first edit starts the timer");
+
+        state.search.text = " hello ".into();
+        assert!(
+            !state.query_settled(start + Duration::from_millis(200)),
+            "padding whitespace does not restart the 300 ms window"
+        );
+        assert!(
+            state.query_settled(start + SEARCH_DEBOUNCE),
+            "the original text still settles at 300 ms"
+        );
+        state.refresh();
+        assert_eq!(
+            state.applied_query, "hello",
+            "stored value is the trimmed query"
+        );
+
+        // After a query is applied, a pure whitespace change is a no-op, not a new query.
+        state.search.text = "  hello   ".into();
+        assert!(
+            !state.query_changed(),
+            "trimmed text equals the applied query: no redundant refresh"
+        );
+    }
+
+    #[test]
+    fn toolbar_filter_maps_to_storage_kinds() {
+        assert_eq!(HistoryFilterKind::All.storage_kind(), None);
+        assert_eq!(HistoryFilterKind::Text.storage_kind(), Some("text"));
+        assert_eq!(HistoryFilterKind::Links.storage_kind(), Some("link"));
+        assert_eq!(HistoryFilterKind::Images.storage_kind(), Some("image"));
+        assert_eq!(HistoryFilterKind::Files.storage_kind(), Some("file"));
+        // F26: Favorite cuts across every kind (storage_kind None) but is NOT a deleted-rows view.
+        assert_eq!(HistoryFilterKind::Favorite.as_str(), "Favorite");
+        assert_eq!(HistoryFilterKind::Favorite.storage_kind(), None);
+        assert!(!HistoryFilterKind::Favorite.include_deleted());
+        assert!(HistoryFilterKind::Recycle.include_deleted());
+    }
+
+    /// F11: the injected local UTC offset is parsed strictly and always falls back to the UTC
+    /// frame. Tested through the pure helper so parallel tests never race on `std::env::set_var`.
+    #[test]
+    fn tz_offset_minutes_parsing_falls_back_to_utc() {
+        assert_eq!(parse_tz_offset_minutes(Some("480".into())), 480);
+        assert_eq!(parse_tz_offset_minutes(Some("-300".into())), -300);
+        assert_eq!(parse_tz_offset_minutes(Some("  60  ".into())), 60);
+        assert_eq!(parse_tz_offset_minutes(None), 0);
+        assert_eq!(parse_tz_offset_minutes(Some(String::new())), 0);
+        assert_eq!(parse_tz_offset_minutes(Some("not-a-number".into())), 0);
+        assert_eq!(parse_tz_offset_minutes(Some("1.5".into())), 0);
+    }
+
+    /// F11: refresh() goes through the offset-aware query even with the default offset. This
+    /// captures the wiring (offset 0 + a real `now_ms`), while the core UT proves offset 0 returns
+    /// exactly the same rows as the old `list_filtered`; a non-date query is unaffected.
+    #[test]
+    fn refresh_uses_offset_aware_query_without_regression() {
+        let scratch = test_support::scratch("refresh-offset-query");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("capture one row");
+        // A plain (non-date) query must still list the row with offset 0. `capture_test` stores
+        // text "Rune preview capture <ms>", so "preview" matches its body.
+        state.search.text = "preview".into();
+        state.refresh();
+        assert_eq!(state.rows.len(), 1, "non-date query unchanged at offset 0");
+        assert!(state.history_error.is_none());
+    }
+
+    #[test]
+    fn changing_the_filter_resets_selection_and_refreshes() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert_eq!(state.active_filter, HistoryFilterKind::All);
+        state.set_filter(HistoryFilterKind::Images);
+        assert_eq!(state.active_filter, HistoryFilterKind::Images);
+        assert!(state.selected.is_none());
+        // Setting the same filter again is a no-op.
+        state.set_filter(HistoryFilterKind::Images);
+        assert_eq!(state.active_filter, HistoryFilterKind::Images);
+    }
+
+    /// F26: switching to the Favorite filter narrows the live list to favorite rows only,
+    /// exercising the `favorite_only` argument refresh() forwards to list_filtered.
+    #[test]
+    fn favorite_filter_lists_only_favorite_rows() {
+        let scratch = test_support::scratch("favorite-filter");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("first capture");
+        std::thread::sleep(std::time::Duration::from_millis(2)); // distinct now_ms() text/hash
+        state.capture_test().expect("second capture");
+        assert_eq!(state.rows.len(), 2, "two rows before filtering");
+        // Mark exactly one row favorite through the same store path the UI uses.
+        let favorite_id = state.rows[0].id.clone();
+        state
+            .store
+            .as_ref()
+            .expect("preview store")
+            .set_favorite(&favorite_id, true)
+            .expect("favorite one row");
+
+        state.set_filter(HistoryFilterKind::Favorite);
+        assert_eq!(state.active_filter, HistoryFilterKind::Favorite);
+        assert_eq!(state.rows.len(), 1, "only the favorite row is listed");
+        assert_eq!(state.rows[0].id, favorite_id);
+
+        // Returning to All restores both rows.
+        state.set_filter(HistoryFilterKind::All);
+        assert_eq!(state.rows.len(), 2);
+    }
+
+    /// F24: the tag-chip filter toggles on a same tag, switches on a different one, and ignores a
+    /// blank tag. Selection is reset on every real change, matching `set_filter`'s cascade.
+    #[test]
+    fn tag_filter_toggle_and_clear_reset_selection() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        assert_eq!(state.tag_filter(), None);
+        state.selected = Some(0);
+        state.selected_ids.insert("row".into());
+
+        state.toggle_tag_filter("work");
+        assert_eq!(state.tag_filter(), Some("work"));
+        assert!(state.selected.is_none());
+        assert!(state.selected_ids.is_empty());
+
+        // Same tag again clears; blank tags are inert.
+        state.selected = Some(0);
+        state.toggle_tag_filter(" work ");
+        assert_eq!(state.tag_filter(), None, "same tag trims and toggles off");
+        assert!(state.selected.is_none());
+        state.toggle_tag_filter("   ");
+        assert_eq!(state.tag_filter(), None, "blank tag is ignored");
+
+        state.toggle_tag_filter("home");
+        assert_eq!(state.tag_filter(), Some("home"));
+        state.toggle_tag_filter("work");
+        assert_eq!(state.tag_filter(), Some("work"), "a different tag switches");
+        state.clear_tag_filter();
+        assert_eq!(state.tag_filter(), None);
+        // Clearing again is a no-op.
+        state.clear_tag_filter();
+        assert_eq!(state.tag_filter(), None);
+    }
+
+    /// F24: the refresh-time filter narrows freshly queried core rows to those carrying the active
+    /// tag. Exact, case-sensitive, and a no-op when no tag is active.
+    #[test]
+    fn filter_rows_by_active_tag_is_exact_and_case_sensitive() {
+        let tagged = |id: &str, tags: &[&str]| HistoryRow {
+            id: id.into(),
+            kind: "text".into(),
+            title: id.into(),
+            preview: String::new(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: tags.iter().map(|tag| (*tag).into()).collect(),
+        };
+        let rows = vec![
+            tagged("a", &["work", "urgent"]),
+            tagged("b", &["home"]),
+            tagged("c", &[]),
+        ];
+
+        let ids =
+            |rows: Vec<HistoryRow>| -> Vec<String> { rows.into_iter().map(|row| row.id).collect() };
+        assert_eq!(
+            ids(filter_rows_by_tag(rows.clone(), None)),
+            vec!["a", "b", "c"],
+            "no active tag keeps every row"
+        );
+        assert_eq!(
+            ids(filter_rows_by_tag(rows.clone(), Some("work"))),
+            vec!["a"]
+        );
+        assert_eq!(
+            ids(filter_rows_by_tag(rows.clone(), Some("WORK"))),
+            Vec::<String>::new(),
+            "match is case-sensitive"
+        );
+        assert_eq!(
+            ids(filter_rows_by_tag(rows, Some("missing"))),
+            Vec::<String>::new()
+        );
+    }
+
+    /// M1 gate (`rune_adaptor.md` §11): 10,000 rows must render within one 60 fps frame.
+    /// Rune's `virtual_rows` builds only mounted rows, so the cost must be independent of the
+    /// total row count. This is a headless frame with real layout/paint setup, not a claim about
+    /// a specific GPU.
+    ///
+    /// Shared by the default-token and token-override variants below: both build the same 10k
+    /// fixture, warm the layout caches, and time one steady-state frame against the same 16 ms
+    /// budget. `number_overrides` is installed into `state.settings.theme_pack.numbers` — the
+    /// same path `view::number_tokens` reads at render time — before any frame runs.
+    fn assert_10k_frame_budget_with_numbers(number_overrides: BTreeMap<String, f32>) {
+        use std::time::Instant;
+
+        use rune::{Env, Runtime};
+
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.settings.theme_pack.numbers = number_overrides;
+        state.rows = (0..10_000)
+            .map(|index| HistoryRow {
+                id: format!("row-{index}"),
+                kind: "text".into(),
+                title: format!("Item {index}"),
+                preview: "A short synthetic preview for frame-budget measurement".into(),
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: index as i64,
+                last_used_at_ms: index as i64,
+                size_bytes: 48,
+                tags: Vec::new(),
+            })
+            .collect();
+
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        // Warm the layout caches, then time a steady-state frame.
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let started = Instant::now();
+        runtime.frame(1.0 / 60.0);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed.as_millis() < 16,
+            "a 10,000-row frame took {elapsed:?}; the M1 budget is 16 ms"
+        );
+    }
+
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget() {
+        assert_10k_frame_budget_with_numbers(BTreeMap::new());
+    }
+
+    /// F50 closure: the same 10k budget must still hold when the theme pack overrides density and
+    /// card font sizes — the exact tokens that drive row height (`60 * density`) and card text.
+    /// Without this variant the pure-function UT in `tokens.rs` never proves the overridden path
+    /// stays inside the frame budget.
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget_with_number_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("density".to_owned(), 2.0_f32);
+        overrides.insert("font-size-cardTitle".to_owned(), 20.0_f32);
+        assert_10k_frame_budget_with_numbers(overrides);
+    }
+
+    /// F51: entering the preview view fills the statistics snapshot with real whole-database
+    /// counts and the preview DB file's byte length, both taken off the render path in `refresh()`.
+    /// The released read-only view must never publish a preview-store count as its own.
+    #[test]
+    fn refresh_store_stats_fills_snapshot_and_preview_db_size() {
+        let scratch = test_support::scratch("store-stats-snapshot");
+        let data_root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(data_root.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        // Default read-only view: no snapshot yet, even though the preview store has rows.
+        assert!(state.stats_snapshot.is_none());
+        // F51: the byte probe is a pure metadata read in either view, and State::new already
+        // opened the preview store (creating its database file), so the size is available.
+        assert!(state.db_file_size_bytes.is_some());
+
+        // Seed the preview store while still in the released view.
+        let store = WriteStore::open(paths.data_root()).expect("open preview store");
+        let first = store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+        let beta = store.capture("beta", "test", true).expect("capture beta");
+        store.soft_delete(&beta.id).expect("soft delete beta");
+        store.set_favorite(&first.id, true).expect("favorite alpha");
+
+        // Switching to preview drives refresh() -> refresh_store_stats().
+        state.toggle_preview().expect("switch to preview database");
+        let snapshot = state.stats_snapshot.expect("snapshot filled in preview");
+        assert_eq!(
+            snapshot.total_items, 2,
+            "whole-database count, not page size"
+        );
+        assert_eq!(snapshot.deleted_items, 1, "soft-deleted row counted");
+        assert_eq!(snapshot.favorite_items, 1, "favorite row counted");
+        let db_len = std::fs::metadata(&state.preview_database_path)
+            .expect("preview db exists")
+            .len();
+        assert_eq!(
+            state.db_file_size_bytes,
+            Some(db_len),
+            "byte length of the preview database file"
+        );
+        assert!(db_len > 0, "a real SQLite file has a non-zero header");
+
+        // A later refresh keeps the snapshot consistent after a further write.
+        store
+            .capture("gamma", "test", false)
+            .expect("capture gamma");
+        state.refresh();
+        assert_eq!(
+            state.stats_snapshot.expect("snapshot").total_items,
+            3,
+            "snapshot reflects the new whole-database count"
+        );
+    }
+
+    /// F51: the released (read-only) view never overwrites the preview statistics snapshot with
+    /// its own counts. The file byte length is a pure metadata read, so the released view may show
+    /// the file it is actually listing, while a missing file degrades the probe to `None` instead
+    /// of inventing a size. Both keep the "not measured / unavailable" honesty of the card.
+    #[test]
+    fn refresh_store_stats_keeps_preview_snapshot_limited_to_preview() {
+        let scratch = test_support::scratch("store-stats-released-view");
+        let data_root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        let store = WriteStore::open(paths.data_root()).expect("open preview store");
+        store
+            .capture("alpha", "test", false)
+            .expect("capture alpha");
+
+        // Prime the snapshot in preview mode.
+        state.toggle_preview().expect("switch to preview database");
+        let preview_snapshot = state.stats_snapshot.expect("preview snapshot");
+        assert_eq!(preview_snapshot.total_items, 1);
+
+        // Switching back to the released read-only view must not overwrite the preview snapshot.
+        state
+            .toggle_preview()
+            .expect("switch back to released database");
+        assert!(!state.use_preview);
+        assert_eq!(state.stats_snapshot, Some(preview_snapshot));
+        // The byte probe is a pure metadata read: in the released view it reflects that file.
+        let released_file = scratch.join("released.sqlite3");
+        std::fs::write(&released_file, b"not a real database").expect("write released stub");
+        state.database_path = released_file.clone();
+        state.refresh_store_stats();
+        assert_eq!(
+            state.db_file_size_bytes,
+            Some(std::fs::metadata(&released_file).unwrap().len())
+        );
+
+        // A missing file degrades the size probe to None, not a fabricated number, in either view.
+        let missing = scratch.join("missing.sqlite3");
+        state.database_path = missing.clone();
+        state.refresh_store_stats();
+        assert_eq!(
+            state.db_file_size_bytes, None,
+            "missing file -> unavailable"
+        );
+        state.use_preview = true;
+        state.preview_database_path = missing.clone();
+        state.refresh_store_stats();
+        assert_eq!(
+            state.db_file_size_bytes, None,
+            "missing preview file -> unavailable"
+        );
+    }
+}

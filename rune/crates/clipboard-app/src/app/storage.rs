@@ -1,0 +1,395 @@
+//! Storage limits, direct-delete switch and read-only integrity checks.
+
+use clipboard_core::repair::check_integrity_file;
+
+use crate::{DEFAULT_MAX_ITEM_COUNT, DEFAULT_RETENTION_DAYS, DIRECT_DELETE_KEY, State};
+
+impl State {
+    /// F27: hydrate the direct-delete switch from the settings store after validation. A missing
+    /// key means the recycle bin is on (default false). The key is independent from the inventory
+    /// fields, so `validate_store` cannot drop it.
+    pub(crate) fn load_direct_delete(&mut self) {
+        self.direct_delete = self
+            .settings
+            .values
+            .get(DIRECT_DELETE_KEY, &serde_json::json!(false))
+            .as_bool()
+            .unwrap_or(false);
+    }
+
+    /// F27: flip and persist the direct-delete switch. Persistence errors are surfaced through
+    /// `last_action` (the shared status surface) without reverting the in-memory value, matching
+    /// the other settings controls' optimistic behaviour.
+    pub(crate) fn set_direct_delete(&mut self, enabled: bool) {
+        self.direct_delete = enabled;
+        self.settings
+            .values
+            .set(DIRECT_DELETE_KEY, serde_json::json!(enabled));
+        if let Err(error) = self.settings.save() {
+            self.last_action = Some(format!("direct-delete save failed: {error}"));
+        }
+    }
+
+    /// F27: read-only view of the switch for the settings toggle card.
+    pub(crate) fn direct_delete(&self) -> bool {
+        self.direct_delete
+    }
+
+    /// F08: apply the Storage Limits values to the preview store. Both values come from the
+    /// inventory-backed settings (falling back to the declared defaults when unset); reading
+    /// them through `settings.values` keeps a single source of truth with the steppers.
+    /// `ensure_writable` is the ADR-06 gate: the released database is opened read-only and
+    /// never reaches `enforce_retention`, which hard-deletes rows.
+    ///
+    /// Manual entry point for the Storage Limits cleanup. The count reported through
+    /// `last_action` is the number of rows hard-deleted from the preview database; favorites and
+    /// recycle-bin rows are exempt inside `enforce_retention` itself. Stepper +1 never calls this
+    /// directly — only the explicit button and the post-capture auto path do.
+    pub(crate) fn apply_retention(&mut self) -> Result<u32, String> {
+        let result = self.enforce_retention_now();
+        match &result {
+            Ok(removed) => {
+                self.last_action = Some(format!(
+                    "retention applied: {removed} permanently deleted from preview"
+                ));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// Shared core of manual and auto retention: read the two Storage Limits values from the
+    /// same SettingsStore the steppers write, and run `enforce_retention` against the preview
+    /// store. No `refresh` and no `last_action` here so callers control their own reporting.
+    pub(crate) fn enforce_retention_now(&self) -> Result<u32, String> {
+        let retention_days = self
+            .settings
+            .values
+            .get(
+                "storage.retention-period",
+                &serde_json::json!(DEFAULT_RETENTION_DAYS),
+            )
+            .as_u64()
+            .unwrap_or(DEFAULT_RETENTION_DAYS as u64)
+            .min(u32::MAX as u64) as u32;
+        let max_items = self
+            .settings
+            .values
+            .get(
+                "storage.max-item-count",
+                &serde_json::json!(DEFAULT_MAX_ITEM_COUNT),
+            )
+            .as_u64()
+            .unwrap_or(DEFAULT_MAX_ITEM_COUNT as u64)
+            .min(u32::MAX as u64) as u32;
+        self.ensure_writable()?
+            .enforce_retention(max_items, retention_days)
+            .map_err(|error| error.to_string())
+    }
+
+    /// F08: after a successful preview capture, apply the same Storage Limits cleanup the manual
+    /// button uses. Runs only when `use_preview` is active (ADR-06: the released database is never
+    /// written), and a failure is reported through `last_action` without failing the capture —
+    /// the caller has already committed the write and refreshed before this runs. `WriteStore`
+    /// keeps a single connection for the session, so this adds no per-capture connection cost.
+    pub(crate) fn auto_retention_after_capture(&mut self) {
+        if !self.use_preview {
+            return;
+        }
+        match self.enforce_retention_now() {
+            Ok(removed) => {
+                if removed > 0 {
+                    let previous = self.last_action.clone().unwrap_or_default();
+                    self.last_action = Some(format!(
+                        "{previous} — retention: {removed} permanently deleted from preview"
+                    ));
+                    // The capture path already refreshed; only re-read when rows were removed.
+                    self.refresh();
+                }
+            }
+            Err(error) => self.report(Err(error)),
+        }
+    }
+
+    /// F52: read-only integrity check of the preview database. The connection is opened by
+    /// `clipboard_core::repair::check_integrity_file` with `SQLITE_OPEN_READ_ONLY` and
+    /// `PRAGMA query_only = ON` (mirroring `HistoryReader::open_file`, `history.rs:53-64`), so this
+    /// method never writes, VACUUMs or repairs anything. It always targets `preview_database_path`,
+    /// independent of `use_preview`: when the released database is selected, the check still
+    /// inspects only the preview copy and the returned text makes that explicit (ADR-06: the
+    /// released database is read-only and no write-side repair belongs in this preview build).
+    pub(crate) fn run_integrity_check(&mut self) -> Result<String, String> {
+        let path = self.preview_database_path.clone();
+        let report = check_integrity_file(&path)
+            .map_err(|error| format!("integrity check failed: {error}"))?;
+        let scope = if self.use_preview {
+            "preview database (read-only check)"
+        } else {
+            "preview database only; released database is read-only under ADR-06 and is never written or repaired here"
+        };
+        let text = if report.ok {
+            format!("{scope}: database integrity ok")
+        } else {
+            format!(
+                "{scope}: database integrity problems:\n{}",
+                report.messages.join("\n")
+            )
+        };
+        self.last_action = Some(text.clone());
+        Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::input::on_key;
+    use crate::{DIRECT_DELETE_KEY, State, test_support};
+    use clipboard_core::{Paths, PreviewConfig};
+    use rune::{Key, KeyEvent};
+
+    /// F27 (USER_GUIDE:121): with the direct-delete switch on in the writable preview store,
+    /// Delete hard-deletes (skips the recycle bin) for both the single-row and the batch path.
+    /// With the switch off, or in the released read-only view, the original soft-delete applies.
+    #[test]
+    fn direct_delete_switch_routes_delete_to_permanent_removal() {
+        let scratch = test_support::scratch("direct-delete");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+
+        // Default: switch off, single-row Delete soft-deletes into the recycle bin.
+        assert!(!state.direct_delete(), "default is recycle bin on");
+        state.use_preview = true;
+        state.capture_test().expect("capture row");
+        state.select(0);
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("recycle bin")),
+            "switch off still soft-deletes: {:?}",
+            state.last_action
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(stats.deleted_items, 1, "row is in the recycle bin");
+        state.empty_recycle_bin().expect("clean slate");
+
+        // Switch on: single-row Delete hard-deletes.
+        state.set_direct_delete(true);
+        assert!(state.direct_delete());
+        std::thread::sleep(std::time::Duration::from_millis(2)); // distinct capture hash
+        state.capture_test().expect("capture second row");
+        state.select(0);
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("permanently deleted")),
+            "switch on hard-deletes: {:?}",
+            state.last_action
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(stats.total_items, 0, "row is gone, not recycled");
+
+        // Batch path: switch on hard-deletes both checked ids.
+        let store = state.store.as_ref().expect("store");
+        let a = store.capture("batch-a", "test", false).expect("a").id;
+        let b = store.capture("batch-b", "test", false).expect("b").id;
+        state.refresh();
+        state.toggle_selected_id(&a);
+        state.toggle_selected_id(&b);
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("permanent delete: 2 ok")),
+            "batch hard-delete reported: {:?}",
+            state.last_action
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(stats.total_items, 0, "both rows hard-deleted");
+        assert_eq!(stats.deleted_items, 0, "none landed in recycle bin");
+
+        // Read-only view: the switch alone never grants write permission — the hard-delete path
+        // still refuses through the ADR-06 `ensure_writable` gate.
+        state.use_preview = false;
+        state.set_direct_delete(true);
+        let error = state
+            .delete_permanently_selected()
+            .expect_err("switch does not bypass the writable gate");
+        assert!(
+            error.contains("preview database"),
+            "ADR-06 gate holds: {error}"
+        );
+        let stats = state.store.as_ref().expect("store").stats().expect("stats");
+        assert_eq!(
+            stats.total_items, 0,
+            "no row written or deleted in read-only view"
+        );
+    }
+
+    /// F27: the switch round-trips through the settings store under its independent key.
+    #[test]
+    fn direct_delete_persists_and_hydrates() {
+        let scratch = test_support::scratch("direct-delete-persist");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.direct_delete());
+        state.set_direct_delete(true);
+
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        reloaded.load_direct_delete();
+        assert!(reloaded.direct_delete(), "switch survives a restart");
+        assert_eq!(
+            reloaded
+                .settings
+                .values
+                .get(DIRECT_DELETE_KEY, &serde_json::json!(false)),
+            serde_json::json!(true)
+        );
+    }
+
+    /// ADR-06 gate: the destructive cleanup refuses to run while the released (read-only)
+    /// database is selected. No row can be deleted because `ensure_writable` rejects first.
+    #[test]
+    fn apply_retention_refuses_the_read_only_released_database() {
+        let scratch = test_support::scratch("retention-read-only");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+        let error = state.apply_retention().expect_err("must refuse to write");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_none_or(|text| text.contains("error:")),
+            "the error is reported through last_action"
+        );
+    }
+
+    /// Manual wiring: the stored Storage Limits values are passed to `enforce_retention` and the
+    /// actual deleted count is reported. `max-item-count` is tightened below the two captures so
+    /// the age pass (30-day default) cannot be the cause of deletion.
+    #[test]
+    fn apply_retention_deletes_preview_rows_and_reports_count() {
+        let scratch = test_support::scratch("retention-preview");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("capture first row");
+        state.capture_test().expect("capture second row");
+        state
+            .settings
+            .values
+            .set("storage.max-item-count", serde_json::json!(1));
+        assert_eq!(state.rows.len(), 2, "two rows before cleanup");
+
+        let removed = state.apply_retention().expect("retention applied");
+        assert_eq!(removed, 1, "one row over the cap is hard-deleted");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("1 permanently deleted")),
+            "the count is reported through last_action"
+        );
+        assert_eq!(state.rows.len(), 1, "the list refreshes after deletion");
+    }
+
+    /// F08: a successful preview capture automatically applies retention using the same stored
+    /// SettingsStore values as the manual button, keeps the capture status in `last_action`, and
+    /// does not run when the released (read-only) database is the active view.
+    #[test]
+    fn capture_auto_applies_retention_in_preview_only() {
+        let scratch = test_support::scratch("capture-auto-retention");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        // Keep the cap above the default 10_000 so the first captures are not evicted. Tighten
+        // to 1 only after seeding a row, then capture again to trigger the auto pass.
+        state.use_preview = true;
+        state.capture_test().expect("seed row");
+        std::thread::sleep(std::time::Duration::from_millis(2)); // distinct now_ms() text/hash
+        state.capture_test().expect("second row");
+        state
+            .settings
+            .values
+            .set("storage.max-item-count", serde_json::json!(1));
+        assert_eq!(
+            state.rows.len(),
+            2,
+            "two rows before the triggering capture"
+        );
+
+        state
+            .capture_test()
+            .expect("capture that triggers auto retention");
+        assert_eq!(
+            state.rows.len(),
+            1,
+            "auto retention hard-deleted the excess"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("captured") && text.contains("retention:")),
+            "capture status is preserved and retention reported: {:?}",
+            state.last_action
+        );
+
+        // Read-only view: auto retention must not even attempt to write.
+        state.use_preview = false;
+        let before = state.last_action.clone();
+        // toggle_preview-style capture is gated by ensure_writable, so call the auto helper
+        // directly to prove the use_preview guard short-circuits.
+        state.auto_retention_after_capture();
+        assert_eq!(
+            state.last_action, before,
+            "no write/status change in read-only view"
+        );
+    }
+
+    /// F52: a healthy preview database is reported as ok. The check opens only the preview path
+    /// read-only, so it works even while the released (read-only) database is the active view.
+    #[test]
+    fn run_integrity_check_reports_ok_on_a_healthy_preview_database() {
+        let scratch = test_support::scratch("integrity-check");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+
+        // The preview store is created on State::new; one capture proves the file is a valid DB.
+        state.use_preview = true;
+        state.capture_test().expect("capture into preview");
+        state.use_preview = false;
+
+        let text = state.run_integrity_check().expect("integrity check ok");
+        assert!(
+            text.contains("database integrity ok"),
+            "ok reported: {text}"
+        );
+        assert!(
+            text.contains("preview database only"),
+            "scope is explicit even when the released DB is active: {text}"
+        );
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some(text.as_str()),
+            "the result is surfaced through last_action"
+        );
+    }
+}

@@ -1,0 +1,637 @@
+//! Event-loop input: frame polling, tray, global shortcut and main-window keys.
+//!
+//! Split out of `main.rs`. The `AppSpec` handler signatures (`poll`, `on_key`,
+//! `on_show_shortcut`) stay exactly as declared; the tray icon is embedded at
+//! compile time, so the include path is one directory deeper than in the root.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use clipboard_core::logging::Logger;
+use rune::{AppHandle, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+
+use crate::{APP_ID, HistoryFilterKind, PAGE_SIZE, SEARCH_DEBOUNCE, State};
+
+/// Called at the start of every frame. Re-run the query only once the search text has held still
+/// for `SEARCH_DEBOUNCE`; a `wake_after` keeps the event loop alive until the quiet period expires
+/// even if the user stops typing, so the last edit is always applied. Non-blocking: no `sleep`,
+/// no timer thread and no result cache — `refresh()` runs on exactly one frame per settled edit.
+pub(crate) fn poll(state: &mut State, _seconds: f64, tx: &mut rune::Tx) -> bool {
+    let now = Instant::now();
+    if state.query_settled(now) {
+        state.refresh();
+        return true;
+    }
+    // Keep the loop alive until the quiet period expires, even if the user stopped typing. A
+    // fresh keystroke restarts `query_changed_at`, so Rune collapses the repeated asks into the
+    // latest deadline; no timer thread and no per-frame DB work.
+    if let Some(changed_at) = state.query_changed_at {
+        tx.wake_after(SEARCH_DEBOUNCE.saturating_sub(now.duration_since(changed_at)));
+    }
+    false
+}
+
+pub(crate) fn make_tray(
+    handle: AppHandle<State>,
+    logger: Arc<Logger>,
+    settings_window: rune::WindowHandle,
+    float_window: rune::WindowHandle,
+) -> Option<Tray> {
+    let icon = match TrayIcon::from_png_resized(
+        include_bytes!("../../../../../src-tauri/icons/32x32.png"),
+        32,
+    ) {
+        Ok(icon) => icon,
+        Err(error) => {
+            logger.warn(&format!("[m1] invalid tray icon: {error}"));
+            return None;
+        }
+    };
+
+    let spec = TraySpec::new(APP_ID, "Clipboard (Rune preview)", icon)
+        .tooltip("Clipboard — Rune preview (M1)")
+        .menu(vec![
+            TrayItem::action("show", "Show window"),
+            TrayItem::action("hide", "Hide window"),
+            TrayItem::action("settings", "Settings"),
+            TrayItem::action("float", "Quick panel"),
+            TrayItem::Separator,
+            TrayItem::action("quit", "Quit preview"),
+        ]);
+
+    let event_logger = Arc::clone(&logger);
+    let error_logger = Arc::clone(&logger);
+    Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { .. } => handle.open(),
+        TrayEvent::Menu(id) => match id.as_str() {
+            "show" => handle.open(),
+            "hide" => handle.hide(),
+            // M4: secondary windows are opened by their retained WindowHandle. `open()` shows the
+            // same tree; closing either window does not quit the app (SharedWindowSpec semantics).
+            "settings" => settings_window.open(),
+            "float" => float_window.open(),
+            "quit" => handle.quit(),
+            _ => event_logger.warn(&format!("[m4] unknown tray action: {id}")),
+        },
+        _ => {}
+    })
+    .map_err(|error| error_logger.warn(&format!("[m1] tray unavailable: {error}")))
+    .ok()
+}
+
+/// Global shortcut: show/focus the main window from any application.
+///
+/// The released app already owns `Alt+C` (`keyboard-defaults.json`), and Rune treats a
+/// registration conflict as a fatal startup error. ADR-06 requires both builds to coexist, so the
+/// preview uses a distinct chord by default and allows an env override for local testing. The
+/// accelerator is read once in `main`; the handler only uses the shared `AppHandle`.
+pub(crate) fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
+    if let Some(handle) = &state.handle {
+        handle.open();
+    }
+}
+
+pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    match event.key {
+        // F13: Ctrl/Cmd+F focuses the detail-pane find input. Guarded by `detail_open` so a closed
+        // panel leaves the chord to Rune's own handlers; checked before Escape so the find key is
+        // claimed even while the overlay's focus trap is active.
+        _ if event.is_command('f') && state.detail_open => {
+            tx.focus_when_shown("m5-detail-find-input", true);
+            true
+        }
+        // F31: Escape peels one layer at a time — detail overlay, then multi-selection, then
+        // the active list filter, and only on a completely pristine main view closes the window.
+        // The detail overlay's own `on_escape` (view.rs detail_overlay) also calls close_detail,
+        // so both paths are idempotent (close_detail merely clears the flag).
+        Key::Escape => {
+            if state.detail_open {
+                state.close_detail();
+            } else if !state.selected_ids.is_empty() {
+                state.clear_selected_ids();
+            } else if state.active_filter != HistoryFilterKind::All {
+                state.set_filter(HistoryFilterKind::All);
+            } else {
+                tx.close_window();
+            }
+            true
+        }
+        Key::Command('q') => {
+            tx.quit();
+            true
+        }
+        Key::Down => {
+            state.move_selection(1);
+            true
+        }
+        Key::Up => {
+            state.move_selection(-1);
+            true
+        }
+        // Enter copies the selected item's detail text (USER_GUIDE:93); Ctrl+Shift+C is the
+        // equivalent explicit "copy current detail" chord (USER_GUIDE:94's Ctrl+C is claimed by
+        // Rune's focused-text copy command, so Shift makes this an app-level chord).
+        Key::Enter => {
+            if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
+                tx.copy_then(text, |_: &mut State, _, _| {});
+            }
+            true
+        }
+        // Ctrl/Cmd+Shift+C: copy the selected detail explicitly, reusing Enter's copy_then path.
+        _ if event.is_command('c') && event.mods.shift => {
+            if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
+                tx.copy_then(text, |_: &mut State, _, _| {});
+            }
+            true
+        }
+        // Ctrl/Cmd+A checks every loaded row; the state (not a view-local copy) is the source of
+        // truth, so the badge and the batch buttons act on exactly what is highlighted.
+        _ if event.is_command('a') => {
+            state.select_all_ids();
+            true
+        }
+        // Delete / Backspace (USER_GUIDE:95,102). With a multi-selection, Delete batch-deletes
+        // those ids while Backspace only clears the selection (the released app separates the
+        // two). With no multi-selection both keep the original single-row behaviour.
+        // F27 (USER_GUIDE:121): when the direct-delete switch is on AND the writable preview store
+        // is active, Delete hard-deletes (skips the recycle bin) instead of soft-deleting. The
+        // ADR-06 gate is honored because the hard-delete methods call `ensure_writable` themselves;
+        // with the released (read-only) database active the switch is ignored and soft-delete is
+        // still refused by that gate rather than silently writing anywhere.
+        Key::Delete | Key::Backspace => {
+            if !state.selected_ids.is_empty() && event.key == Key::Backspace {
+                state.clear_selected_ids();
+            } else if !state.selected_ids.is_empty() {
+                if state.direct_delete && state.use_preview {
+                    state.delete_permanently_selected_ids();
+                } else {
+                    state.delete_selected_ids();
+                }
+            } else {
+                let result = if state.direct_delete && state.use_preview {
+                    state.delete_permanently_selected()
+                } else {
+                    state.delete_selected()
+                };
+                state.report(result);
+            }
+            true
+        }
+        // Ctrl/Cmd+Home / Ctrl/Cmd+End jump to the first / last loaded row by reusing
+        // move_selection's clamp: a delta larger than the page lands on the boundary.
+        Key::Home | Key::End if event.mods.cmd => {
+            let delta = if event.key == Key::Home {
+                -(PAGE_SIZE as isize)
+            } else {
+                PAGE_SIZE as isize
+            };
+            state.move_selection(delta);
+            true
+        }
+        _ if event.is_command('g') => {
+            // Ctrl/Cmd+G toggles the favourite: batch when rows are checked, single row otherwise
+            // (USER_GUIDE:59,97,120).
+            if state.selected_ids.is_empty() {
+                if let Err(error) = state.toggle_favorite_selected() {
+                    state.last_action = Some(format!("favorite failed: {error}"));
+                }
+            } else {
+                state.toggle_favorite_selected_ids();
+            }
+            true
+        }
+        // USER_GUIDE:99 — Space / Ctrl+E open the detail panel when a row is selected. Rune
+        // delivers a bare Space as Key::Text(" ") with no modifiers; Ctrl/Cmd+E arrives as
+        // Key::Command('e'). Both reuse select()'s open path (detail_open + load_detail), but do
+        // NOT re-select: an already-loaded detail is left untouched. Guard Space against any
+        // modifier so Alt+Space (window menu), Ctrl+Space, Shift+Space and Cmd-Space stay with
+        // Rune's handlers. With no selection the chord falls through (false) to Rune.
+        _ if ((matches!(&event.key, Key::Text(text) if text == " ")
+            && event.mods == rune::Mods::default())
+            || event.is_command('e'))
+            && state.selected.is_some() =>
+        {
+            let id = state
+                .selected
+                .and_then(|index| state.rows.get(index))
+                .map(|row| row.id.clone());
+            if let Some(id) = id {
+                state.load_detail(&id);
+                state.detail_open = true;
+            }
+            true
+        }
+        // Ctrl/Cmd+1..9 quick-copy row N, the full USER_GUIDE:104 contract ("快速复制列表前 9
+        // 条"): digit '1'..='9' maps to 0-based row 0..=8 with the same copy_then payload and
+        // out-of-range reporting as the original 1..5 branch. Filter switching stays on Alt+1..7
+        // (USER_GUIDE:92,110), so the two modifier groups never overlap.
+        Key::Command(digit)
+            if event.mods.cmd && !event.mods.shift && ('1'..='9').contains(&digit) =>
+        {
+            let index = (digit as usize) - ('1' as usize); // 0-based row index, 0..=8
+            if let Some(row) = state.rows.get(index) {
+                // The release copies the item's text; `preview` is the bounded text shown on the
+                // list row, so that is the payload (not the title).
+                let text = row.preview.clone();
+                tx.copy_then(text, move |state: &mut State, result, _| {
+                    if result.is_err() {
+                        state.last_action = Some("error: clipboard copy failed".into());
+                    } else {
+                        state.last_action = Some(format!("copied row {}", index + 1));
+                    }
+                });
+            } else {
+                // Claim the chord even with no such row so it cannot fall through to another
+                // branch; a silent no-op would look like a dead shortcut.
+                state.last_action = Some(format!("no row {}", index + 1));
+            }
+            true
+        }
+        // Alt+1..7 switch all seven toolbar groups (USER_GUIDE:92,110: All / Text / Links /
+        // Images / Files / Favorite / Recycle), closing through the existing set_filter. Rune
+        // delivers Alt+digit as Key::Text with only mods.alt set (see rune-edit keys.rs:24 and
+        // keys_tests.rs:167), so match that shape and keep Cmd/Ctrl/Logo chords out of the way.
+        Key::Text(ref digit)
+            if event.mods.alt
+                && !event.mods.cmd
+                && !event.mods.ctrl
+                && !event.mods.logo
+                && matches!(digit.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") =>
+        {
+            let filter = match digit.as_str() {
+                "1" => HistoryFilterKind::All,
+                "2" => HistoryFilterKind::Text,
+                "3" => HistoryFilterKind::Links,
+                "4" => HistoryFilterKind::Images,
+                "5" => HistoryFilterKind::Files,
+                "6" => HistoryFilterKind::Favorite,
+                "7" => HistoryFilterKind::Recycle,
+                _ => HistoryFilterKind::All, // guarded by the matches! above
+            };
+            state.set_filter(filter);
+            true
+        }
+        // USER_GUIDE:91 — Alt+← / Alt+→ step the previous / next toolbar group, wrapping at the
+        // ends of the same seven-filter order used by Alt+1..7 (USER_GUIDE:92,110). Reuses
+        // set_filter, so selection/filter cascade and refresh behave identically to the digit
+        // chords. Bare Left/Right are left unclaimed for Rune's own handlers (the ↑↓ group above
+        // only claims Up/Down); the Alt guard keeps the two paths distinct.
+        Key::Left | Key::Right
+            if event.mods.alt && !event.mods.cmd && !event.mods.ctrl && !event.mods.logo =>
+        {
+            const FILTERS: [HistoryFilterKind; 7] = [
+                HistoryFilterKind::All,
+                HistoryFilterKind::Text,
+                HistoryFilterKind::Links,
+                HistoryFilterKind::Images,
+                HistoryFilterKind::Files,
+                HistoryFilterKind::Favorite,
+                HistoryFilterKind::Recycle,
+            ];
+            let current = FILTERS
+                .iter()
+                .position(|kind| *kind == state.active_filter)
+                .unwrap_or(0);
+            let next = if event.key == Key::Right {
+                (current + 1) % FILTERS.len()
+            } else {
+                (current + FILTERS.len() - 1) % FILTERS.len()
+            };
+            state.set_filter(FILTERS[next]);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HistoryFilterKind, State, test_support};
+    use clipboard_core::{Paths, PreviewConfig, history::HistoryRow};
+    use rune::{Key, KeyEvent};
+    use std::path::PathBuf;
+
+    /// F31: Escape peels one layer at a time — detail overlay, multi-selection, active filter —
+    /// before the window-close branch. Each step is independently observable without window
+    /// plumbing; the final close_window branch is covered by the existing on_key claim assertions.
+    #[test]
+    fn escape_cascades_detail_selection_then_filter() {
+        let scratch = test_support::scratch("escape-cascade");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+        let escape = || KeyEvent::from(Key::Escape);
+
+        // Layer 1: open detail closes first, leaving filter/selection untouched.
+        state.detail_open = true;
+        state.selected_ids.insert("a".into());
+        state.active_filter = HistoryFilterKind::Images;
+        assert!(on_key(&mut state, &escape(), &mut tx));
+        assert!(!state.detail_open, "detail overlay dismissed");
+        assert_eq!(
+            state.selected_ids.len(),
+            1,
+            "selection survives detail close"
+        );
+        assert_eq!(state.active_filter, HistoryFilterKind::Images);
+
+        // Layer 2: multi-selection clears next.
+        assert!(on_key(&mut state, &escape(), &mut tx));
+        assert!(state.selected_ids.is_empty(), "selection cleared");
+        assert_eq!(
+            state.active_filter,
+            HistoryFilterKind::Images,
+            "filter survives"
+        );
+
+        // Layer 3: non-All filter resets to All (set_filter also refreshes).
+        assert!(on_key(&mut state, &escape(), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::All);
+
+        // Layer 4 would call tx.close_window(); just assert the key is still claimed.
+        assert!(on_key(&mut state, &escape(), &mut tx));
+    }
+
+    /// Builds a KeyEvent the way Rune's input layer does: `Command(c)` carries the Ctrl/Cmd
+    /// modifier in `mods` as well, so shortcut guards that check `event.mods` see it.
+    fn command_key(character: char, shift: bool) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command(character),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: cfg!(not(target_os = "macos")),
+                shift,
+                ..rune::Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn on_key_routes_navigation_and_filter_chords() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        state.rows = vec![
+            HistoryRow {
+                id: "a".into(),
+                kind: "text".into(),
+                title: "A".into(),
+                preview: "a".into(),
+                source_app: "test".into(),
+                is_favorite: false,
+                created_at_ms: 1,
+                last_used_at_ms: 1,
+                size_bytes: 1,
+                tags: Vec::new(),
+            },
+            HistoryRow {
+                id: "b".into(),
+                kind: "text".into(),
+                title: "B".into(),
+                preview: "b".into(),
+                source_app: "test".into(),
+                is_favorite: false,
+                created_at_ms: 2,
+                last_used_at_ms: 2,
+                size_bytes: 1,
+                tags: Vec::new(),
+            },
+        ];
+        let mut tx = rune::Tx::default();
+
+        // Ctrl+End jumps to the last loaded row; Ctrl+Home returns to the first.
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::End,
+                mods: rune::Mods {
+                    cmd: true,
+                    ctrl: cfg!(not(target_os = "macos")),
+                    ..rune::Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(state.selected, Some(1));
+        assert!(on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Home,
+                mods: rune::Mods {
+                    cmd: true,
+                    ctrl: cfg!(not(target_os = "macos")),
+                    ..rune::Mods::default()
+                },
+            },
+            &mut tx
+        ));
+        assert_eq!(state.selected, Some(0));
+
+        // Ctrl+1..9 quick-copy row N (USER_GUIDE:104, full 9-row contract); filter stays on
+        // Alt+1..7. The copy callback is deferred to a later frame, so with a bare Tx we assert
+        // the chord is claimed and the filter unchanged; the out-of-range branch is observable
+        // via last_action.
+        let filter_before = state.active_filter;
+        for digit in ['1', '2', '3', '4', '5', '6', '7', '8', '9'] {
+            assert!(on_key(&mut state, &command_key(digit, false), &mut tx));
+            assert_eq!(
+                state.active_filter, filter_before,
+                "Ctrl+{digit} must not change filter"
+            );
+        }
+        // Rows 3..9 are absent in this fixture, so the extended digits must report the gap
+        // instead of being silently unclaimed (the row 1..2 branch schedules a copy callback).
+        for digit in ['3', '4', '5', '6', '7', '8', '9'] {
+            assert!(on_key(&mut state, &command_key(digit, false), &mut tx));
+            let expected = format!("no row {}", digit.to_digit(10).unwrap());
+            assert_eq!(
+                state.last_action.as_deref(),
+                Some(expected.as_str()),
+                "Ctrl+{digit} out-of-range report"
+            );
+        }
+        // Ctrl+Shift+1 is a different chord and must not be claimed.
+        assert!(!on_key(&mut state, &command_key('1', true), &mut tx));
+
+        // Alt+1..7 switch all seven toolbar groups (USER_GUIDE:92,110). Rune delivers Alt+digit
+        // as Key::Text with only mods.alt set (rune-edit keys.rs:24, keys_tests.rs:167).
+        let alt_key = |digit: &str| KeyEvent {
+            key: Key::Text(digit.into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        for (digit, expected) in [
+            ("1", HistoryFilterKind::All),
+            ("2", HistoryFilterKind::Text),
+            ("3", HistoryFilterKind::Links),
+            ("4", HistoryFilterKind::Images),
+            ("5", HistoryFilterKind::Files),
+            ("6", HistoryFilterKind::Favorite),
+            ("7", HistoryFilterKind::Recycle),
+        ] {
+            assert!(on_key(&mut state, &alt_key(digit), &mut tx));
+            assert_eq!(state.active_filter, expected, "Alt+{digit}");
+        }
+        // A Cmd/Ctrl-modified digit is the Command chord path, not the Alt path; a bare digit
+        // and Alt+8 (no eighth group) stay unclaimed.
+        assert!(!on_key(&mut state, &alt_key("8"), &mut tx));
+        assert!(!on_key(
+            &mut state,
+            &KeyEvent {
+                key: Key::Text("1".into()),
+                mods: rune::Mods::default(),
+            },
+            &mut tx
+        ));
+
+        // Alt+← / Alt+→ step through the same seven-filter order with wrap-around
+        // (USER_GUIDE:91), reusing set_filter. The last Alt+7 left us on Recycle; ← goes to
+        // Favorite, → returns to Recycle, and ← from All wraps to Recycle.
+        let alt_arrow = |key: Key| KeyEvent {
+            key,
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(on_key(&mut state, &alt_arrow(Key::Left), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::Favorite, "Alt+Left");
+        assert!(on_key(&mut state, &alt_arrow(Key::Right), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::Recycle, "Alt+Right");
+        state.set_filter(HistoryFilterKind::All);
+        assert!(on_key(&mut state, &alt_arrow(Key::Left), &mut tx));
+        assert_eq!(
+            state.active_filter,
+            HistoryFilterKind::Recycle,
+            "Alt+Left wraps at All"
+        );
+        // A bare Right stays unclaimed (Rune's own handlers own it); it must not change filter.
+        state.set_filter(HistoryFilterKind::All);
+        assert!(!on_key(&mut state, &KeyEvent::from(Key::Right), &mut tx));
+        assert_eq!(state.active_filter, HistoryFilterKind::All, "bare Right");
+
+        // Unknown chords remain unclaimed so Rune's own handlers can use them.
+        assert!(!on_key(&mut state, &command_key('z', false), &mut tx));
+    }
+
+    #[test]
+    fn on_key_ctrl_f_routes_to_detail_find_only_while_open() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let mut tx = rune::Tx::default();
+
+        // A closed panel leaves Ctrl+F to Rune's own handlers.
+        assert!(!on_key(&mut state, &command_key('f', false), &mut tx));
+
+        // With the overlay open, the chord is claimed before Escape's peel layer, so detail stays
+        // open. `Tx::focus_when_shown` schedules focus of the find input on the next commit.
+        state.detail_open = true;
+        assert!(on_key(&mut state, &command_key('f', false), &mut tx));
+        assert!(
+            state.detail_open,
+            "Ctrl+F must not close the detail overlay"
+        );
+        // `Key::Command` carries a lowercase letter by contract (rune-edit/keys.rs:290-299);
+        // `is_command` lowercases only its query argument, and `mods.shift` does not affect the
+        // match. A shifted lowercase F still routes to the find input.
+        assert!(
+            on_key(&mut state, &command_key('f', true), &mut tx),
+            "mods.shift does not affect is_command matching"
+        );
+    }
+
+    #[test]
+    fn on_key_space_and_ctrl_e_open_detail() {
+        let scratch = test_support::scratch("on-key-open-detail");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        assert!(!state.rows.is_empty(), "capture produced a row");
+        state.select(0);
+        // select() already opens the overlay; close it so the chord's effect is observable.
+        state.close_detail();
+        assert!(!state.detail_open, "detail closed before chord");
+        let mut tx = rune::Tx::default();
+
+        let space = KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(on_key(&mut state, &space, &mut tx));
+        assert!(state.detail_open, "Space opens the detail panel");
+        assert!(state.detail.is_some(), "Space reloads the selected detail");
+
+        state.close_detail();
+        assert!(on_key(&mut state, &command_key('e', false), &mut tx));
+        assert!(state.detail_open, "Ctrl+E opens the detail panel");
+
+        // A modified Space belongs to Rune's window-menu / other chords.
+        state.close_detail();
+        let alt_space = KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: rune::Mods {
+                alt: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(
+            !on_key(&mut state, &alt_space, &mut tx),
+            "Alt+Space unclaimed"
+        );
+        assert!(!state.detail_open);
+
+        // With no selection the chord falls through instead of opening an empty panel.
+        state.close_detail();
+        state.selected = None;
+        assert!(!on_key(&mut state, &space, &mut tx));
+        assert!(!state.detail_open);
+    }
+
+    #[test]
+    fn on_key_routes_copy_and_delete() {
+        let scratch = test_support::scratch("on-key-copy-delete");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        // Give the state a selected row and a detail body to copy through the preview store.
+        state.use_preview = true;
+        state
+            .capture_test()
+            .expect("capture into the preview store");
+        assert!(!state.rows.is_empty(), "capture produced a row");
+        state.select(0);
+        assert!(state.detail.is_some(), "detail loaded for the captured row");
+        let mut tx = rune::Tx::default();
+
+        // Ctrl+Shift+C and Enter both claim the key and schedule the same detail copy.
+        assert!(on_key(&mut state, &command_key('c', true), &mut tx));
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Enter), &mut tx));
+        // Bare Ctrl+C is not our chord (Rune's focused-text copy owns it).
+        assert!(!on_key(&mut state, &command_key('c', false), &mut tx));
+
+        // Delete / Backspace soft-delete the selected row.
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Delete), &mut tx));
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("recycle bin")),
+            "delete reported: {:?}",
+            state.last_action
+        );
+        assert!(state.selected.is_none());
+        assert!(state.detail.is_none());
+    }
+}
