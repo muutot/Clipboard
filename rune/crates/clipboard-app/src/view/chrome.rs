@@ -195,22 +195,15 @@ pub(super) fn status_bar(state: &State, palette: Palette) -> El {
 }
 
 /// Toolbar quick switch between the two built-in themes. Mirrors the released app's theme
-/// control but is intentionally runtime-only: it writes `config.general.theme` in memory so
-/// `State::palette()` repaints the next frame, and never calls the settings store's `save()`.
-/// Persistence stays owned by the settings window (see `SettingsState::save`); restarting the
-/// preview restores the theme the config file held at startup. The settings-window theme field reads a separate
-/// `SettingsStore`, so this write cannot desynchronise it — the two sources were never linked.
+/// control: the press flips the effective theme through `State::toggle_theme_and_persist`, which
+/// updates `config.general.theme` for the next `State::palette()` frame and persists the base
+/// theme under the preview settings store's own key (ADR-06: never the released config dir).
 /// `system`/`custom` resolve through the same `Palette::resolve` rules as the main view, so the
 /// label and the flip target always agree with what is actually painted.
 pub(super) fn theme_toggle_button(state: &State, palette: Palette, system_dark: bool) -> El {
     let label = theme_label(&state.config.general.theme, system_dark);
-    let next = if theme_is_dark(&state.config.general.theme, system_dark) {
-        "light"
-    } else {
-        "dark"
-    };
     secondary_button("m1-theme-toggle", label, palette, move |state, _| {
-        state.config.general.theme = next.to_owned();
+        state.toggle_theme_and_persist(system_dark);
     })
 }
 

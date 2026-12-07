@@ -12,9 +12,10 @@
 //!
 //! This module reproduces only that rule model as pure functions: no capture
 //! thread, no config I/O, no built-in domain table and no title truncation
-//! (those stay in the caller). One deliberate, task-mandated difference: keyword
-//! matching here is case-insensitive, while the release compares the stored
-//! title keyword as-is via `includes` (`source-mapping.svelte.ts:47`).
+//! (those stay in the caller). Keyword matching is case-sensitive, mirroring the
+//! release's `web.title?.includes(rule.titleKeyword)` (`source-mapping.svelte.ts:47`);
+//! domain matching stays case-insensitive, mirroring `matchesDomain`'s
+//! `pattern.trim().toLocaleLowerCase()` (`source-mapping.svelte.ts:21-24`).
 
 /// Which part of `raw` a rule matches against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,31 +57,40 @@ impl SourceRule {
 /// Resolves `raw` to the first matching rule's replacement, or returns it verbatim.
 ///
 /// Rules are tried in slice order; the first hit wins, mirroring the release's
-/// ordered `for (const rule of rules)` loop. Both the pattern and `raw` are
-/// trimmed and case-folded before comparison. Domain rules match exactly or on
-/// a `.` boundary (`example.com` hits `docs.example.com` but never
-/// `notexample.com`); keyword rules use substring containment. Blank patterns
-/// and rules with an empty replacement are inert, matching the release's
-/// `rule.name && ...` guard and its normalized-rule persistence.
+/// ordered `for (const rule of rules)` loop. The match pattern is trimmed for
+/// comparison; domain input is additionally case-folded, while keyword input is
+/// compared as-is, matching the release's `titleKeyword` `includes` check.
+/// Domain rules match exactly or on a `.` boundary (`example.com` hits
+/// `docs.example.com` but never `notexample.com`); keyword rules use
+/// case-sensitive substring containment. Blank patterns and rules with an
+/// empty replacement are inert, matching the release's `rule.name && ...`
+/// guard and its normalized-rule persistence.
 ///
-/// Pure: allocates only the folded comparison strings and the returned `String`;
-/// performs no filesystem, config, network or global-state I/O.
+/// Pure: allocates only the folded domain comparison strings and the returned
+/// `String`; performs no filesystem, config, network or global-state I/O.
 pub fn resolve_source(raw: &str, rules: &[SourceRule]) -> String {
     for rule in rules {
         if rule.replacement.trim().is_empty() {
             continue;
         }
-        let pattern = rule.match_pattern.trim().to_lowercase();
+        let pattern = rule.match_pattern.trim();
         if pattern.is_empty() {
             continue;
         }
         let hit = match rule.kind {
             SourceRuleKind::Domain => {
+                // Domains are case-insensitive in the release (`matchesDomain`
+                // lowercases the pattern; persisted domains are already lowercase).
+                let pattern = pattern.to_lowercase();
                 let domain = raw.trim().to_lowercase();
                 domain == pattern
                     || matches!(domain.strip_suffix(&pattern), Some(prefix) if prefix.ends_with('.'))
             }
-            SourceRuleKind::Keyword => raw.to_lowercase().contains(&pattern),
+            SourceRuleKind::Keyword => {
+                // Case-sensitive substring containment, matching JS `includes`
+                // (`web.title?.includes(rule.titleKeyword)` in the release).
+                raw.contains(pattern)
+            }
         };
         if hit {
             return rule.replacement.clone();
@@ -127,6 +137,24 @@ mod tests {
     }
 
     #[test]
+    fn keyword_match_is_case_sensitive() {
+        // Release parity: `titleKeyword` is compared with JS `includes`, which is
+        // case-sensitive. A lowercase pattern must not hit uppercase text.
+        let rules = [SourceRule::keyword("pull request", "PRs")];
+        assert_eq!(
+            resolve_source("Fix login PULL REQUEST #42", &rules),
+            "Fix login PULL REQUEST #42"
+        );
+        assert_eq!(
+            resolve_source("Fix login Pull Request #42", &rules),
+            "Fix login Pull Request #42"
+        );
+        // Exact-case counterpart still hits.
+        let exact = [SourceRule::keyword("Pull Request", "PRs")];
+        assert_eq!(resolve_source("Fix login Pull Request #42", &exact), "PRs");
+    }
+
+    #[test]
     fn no_match_returns_raw_verbatim() {
         let rules = [
             SourceRule::domain("example.com", "Example"),
@@ -153,13 +181,32 @@ mod tests {
     }
 
     #[test]
-    fn matching_is_case_insensitive() {
+    fn case_mismatch_keyword_falls_through_to_next_rule() {
+        // A case-mismatched keyword is skipped (not a hit), so a later rule that
+        // does match still wins — first-hit ordering must not regress.
+        let rules = [
+            SourceRule::keyword("HUB", "Upper hub"),
+            SourceRule::keyword("hub", "Lower hub"),
+        ];
+        assert_eq!(resolve_source("github.com", &rules), "Lower hub");
+    }
+
+    #[test]
+    fn domain_is_case_insensitive_but_keyword_is_not() {
+        // Domain stays case-insensitive (release `matchesDomain` lowercases the
+        // pattern); keyword is now case-sensitive (release `includes`).
         let rules = [
             SourceRule::domain("GitHub.COM", "GH"),
             SourceRule::keyword("PULL REQUEST", "PRs"),
         ];
         assert_eq!(resolve_source("DOCS.GITHUB.COM", &rules), "GH");
-        assert_eq!(resolve_source("Fix a pull request", &rules), "PRs");
+        // Uppercase pattern does not hit lowercase text under `includes` semantics.
+        assert_eq!(
+            resolve_source("Fix a pull request", &rules),
+            "Fix a pull request"
+        );
+        // Exact-case keyword text still hits.
+        assert_eq!(resolve_source("Fix a PULL REQUEST", &rules), "PRs");
     }
 
     #[test]

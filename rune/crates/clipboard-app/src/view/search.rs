@@ -3,14 +3,16 @@
 //! Split out of `view.rs` (§2.3 refactor): everything here is pure logic or view-local state
 //! belonging to the search band. The dismissal `thread_local` lives beside its consumers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use clipboard_core::history::HistoryRow;
 use clipboard_core::search_suggestions::{
     DEFAULT_SUGGESTION_LIMIT, Suggestion, SuggestionKind, suggest,
 };
 use rune::tok::{TextStyle, type_};
-use rune::{Align, El, Icon, Side, Tx, col, edit_access, el, icon, row, text, text_input};
+use rune::{
+    Align, El, Icon, Key, KeyEvent, Side, Tx, col, edit_access, el, icon, row, text, text_input,
+};
 
 use crate::State;
 use crate::palette::Palette;
@@ -29,6 +31,51 @@ pub static BRAND_ICON: Icon = Icon::svg(
 // panel, so the flag self-clears on the next keystroke.
 thread_local! {
     static SUGGESTIONS_DISMISSED_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+
+    // View-local keyboard navigation cursor for the suggestion panel. Per UI thread, deferred to
+    // the State owner: Rune keeps no UI state outside `State`, and `main.rs` is not owned by this
+    // module, so a thread-local (same pattern as `SUGGESTIONS_DISMISSED_FOR` above) is the smallest
+    // way to remember which suggestion ↑↓ highlighted. It holds a 0-based row index, clamped to the
+    // live pool at every render/key step; applying or dismissing a suggestion clears it to 0.
+    static SUGGESTION_ACTIVE_INDEX: Cell<usize> = const { Cell::new(0) };
+}
+
+/// What a key press means to the suggestion panel. Pure so the ↑↓/Tab/Enter mapping (and the
+/// modifier guard that keeps `Shift+Tab` focus navigation and app chords untouched) is unit-testable
+/// without a UI. `Pass` means "not ours" — the key keeps its normal text-editing / global `on_key`
+/// behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuggestionKeyAction {
+    Move(isize),
+    Apply,
+    Pass,
+}
+
+fn classify_suggestion_key(event: &KeyEvent) -> SuggestionKeyAction {
+    if event.mods != rune::Mods::default() {
+        return SuggestionKeyAction::Pass;
+    }
+    match event.key {
+        Key::Down => SuggestionKeyAction::Move(1),
+        Key::Up => SuggestionKeyAction::Move(-1),
+        Key::Tab | Key::Enter => SuggestionKeyAction::Apply,
+        _ => SuggestionKeyAction::Pass,
+    }
+}
+
+/// Pure wrap-around navigation over `len` suggestions. `delta` is +1 (↓) or -1 (↑); an empty
+/// pool always yields 0. Kept pure so the boundary/wrap semantics are unit-testable without a UI.
+fn step_active_index(index: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if delta >= 0 {
+        index.saturating_add(1) % len
+    } else if index == 0 {
+        len - 1
+    } else {
+        index - 1
+    }
 }
 
 /// Apply the released app's ordered source-mapping rules to a raw source name. The rule slice is
@@ -55,6 +102,16 @@ pub(super) fn dismiss_suggestions(state: &State) {
     SUGGESTIONS_DISMISSED_FOR.with(|slot| {
         *slot.borrow_mut() = Some(state.search.text.clone());
     });
+    // The panel is closed: a stale index would otherwise highlight the wrong row when it reopens.
+    SUGGESTION_ACTIVE_INDEX.with(|slot| slot.set(0));
+}
+
+/// Single apply path shared by the row's `on_press` and the keyboard handler (Tab / Enter).
+/// Fills the search box with the suggestion and dismisses against the replacement text so the
+/// next frame does not re-open the panel for another app/tag containing the same value.
+fn apply_suggestion(state: &mut State, value: &str) {
+    state.search.replace_text(value.to_owned());
+    dismiss_suggestions(state);
 }
 
 pub(super) fn suggestions_visible(state: &State, suggestions: &[Suggestion]) -> bool {
@@ -95,7 +152,7 @@ pub(super) fn suggestion_pools(rows: &[HistoryRow]) -> (Vec<String>, Vec<String>
 
 /// One suggestion row: value text plus a small kind badge. Badges use the accent as a quiet tint
 /// so the panel reads as one accent-washed surface, matching the released dropdown's chip row.
-fn suggestion_row(suggestion: &Suggestion, palette: Palette) -> El {
+fn suggestion_row(suggestion: &Suggestion, palette: Palette, active: bool) -> El {
     let (badge, badge_color) = match suggestion.kind {
         SuggestionKind::History => ("recent", palette.text_secondary),
         SuggestionKind::App => ("app", palette.accent),
@@ -104,10 +161,18 @@ fn suggestion_row(suggestion: &Suggestion, palette: Palette) -> El {
     let value = suggestion.value.clone();
     // Separate owned clone for the `'static` press handler; `value` stays for the visible label.
     let applied = value.clone();
-    row()
+    // The keyboard-highlighted row carries an accent border + wash; the `El` key stays the
+    // suggestion value so existing headless assertions (`m1-suggestion-<value>`) are unchanged.
+    let mut row_el = row()
         .key(format!("m1-suggestion-{}", suggestion.value))
         .role("button")
-        .label(format!("{value}, {badge}"))
+        .label(format!("{value}, {badge}"));
+    if active {
+        row_el = row_el
+            .fill(palette.accent.alpha(0.18))
+            .border(1.0, palette.accent);
+    }
+    row_el
         .w_full()
         .min_w(0.0)
         .h(28.0)
@@ -118,10 +183,7 @@ fn suggestion_row(suggestion: &Suggestion, palette: Palette) -> El {
         .hover_fill(palette.hover_bg)
         .press_fill(palette.hover_bg)
         .on_press(move |state: &mut State| {
-            state.search.replace_text(applied.clone());
-            // Dismiss against the replacement text: the next frame must keep the panel closed
-            // even though `suggest(value, …)` can still find other apps containing that value.
-            dismiss_suggestions(state);
+            apply_suggestion(state, &applied);
         })
         .child(
             text(value)
@@ -196,6 +258,15 @@ fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
     if !visible {
         return el().key("m1-search-suggestions-hidden");
     }
+    // Clamp the view-local cursor to the live pool so a shorter result set can never leave a
+    // stale highlight pointing past the end. The cursor lives in this module's thread_local, not
+    // State — see the debt note on `SUGGESTION_ACTIVE_INDEX`.
+    SUGGESTION_ACTIVE_INDEX.with(|slot| {
+        if slot.get() >= suggestions.len() {
+            slot.set(0);
+        }
+    });
+    let active = SUGGESTION_ACTIVE_INDEX.with(|slot| slot.get());
     col()
         .key("m1-search-suggestions")
         .role("listbox")
@@ -217,8 +288,61 @@ fn suggestion_panel(state: &State, palette: Palette, width: f32) -> El {
         .children(
             suggestions
                 .iter()
-                .map(|suggestion| suggestion_row(suggestion, palette)),
+                .enumerate()
+                .map(|(index, suggestion)| suggestion_row(suggestion, palette, index == active)),
         )
+}
+
+/// Recompute the exact suggestion pool shown by `suggestion_panel`, so the key handler can apply
+/// the highlighted row without duplicating the pool rules. Kept as a pure helper over `State`'s
+/// inputs (recent queries + real app/tag pools) for clarity; returns an empty vec for a blank query.
+fn current_suggestions(state: &State) -> Vec<Suggestion> {
+    let query = state.search.text.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let (apps, tags) = suggestion_pools(&state.rows);
+    suggest(
+        query,
+        state.search_history(),
+        &apps,
+        &tags,
+        DEFAULT_SUGGESTION_LIMIT,
+    )
+}
+
+/// Handle ↑↓/Tab/Enter while the search field has focus. Returns true when the key was consumed
+/// so it never reaches the list's selection/copy semantics in `main.rs::on_key` nor the TextEdit's
+/// caret/paste behaviour. `on_key_preview` (not `on_key_any`) is required here: Rune skips
+/// `El::on_key`/`on_key_any` while a text field is focused, but runs ancestor previews first.
+fn suggestion_preview(state: &mut State, event: &KeyEvent) -> bool {
+    match classify_suggestion_key(event) {
+        SuggestionKeyAction::Pass => false,
+        SuggestionKeyAction::Move(delta) => {
+            let suggestions = current_suggestions(state);
+            if suggestions.is_empty() || !suggestions_visible(state, &suggestions) {
+                return false;
+            }
+            SUGGESTION_ACTIVE_INDEX.with(|slot| {
+                let next = step_active_index(slot.get(), delta, suggestions.len());
+                slot.set(next);
+            });
+            true
+        }
+        SuggestionKeyAction::Apply => {
+            let suggestions = current_suggestions(state);
+            if suggestions.is_empty() || !suggestions_visible(state, &suggestions) {
+                return false;
+            }
+            let index = SUGGESTION_ACTIVE_INDEX.with(|slot| slot.get());
+            if let Some(suggestion) = suggestions.get(index.min(suggestions.len() - 1)) {
+                apply_suggestion(state, &suggestion.value);
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Top drag band: one large, borderless search input plus the window brand, matching
@@ -281,6 +405,12 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
                 .px(8.0)
                 .gap(6.0)
                 .center_y()
+                // Capture-phase preview runs while the text field has focus, before caret editing
+                // and before `App::on_key`, so ↑↓ only move the suggestion highlight and Tab/Enter
+                // apply it — the list's own ↑↓/Enter semantics are never reached.
+                .on_key_preview(|state: &mut State, event: &KeyEvent, _: &mut Tx| {
+                    suggestion_preview(state, event)
+                })
                 .children(children),
         )
 }
@@ -288,11 +418,13 @@ pub(super) fn search_header(state: &State, palette: Palette, window_w: f32) -> E
 #[cfg(test)]
 mod tests {
     use super::{
-        display_source, resolve_display_source, search_input_style, search_input_width,
-        suggestion_pools,
+        SUGGESTION_ACTIVE_INDEX, SuggestionKeyAction, apply_suggestion, classify_suggestion_key,
+        dismiss_suggestions, display_source, resolve_display_source, search_input_style,
+        search_input_width, step_active_index, suggestion_pools,
     };
     use clipboard_core::source_map::SourceRule;
     use rune::tok::{Family, type_};
+    use rune::{Key, KeyEvent, Mods};
 
     /// Builds a headless State carrying real rules, so the display path is tested with the same
     /// State the view renders (not a fabricated view-local set).
@@ -323,7 +455,13 @@ mod tests {
         ]);
         assert_eq!(display_source("docs.example.com", &state), "Example");
         assert_eq!(display_source("notexample.com", &state), "notexample.com");
-        assert_eq!(display_source("Fix a PULL REQUEST", &state), "GH PRs");
+        // Keyword rules are case-sensitive (released app uses JS `includes`); uppercase input
+        // must not match a lowercase pattern.
+        assert_eq!(
+            display_source("Fix a PULL REQUEST", &state),
+            "Fix a PULL REQUEST"
+        );
+        assert_eq!(display_source("Fix a pull request", &state), "GH PRs");
         assert_eq!(display_source("mozilla.org", &state), "mozilla.org");
     }
 
@@ -345,6 +483,10 @@ mod tests {
         );
         assert_eq!(
             resolve_display_source("Fix a PULL REQUEST", &rules),
+            "Fix a PULL REQUEST"
+        );
+        assert_eq!(
+            resolve_display_source("Fix a pull request", &rules),
             "GH PRs"
         );
         assert_eq!(resolve_display_source("mozilla.org", &rules), "mozilla.org");
@@ -423,5 +565,104 @@ mod tests {
         // The compact 38pt band uses an 8pt padding, 6pt gaps, 28pt brand (no longer 14/10/26).
         assert_eq!(search_input_width(730.0, false), 730.0 - 50.0);
         assert_eq!(search_input_width(730.0, true), 730.0 - 78.0);
+    }
+
+    // ---- F14 keyboard navigation (G3) -------------------------------------------------------
+
+    #[test]
+    fn active_index_wraps_and_clamps_at_boundaries() {
+        // Down walks 0→1→2→0; Up wraps 0→2 and never underflows. Empty pool stays at 0.
+        assert_eq!(step_active_index(0, 1, 3), 1);
+        assert_eq!(step_active_index(1, 1, 3), 2);
+        assert_eq!(
+            step_active_index(2, 1, 3),
+            0,
+            "Down wraps past the last row"
+        );
+        assert_eq!(step_active_index(1, -1, 3), 0);
+        assert_eq!(
+            step_active_index(0, -1, 3),
+            2,
+            "Up wraps before the first row"
+        );
+        assert_eq!(step_active_index(0, 1, 0), 0, "empty pool is a no-op");
+        assert_eq!(step_active_index(0, -1, 0), 0);
+        assert_eq!(
+            step_active_index(0, 1, 1),
+            0,
+            "single row always stays at 0"
+        );
+    }
+
+    #[test]
+    fn key_classification_claims_only_bare_arrows_tab_enter() {
+        let bare = |key| KeyEvent {
+            key,
+            mods: Mods::default(),
+        };
+        assert_eq!(
+            classify_suggestion_key(&bare(Key::Down)),
+            SuggestionKeyAction::Move(1)
+        );
+        assert_eq!(
+            classify_suggestion_key(&bare(Key::Up)),
+            SuggestionKeyAction::Move(-1)
+        );
+        assert_eq!(
+            classify_suggestion_key(&bare(Key::Tab)),
+            SuggestionKeyAction::Apply
+        );
+        assert_eq!(
+            classify_suggestion_key(&bare(Key::Enter)),
+            SuggestionKeyAction::Apply
+        );
+        assert_eq!(
+            classify_suggestion_key(&bare(Key::Left)),
+            SuggestionKeyAction::Pass
+        );
+        assert_eq!(
+            classify_suggestion_key(&bare(Key::Text("x".into()))),
+            SuggestionKeyAction::Pass
+        );
+        // Shift+Tab (focus traversal) and any modified chord stay with Rune / App::on_key.
+        let shifted = KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(classify_suggestion_key(&shifted), SuggestionKeyAction::Pass);
+    }
+
+    #[test]
+    fn apply_suggestion_fills_search_and_resets_active_index() {
+        // Arrange a dirty view-local index first; applying a suggestion must clear it (same path
+        // used by click and by Tab/Enter), and the dismissal memory must latch the new text.
+        let mut state = crate::State::placeholder_init();
+        SUGGESTION_ACTIVE_INDEX.with(|slot| slot.set(3));
+        apply_suggestion(&mut state, "rust");
+        assert_eq!(state.search.text, "rust");
+        assert_eq!(SUGGESTION_ACTIVE_INDEX.with(|slot| slot.get()), 0);
+        assert!(
+            !super::suggestions_visible(&state, &[]),
+            "panel closed after apply"
+        );
+    }
+
+    #[test]
+    fn thread_local_index_is_per_thread_and_dismissal_scoped() {
+        // The index is view-local (per UI thread), not State: two threads see independent values.
+        SUGGESTION_ACTIVE_INDEX.with(|slot| slot.set(5));
+        let other = std::thread::spawn(|| SUGGESTION_ACTIVE_INDEX.with(|slot| slot.get()))
+            .join()
+            .expect("thread join");
+        assert_eq!(other, 0, "a fresh thread starts at the default index");
+        assert_eq!(SUGGESTION_ACTIVE_INDEX.with(|slot| slot.get()), 5);
+        // Dismissal resets it to 0; a stale highlight cannot survive a closed panel.
+        let state = crate::State::placeholder_init();
+        dismiss_suggestions(&state);
+        assert_eq!(SUGGESTION_ACTIVE_INDEX.with(|slot| slot.get()), 0);
+        SUGGESTION_ACTIVE_INDEX.with(|slot| slot.set(0)); // leave clean for other tests
     }
 }
