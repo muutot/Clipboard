@@ -19,7 +19,8 @@ use clipboard_core::search_suggestions::{
 };
 use rune::tok::{TextStyle, type_};
 use rune::{
-    Align, Cx, El, GrowthSpec, ScrollSpec, Side, Tx, col, edit_access, el, row, text, text_input,
+    Align, Cx, El, GrowthSpec, Icon, ScrollSpec, Side, Tx, col, edit_access, el, icon, row, text,
+    text_input,
 };
 
 use crate::HistoryFilterKind;
@@ -94,6 +95,89 @@ fn filter_label_key(kind: HistoryFilterKind) -> &'static str {
         HistoryFilterKind::Files => "filter.file",
         HistoryFilterKind::Favorite => "filter.favorite",
         HistoryFilterKind::Recycle => "filter.deleted",
+    }
+}
+
+/// Static, single-colour SVG icons copied from the released `AppIcon.svelte` bodies
+/// (`src/lib/components/card/AppIcon.svelte:36-65`, viewBox `0 0 24 24`), drawn through
+/// `rune::icon(&Icon, pt).color(..)`. Rune's `Icon::svg` is `const`, so these are zero-allocation
+/// statics; one per filter, keyed by the same `HistoryFilterKind` the El keys use. The released
+/// toolbar draws these at 16pt in each group's fixed hue (`Toolbar.svelte:127-133,364-378`).
+pub static BRAND_ICON: Icon = Icon::svg(
+    "brand-clipboard",
+    r##"<svg viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2" fill="currentColor"/><path d="M9 4.5V3h6v1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 9h6M9 13h6M9 17h4" stroke="#ffffff" stroke-width="1.3" stroke-linecap="round"/></svg>"##,
+);
+pub static FILTER_ICON_ALL: Icon = Icon::svg(
+    "filter-all",
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor"/><rect x="14" y="3" width="7" height="7" rx="1" fill="none" stroke="currentColor"/><rect x="3" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor"/><rect x="14" y="14" width="7" height="7" rx="1" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static FILTER_ICON_TEXT: Icon = Icon::svg(
+    "filter-text",
+    r#"<svg viewBox="0 0 24 24"><path d="M5 4h14M9 20h6M12 4v16" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static FILTER_ICON_LINK: Icon = Icon::svg(
+    "filter-link",
+    r#"<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1M14 11a5 5 0 0 0-7.1-.1l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static FILTER_ICON_IMAGE: Icon = Icon::svg(
+    "filter-image",
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor"/><circle cx="8.5" cy="9" r="1.5" fill="currentColor"/><path d="m21 15-5-5L5 20" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static FILTER_ICON_FILE: Icon = Icon::svg(
+    "filter-file",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="none" stroke="currentColor"/><path d="M14 2v5h5" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static FILTER_ICON_FAVORITE: Icon = Icon::svg(
+    "filter-favorite",
+    r#"<svg viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z" fill="none" stroke="currentColor" stroke-linejoin="round"/></svg>"#,
+);
+pub static FILTER_ICON_RECYCLE: Icon = Icon::svg(
+    "filter-recycle",
+    r#"<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0 1 14h8l1-14M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+/// Small monochrome type glyphs for the four storage kinds (the `All` filter has no row kind).
+/// Reuses the released icon shapes and the fixed released colours from `row_type_badge_color`,
+/// so kind recognition survives the dot→glyph swap.
+pub static TYPE_ICON_TEXT: Icon = Icon::svg(
+    "type-text",
+    r#"<svg viewBox="0 0 24 24"><path d="M5 4h14M9 20h6M12 4v16" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static TYPE_ICON_LINK: Icon = Icon::svg(
+    "type-link",
+    r#"<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1M14 11a5 5 0 0 0-7.1-.1l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static TYPE_ICON_IMAGE: Icon = Icon::svg(
+    "type-image",
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor"/><circle cx="8.5" cy="9" r="1.5" fill="currentColor"/><path d="m21 15-5-5L5 20" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static TYPE_ICON_FILE: Icon = Icon::svg(
+    "type-file",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="none" stroke="currentColor"/><path d="M14 2v5h5" fill="none" stroke="currentColor"/></svg>"#,
+);
+
+/// Pure mapping from a `HistoryFilterKind` to its static vector icon. Kept separate from the El
+/// builder so the wiring is unit-testable without a GPU (the test asserts no two filters share
+/// one icon name or body).
+fn filter_icon(kind: HistoryFilterKind) -> &'static Icon {
+    match kind {
+        HistoryFilterKind::All => &FILTER_ICON_ALL,
+        HistoryFilterKind::Text => &FILTER_ICON_TEXT,
+        HistoryFilterKind::Links => &FILTER_ICON_LINK,
+        HistoryFilterKind::Images => &FILTER_ICON_IMAGE,
+        HistoryFilterKind::Files => &FILTER_ICON_FILE,
+        HistoryFilterKind::Favorite => &FILTER_ICON_FAVORITE,
+        HistoryFilterKind::Recycle => &FILTER_ICON_RECYCLE,
+    }
+}
+
+/// Same for the four row storage kinds; unknown/fallback kinds take the text glyph, matching
+/// `row_type_badge_color`'s fallback.
+fn row_type_icon(kind: &str) -> &'static Icon {
+    match kind {
+        "link" => &TYPE_ICON_LINK,
+        "image" => &TYPE_ICON_IMAGE,
+        "file" => &TYPE_ICON_FILE,
+        _ => &TYPE_ICON_TEXT,
     }
 }
 
@@ -390,13 +474,14 @@ fn search_header(state: &State, palette: Palette, window_w: f32) -> El {
         );
     }
     children.push(
-        // Rune preview has no image asset for the released app icon; use a 28pt accent
-        // tile with the released 8pt radius as the closest faithful placeholder.
-        el().key("m1-brand")
-            .size(28.0, 28.0)
-            .radius(8.0)
-            .fill(palette.accent)
-            .shadow(1.0, 4.0, palette.accent.alpha(0.35)),
+        // Tauri SearchHeader.svelte:146-153 paints the 28x28 app-icon.png here. The view has no
+        // ImageCache handle (only main.rs owns one, for the detail preview), so a real PNG would
+        // need a State field + waker outside this module. `Icon::svg` gives a self-contained,
+        // zero-allocation clipboard glyph at the same 28pt box, tinted with the same accent.
+        icon(&BRAND_ICON, 28.0)
+            .key("m1-brand")
+            .color(palette.accent)
+            .shrink_by(0.0),
     );
     col()
         .key("m1-search-header-wrap")
@@ -457,6 +542,7 @@ fn filter_toolbar(state: &State, palette: Palette, system_dark: bool) -> El {
                         kind.as_str(),
                         state.t(filter_label_key(kind)),
                         state.active_filter == kind,
+                        filter_icon(kind),
                         palette,
                         move |s| s.set_filter(kind),
                     )
@@ -578,6 +664,7 @@ fn filter_tab(
     key_label: &'static str,
     label: &'static str,
     active: bool,
+    tab_icon: &'static Icon,
     palette: Palette,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -588,6 +675,7 @@ fn filter_tab(
         .checked(active)
         .h(26.0)
         .px(11.0)
+        .gap(3.0)
         .center()
         .radius(7.0)
         // Tauri Toolbar.svelte: filters rest transparent and paint --hover-bg on hover; the
@@ -604,6 +692,20 @@ fn filter_tab(
         // Shrink with the strip at narrow widths; the text truncates rather than hiding the tab.
         .min_w(0.0)
         .shrink()
+        // Tauri Toolbar.svelte:127-133 draws a 16pt AppIcon left of the caption. The glyph takes
+        // the same foreground as its caption (accent on the active tab, secondary otherwise),
+        // matching the released tint rather than the per-group fixed hues in the CSS: those hues
+        // are overridden by the active/hover colour rules. Keep the glyph rigid so only the text
+        // truncates at 520px; the El key remains `m1-filter-{as_str}`.
+        .child(
+            icon(tab_icon, 16.0)
+                .color(if active {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                })
+                .shrink_by(0.0),
+        )
         .child(
             text(label)
                 .font(type_::LABEL)
@@ -954,17 +1056,35 @@ fn row_type_badge_color(kind: &str, palette: Palette) -> rune::Color {
     rune::color::hex(hex).unwrap_or(palette.accent)
 }
 
-/// The small type swatch placed before the title. 8x8 pt with a 6pt radius keeps it inside the
-/// fixed virtual row height and the title line at 520px; `.shrink_by(0.0)` keeps it from being
-/// squeezed when a long title is truncated. The key is per id so every row has a stable node.
+/// The small type swatch placed before the title. Tauri paints a coloured `AppIcon` here; the
+/// released build's fixed colour lives in `row_type_badge_color` and is kept as the 8x8 dot so
+/// the four kinds stay distinguishable at a glance and the row geometry (52pt text line at
+/// 520px, no reflow) does not change. The matching 10pt monochrome type glyph sits beside it,
+/// tinted in the same released colour, giving the row a real icon without growing the virtual
+/// row height: 10pt < the 8pt dot's 6pt radius + 2pt gap and both are rigid (`.shrink_by(0.0)`),
+/// so a long title still truncates alone. The key stays per id, with a stable `-glyph` suffix.
 fn row_type_badge(id: &str, kind: &str, palette: Palette) -> El {
-    el().key(format!("m1-row-type-{id}"))
+    let color = row_type_badge_color(kind, palette);
+    row()
+        .key(format!("m1-row-type-{id}"))
         .role("img")
         .label(format!("{kind} content"))
-        .size(8.0, 8.0)
-        .radius(6.0)
-        .fill(row_type_badge_color(kind, palette))
+        .gap(2.0)
+        .center_y()
         .shrink_by(0.0)
+        .child(
+            el().key(format!("m1-row-type-dot-{id}"))
+                .size(8.0, 8.0)
+                .radius(6.0)
+                .fill(color)
+                .shrink_by(0.0),
+        )
+        .child(
+            icon(row_type_icon(kind), 10.0)
+                .key(format!("m1-row-type-glyph-{id}"))
+                .color(color)
+                .shrink_by(0.0),
+        )
 }
 
 /// Flattens embedded newlines/tabs to single spaces so a fixed-height virtual row paints on one
@@ -1520,10 +1640,10 @@ fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ROW_TAG_CHIP_LIMIT, display_source, filter_label_key, resolve_display_source,
-        row_line_height, row_tag_chip_key, row_text_line, row_type_badge_color, search_input_style,
-        search_input_width, short_data_root, sized, suggestion_pools, theme_is_dark, theme_label,
-        virtual_row_height,
+        FILTERS, ROW_TAG_CHIP_LIMIT, display_source, filter_icon, filter_label_key,
+        resolve_display_source, row_line_height, row_tag_chip_key, row_text_line,
+        row_type_badge_color, search_input_style, search_input_width, short_data_root, sized,
+        suggestion_pools, theme_is_dark, theme_label, virtual_row_height,
     };
     use crate::HistoryFilterKind;
     use crate::tokens::NumberTokens;
@@ -1559,6 +1679,27 @@ mod tests {
             assert_eq!(kind.as_str(), as_str, "El key must not change");
             assert_ne!(crate::strings::get("en", key), key, "EN arm missing");
             assert_eq!(crate::strings::get("zh-CN", key), zh, "ZH arm drifted");
+        }
+    }
+
+    #[test]
+    fn filter_icon_names_and_bodies_are_unique_per_tab() {
+        // The seven toolbar tabs get one static SVG glyph each. `Icon::svg` is const, so no GPU
+        // work is needed to check the wiring: every tab must have a distinct icon name *and* a
+        // distinct body, otherwise two filters would render as the same shape. The El key
+        // (`m1-filter-{as_str}`) is pinned by the test above and must stay byte-stable.
+        let icons: Vec<_> = FILTERS.iter().copied().map(filter_icon).collect();
+        assert_eq!(icons.len(), 7);
+        for (i, a) in icons.iter().enumerate() {
+            assert!(!a.name.is_empty(), "filter icon needs a non-empty name");
+            assert!(
+                a.view_box().is_some(),
+                "filter icon needs a valid SVG viewBox"
+            );
+            for b in icons.iter().skip(i + 1) {
+                assert_ne!(a.name, b.name, "two filter tabs share an icon name");
+                assert_ne!(a.body, b.body, "two filter tabs share an icon body");
+            }
         }
     }
 
