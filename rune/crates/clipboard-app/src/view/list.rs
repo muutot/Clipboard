@@ -236,9 +236,16 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
                     palette,
                 ))
                 .child(if history_row_ref.is_favorite {
+                    // The title row used to be `.w_full()` (100% of the line), but the type badge
+                    // now sits ahead of it and consumes ~12pt (8pt dot + 2pt gap + 10pt glyph).
+                    // A fixed 692pt row starting at x=43 then ended at x=735 > 730pt. Make the
+                    // starred row elastic (`grow` + `shrink_by`, `min_w(0)`) so it fills only the
+                    // space the badge leaves; the title inside still truncates and every key
+                    // (row/star/title) is unchanged.
                     row()
                         .key(format!("m1-row-title-starred-{}", history_row_ref.id))
-                        .w_full()
+                        .grow(1.0)
+                        .shrink_by(1.0)
                         .min_w(0.0)
                         .gap(4.0)
                         .center_y()

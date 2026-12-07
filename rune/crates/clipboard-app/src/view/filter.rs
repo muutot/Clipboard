@@ -202,27 +202,27 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                 state.report(result);
             },
         ))
+        // The two Recycle-only actions share the crowded toolbar row with the always-on
+        // Hide/Quit controls. Full-size captions ("Delete forever" / "Empty recycle bin") plus
+        // all seven filter tabs even collapse the tab strip to zero and still push Hide/Quit
+        // past 730pt. Keep short labels and make both buttons elastic (`.shrink_by(1.0).min_w(0)`)
+        // so they yield space instead: keys/labels/callbacks stay byte-stable for the headless
+        // gates, only the visible caption and shrink behaviour change.
         .child(if state.active_filter == HistoryFilterKind::Recycle {
-            secondary_button(
-                "m2-delete-forever",
-                "Delete forever",
-                palette,
-                |state, _| {
-                    let _ = state.delete_permanently_selected();
-                },
-            )
+            secondary_button("m2-delete-forever", "Delete", palette, |state, _| {
+                let _ = state.delete_permanently_selected();
+            })
+            .shrink_by(1.0)
+            .min_w(0.0)
         } else {
             el().key("m2-delete-forever-hidden")
         })
         .child(if state.active_filter == HistoryFilterKind::Recycle {
-            secondary_button(
-                "m2-empty-recycle",
-                "Empty recycle bin",
-                palette,
-                |state, _| {
-                    let _ = state.empty_recycle_bin();
-                },
-            )
+            secondary_button("m2-empty-recycle", "Empty", palette, |state, _| {
+                let _ = state.empty_recycle_bin();
+            })
+            .shrink_by(1.0)
+            .min_w(0.0)
         } else {
             el().key("m2-empty-recycle-hidden")
         })
