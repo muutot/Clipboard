@@ -31,6 +31,10 @@ pub struct HistoryRow {
     pub created_at_ms: i64,
     pub last_used_at_ms: i64,
     pub size_bytes: i64,
+    /// Tags read from `metadata_json.tags`. The released app keeps this list in sync with the
+    /// `item_tags` table, so it can be surfaced on the card row without a second query. Empty for
+    /// legacy rows, malformed JSON, or rows with no tags — never an error.
+    pub tags: Vec<String>,
 }
 
 /// A read-only handle to the released database. Created per query so a long-running preview never
@@ -236,8 +240,9 @@ impl HistoryReader {
             None => String::new(),
         };
 
+        let list_columns = list_columns(&self.column_names());
         let sql = format!(
-            "SELECT {LIST_COLUMNS}
+            "SELECT {list_columns}
              FROM clipboard_items
              WHERE deleted = 0
                AND (?1 = 0 OR is_favorite = 1)
@@ -295,8 +300,9 @@ impl HistoryReader {
         } else {
             "COALESCE(last_used_at_ms, created_at_ms)"
         };
+        let list_columns = list_columns(&self.column_names());
         let sql = format!(
-            "SELECT {LIST_COLUMNS}
+            "SELECT {list_columns}
              FROM clipboard_items
              WHERE deleted = 1
                AND (?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR text_content LIKE ?1 ESCAPE '\\' OR source_app LIKE ?1 ESCAPE '\\')
@@ -435,11 +441,23 @@ impl std::error::Error for HistoryError {}
 
 /// SELECT column list shared by the live and deleted history queries. Kept next to
 /// [`map_history_row`] because the positional `row.get(n)` indices there are bound to this exact
-/// order — editing one place now cannot silently misalign the other.
-const LIST_COLUMNS: &str = "id, COALESCE(kind, ''), COALESCE(title, ''), COALESCE(substr(text_content, 1, 2048), ''), COALESCE(source_app, ''), COALESCE(is_favorite, 0), COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0)";
+/// order — editing one place now cannot silently misalign the other. The last expression is
+/// `metadata_json` when present, else `NULL`: `metadata_json` is optional on older profiles (the
+/// same guard `detail()` applies), and both queries call this helper so the column list stays
+/// identical and readable on any readable DB.
+fn list_columns(columns: &std::collections::BTreeSet<String>) -> String {
+    let metadata_expr = if columns.contains("metadata_json") {
+        "metadata_json"
+    } else {
+        "NULL"
+    };
+    format!(
+        "id, COALESCE(kind, ''), COALESCE(title, ''), COALESCE(substr(text_content, 1, 2048), ''), COALESCE(source_app, ''), COALESCE(is_favorite, 0), COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0), COALESCE(size_bytes, 0), {metadata_expr}"
+    )
+}
 
 /// Shared SELECT row mapping for live and deleted history queries. Uses the same column order as
-/// both `list_filtered` and `list_deleted` (via [`LIST_COLUMNS`]).
+/// both `list_filtered` and `list_deleted` (via [`list_columns`]).
 fn map_history_row(row: &rusqlite::Row<'_>) -> Result<HistoryRow, rusqlite::Error> {
     Ok(HistoryRow {
         id: row.get(0)?,
@@ -451,7 +469,29 @@ fn map_history_row(row: &rusqlite::Row<'_>) -> Result<HistoryRow, rusqlite::Erro
         created_at_ms: row.get(6)?,
         last_used_at_ms: row.get(7)?,
         size_bytes: row.get(8)?,
+        tags: parse_tags(row.get::<_, Option<String>>(9)?.as_deref()),
     })
+}
+
+/// Parses `metadata_json.tags` into the row's tag list. Mirrors the released app's metadata shape
+/// (`search_repository.rs:230`) and the detail pane's `detail_tags`: NULL, malformed JSON, a
+/// non-array `tags` value, or non-string entries yield an empty list rather than a panic. Kept
+/// local to `history.rs` so no other module is touched by this change.
+fn parse_tags(metadata_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = metadata_json else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(tags) = value.get("tags").and_then(|tags| tags.as_array()) else {
+        return Vec::new();
+    };
+    tags.iter()
+        .filter_map(|tag| tag.as_str())
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Escape LIKE metacharacters so a user query containing `%` or `_` is matched literally.
@@ -644,6 +684,79 @@ mod tests {
                 .to_path_buf(),
             connection,
         )
+    }
+
+    #[test]
+    fn parse_tags_reads_released_metadata_shape_and_tolerates_bad_json() {
+        assert_eq!(
+            parse_tags(Some(r#"{"tags":["work","urgent"]}"#)),
+            vec!["work", "urgent"]
+        );
+        // Empty names and non-string entries are dropped, order is preserved.
+        assert_eq!(
+            parse_tags(Some(r#"{"tags":["", "work", 7, null, "home"]}"#)),
+            vec!["work", "home"]
+        );
+        // No panic on NULL, malformed JSON, a non-object blob or a non-array `tags` value.
+        assert!(parse_tags(None).is_empty());
+        assert!(parse_tags(Some("not json")).is_empty());
+        assert!(parse_tags(Some("[]")).is_empty());
+        assert!(parse_tags(Some(r#"{"tags":"work"}"#)).is_empty());
+        assert!(parse_tags(Some(r#"{"files":[]}"#)).is_empty());
+    }
+
+    #[test]
+    fn list_rows_carry_tags_and_legacy_db_without_metadata_column_stays_readable() {
+        let (root, connection) = fixture(
+            "row-tags",
+            &[
+                ("tagged", "Alpha", "body", 300, false),
+                ("plain", "Beta", "body", 200, false),
+            ],
+        );
+        // The fixture intentionally has no `metadata_json` column (an older profile). One shared
+        // list_columns() with a guarded NULL expression must still map both list queries.
+        let reader = HistoryReader::open(&root).expect("open legacy read-only");
+        let rows = reader.list(None, false, 100).expect("legacy list");
+        assert!(rows.iter().all(|row| row.tags.is_empty()));
+        assert_eq!(
+            reader
+                .list_deleted(None, 100)
+                .expect("legacy deleted list")
+                .len(),
+            0
+        );
+
+        // Add the released column and metadata: only the tagged row gets a `tags` array.
+        connection
+            .execute(
+                "ALTER TABLE clipboard_items ADD COLUMN metadata_json TEXT",
+                [],
+            )
+            .expect("add metadata column");
+        connection
+            .execute(
+                "UPDATE clipboard_items SET metadata_json = ?1 WHERE id = 'tagged'",
+                rusqlite::params![r#"{"tags":["work","urgent"]}"#],
+            )
+            .expect("set tagged metadata");
+        connection
+            .execute(
+                "UPDATE clipboard_items SET metadata_json = ?1 WHERE id = 'plain'",
+                rusqlite::params!["not json"],
+            )
+            .expect("set malformed metadata");
+        // Reopen so the reader's connection sees the schema change on this scratch DB.
+        drop(reader);
+        let reader = HistoryReader::open(&root).expect("reopen read-only");
+        let rows = reader.list(None, false, 100).expect("list with tags");
+        let by_id = |id: &str| rows.iter().find(|row| row.id == id).expect("row exists");
+        assert_eq!(by_id("tagged").tags, vec!["work", "urgent"]);
+        assert!(
+            by_id("plain").tags.is_empty(),
+            "malformed JSON is not a panic"
+        );
+        drop(connection);
     }
 
     #[test]

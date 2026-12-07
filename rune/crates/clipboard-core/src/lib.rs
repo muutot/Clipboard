@@ -14,6 +14,7 @@ pub mod file_entries;
 pub mod geometry;
 pub mod history;
 pub mod history_write;
+pub mod html;
 pub mod ignored_apps;
 pub mod logging;
 pub mod ocr;

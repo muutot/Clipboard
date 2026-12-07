@@ -509,6 +509,95 @@ impl WriteStore {
             .map_err(|error| WriteError::Query(error.to_string()))
     }
 
+    /// Renames a global tag across every item that carries it, returning the number of
+    /// `item_tags` rows changed (cross-item count, not the number of distinct items). The target
+    /// name is also registered in the `tags` table so colour metadata can follow it. Existing
+    /// associations already using `to` are collapsed by `INSERT OR IGNORE`, so the operation is
+    /// idempotent: a second call finds no `from` rows and returns 0. Blank inputs are rejected and
+    /// `from == to` is a no-op returning 0, so a typo cannot wipe associations.
+    pub fn rename_tag(&self, from: &str, to: &str) -> Result<u32, WriteError> {
+        let from = from.trim();
+        let to = to.trim();
+        if from.is_empty() || to.is_empty() {
+            return Err(WriteError::Invalid("empty tag name".into()));
+        }
+        if from == to {
+            return Ok(0);
+        }
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        // Preserve any colour already registered for the target; INSERT OR IGNORE keeps an
+        // existing `tags` row authoritative over a fresh default one.
+        transaction
+            .execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [to])
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        // Materialize the affected item ids first: an `INSERT ... SELECT` that reads the same
+        // table it writes can skip rows as REPLACE deletes conflicts, so never combine the two
+        // in one statement.
+        let mut statement = transaction
+            .prepare("SELECT item_id FROM item_tags WHERE tag = ?1 ORDER BY item_id")
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let rows = statement
+            .query_map([from], |row| row.get::<_, String>(0))
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let mut item_ids = Vec::new();
+        for row in rows {
+            item_ids.push(row.map_err(|error| WriteError::Query(error.to_string()))?);
+        }
+        drop(statement);
+
+        // Remove every old association, then insert one new association per affected item.
+        // `INSERT OR IGNORE` collapses duplicates when the target already existed on an item.
+        let removed = transaction
+            .execute("DELETE FROM item_tags WHERE tag = ?1", [from])
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        for item_id in &item_ids {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO item_tags (item_id, tag) VALUES (?1, ?2)",
+                    params![item_id, to],
+                )
+                .map_err(|error| WriteError::Query(error.to_string()))?;
+        }
+        let changed = removed as u32;
+        // Drop the stale registry row so colour metadata does not survive under the old name.
+        transaction
+            .execute("DELETE FROM tags WHERE name = ?1", [from])
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(changed)
+    }
+
+    /// Deletes a global tag from every item that carries it, returning the number of `item_tags`
+    /// rows removed. The `tags` registry row is removed too, so the tag no longer appears in
+    /// [`Self::all_tags`] (which derives the inventory from live associations). A tag that is not
+    /// attached to any item returns 0 even if a stale `tags` registry row exists — harmless
+    /// because the inventory never reads that table.
+    pub fn delete_tag(&self, tag: &str) -> Result<u32, WriteError> {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Err(WriteError::Invalid("empty tag name".into()));
+        }
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let changed = transaction
+            .execute("DELETE FROM item_tags WHERE tag = ?1", [tag])
+            .map_err(|error| WriteError::Query(error.to_string()))? as u32;
+        transaction
+            .execute("DELETE FROM tags WHERE name = ?1", [tag])
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        Ok(changed)
+    }
+
     /// Exports all non-deleted rows together with their tags as a JSON value.
     ///
     /// The result is a read-only snapshot shaped as:
@@ -1518,6 +1607,83 @@ mod tests {
         );
         store.remove_tag(&second.id, "work").expect("remove tag");
         assert_eq!(store.all_tags().expect("all_tags"), vec!["alpha", "zebra"]);
+    }
+
+    /// F23: rename_tag rewrites every item association, returns the affected row count, is
+    /// idempotent, and rejects invalid/no-op rename requests.
+    #[test]
+    fn rename_tag_updates_cross_item_associations_and_is_idempotent() {
+        let (_root, store) = store("rename-tag-global");
+        let first = store.capture("alpha", "test", false).expect("capture");
+        let second = store.capture("beta", "test", false).expect("capture");
+        store.add_tag(&first.id, "work").expect("tag");
+        store.add_tag(&second.id, "work").expect("tag");
+        store.add_tag(&second.id, "keep").expect("tag");
+
+        // Two item associations carry "work"; the count is rows, not distinct items.
+        assert_eq!(store.rename_tag("work", "job").expect("rename"), 2);
+        assert_eq!(store.tags(&first.id).expect("tags"), vec!["job"]);
+        assert_eq!(store.tags(&second.id).expect("tags"), vec!["job", "keep"]);
+        assert_eq!(
+            store.all_tags().expect("all_tags"),
+            vec!["job", "keep"],
+            "old tag vanishes from the global inventory"
+        );
+
+        // Idempotent: a second call finds no "work" rows and returns 0 without changing anything.
+        assert_eq!(store.rename_tag("work", "job").expect("idempotent"), 0);
+        assert_eq!(store.all_tags().expect("all_tags"), vec!["job", "keep"]);
+
+        // A tag that does not exist returns 0; a no-op rename returns 0; blank names are rejected.
+        assert_eq!(store.rename_tag("missing", "x").expect("missing"), 0);
+        assert_eq!(store.rename_tag("job", "job").expect("no-op"), 0);
+        assert!(matches!(
+            store.rename_tag(" ", "x"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.rename_tag("job", "  "),
+            Err(WriteError::Invalid(_))
+        ));
+    }
+
+    /// F23: rename_tag merges cleanly when the target tag already exists on some items.
+    #[test]
+    fn rename_tag_merges_into_an_existing_target_without_duplicates() {
+        let (_root, store) = store("rename-tag-merge");
+        let first = store.capture("alpha", "test", false).expect("capture");
+        let second = store.capture("beta", "test", false).expect("capture");
+        store.add_tag(&first.id, "old").expect("tag");
+        store.add_tag(&second.id, "new").expect("tag");
+        store.add_tag(&second.id, "old").expect("tag");
+
+        assert_eq!(store.rename_tag("old", "new").expect("merge"), 2);
+        assert_eq!(store.tags(&first.id).expect("tags"), vec!["new"]);
+        assert_eq!(store.tags(&second.id).expect("tags"), vec!["new"]);
+        assert_eq!(store.all_tags().expect("all_tags"), vec!["new"]);
+    }
+
+    /// F23: delete_tag removes every association, returns the affected row count, and is
+    /// idempotent for absent tags.
+    #[test]
+    fn delete_tag_removes_cross_item_associations_and_is_idempotent() {
+        let (_root, store) = store("delete-tag-global");
+        let first = store.capture("alpha", "test", false).expect("capture");
+        let second = store.capture("beta", "test", false).expect("capture");
+        store.add_tag(&first.id, "work").expect("tag");
+        store.add_tag(&second.id, "work").expect("tag");
+        store.add_tag(&second.id, "keep").expect("tag");
+
+        assert_eq!(store.delete_tag("work").expect("delete"), 2);
+        assert!(store.tags(&first.id).expect("tags").is_empty());
+        assert_eq!(store.tags(&second.id).expect("tags"), vec!["keep"]);
+        assert_eq!(store.all_tags().expect("all_tags"), vec!["keep"]);
+
+        // Absent tag returns 0; blank name is rejected; remaining tags are untouched.
+        assert_eq!(store.delete_tag("work").expect("idempotent"), 0);
+        assert_eq!(store.delete_tag("missing").expect("missing"), 0);
+        assert!(matches!(store.delete_tag(" "), Err(WriteError::Invalid(_))));
+        assert_eq!(store.all_tags().expect("all_tags"), vec!["keep"]);
     }
 
     #[test]
