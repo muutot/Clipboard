@@ -463,10 +463,8 @@ impl WriteStore {
     /// on conflict the metadata, resource path and size are **overwritten** (like
     /// `capture_rich`/`capture_image`) while a custom title is preserved.
     ///
-    /// `#[allow(dead_code)]`: app wiring is pending — this task delivers the write API only;
-    /// the manual trigger that reads `text/uri-list`, copies bytes and calls this method is a
-    /// separate task in `clipboard-app/src/app/write.rs`.
-    #[allow(dead_code)] // app wiring pending: core write API only this round
+    /// The manual trigger in `clipboard-app/src/app/write.rs::capture_files_from_clipboard`
+    /// reads `text/uri-list`, copies bytes into the preview root and calls this method.
     pub fn capture_files(
         &self,
         files_json: &str,
