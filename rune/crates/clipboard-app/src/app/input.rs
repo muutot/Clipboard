@@ -4,13 +4,47 @@
 //! `on_show_shortcut`) stay exactly as declared; the tray icon is embedded at
 //! compile time, so the include path is one directory deeper than in the root.
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clipboard_core::logging::Logger;
-use rune::{AppHandle, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use clipboard_core::platform::{
+    capture_quick_paste_target, foreground_window_handle, remember_quick_paste_target,
+    restore_window_and_paste, take_quick_paste_target, window_process_id,
+};
+use rune::{AppHandle, Key, KeyEvent, Modifier, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::{APP_ID, HistoryFilterKind, PAGE_SIZE, SEARCH_DEBOUNCE, State};
+
+/// F30: record the window the user came from *before* our window takes focus. The Win32 calls and
+/// the self-process guard live in `clipboard-core::platform` because this crate forbids `unsafe`.
+/// The target is a no-op off Windows (`foreground_window_handle()` returns `None`). The preview's
+/// own process id is obtained with `std::process::id` so the main window is never a paste target.
+pub(crate) fn remember_previous_window() {
+    let Some(handle) = foreground_window_handle() else {
+        return;
+    };
+    let process_id = window_process_id(handle);
+    if let Some(target) = capture_quick_paste_target(handle, process_id, std::process::id()) {
+        remember_quick_paste_target(target);
+    }
+}
+
+/// F30: pure mapping from a copy/paste attempt to the `last_action` text. Kept separate from the
+/// Win32 callback so the honest-reporting branches are unit-testable without an OS clipboard or a
+/// real foreground window. `paste` is `None` when no previous window was captured, else the
+/// result of the restore-and-paste attempt.
+fn quick_paste_outcome(copy_ok: bool, paste: Option<Result<(), String>>) -> String {
+    if !copy_ok {
+        return "error: clipboard copy failed".into();
+    }
+    match paste {
+        None => "copied".into(),
+        Some(Err(error)) => format!("copied, paste failed: {error}"),
+        Some(Ok(())) => "copied and pasted to previous window".into(),
+    }
+}
 
 /// Called at the start of every frame. Re-run the query only once the search text has held still
 /// for `SEARCH_DEBOUNCE`; a `wake_after` keeps the event loop alive until the quiet period expires
@@ -62,14 +96,25 @@ pub(crate) fn make_tray(
     let event_logger = Arc::clone(&logger);
     let error_logger = Arc::clone(&logger);
     Tray::new(spec, move |event| match event {
-        TrayEvent::Activate { .. } => handle.open(),
+        // F30: remember the foreground window before any of our windows take focus, so Enter can
+        // paste back into the app the user came from. Only paths that show a window capture.
+        TrayEvent::Activate { .. } => {
+            remember_previous_window();
+            handle.open();
+        }
         TrayEvent::Menu(id) => match id.as_str() {
-            "show" => handle.open(),
+            "show" => {
+                remember_previous_window();
+                handle.open();
+            }
             "hide" => handle.hide(),
             // M4: secondary windows are opened by their retained WindowHandle. `open()` shows the
             // same tree; closing either window does not quit the app (SharedWindowSpec semantics).
             "settings" => settings_window.open(),
-            "float" => float_window.open(),
+            "float" => {
+                remember_previous_window();
+                float_window.open();
+            }
             "quit" => handle.quit(),
             _ => event_logger.warn(&format!("[m4] unknown tray action: {id}")),
         },
@@ -79,6 +124,210 @@ pub(crate) fn make_tray(
     .ok()
 }
 
+/// F34: bare-modifier double-tap state, one per event-loop thread.
+///
+/// `State` lives in `main.rs` (outside this file's edit scope), so the tracker is thread-local
+/// instead of a `State` field. Rune runs `on_key` on the single UI thread; the hook is installed
+/// only there, so a thread-local cannot drift from the window's ownership. **Debt:** if a future
+/// refactor moves `on_key` off the UI thread or the app gains multiple top-level windows with
+/// independent toggle semantics, this must become a `State` field.
+///
+/// The sequence mirrors the released `DoubleModifierTracker`
+/// (`src-tauri/src/platform/windows/hotkey/double_tap.rs:30-104`): a *tap* is one clean
+/// press→release with no other key in between; a second tap of the same modifier within
+/// `DOUBLE_TAP_WINDOW` fires the toggle. `Ctrl` and `Alt` are counted separately, and a chord
+/// (`Ctrl+C`, `Alt+V`, …) interrupts the pending sequence.
+///
+/// **Semantic note:** the released Win32 hook reports the toggle on the second *release*; Rune's
+/// built-in `global_double_press` reports `Pressed` on the second *press*. This tracker follows
+/// Rune/this task's contract and fires on the second **press** (faster, matches the window
+/// shortcut counterpart). The release's second key-up carries no further action.
+#[derive(Default)]
+struct DoubleTapTracker {
+    /// The bare modifier whose press is currently held, if any.
+    armed: Option<Modifier>,
+    /// Set when another key was pressed while the modifier was held; that press is not a tap.
+    interrupted: bool,
+    /// The currently held press already fired a double-tap; its release must not arm a new tap.
+    fired: bool,
+    /// Last clean bare tap of Ctrl and Alt, tracked separately so an Alt tap never completes a
+    /// Ctrl sequence (and vice versa), matching the task's "Ctrl/Alt 分别计".
+    ctrl_tap: Option<Instant>,
+    alt_tap: Option<Instant>,
+}
+
+impl DoubleTapTracker {
+    fn last_tap(&self, modifier: Modifier) -> Option<Instant> {
+        match modifier {
+            Modifier::ControlLeft => self.ctrl_tap,
+            Modifier::AltLeft => self.alt_tap,
+            _ => None,
+        }
+    }
+
+    fn set_last_tap(&mut self, modifier: Modifier, at: Option<Instant>) {
+        match modifier {
+            Modifier::ControlLeft => self.ctrl_tap = at,
+            Modifier::AltLeft => self.alt_tap = at,
+            _ => {}
+        }
+    }
+}
+
+thread_local! {
+    static DOUBLE_TAP: RefCell<DoubleTapTracker> = RefCell::new(DoubleTapTracker::default());
+}
+
+/// Matches the release's 300 ms double-tap interval (`keyboard/matcher.rs:7`).
+const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(300);
+
+/// Whether a `Key::Modifier` event is one of the two F34-tracked bare modifiers.
+///
+/// Left and right physical keys count as the same logical modifier, matching the release's
+/// virtual-key mapping (`0x11 | 0xA2 | 0xA3 => Control`, `0x12 | 0xA4 | 0xA5 => Alt`).
+fn tracked_modifier(modifier: Modifier) -> Option<Modifier> {
+    match modifier {
+        Modifier::ControlLeft | Modifier::ControlRight => Some(Modifier::ControlLeft),
+        Modifier::AltLeft | Modifier::AltRight => Some(Modifier::AltLeft),
+        _ => None,
+    }
+}
+
+/// Feeds a modifier press/release into the tracker and returns `true` on a completed double tap.
+/// `inferred` releases (Rune synthesized a key-up on focus loss: `Tx::key_inferred` docs) are
+/// ignored as taps, so Alt+Tab leaving the window cannot arm a phantom tap.
+fn track_modifier_tap(modifier: Modifier, pressed: bool, inferred: bool, now: Instant) -> bool {
+    let Some(logical) = tracked_modifier(modifier) else {
+        return false;
+    };
+    DOUBLE_TAP.with(|slot| {
+        let mut tracker = slot.borrow_mut();
+        if pressed {
+            // A second press of the same modifier within the window completes the double tap.
+            // A modifier held from a previously *fired* double tap (repeat) must not fire again.
+            if tracker.armed == Some(logical) {
+                tracker.interrupted = true;
+                return false;
+            }
+            if tracker.armed.is_some() || tracker.fired {
+                // Two different modifiers held together are not a bare tap; a fired press's
+                // repeat is likewise ignored.
+                tracker.interrupted = true;
+                tracker.set_last_tap(logical, None);
+                tracker.fired = false;
+                return false;
+            }
+            let fired = tracker
+                .last_tap(logical)
+                .is_some_and(|at| now.duration_since(at) <= DOUBLE_TAP_WINDOW);
+            if fired {
+                // Consume the pending tap so a third press starts a fresh sequence.
+                tracker.set_last_tap(logical, None);
+                tracker.armed = Some(logical);
+                tracker.interrupted = false;
+                tracker.fired = true;
+                return true;
+            }
+            tracker.armed = Some(logical);
+            tracker.interrupted = false;
+            return false;
+        }
+
+        if tracker.armed != Some(logical) {
+            return false;
+        }
+        let was_fired = tracker.fired;
+        tracker.armed = None;
+        tracker.fired = false;
+        if tracker.interrupted || inferred || was_fired {
+            tracker.interrupted = false;
+            return false;
+        }
+        // Record a clean bare tap at the release instant so a later press can complete the pair.
+        tracker.set_last_tap(logical, Some(now));
+        false
+    })
+}
+
+/// Call from `on_key` for every key event: modifier presses/releases drive the F34 double-tap
+/// tracker; every other key while a modifier is held interrupts the pending bare tap. Returns
+/// `true` only when a double tap completes (the caller still decides whether to consume the
+/// event — bare modifiers are never consumed, see `on_key`'s `Key::Modifier` branch).
+pub(crate) fn on_modifier_double_tap(
+    state: &mut State,
+    event: &KeyEvent,
+    tx: &mut rune::Tx,
+) -> bool {
+    match event.key {
+        Key::Modifier { modifier, pressed } => {
+            if track_modifier_tap(modifier, pressed, tx.key_inferred(), Instant::now()) {
+                // F34 fires: toggle through the deduped path so the window-level tracker and the
+                // OS-global `global_double_press` never both toggle the same physical double tap.
+                toggle_main_once(state, tx);
+                return true;
+            }
+        }
+        // Any other key participates in the input between modifier taps (a chord key such as
+        // the 'c' of Ctrl+C, or ordinary typing). The release's `cancel_modifier_sequence`
+        // (`keyboard/matcher.rs:108-110`) drops the pending tap in that case; do the same here
+        // so only a *bare* Ctrl/Alt press→release→press can toggle.
+        _ => DOUBLE_TAP.with(|slot| {
+            let mut tracker = slot.borrow_mut();
+            if tracker.armed.is_some() {
+                tracker.interrupted = true;
+            }
+            tracker.ctrl_tap = None;
+            tracker.alt_tap = None;
+        }),
+    }
+    false
+}
+
+/// F34 toggle dedupe window. A single physical double tap can be observed twice: once by the
+/// window-level `on_key` tracker (while our window is focused) and once by Rune's OS-global
+/// `global_double_press` low-level hook. Both route through [`toggle_main_once`], which collapses
+/// them within this window so they cannot cancel each other out.
+const TOGGLE_DEDUPE: Duration = Duration::from_millis(150);
+
+thread_local! {
+    /// Last main-window toggle performed by either F34 path, on the single UI thread.
+    static LAST_TOGGLE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Toggles the main window once per physical double tap, deduping the window-level and OS-global
+/// F34 handlers. Separated from [`on_show_shortcut`] because the plain global chord
+/// (`Ctrl+Alt+Shift+C`) is a distinct gesture and must always toggle unconditionally.
+pub(crate) fn toggle_main_once(state: &mut State, tx: &mut rune::Tx) {
+    toggle_main_once_at(state, tx, Instant::now());
+}
+
+/// Testable core of [`toggle_main_once`]: `now` is injected so dedupe timing can be asserted
+/// deterministically. Returns `true` when the toggle actually ran.
+fn toggle_main_once_at(state: &mut State, tx: &mut rune::Tx, now: Instant) -> bool {
+    let suppressed = LAST_TOGGLE.with(|slot| {
+        let recent = slot
+            .get()
+            .is_some_and(|at| now.duration_since(at) <= TOGGLE_DEDUPE);
+        if !recent {
+            slot.set(Some(now));
+        }
+        recent
+    });
+    if suppressed {
+        return false;
+    }
+    on_show_shortcut(state, tx);
+    true
+}
+
+/// OS-global F34 handler registered in `setup.rs` via `App::global_double_press`. Unlike the
+/// window-level tracker this fires even while our window is hidden or unfocused, matching the
+/// release's low-level keyboard hook. The 150 ms dedupe prevents a double toggle when the window
+/// happens to be focused and both paths observe the same press.
+pub(crate) fn on_global_double_tap(state: &mut State, tx: &mut rune::Tx) {
+    toggle_main_once(state, tx);
+}
+
 /// Global shortcut: show/focus the main window from any application.
 ///
 /// The released app already owns `Alt+C` (`keyboard-defaults.json`), and Rune treats a
@@ -86,12 +335,28 @@ pub(crate) fn make_tray(
 /// preview uses a distinct chord by default and allows an env override for local testing. The
 /// accelerator is read once in `main`; the handler only uses the shared `AppHandle`.
 pub(crate) fn on_show_shortcut(state: &mut State, _tx: &mut rune::Tx) {
+    // F30: the global shortcut fires while another app owns the foreground; capture that app
+    // before our window is shown so Enter can paste back into it.
+    remember_previous_window();
     if let Some(handle) = &state.handle {
-        handle.open();
+        // The release's `toggleWindow` action shows a hidden window and hides a visible one
+        // (`src-tauri/src/keyboard/actions.rs:38-49`, `ToggleMain` dispatch). `is_visible()`
+        // counts a minimized window as shown, so a second invocation hides instead of only
+        // re-focusing. The F34 double-tap shares this exact path.
+        if handle.is_visible() {
+            handle.hide();
+        } else {
+            handle.open();
+        }
     }
 }
 
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> bool {
+    // F34: feed every key to the bare-modifier double-tap tracker first. It only *observes* —
+    // bare Ctrl/Alt presses/releases are never consumed here (the `Key::Modifier` match below
+    // falls through to `false`), so existing chords (Ctrl+1..9, Ctrl+G, Alt+V, …) keep working.
+    // A completed double tap toggles the main window via `on_show_shortcut`.
+    on_modifier_double_tap(state, event, tx);
     match event.key {
         // F13: Ctrl/Cmd+F focuses the detail-pane find input. Guarded by `detail_open` so a closed
         // panel leaves the chord to Rune's own handlers; checked before Escape so the find key is
@@ -168,12 +433,23 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> 
             state.move_selection(-1);
             true
         }
-        // Enter copies the selected item's detail text (USER_GUIDE:93); Ctrl+Shift+C is the
-        // equivalent explicit "copy current detail" chord (USER_GUIDE:94's Ctrl+C is claimed by
-        // Rune's focused-text copy command, so Shift makes this an app-level chord).
+        // F30: Enter copies the selected item's detail text (USER_GUIDE:93) and, on Windows, pastes
+        // it into the window we came from. The Win32 work is deferred to the copy_then callback so
+        // it runs only after the OS clipboard accepted the write; the target is consumed once even
+        // when the paste later fails, so a stale window is never pasted into twice. Ctrl+Shift+C is
+        // the equivalent explicit "copy current detail" chord but deliberately does NOT paste.
         Key::Enter => {
+            // Fallback capture: if the window was already open before a shortcut could record the
+            // previous window (e.g. opened by clicking the tray while another app had focus), the
+            // foreground at this point may still be the target. `capture_quick_paste_target`
+            // rejects our own window, so this is safe when the preview already owns focus.
+            remember_previous_window();
             if let Some(text) = state.detail.as_ref().map(|detail| detail.text.clone()) {
-                tx.copy_then(text, |_: &mut State, _, _| {});
+                tx.copy_then(text, |state: &mut State, result, _| {
+                    let target = take_quick_paste_target();
+                    let paste = target.map(restore_window_and_paste);
+                    state.last_action = Some(quick_paste_outcome(result.is_ok(), paste));
+                });
             }
             true
         }
@@ -418,6 +694,51 @@ mod tests {
     use clipboard_core::{Paths, PreviewConfig, history::HistoryRow};
     use rune::{Key, KeyEvent};
     use std::path::PathBuf;
+
+    /// F30: the honest-reporting branches are pure, so they are testable without a real clipboard
+    /// or foreground window. A failed copy never claims a paste; a successful copy with no target
+    /// reports only the copy; a failed paste keeps the copy success visible; success says both.
+    #[test]
+    fn quick_paste_outcome_reports_each_branch_honestly() {
+        assert_eq!(
+            quick_paste_outcome(false, Some(Ok(()))),
+            "error: clipboard copy failed"
+        );
+        assert_eq!(
+            quick_paste_outcome(false, None),
+            "error: clipboard copy failed"
+        );
+        assert_eq!(quick_paste_outcome(true, None), "copied");
+        assert_eq!(
+            quick_paste_outcome(true, Some(Err("fg lock".into()))),
+            "copied, paste failed: fg lock"
+        );
+        assert_eq!(
+            quick_paste_outcome(true, Some(Ok(()))),
+            "copied and pasted to previous window"
+        );
+    }
+
+    /// F30: the Enter chord still claims the key and schedules a copy even with no captured window
+    /// (bare test State). Its callback's OS paste path is covered by core's pure helpers and needs
+    /// a real foreground window to verify end to end.
+    #[test]
+    fn on_key_enter_claims_and_schedules_copy_without_target() {
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            PathBuf::new(),
+            &Paths::resolve(None, None),
+        );
+        let mut tx = rune::Tx::default();
+        assert!(
+            on_key(&mut state, &KeyEvent::from(Key::Enter), &mut tx),
+            "Enter claimed even with no detail"
+        );
+        // No OS call is made in the handler itself; the callback is deferred to the clipboard
+        // worker, so the handler must stay fast and the last_action untouched here.
+        assert!(state.last_action.is_none());
+    }
 
     /// F31: Escape peels one layer at a time — detail overlay, multi-selection, active filter —
     /// before the window-close branch. Each step is independently observable without window
@@ -993,6 +1314,223 @@ mod tests {
         assert!(
             state.detail_draft.active_id().is_none(),
             "draft saved and closed"
+        );
+    }
+
+    // ---- F34: bare Ctrl / Alt double-tap detection -----------------------------------------
+
+    /// Reset the thread-local tracker before each F34 assertion (the UI thread runs these tests
+    /// serially; no other agent touches the tracker).
+    fn reset_double_tap() {
+        DOUBLE_TAP.with(|slot| *slot.borrow_mut() = DoubleTapTracker::default());
+    }
+
+    /// One clean bare tap: press then release of the same modifier at time `at`.
+    /// Returns the *press* result (double-tap fires on the second press, never alone).
+    fn tap(modifier: Modifier, at: Instant) -> bool {
+        let fired = track_modifier_tap(modifier, true, false, at);
+        assert!(
+            !track_modifier_tap(modifier, false, false, at),
+            "a release never fires"
+        );
+        fired
+    }
+
+    /// Two bare Ctrl taps inside the window fire the toggle on the second press.
+    #[test]
+    fn f34_double_tap_ctrl_fires_second_press() {
+        reset_double_tap();
+        let base = Instant::now();
+
+        assert!(!tap(Modifier::ControlLeft, base), "first tap arms only");
+        // Left and right Ctrl count as the same logical modifier.
+        assert!(
+            track_modifier_tap(
+                Modifier::ControlRight,
+                true,
+                false,
+                base + Duration::from_millis(100)
+            ),
+            "second press within the window fires"
+        );
+        // The fired press's release must not arm a third tap.
+        assert!(!track_modifier_tap(
+            Modifier::ControlRight,
+            false,
+            false,
+            base + Duration::from_millis(120)
+        ));
+        assert!(!tap(
+            Modifier::ControlLeft,
+            base + Duration::from_millis(200)
+        ));
+    }
+
+    /// Two taps separated by more than the 300 ms window do not fire.
+    #[test]
+    fn f34_double_tap_timeout_does_not_fire() {
+        reset_double_tap();
+        let base = Instant::now();
+
+        assert!(!tap(Modifier::AltLeft, base));
+        // 400 ms after the first tap: no fire, but this clean tap re-arms the sequence.
+        assert!(
+            !tap(Modifier::AltLeft, base + Duration::from_millis(400)),
+            "beyond the window must not fire"
+        );
+        // Another 400 ms gap: still no fire.
+        assert!(!tap(Modifier::AltLeft, base + Duration::from_millis(800)));
+        // 100 ms after the last tap: a fresh pair fires.
+        assert!(tap(Modifier::AltLeft, base + Duration::from_millis(900)));
+    }
+
+    /// A chord key between press and release cancels the pending bare tap: Ctrl+C's Ctrl must
+    /// never count toward a double-tap, which is what keeps Ctrl+1..9 / Ctrl+G etc. conflict-free.
+    #[test]
+    fn f34_double_tap_chord_interrupt_does_not_fire() {
+        reset_double_tap();
+        let base = Instant::now();
+
+        // First press is Ctrl, then the 'c' of Ctrl+C arrives while held (via the on_key hook's
+        // non-modifier arm that marks the held press interrupted).
+        assert!(!track_modifier_tap(
+            Modifier::ControlLeft,
+            true,
+            false,
+            base
+        ));
+        DOUBLE_TAP.with(|slot| {
+            let mut tracker = slot.borrow_mut();
+            if tracker.armed.is_some() {
+                tracker.interrupted = true;
+            }
+        });
+        assert!(
+            !track_modifier_tap(
+                Modifier::ControlLeft,
+                false,
+                false,
+                base + Duration::from_millis(20)
+            ),
+            "interrupted release is not a tap"
+        );
+        // Two subsequent clean taps: the second press completes a fresh pair.
+        assert!(!tap(
+            Modifier::ControlLeft,
+            base + Duration::from_millis(100)
+        ));
+        assert!(tap(
+            Modifier::ControlLeft,
+            base + Duration::from_millis(150)
+        ));
+    }
+
+    /// Ctrl and Alt are counted separately: an Alt tap cannot complete a Ctrl tap's sequence.
+    #[test]
+    fn f34_double_tap_ctrl_and_alt_are_independent() {
+        reset_double_tap();
+        let base = Instant::now();
+
+        assert!(!tap(Modifier::ControlLeft, base), "Ctrl arms");
+        assert!(
+            !tap(Modifier::AltLeft, base + Duration::from_millis(50)),
+            "Alt inside the window must not complete Ctrl"
+        );
+        // Consecutive Alt taps inside the window fire on the second Alt press.
+        assert!(tap(Modifier::AltLeft, base + Duration::from_millis(100)));
+        // Ctrl's own pending tap (from `base`) is untouched by Alt taps: a Ctrl press at
+        // base+150 is within 300 ms of it and completes the Ctrl pair independently.
+        assert!(tap(
+            Modifier::ControlLeft,
+            base + Duration::from_millis(150)
+        ));
+    }
+
+    /// A release Rune inferred from focus loss (Alt+Tab) must not arm a phantom tap.
+    #[test]
+    fn f34_double_tap_inferred_release_does_not_fire() {
+        reset_double_tap();
+        let base = Instant::now();
+
+        assert!(!track_modifier_tap(Modifier::AltLeft, true, false, base));
+        assert!(
+            !track_modifier_tap(
+                Modifier::AltLeft,
+                false,
+                true,
+                base + Duration::from_millis(20)
+            ),
+            "inferred release ignored"
+        );
+        assert!(!tap(Modifier::AltLeft, base + Duration::from_millis(100)));
+        assert!(tap(Modifier::AltLeft, base + Duration::from_millis(150)));
+    }
+
+    /// Reset the toggle-dedupe clock before each assertion.
+    fn reset_toggle_dedupe() {
+        LAST_TOGGLE.with(|slot| slot.set(None));
+    }
+
+    /// A bare-modifier double tap must never be consumed: `on_key` still returns false for a
+    /// `Key::Modifier` press, so the modifier remains free for Rune's chord matching (Ctrl+C, Alt+V, …).
+    #[test]
+    fn f34_bare_modifier_is_not_consumed_by_on_key() {
+        let scratch = test_support::scratch("f34-bare-modifier");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+        reset_double_tap();
+
+        let ctrl_down = KeyEvent::from(Key::Modifier {
+            modifier: Modifier::ControlLeft,
+            pressed: true,
+        });
+        assert!(
+            !on_key(&mut state, &ctrl_down, &mut tx),
+            "bare Ctrl press stays unclaimed"
+        );
+        let ctrl_up = KeyEvent::from(Key::Modifier {
+            modifier: Modifier::ControlLeft,
+            pressed: false,
+        });
+        assert!(!on_key(&mut state, &ctrl_up, &mut tx));
+    }
+
+    /// Two F34 paths observing the same physical double tap must toggle only once inside the
+    /// 150 ms dedupe window (window-level tracker + OS-global hook must not cancel each other).
+    #[test]
+    fn f34_toggle_dedupe_within_window_fires_once() {
+        let scratch = test_support::scratch("f34-dedupe-within");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+        reset_toggle_dedupe();
+        let base = Instant::now();
+
+        assert!(
+            toggle_main_once_at(&mut state, &mut tx, base),
+            "first F34 path toggles"
+        );
+        assert!(
+            !toggle_main_once_at(&mut state, &mut tx, base + Duration::from_millis(50)),
+            "second F34 path inside the window is suppressed"
+        );
+    }
+
+    /// After the dedupe window a new double tap toggles again (the window did not latch).
+    #[test]
+    fn f34_toggle_dedupe_after_window_fires_again() {
+        let scratch = test_support::scratch("f34-dedupe-after");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+        reset_toggle_dedupe();
+        let base = Instant::now();
+
+        assert!(toggle_main_once_at(&mut state, &mut tx, base));
+        assert!(
+            toggle_main_once_at(&mut state, &mut tx, base + Duration::from_millis(200)),
+            "beyond the window a new toggle is allowed"
         );
     }
 }

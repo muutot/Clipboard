@@ -23,6 +23,13 @@ thread_local! {
     static EXPORT_FORMAT: Cell<ExportFormat> = const { Cell::new(ExportFormat::Json) };
 }
 
+/// F01/F36 (Windows, manual trigger): stable headless key for the real-clipboard capture entry.
+/// Pinned as a const so the button builder (`view::filter::filter_toolbar`) and this module's unit
+/// tests share one source of truth; no existing `m2-*` key is renamed or removed. The control lives
+/// in the always-mounted filter toolbar, not the selection-gated action bar, so it is reachable
+/// before any row is selected (lead follow-up 2026-12-08).
+pub(super) const CAPTURE_CLIPBOARD_KEY: &str = "m2-capture-clipboard";
+
 fn export_format() -> ExportFormat {
     EXPORT_FORMAT.with(Cell::get)
 }
@@ -321,10 +328,11 @@ pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        EXPORT_FORMAT, cycle_export_format, export_format, export_output_file_name, theme_is_dark,
-        theme_label,
+        CAPTURE_CLIPBOARD_KEY, EXPORT_FORMAT, cycle_export_format, export_format,
+        export_output_file_name, theme_is_dark, theme_label,
     };
     use crate::cli::ExportFormat;
+    use rune::{Env, Runtime};
 
     /// F59: the view-local selector is a real, resettable cell. Pin it first so the assertion is
     /// independent of test execution order, then prove the full JSON → CSV → TEXT → JSON cycle.
@@ -397,5 +405,132 @@ mod tests {
             detail_open: true,
             detail: None
         }));
+    }
+
+    /// F01/F36: the real-clipboard entry's key is a single pinned const shared by the builder and
+    /// the headless assertion below. Pinning the literal here makes any future rename a test
+    /// failure instead of a silent break of headless gates that press `m2-capture-clipboard`.
+    #[test]
+    fn capture_clipboard_button_key_is_byte_stable_and_distinct() {
+        assert_eq!(CAPTURE_CLIPBOARD_KEY, "m2-capture-clipboard");
+        // Must not collide with the always-visible demo capture in the filter toolbar, nor with
+        // any other toolbar/action-bar key (a duplicate key in one frame triggers Rune warnings).
+        for other in [
+            "m2-capture",
+            "m2-export",
+            "m2-export-format",
+            "m2-copy",
+            "m2-favorite",
+            "m2-delete",
+            "m2-restore",
+            "m2-deselect",
+        ] {
+            assert_ne!(CAPTURE_CLIPBOARD_KEY, other, "key collision with {other}");
+        }
+    }
+
+    /// F01/F36: frame the real `view` headlessly with an EMPTY state (no selection, no detail), so
+    /// the always-mounted filter toolbar is the only place a capture entry could live. Prove the
+    /// new button is present exactly once, is labelled as advertised, stays inside the window at
+    /// both the 520 pt fixture and 730 pt released breakpoints, that every always-on toolbar
+    /// control (incl. Hide/Quit) stays inside the window at both widths, and that every
+    /// pre-existing toolbar key survives. This is a structural/render gate, not a clipboard
+    /// read: pressing the control would call `State::capture_from_clipboard` and touch the real OS
+    /// clipboard, which the write.rs tests deliberately avoid headlessly. Callback routing is
+    /// therefore verified by source wiring (the `filter.rs` closure), not by a synthetic press.
+    fn assert_toolbar_keys_at_width(width: f32) {
+        use crate::DEFAULT_HEIGHT;
+
+        // No `selected_ids` insert: the point of this UT is that the entry is reachable idle.
+        let state = crate::State::placeholder_init();
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+
+        let capture = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some(CAPTURE_CLIPBOARD_KEY))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            capture.len(),
+            1,
+            "m2-capture-clipboard must mount exactly once at {width}pt even with no selection"
+        );
+        let capture = capture[0];
+        assert_eq!(capture.role, "button", "capture entry stays a button");
+        assert_eq!(
+            capture.label.as_deref(),
+            Some("Capture clipboard"),
+            "advertised caption survives shrink/truncate"
+        );
+        assert!(
+            capture.rect[0] >= 0.0 && capture.rect[0] + capture.rect[2] <= width + 0.5,
+            "capture button overflows the {width}pt window: {:?}",
+            capture.rect
+        );
+
+        // Every always-on toolbar control must stay on-window at BOTH breakpoints. With the
+        // capture button in the always-mounted toolbar, the right side carries 10 controls plus
+        // the count: each is elastic (shrink + min_w(0) + truncate) so captions yield instead of
+        // pushing Hide/Quit out. The 520pt fixture/detail width is narrower than the native main
+        // window minimum (730), but this gate still requires zero overflow there.
+        for key in [
+            "m1-toolbar-count",
+            "m1-open-settings",
+            "m1-open-float",
+            "m1-theme-toggle",
+            "m2-switch",
+            "m2-capture",
+            "m1-hide",
+            "m1-quit",
+        ] {
+            let element = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} missing at {width}pt"));
+            assert!(
+                element.rect[0] >= 0.0 && element.rect[0] + element.rect[2] <= width + 0.5,
+                "{key} overflows the {width}pt window: {:?}",
+                element.rect
+            );
+        }
+
+        // Zero regression: every pre-existing toolbar key still appears exactly once.
+        for key in [
+            "m1-toolbar",
+            "m1-filters",
+            "m1-toolbar-spacer",
+            "m1-toolbar-count",
+            "m1-toolbar-selected-hidden",
+            "m1-open-settings",
+            "m1-open-float",
+            "m1-theme-toggle",
+            "m2-switch",
+            "m2-capture",
+            "m2-delete-forever-hidden",
+            "m2-empty-recycle-hidden",
+        ] {
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .count(),
+                1,
+                "existing toolbar key {key} must stay unique at {width}pt"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_clipboard_button_mounts_without_overflow_at_520_and_730() {
+        assert_toolbar_keys_at_width(520.0);
+        assert_toolbar_keys_at_width(crate::DEFAULT_WIDTH);
     }
 }

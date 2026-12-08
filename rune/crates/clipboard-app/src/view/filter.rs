@@ -10,8 +10,8 @@ use crate::HistoryFilterKind;
 use crate::State;
 use crate::palette::Palette;
 
-use super::chrome::theme_toggle_button;
-use super::widgets::{button, secondary_button};
+use super::chrome::{CAPTURE_CLIPBOARD_KEY, theme_toggle_button};
+use super::widgets::{action_button, button, secondary_button};
 
 /// The Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
 /// labels come from `HistoryFilterKind::as_str` so the literals live in one place. The F26
@@ -140,7 +140,12 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                 .key("m1-toolbar-count")
                 .font(type_::LABEL)
                 .color(palette.text_faint)
-                .shrink_by(0.0),
+                // The toolbar is over-committed at the 520pt fixture/detail breakpoint (the
+                // native main window minimum is 730). Let the count caption yield and truncate
+                // before the action buttons so every control stays on-window.
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         // Released BulkBar selection total (ClipboardCard.svelte:74-75 / bulk.svelte.ts:41):
         // only painted while rows are checked, like the released bar, so the idle 520px toolbar
@@ -159,46 +164,88 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         } else {
             el().key("m1-toolbar-selected-hidden")
         })
-        .child(secondary_button(
-            "m1-open-settings",
-            state.t("toolbar.settings"),
-            palette,
-            |state, _| {
-                if let Some(handle) = &state.settings_window {
-                    handle.open();
-                }
-            },
-        ))
-        .child(secondary_button(
-            "m1-open-float",
-            // "Quick" has no exact released locale string; kept as an English literal.
-            "Quick",
-            palette,
-            |state, _| {
-                if let Some(handle) = &state.float_window {
-                    handle.open();
-                }
-            },
-        ))
-        .child(theme_toggle_button(state, palette, system_dark))
+        // Every right-side control is elastic: the toolbar carries 12 controls (incl. the new
+        // capture button) plus the count, which over-commits the 520pt fixture/detail breakpoint
+        // (the native main window minimum is 730). `secondary_button` already sets shrink/min_w(0)/
+        // truncate; a small `shrink_by` bias keeps the fixed-width Hide/Quit on-window at 520 while
+        // captions truncate. Keys/labels/callbacks stay byte-stable, so headless gates still find
+        // and press every control at both 520 and 730.
+        .child(
+            secondary_button(
+                "m1-open-settings",
+                state.t("toolbar.settings"),
+                palette,
+                |state, _| {
+                    if let Some(handle) = &state.settings_window {
+                        handle.open();
+                    }
+                },
+            )
+            .shrink_by(1.0),
+        )
+        .child(
+            secondary_button(
+                "m1-open-float",
+                // "Quick" has no exact released locale string; kept as an English literal.
+                "Quick",
+                palette,
+                |state, _| {
+                    if let Some(handle) = &state.float_window {
+                        handle.open();
+                    }
+                },
+            )
+            .shrink_by(1.0),
+        )
+        .child(theme_toggle_button(state, palette, system_dark).shrink_by(1.0))
         // Preview/debug-only write controls moved out of the always-on action bar so the idle
         // window matches Tauri's surface height. Keys, labels and callbacks are unchanged; they
         // now share the already-crowded toolbar row and shrink with it at narrow widths.
-        .child(secondary_button(
-            "m2-switch",
-            state.t("storage.keyboardSwitchTab"),
+        .child(
+            secondary_button(
+                "m2-switch",
+                state.t("storage.keyboardSwitchTab"),
+                palette,
+                |state, _| {
+                    let result = state.toggle_preview();
+                    state.report(result);
+                },
+            )
+            .shrink_by(1.0),
+        )
+        .child(
+            secondary_button(
+                "m2-capture",
+                state.t("storage.captureTab"),
+                palette,
+                |state, _| {
+                    let result = state.capture_test();
+                    state.report(result);
+                },
+            )
+            .shrink_by(1.0),
+        )
+        // F01/F36 (Windows, manual trigger): read the REAL OS clipboard text on an explicit click.
+        // Placed here in the always-mounted toolbar (not the selection-gated action bar) so the
+        // entry is reachable before any row is selected — a user usually wants to capture before
+        // the list has anything checked. Deliberately distinct from `m2-capture` above, which stores
+        // fixed demo text: this one calls `State::capture_from_clipboard`, which goes through Rune's
+        // `clipboard_read_format` (no FFI), capture_gate, auto_tag and the ADR-06 writable gate. The
+        // method already writes every status through `last_action` (empty / non-UTF-8 / ignored /
+        // captured / gated); `report` is a no-op on Ok and only covers the rare DB-write Err path
+        // the method does not report itself. Only meaningful with `use_preview = true` (the method's
+        // `ensure_writable` refuses the released read-only DB). Automatic capture (F07/F36 listener)
+        // is NOT provided here: this reads the clipboard only on click, never on a per-frame poll
+        // or OS change notification. `action_button` (not `secondary_button`) is intentional: it
+        // sets role="button" + min_w(0)/shrink()/truncate() in one builder, so the extra caption
+        // absorbs shrink alongside the other right-side controls while the headless gate still
+        // sees a button. Key/label/callback stay byte-stable.
+        .child(action_button(
+            CAPTURE_CLIPBOARD_KEY,
+            "Capture clipboard",
             palette,
             |state, _| {
-                let result = state.toggle_preview();
-                state.report(result);
-            },
-        ))
-        .child(secondary_button(
-            "m2-capture",
-            state.t("storage.captureTab"),
-            palette,
-            |state, _| {
-                let result = state.capture_test();
+                let result = state.capture_from_clipboard();
                 state.report(result);
             },
         ))
@@ -235,7 +282,10 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
             )
             .h(24.0)
             .px(8.0)
-            .shrink_by(0.0),
+            // Very low shrink weight: at 520pt the other elastic controls absorb most of the
+            // overflow and Hide yields only the rest; at 730pt it keeps its full caption.
+            .shrink_by(0.05)
+            .min_w(0.0),
         )
         .child(
             // "Quit" has no exact released locale string; kept as an English literal.

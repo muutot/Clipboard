@@ -203,18 +203,31 @@ impl State {
     /// existing tests and the toolbar demo keep their original behaviour. The policy comes from
     /// the shared settings store; the released DB stays read-only (ADR-06) even on an Allow verdict.
     pub(crate) fn run_capture_with_source(&mut self, source: &str) -> Result<(), String> {
+        let text = demo_capture_text(source);
+        self.capture_text_with_source(source, &text)
+    }
+
+    /// The gated write path shared by the demo (`run_capture_with_source`) and the real Windows
+    /// clipboard capture (`capture_from_clipboard`). Takes the payload text explicitly so a real
+    /// `Tx::read_clipboard` callback in the main thread can also call it, without faking demo text.
+    ///
+    /// The order is unchanged from the original demo body: ignored-app source check → `capture_gate`
+    /// decision → ADR-06 writable gate → `store.capture` → auto-tag → `refresh`/retention. Every
+    /// rejection writes nothing and reports only through `last_action`.
+    pub(crate) fn capture_text_with_source(
+        &mut self,
+        source: &str,
+        text: &str,
+    ) -> Result<(), String> {
         if is_ignored(source, &self.ignored_apps) {
             self.last_action = Some(format!("ignored source: {source}"));
             return Ok(());
         }
-        // F25: deterministic demo text keyed by source so the fixed rules actually fire;
-        // `capture_test` keeps its original fixed text. The id still includes `now_ms`.
-        let text = demo_capture_text(source);
-        // F43/F45: evaluate the generated snapshot against the policy *before* opening the
-        // writable store, so every rejection writes nothing even in preview mode. The ignored-app
-        // rule above stays first: its source-only rejection is F44's separate gate.
+        // F43/F45: evaluate the snapshot against the policy *before* opening the writable store,
+        // so every rejection writes nothing even in preview mode. The ignored-app rule above stays
+        // first: its source-only rejection is F44's separate gate.
         let policy = self.capture_policy();
-        if let Some(result) = self.reject_capture_verdict(capture_gate::evaluate(&text, &policy)) {
+        if let Some(result) = self.reject_capture_verdict(capture_gate::evaluate(text, &policy)) {
             return result;
         }
         // ADR-06: the released read-only database is never written. Report the gate like the
@@ -227,7 +240,7 @@ impl State {
             }
         };
         let outcome = store
-            .capture(&text, source, false)
+            .capture(text, source, false)
             .map_err(|error| error.to_string())?;
         let mut status = format!(
             "{} {}",
@@ -243,7 +256,7 @@ impl State {
         // the released database). `add_tag` is `INSERT OR IGNORE`, so a reused id keeps its
         // original associations without duplicates.
         let rules = effective_auto_tag_rules(self);
-        let tags = auto_tag_capture(store, &outcome.id, &text, &rules)?;
+        let tags = auto_tag_capture(store, &outcome.id, text, &rules)?;
         if tags.is_empty() {
             status.push_str("; no auto-tags");
         } else {
@@ -253,6 +266,46 @@ impl State {
         self.refresh();
         self.auto_retention_after_capture();
         Ok(())
+    }
+
+    /// F01/F36 (Windows, manual trigger): read the **real** OS clipboard's plain text through
+    /// Rune's public native clipboard API and store it through the same gated `auto_tag`/ADR-06
+    /// path as the demo capture. No Win32 FFI here: `clipboard_read_format` runs on Rune's shared
+    /// clipboard worker (which on Windows wraps `arboard`/`CF_UNICODETEXT`) and returns UTF-8.
+    ///
+    /// This is the synchronous "direct" API Rune documents for non-UI-thread callers; it waits on
+    /// the worker (5 s timeout), so the intended trigger is a deliberate user action (toolbar /
+    /// hotkey), not a per-frame poll. An automatic listener must instead use `Tx::read_clipboard`
+    /// from the main thread and pass the delivered text to `capture_text_with_source`.
+    ///
+    /// An empty read, invalid UTF-8, and empty text are non-error `last_action` statuses: clipboard
+    /// content from another app is untrusted input and an empty clipboard is not a failure. A
+    /// privacy rejection is already reported by `capture_text_with_source` through `last_action`.
+    ///
+    /// Reserved for the UI trigger reported to the main thread (toolbar button / hotkey); no
+    /// production caller is wired in this change, which is why `dead_code` is allowed here.
+    #[allow(dead_code)]
+    pub(crate) fn capture_from_clipboard(&mut self) -> Result<(), String> {
+        const PLAIN_TEXT_MIME: &str = "text/plain;charset=utf-8";
+        let bytes = match rune::clipboard::clipboard_read_format(PLAIN_TEXT_MIME) {
+            Some(bytes) => bytes,
+            None => {
+                self.last_action = Some("clipboard capture: no readable text on clipboard".into());
+                return Ok(());
+            }
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                self.last_action = Some("clipboard capture: clipboard text is not UTF-8".into());
+                return Ok(());
+            }
+        };
+        if text.trim().is_empty() {
+            self.last_action = Some("clipboard capture: clipboard text is empty".into());
+            return Ok(());
+        }
+        self.capture_text_with_source("clipboard", &text)
     }
 
     pub(crate) fn toggle_favorite_selected(&mut self) -> Result<(), String> {
@@ -1006,6 +1059,59 @@ mod tests {
             state.last_action
         );
         assert_eq!(state.rows.len(), before, "no released row was written");
+    }
+
+    /// F01/F36 (Windows): the real-clipboard write path stores the supplied payload verbatim —
+    /// not demo text — and still runs the same gate, auto-tag and ADR-06 rules as the demo. Tested
+    /// through `capture_text_with_source` so the OS clipboard is not touched headlessly; the thin
+    /// `capture_from_clipboard` wrapper only adds the `clipboard_read_format` read.
+    #[test]
+    fn capture_text_with_source_stores_real_payload_and_applies_gate() {
+        let scratch = test_support::scratch("real-clipboard-capture");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.rows.is_empty(), "preview store starts empty");
+
+        // A real clipboard payload carries a TODO, so the shared path must store it verbatim and
+        // emit the same auto-tag a demo capture would.
+        let payload = "TODO: copy the release notes from the real clipboard";
+        state
+            .capture_text_with_source("clipboard", payload)
+            .expect("real payload is stored");
+        assert_eq!(state.rows.len(), 1, "one row for the real payload");
+        assert!(
+            state.rows[0].title.contains("TODO: copy the release notes"),
+            "exact clipboard text stored: {:?}",
+            state.rows[0].title
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("auto-tagged: task")),
+            "shared auto-tag path ran: {:?}",
+            state.last_action
+        );
+
+        // The same path still refuses a sensitive real payload with zero additional writes.
+        state.settings.values.set(
+            super::SENSITIVE_PATTERNS_KEY,
+            serde_json::json!("release notes"),
+        );
+        state
+            .capture_text_with_source("clipboard", "TODO: release notes are sensitive")
+            .expect("sensitive payload is a status, not an error");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("sensitive pattern matched")),
+            "gate ran on the real payload: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "sensitive payload wrote nothing");
     }
 
     /// F27: the single-row hard delete refreshes the list, clears the selection cascade, reports

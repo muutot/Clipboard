@@ -3,13 +3,13 @@
 // module boundary and cross-module visibility changed.
 
 use clipboard_core::auto_tag::MatchKind;
-use clipboard_core::config::{AutostartPlan, AutostartStatus};
 use clipboard_core::update::{is_newer, manifest_urls};
 use rune::tok::type_;
 use rune::{El, col, row, text};
 
 use super::cards::small_button;
 use crate::State;
+use crate::app::autostart::AutostartStatus as PlatformAutostartStatus;
 use crate::palette::Palette;
 
 /// F55: pure label for the local-manifest version comparison. `is_newer` succeeds only when both
@@ -93,25 +93,6 @@ pub(super) fn info_card_parts(title: &str, description: &str, palette: Palette) 
                 .min_w(0.0)
                 .wrap(),
         )
-}
-
-/// A read-only info card: `setting_card_with` around the shared title/description column.
-/// `gap` preserves the original spacing of each caller (4 for source mapping, 2 for autostart).
-pub(super) fn info_card(
-    key: &str,
-    body_key: &str,
-    title: &str,
-    description: &str,
-    gap: f32,
-    palette: Palette,
-) -> El {
-    setting_card_with(
-        key,
-        info_card_parts(title, description, palette)
-            .key(body_key)
-            .gap(gap),
-        palette,
-    )
 }
 
 /// F55: read-only update card for `about.update`. Replaces the old "action" badge with the facts
@@ -493,46 +474,108 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
     setting_card_with("auto-tag-rules-info", body, palette)
 }
 
-/// Read-only explanation of the F77 autostart decision (§12.1). The persisted
-/// `general.launch-at-startup` preference is the only input; `AutostartStatus::Unknown`
-/// is used on purpose because core never queries the OS (that belongs to the platform
-/// layer), so we describe the mechanism and the intended action without claiming the
-/// real registration state. This is text only — it never writes any system setting.
-pub(super) fn autostart_info_card(state: &State, palette: Palette) -> El {
-    let enabled = state
-        .settings
-        .values
-        .get("general.launch-at-startup", &serde_json::json!(false))
-        .as_bool()
-        .unwrap_or(false);
-    let plan = AutostartPlan::describe(enabled, AutostartStatus::Unknown, std::env::consts::OS);
-    let preference = if enabled {
-        state.t("general.on")
-    } else {
-        state.t("general.off")
-    };
-    // `Unknown` makes `needs_change` false by design (config.rs:303-306): an undeterminable
-    // OS state conservatively plans no immediate write. The plan's `command_hint` still states
-    // the intended registration action from the preference, which is the useful part here.
-    // Be explicit that the preview never queries the OS and never writes a system setting.
-    let change = if plan.needs_change {
-        "A registration change is needed."
-    } else {
-        "No registration change is decided here (OS state is not queried in the preview)."
-    };
-    let description = format!(
-        "Preference: {preference}. {change} Intended action: {}. Mechanism: {}.",
-        plan.command_hint, plan.location_description
+/// F77: pure status-line mapping from the platform layer's observable Run-key state. Kept as a
+/// module-level helper so every branch — including the graceful-error text — can be unit-tested
+/// without touching the registry. The text is intentionally English (no i18n key exists for a
+/// live OS-registration state in this preview).
+pub(super) fn autostart_status_label(status: &PlatformAutostartStatus) -> String {
+    match status {
+        PlatformAutostartStatus::Enabled => "Enabled".to_owned(),
+        PlatformAutostartStatus::Disabled => "Disabled".to_owned(),
+        PlatformAutostartStatus::Unsupported => {
+            "Unsupported (autostart registration is Windows-only)".to_owned()
+        }
+        PlatformAutostartStatus::Error(detail) => format!("Error: {detail}"),
+    }
+}
+
+/// F77: real autostart toggle card. Unlike the old read-only explanation, this queries the OS
+/// through `app::autostart::autostart_status()` on every render and writes through
+/// `set_autostart(bool)` on press. The registry state — not the persisted
+/// `general.launch-at-startup` preference — is authoritative for the status line and button;
+/// after a successful write the next frame re-queries and shows the new state. Feedback (including
+/// a failed write) is reported through `State::last_action`, the shared settings status surface.
+pub(super) fn autostart_info_card(_state: &State, palette: Palette) -> El {
+    let status = crate::app::autostart::autostart_status();
+    let label = autostart_status_label(&status);
+    // Only a known Windows state can be toggled. On Unsupported/Error there is no safe action to
+    // take, so the button is omitted rather than offering a write that cannot succeed.
+    let enabled = matches!(status, PlatformAutostartStatus::Enabled);
+    let actionable = matches!(
+        status,
+        PlatformAutostartStatus::Enabled | PlatformAutostartStatus::Disabled
     );
 
-    info_card(
-        "autostart-info",
-        "autostart-info-body",
+    let mut body = info_card_parts(
         "Autostart registration",
-        &description,
-        2.0,
+        "Windows login item via HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run. \\
+         Toggling writes only the ClipboardRune value and re-queries on the next frame.",
         palette,
     )
+    .key("autostart-info-body")
+    .gap(6.0)
+    .child(
+        text(label)
+            .key("autostart-status")
+            .font(type_::LABEL)
+            .color(if matches!(status, PlatformAutostartStatus::Error(_)) {
+                palette.danger
+            } else {
+                palette.text_muted
+            })
+            .min_w(0.0)
+            .wrap(),
+    );
+
+    if actionable {
+        let button_label = if enabled { "Turn off" } else { "Turn on" };
+        body = body.child(
+            row()
+                .key("autostart-toggle")
+                .role("button")
+                .label(button_label)
+                .w_full()
+                .min_w(0.0)
+                .h(26.0)
+                .px(10.0)
+                .center()
+                .radius(5.0)
+                .fill(if enabled {
+                    palette.accent
+                } else {
+                    palette.surface_bg
+                })
+                .hover_fill(if enabled {
+                    palette.accent
+                } else {
+                    palette.hover_bg
+                })
+                .border(1.0, palette.border_color)
+                .on_press(
+                    move |state: &mut crate::State| match crate::app::autostart::set_autostart(
+                        !enabled,
+                    ) {
+                        Ok(()) => {
+                            state.last_action = Some(format!(
+                                "autostart {}; next frame re-queries the registry",
+                                if enabled { "disabled" } else { "enabled" }
+                            ));
+                        }
+                        Err(error) => {
+                            state.last_action = Some(format!("autostart change failed: {error}"));
+                        }
+                    },
+                )
+                .focusable(true)
+                .child(
+                    text(button_label)
+                        .font(type_::LABEL)
+                        .color(palette.text_primary),
+                ),
+        );
+    }
+
+    setting_card_with("autostart-info", body, palette)
 }
 
 /// F44 ignored-application preview card. Lists the seeded ignore patterns read-only and offers
@@ -640,6 +683,30 @@ mod tests {
                 .all(|(_, url)| url.contains("v2.0.0-rune.1/latest.json"))
         );
         assert!(urls.iter().all(|(_, url)| url.starts_with("https://")));
+    }
+
+    #[test]
+    fn autostart_status_label_covers_every_platform_state() {
+        assert_eq!(
+            autostart_status_label(&PlatformAutostartStatus::Enabled),
+            "Enabled"
+        );
+        assert_eq!(
+            autostart_status_label(&PlatformAutostartStatus::Disabled),
+            "Disabled"
+        );
+        assert_eq!(
+            autostart_status_label(&PlatformAutostartStatus::Unsupported),
+            "Unsupported (autostart registration is Windows-only)"
+        );
+        // The error branch must keep reg.exe's own diagnostic verbatim — that is the only place
+        // an enterprise-policy / permission failure is surfaced to the user.
+        assert_eq!(
+            autostart_status_label(&PlatformAutostartStatus::Error(
+                "Access is denied.".to_owned()
+            )),
+            "Error: Access is denied."
+        );
     }
 
     #[test]

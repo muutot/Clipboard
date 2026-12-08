@@ -508,3 +508,23 @@ pub fn secondary_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wiring proof for F77: the autostart card factory must stay mounted in the General /
+    /// General settings section. `info::autostart_info_card` calls the platform backend directly,
+    /// so a table entry here is what keeps `app::autostart` out of dead-code territory.
+    #[test]
+    fn extra_cards_mount_the_live_autostart_card() {
+        let mounted = EXTRA_CARDS.iter().any(|(id, factory)| {
+            *id == "general_general"
+                && std::ptr::fn_addr_eq(*factory, info::autostart_info_card as CardFactory)
+        });
+        assert!(
+            mounted,
+            "general_general must mount info::autostart_info_card so the F77 backend is reachable"
+        );
+    }
+}

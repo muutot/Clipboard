@@ -11,12 +11,22 @@ use std::sync::Arc;
 use clipboard_core::history_write::WriteStore;
 use clipboard_core::logging::{Level, Logger};
 use clipboard_core::{Paths, PreviewConfig};
-use rune::{App, AppSpec, CloseResponse, SharedWindowSpec, WindowBackdrop, WindowOptions};
+use rune::{
+    App, AppSpec, CloseResponse, DoublePress, SharedWindowSpec, ShortcutModifier, WindowBackdrop,
+    WindowOptions,
+};
 
-use crate::app::input::{make_tray, on_key, on_show_shortcut, poll};
+use crate::app::input::{make_tray, on_global_double_tap, on_key, on_show_shortcut, poll};
 use crate::{
     APP_ID, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, State, api, cli, secondary, view,
 };
+
+/// F77: platform layer for the `general.launch-at-startup` preference. Re-exported here so the
+/// settings UI can query/reflect the real per-user Windows Run-key value without depending on the
+/// module path directly (`secondary/info.rs` will consume these). The UI consumer lives in the
+/// shared `secondary/*/info.rs` files owned by the main thread, so allow-until-wired here.
+#[allow(unused_imports)]
+pub(crate) use crate::app::autostart::{AutostartStatus, autostart_status, set_autostart};
 
 /// Headless export of the preview's own writable store.
 ///
@@ -206,12 +216,34 @@ pub fn run() {
 
     let accelerator =
         std::env::var("CLIPBOARD_RUNE_SHORTCUT").unwrap_or_else(|_| "Ctrl+Alt+Shift+C".to_owned());
-    let mut app = App::new(spec).global_shortcut_named(
-        &accelerator,
-        "com.clipboard.desktop.rune.show",
-        "Show Clipboard preview",
-        on_show_shortcut,
-    );
+    // F34: opt into lone modifier key events so `on_key` can detect a bare Ctrl/Alt double tap.
+    // Rune delivers them as `Key::Modifier { modifier, pressed }` only when enabled
+    // (rune-edit/keys.rs:305-312, app/options.rs:249-258); without this the double-tap tracker
+    // never sees the presses/releases and F34 stays missing. Chord matching is unaffected —
+    // Rune's built-in shortcut handling ignores such events.
+    let mut app = App::new(spec)
+        .modifier_keys()
+        .global_shortcut_named(
+            &accelerator,
+            "com.clipboard.desktop.rune.show",
+            "Show Clipboard preview",
+            on_show_shortcut,
+        )
+        // F34: OS-global bare Ctrl / Alt double tap, matching the release's low-level keyboard
+        // hook (`src-tauri/src/platform/windows/hotkey/double_tap.rs`). This fires even while our
+        // window is hidden or unfocused, so the same gesture shows it again. Rune registers a
+        // `WH_KEYBOARD_LL` hook for these (shortcuts/windows.rs:44-76,240-247); on Wayland it
+        // reports `ShortcutError::Unsupported` via `take_shortcut_errors`, which the on_ready
+        // logger below surfaces. Both handlers share a 150 ms dedupe with the window-level
+        // tracker so one physical double tap toggles exactly once.
+        .global_double_press(
+            DoublePress::new(ShortcutModifier::Ctrl),
+            on_global_double_tap,
+        )
+        .global_double_press(
+            DoublePress::new(ShortcutModifier::Alt),
+            on_global_double_tap,
+        );
     let handle = app.handle();
 
     let mut options = WindowOptions {

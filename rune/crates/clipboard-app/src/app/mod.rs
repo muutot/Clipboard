@@ -5,6 +5,7 @@
 //! modules can read private fields; only `impl State` / `impl SettingsState`
 //! methods and free functions live in these child modules.
 
+pub(crate) mod autostart;
 pub(crate) mod detail;
 pub(crate) mod history;
 pub(crate) mod input;
