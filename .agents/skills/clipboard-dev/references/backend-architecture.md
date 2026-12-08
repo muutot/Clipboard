@@ -822,6 +822,8 @@ and wchar_t. `scripts/test-glibc-compat.sh` exercises actual C++ member-call ABI
 and overlapping replacements against copied-string expectations. A dedicated
 Ubuntu 22.04 CI job runs it; Windows Rust checks cannot verify this shim.
 
+macOS builds add Clang's `libclang_rt.osx.a` to binary link arguments from `src-tauri/build.rs`, using the path reported by `cc --print-file-name=libclang_rt.osx.a` only when it is absolute and exists. This resolves `___isPlatformVersionAtLeast`, referenced by ONNX Runtime CoreML objects on `aarch64-apple-darwin` but not supplied by Rust's weak std definition during the release link. If the archive cannot be found, the build emits a warning and keeps the original link behavior so the failure remains diagnosable.
+
 The X11 quick-paste backend is also compiled by non-Linux unit-test builds for
 type checking. Its unused-function allowance applies only to those test builds,
 including macOS; Linux production code keeps normal dead-code diagnostics.
