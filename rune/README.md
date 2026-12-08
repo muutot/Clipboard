@@ -1,7 +1,12 @@
 # Rune preview workspace
 
-> **Rune preview is frozen as a spike per ADR-05/06; not a shipping replacement.** Decision and
-> baseline: [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md).
+> **Rune preview is frozen as a spike per the user's 2026-12-08 decision ("apply all your
+> recommendations"); not a shipping replacement.** Final authoritative structural evidence:
+> `rune/target/unified-style-check/out/ROUND5_REPORT.md` — **562 tests** (app 262 + core 299 +
+> bench 1), one build, 67 combinations, 10 CLI calls; the two strict FAILs are the P95 bench
+> first-run jitter (rerun green; fixed by best-of-3 at HEAD `78897c98` with the 300 ms ceiling
+> unchanged) and the ROUND4-pre-existing F16 split-column 520×400 overflow. Original decision
+> record: [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md).
 
 `rune/` is an independent Cargo workspace: a migration **spike** for the Rune UI path, deliberately
 separate from the shipped Tauri build in `src-tauri/`. It does not touch, replace, or affect the
@@ -151,23 +156,29 @@ the honest data-export half of `copy`: it prints one live row's full text to std
 gate). Unknown commands, malformed options and non-UTF-8 arguments fail closed with a non-zero exit
 (`app/setup.rs::run_pre_gui_exits()` and `cli::extract_cli_args()`). No platform clipboard write is
 faked. ROUND35_FINAL (HEAD `cfed9726`) verified `stats` and `list` output against an isolated fixture
-(4/4 assertions). The export date bounds and `get`/`delete` are present in current source with unit
-tests and pass the 507-test gate-only run; ROUND3 headless verification is pending.
+(4/4 assertions); this is historical. The export date bounds and `get`/`delete` are committed, and
+**ROUND5** verified the CLI end-to-end: **10 calls all exit 0**, including `stats`, `list`, `search`,
+`import`/`export` round-trip and `backup-create`/`backup-inspect`. ROUND5 is the final authoritative
+headless evidence (**562 tests**); the earlier 507-test run was gate-only and is historical.
 
-Round-37 additions (all **uncommitted working-tree work** — not in the ROUND36_FINAL 307-test
-verdict; UT evidence only, no runtime verification):
+Round-37 additions (now **committed** and covered by ROUND5's CLI/runtime batch; the boundaries
+below are capability limits, not missing verification of the stated paths):
 
 - `import <path> [--format json|csv]`: `ImportFormat` / `cli::parse_import()`,
   dispatches via `cli::run_import()` to `WriteStore::import_json` / `import_csv`
   (`history_write/import.rs`). Default format is `json`;
   `--format=csv` is accepted. Export-only filters (`--favorite`/`--kind`) and `--query`/`--limit`
-  are rejected on this path. UTs in `cli.rs`.
+  are rejected on this path. UTs in `cli.rs`. ROUND5 CLI verified `imported 3, skipped 0, failed 0`
+  and an export→import round-trip preserving all 3 items.
 - `backup-create <path>` / `backup-inspect <path>`: `cli::parse_backup()` and runners
   `cli::run_backup_create()` / `cli::run_backup_inspect()`. **Honest boundary:** `backup-create`
   writes only an F61 stage-A **metadata snapshot** (`clipboard-core/src/backup.rs::create_metadata_snapshot()`:
   `backup_kind` + `item_count` + verbatim `items`/`tags`); it carries
   **no image/file resource bytes and cannot restore them**. `backup-inspect` only validates the
   metadata and prints `backup_kind`/`item_count` — it never restores anything. UTs in `cli.rs`.
+  ROUND5 CLI confirmed the stage-A output (`metadata-only ... (no resource bytes; not restorable)`,
+  `backup_kind: metadata-only, item_count: 3`). F61 stage B (`create_backup_zip` + 13 UTs) has **no
+  CLI/GUI entry — stage C/D are not done**; no byte-backup runtime claim is made.
 
 ## 4. Fixture / manifest / packaging scripts
 
@@ -245,7 +256,7 @@ download is **not** claimed.
 | `CLIPBOARD_RUNE_SHORTCUT`          | `clipboard-app/src/app/setup.rs::run()`                                                             | Global show shortcut accelerator, read via `std::env::var` with default `Ctrl+Alt+Shift+C` (avoids the released app's `Alt+C`, which caused a fatal registration conflict).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `CLIPBOARD_RUNE_EXPORT`            | `clipboard-app/src/app/setup.rs::run_pre_gui_exits()` / `run_export()`                              | `CLIPBOARD_RUNE_EXPORT=<path>` exports the preview's own writable store (`WriteStore::export_all()` in `history_write/export.rs`) as pretty JSON to `<path>` plus `WriteStore::stats()` (`history_write/stats.rs`) to the sibling `<stem>.stats.json`, with no GUI, window, tray, shortcut or single-instance lock. Runs before all GUI setup; errors go to stderr and exit non-zero. Honours `CLIPBOARD_RUNE_DATA_DIR` for the source store via `Paths::for_current_executable()`. Note the name is `CLIPBOARD_RUNE_EXPORT`, not bare `EXPORT`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `CLIPBOARD_RUNE_API_HEALTH`        | `clipboard-app/src/api.rs::serve_api()` / `read_api_config()` / `app/setup.rs::run_pre_gui_exits()` | Presence (any value, e.g. `1`) starts a loopback API on `127.0.0.1:<port>` before any GUI/tray/shortcut side effect and owns the process (`-> !`). It exposes **5 read-only GET endpoints** — `/health` (`{"status":"ok"}`), `/items`, `/items/deleted`, `/search`, `/export` — plus **3 preview-only write endpoints** behind the ADR-06 gate: `DELETE /items/{id}` (soft delete), `DELETE /items/{id}/permanent` (recycle-bin rows only) and `POST /items/{id}/restore`. Writes go only through the preview `WriteStore`; with the released library as data root (or `writable = false`) every write route answers 403 before any id is touched. Loopback `Host` is required and `Origin` rejected (403); a configured token gates every non-`/health` route. The port can be fixed by the preview store key `api.port` in `<data_root>/conf/settings.json` (`1..=65535`); missing/invalid/zero keeps the OS-assigned ephemeral bind — **no env override**. The bound port is printed once to stdout. Still **not** the released Local API: `/paste`, `/copy/{id}`, `/stats`, the platform clipboard and remote/media paths are absent, and this headless process has no UI-invalidation callback. |
-| `CLIPBOARD_RUNE_API_TOKEN`         | `clipboard-app/src/api.rs::TOKEN_ENV` / `token_eq()` / `resolve_token()` / `read_api_config()`      | When set, every non-`/health` endpoint on the loopback API requires `Authorization: Bearer <token>` with a constant-time comparison (`token_eq()`): a missing/invalid token returns 401, a duplicate `Authorization` header 403; `GET /health` stays token-exempt (still Host/Origin gated). The token may also come from the preview store key `api.token` in `<data_root>/conf/settings.json`; the env value wins and a blank env value counts as unset (`resolve_token()` in `api.rs`). If neither source supplies a token, only `/health` is exposed. The Bearer gate is committed and was verified in ROUND2 (HEAD `761a5624`, API 29/29); a store token is read only from the preview-owned settings store, never the released `conf/api.token`.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `CLIPBOARD_RUNE_API_TOKEN`         | `clipboard-app/src/api.rs::TOKEN_ENV` / `token_eq()` / `resolve_token()` / `read_api_config()`      | When set, every non-`/health` endpoint on the loopback API requires `Authorization: Bearer <token>` with a constant-time comparison (`token_eq()`): a missing/invalid token returns 401, a duplicate `Authorization` header 403; `GET /health` stays token-exempt (still Host/Origin gated). The token may also come from the preview store key `api.token` in `<data_root>/conf/settings.json`; the env value wins and a blank env value counts as unset (`resolve_token()` in `api.rs`). If neither source supplies a token, only `/health` is exposed. The Bearer gate is committed; API 29/29 was verified in ROUND2/ROUND3 (historical — ROUND5 did not re-run the API matrix, only the 10 CLI calls); a store token is read only from the preview-owned settings store, never the released `conf/api.token`.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` | `main.rs::TZ_OFFSET_ENV` / `effective_tz_offset_minutes()` / `app/history.rs::State::refresh()`     | Local UTC offset **in minutes, east of UTC positive** (e.g. `480` = Asia/Shanghai) injected into date-phrase search so `昨天/今天/本周/...` resolve against local calendar day/month boundaries rather than the UTC frame. A valid env value is parsed once per debounced refresh and wins (`effective_tz_offset_minutes()` / `parse_tz_offset_minutes_strict()` in `main.rs`); when the env is **unset, blank or malformed the app falls back to the machine's current local offset via chrono's safe `Local` API** (`Local::now().offset().fix().local_minus_utc() / 60`) — **not `0`**. The wired path calls `HistoryReader::list_filtered_at_offset()` from `State::refresh()` (`app/history.rs`); core offset-aware helper UTs live in `clipboard-core/src/history.rs`. chrono is a direct dependency (`clipboard-app/Cargo.toml:23`), so this stays pure Rust under `#![forbid(unsafe_code)]`. Fixed offset sampled at query time — **no DST table**; **Chinese word segmentation is still missing**. No dedicated headless runtime check of the injected-offset behaviour has been recorded.                                                                                                  |
 
 ## 6. Suggested cleanups (recorded, **not** applied)
@@ -271,3 +282,9 @@ was changed. Do not act without a deliberate decision and re-verification.
    tooling feature that must be added). Those gaps are already fixed in current source
    (`app/setup.rs::run()`). Let the "dsh" notes serve as historical
    research; this README is the current-source command surface.
+
+> **Freeze status (2026-12-08).** This README documents a frozen spike, not a delivery version.
+> Final authoritative structural evidence is ROUND5 (562 tests; one build; 67 combinations; 10 CLI
+> calls). Headless structure is **not** human-eye or real-device proof: F15 stays `unverified`,
+> F10/F09 stay `degraded` (no equivalent upgrade), F61 stage C/D are not done, and the external
+> C-class conditions (CI/credentials, real hardware, IME, OCR, visual sign-off) stay open.

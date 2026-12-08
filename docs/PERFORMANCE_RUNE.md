@@ -6,12 +6,14 @@ released Tauri build, whose own baseline lives in [PERFORMANCE_V1_8.md](PERFORMA
 `rune_adaptor.md` §10.4 makes a memory reading a merge gate for the `rune` branch, so this document
 keeps the measurements that gate depends on.
 
-Content is organised by milestone (M0–M7), not by commit date. Each section records **only facts
-still true now** — capability, key evidence (numbers / paths / commands), and anything not yet
-proven, explicitly marked `unverified`. Superseded build-up (earlier test counts, intermediate
-"test result: ok / clippy clean" restatements, and work-in-progress claims later replaced) has been
-removed; see [Current verification baseline](#current-verification-baseline) for the one authoritative
-test result.
+Content is organised by milestone (M0–M7), not by commit date. Each section records capability, key
+evidence (numbers / paths / commands), and anything not yet proven, explicitly marked `unverified`.
+Some older paragraphs still describe in-flight or uncommitted batches as historical snapshots; where
+such a statement conflicts with [Current verification baseline](#current-verification-baseline),
+ROUND5 and current HEAD `78897c98` govern. Superseded build-up (earlier test counts and intermediate
+"test result: ok / clippy clean" restatements) has been removed; see
+[Current verification baseline](#current-verification-baseline) for the one authoritative test
+result.
 
 > Legend — **verified**: backed by a recorded local run or a structural/runtime check on Windows.
 > **unverified**: implementation may exist, but the required runtime, visual, platform, packaging,
@@ -21,21 +23,35 @@ test result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. The authoritative **headless**
-verification is **ROUND2** at committed **HEAD `761a5624`**: **487 tests pass**, **58 headless
-combinations** from one build with **67/67 structural assertions PASS** and API **29/29** checks
-PASS. This is headless structural evidence — **not** human-visual or real-device proof; macOS/Linux,
-CI packaging, real OS clipboard and IME remain unverified (see Acceptance). ROUND3 has not been run
-yet. ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`) and the gate-only runs below are
-historical and do not replace this verdict; `rune/README.md` §§3/5 is the current-source CLI/API
+per-commit "tests ok / clippy clean" line in the former dated log. Per the user's **2026-12-08**
+decision ("apply all your recommendations"), the spike is **frozen** and **ROUND5 is the final
+authoritative structural evidence**: `rune/target/unified-style-check/out/ROUND5_REPORT.md`
+(agent-366, 2026-12-08 19:55–20:12). It records **562 tests (app 262 + core 299 + bench 1)**, one
+tooling release build (exit 0, exe mtime covers the final tree), **67 UI combinations** (all exit 0,
+clean stderr) and **10 CLI calls** (all exit 0) from that single build, with the **8 new
+capabilities** (regex F45/F25, F58 six-step onboarding, F10 relevance sort, F09 n-gram, F15
+benchmark capability, Cow source rendering, F61 stage-B byte backup) all functionally PASS. The
+strict verdict has two FAILs, **neither introduced by this batch**: the first-run P95 bench jitter
+(`cargo test --workspace` exit 101; rerun exit 0; subsequently fixed at HEAD `78897c98` by best-of-3
+sampling with the 300 ms ceiling unchanged) and the pre-existing F16 split-column 520×400 overflow
+already recorded in ROUND4 (rect byte-identical, contract-outside debt). ROUND4's own bulk-colour
+520 overflow was fixed in this batch and verified at zero.
+
+ROUND5 was executed at HEAD `4f9924c3`; the only later commit is `78897c98`, the test-only P95
+stabilisation above, so the **current tree HEAD is `78897c98` (159 commits on the rune-relative
+baseline)** and the ROUND5 structural evidence still describes it. This is headless structural
+evidence — **not** human-visual or real-device proof; macOS/Linux, CI packaging, real OS clipboard,
+IME, OCR and human-eye visual sign-off remain unverified (see Acceptance). ROUND2/3/4 (487 / 507 /
+529 tests), ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`) and the gate-only runs below
+are historical and do not replace this verdict; `rune/README.md` §§3/5 is the current-source CLI/API
 surface if a milestone section below still carries an older round's wording.
 
-> **Later gate-only runs (not new headless evidence):** subsequent local work raised the workspace
-> suite to **507 tests (237 app + 270 core)** with `fmt`/`clippy -D warnings`/`cargo test --workspace`
-> all exit 0 on the current tree at HEAD `761a5624`. These runs verified source/tests only; they are
-> **not** a replacement for ROUND2's 58-combination headless evidence, which remains the authoritative
-> runtime-structure verdict. ROUND3 has not been run. The older 408 (151 app + 257 core, through
-> `4957dbe1`) and ROUND37_FINAL's 360-test / 24-combination runs are historical.
+> **Gate-only ≠ headless evidence:** `fmt` / `clippy -D warnings` / `cargo test --workspace` alone
+> prove source and tests only. A bare 507/562 test count, without the one-build + 67-combination +
+> 10-CLI batch, is **not** a replacement for ROUND5's runtime-structure verdict and never implies
+> human-visual or real-device approval. The untracked `pnpm-lock.yaml` makes `npm run format:check`
+> exit 1 (environmental, not a HEAD defect); ROUND3–5 gates treat the three cargo commands as
+> authoritative.
 
 ROUND36_FINAL (agent-241, 307 tests at `97f7ba45`) with its two explicitly-not-covered items
 (density+font-size 10k frame variant, F58 onboarding overlay) and ROUND35_FINAL (273 at
@@ -55,11 +71,27 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **ROUND2 headless verification (HEAD `761a5624`; authoritative)**: **487 tests pass**, **58
-  headless combinations** from one build with **67/67 structural assertions PASS** and API **29/29**
-  checks PASS. Structural evidence only — not human-visual or real-device. ROUND3 is pending.
+- **ROUND5 headless verification (agent-366; executed at HEAD `4f9924c3`, current tree HEAD
+  `78897c98`; authoritative)**: **562 tests (262 app + 299 core + 1 bench)**; gate `fmt`=0 /
+  `clippy -D warnings`=0, first `cargo test --workspace` exit 101 on the P95 bench jitter and rerun
+  exit 0 (stabilised by best-of-3 at `78897c98`, 300 ms budget unchanged). One tooling release build
+  (exit 0, exe covers the final tree), **67 combinations** all exit 0 with clean stderr, **10 CLI**
+  calls all exit 0, **19/21 structural assertion groups PASS**, 8 new capabilities functionally
+  PASS. Two strict FAILs — the bench first-run jitter and the ROUND4-pre-existing F16 split-column
+  520×400 overflow — are not introduced by this batch. Evidence:
+  `rune/target/unified-style-check/out/ROUND5_REPORT.md`. Structural evidence only — not
+  human-visual or real-device.
+- **ROUND4 (agent-356, HEAD `028eaeee`, 529 tests / 67 combinations; historical)**: 17/19 assertion
+  groups; its new bulk-colour 520 overflow was fixed in this batch (`652e7a53`) and verified at
+  zero; the F16 split-column 520×400 overflow was already recorded as pre-existing there (§5.2,
+  rect byte-identical to ROUND5). Evidence: `rune/target/unified-style-check/out/ROUND4_REPORT.md`.
+- **ROUND3 (agent-347, HEAD `761a5624` at start / `61f47600` sealed, 507 tests / 57 combinations;
+  historical)**: gates green, 67/67 assertion groups, API 29/29, five new capabilities PASS.
+  Evidence: `rune/target/unified-style-check/out/ROUND3_REPORT.md`.
+- **ROUND2 (HEAD `761a5624`, 487 tests / 58 combinations; historical)**: 67/67 structural assertions
+  and API 29/29; superseded by ROUND5.
 - **ROUND37_FINAL unified verification (agent-266, HEAD `03255ed7`; historical, superseded by
-  ROUND2)**: all three gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **360 passed
+  ROUND5)**: all three gates green — `fmt` 0, `clippy -D warnings` 0, `cargo test --workspace` **360 passed
   (119 app + 241 core)** — one tooling release build (exit 0, 10.85 s), 24 combinations reused
   from one exe all exit 0 with 29 structural assertions PASS (viewport, `warnings=[]`, zero
   horizontal overflow, ten content types, 7 tabs, 29 nav, overlay/Ctrl+F/save-as-new, Chinese
@@ -148,11 +180,13 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 
 Latest runtime / fixture facts worth retaining:
 
-- **Authoritative full run: 307 tests (96 app + 211 core)** (agent-241 ROUND36_FINAL, HEAD
-  `97f7ba45`), three gates green; current HEAD `25267271` is 308 with one added frame-budget
-  variant test that has not had a full headless re-verification. Older totals (ROUND35_FINAL 273,
-  173, 144, 128, 118, 115, 109, 97, 94, 90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical
-  and intentionally omitted.
+- **Authoritative full run: 562 tests (262 app + 299 core + 1 bench)** (agent-366 ROUND5, executed
+  at HEAD `4f9924c3`, current tree HEAD `78897c98`): 67 combinations and 10 CLI calls from one
+  build; the strict test FAIL on the first-run P95 bench jitter (rerun PASS, then fixed by best-of-3
+  at `78897c98` with the 300 ms ceiling unchanged) and the ROUND4-pre-existing F16 split-column
+  520×400 overflow are the only two exceptions. Older totals (ROUND4 529, ROUND3 507, ROUND2 487,
+  ROUND36_FINAL 307, ROUND35_FINAL 273, 173, 144, 128, 118, 115, 109, 97, 94, 90, 83, 79, 76,
+  75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
 - **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
   absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
   regression test; `rune/target/agent12-longpath/` holds the post-fix snap + tree.
@@ -322,8 +356,8 @@ json|csv|text [--favorite] [--kind <kind>]` routed through
   draft editor is `State::begin_title_edit()` / `State::cancel_title_edit()` /
   `State::save_title_edit()` (`app/detail.rs`), with the `m5-title-rename` / `m5-title-editor`
   controls (`view/ui_detail/editors.rs`), offered only on the writable preview store — the released
-  DB stays read-only per ADR-06. Save-as-new is still missing as of the authoritative ROUND36_FINAL
-  verdict, so F28 remains `degraded` there.
+  DB stays read-only per ADR-06. Save-as-new was still missing at the historical ROUND36_FINAL
+  verdict, so F28 remained `degraded` there.
 - **Round-37 in-flight write-path capabilities (uncommitted working tree; no runtime verification).**
   `git status` shows these as uncommitted tracked/untracked changes; they are **not** in the
   307-test ROUND36_FINAL verdict: **F60 import** (`WriteStore::import_json` /
@@ -451,8 +485,8 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   preview now defaults to `Ctrl+Alt+Shift+C` with a `CLIPBOARD_RUNE_SHORTCUT` env override — a
   normal desktop smoke run logged `[m4] global shortcut registered` and stayed alive.
 - **F63/F64 headless side doors (degraded, not equivalent).** Both run **before** GUI/window/tray/
-  shortcut/single-instance setup and are documented in `rune/README.md` §§3/5. At the authoritative
-  HEAD `97f7ba45` the `--cli` subset prints the **release-aligned** format: `list`/`search` produce
+  shortcut/single-instance setup and are documented in `rune/README.md` §§3/5. At the historical
+  ROUND36_FINAL HEAD `97f7ba45` the `--cli` subset printed the **release-aligned** format: `list`/`search` produce
   `[id] title - text` (text truncated to 80 chars, `cli.rs:261-305`) and `stats` produces
   `total clipboard items: N` via `HistoryReader::item_count` (`cli.rs:279-291`); ROUND35_FINAL ran
   both against an isolated fixture and asserted 4/4 output checks (`ROUND35_FINAL_REPORT.md` §5).
@@ -463,22 +497,23 @@ shows the 100 most-recent rows in a scrollable list with click-to-copy.
   Bearer token comes from `CLIPBOARD_RUNE_API_TOKEN` (env first) or the preview store key
   `api.token`; `api.port` in the same store fixes the bind (no env override). `rune/README.md` §5
   carries the current-source contract. All routes still fail closed on loopback `Host`/anti-`Origin`,
-  and write routes answer 403 without the ADR-06 gate. F64's Bearer gate is committed and ROUND2
-  verified the API at 29/29; this paragraph claims no live process-level check.
-  **Round-37 in-flight CLI/API additions (uncommitted working tree; no runtime verification).**
-  `git status` shows these as uncommitted; they are **not** in the 307-test ROUND36_FINAL verdict:
-  `import <path> [--format json|csv]` (`cli.rs:69-86,301-318,625-651`, UTs `:909-960`) and
-  `backup-create` / `backup-inspect` (`cli.rs:320-353,653-674`, UTs `:962-997`). `backup-create`
-  writes only an **F61 metadata-only snapshot** (`clipboard-core/src/backup.rs:31-58`) — no image/file
-  resource bytes and **not restorable**; `backup-inspect` only validates metadata. Both are source
-  - UTs only, do not claim verified. The `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` env (committed at
-    `5d009641`) is parsed by `parse_tz_offset_minutes()` (`main.rs`) and injected into date-phrase
-    search via `State::refresh()` (`app/history.rs`), but got no dedicated headless runtime check.
-    **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite` is
-    driven by `HistoryFilterKind::Favorite` (`main.rs`) and rendered by
-    `view/filter.rs::filter_toolbar()`; `State::refresh()` (`app/history.rs`) narrows the list across
-    all storage kinds via the `favorite_only` parameter. ROUND35_FINAL verified the tab and
-    favorite-row star keys structurally (19-combination batch).
+  and write routes answer 403 without the ADR-06 gate. F64's Bearer gate is committed; API 29/29 was
+  verified in ROUND2/ROUND3 (historical — ROUND5 did not re-run the API matrix, only the 10 CLI
+  calls); this paragraph claims no live process-level check.
+  **Round-37 CLI/API additions (now committed; ROUND5 CLI-verified).** `import <path>
+[--format json|csv]` and `backup-create` / `backup-inspect` are in the current tree and covered by
+  ROUND5's 10-call CLI batch (import→export round-trip 3/3, `backup_kind: metadata-only,
+item_count: 3`). `backup-create` writes only an **F61 stage-A metadata-only snapshot**
+  (`clipboard-core/src/backup.rs`) — no image/file resource bytes and **not restorable**;
+  `backup-inspect` only validates metadata. F61 stage B (`create_backup_zip` + 13 UTs) has no CLI/GUI
+  entry — stage C/D are not done. The `CLIPBOARD_RUNE_TZ_OFFSET_MINUTES` env (committed at
+  `5d009641`) is parsed by `parse_tz_offset_minutes()` (`main.rs`) and injected into date-phrase
+  search via `State::refresh()` (`app/history.rs`), but got no dedicated headless runtime check.
+  **Committed at `cfed9726` (F26 Favorite filter):** a 7th filter tab `m1-filter-Favorite` is
+  driven by `HistoryFilterKind::Favorite` (`main.rs`) and rendered by
+  `view/filter.rs::filter_toolbar()`; `State::refresh()` (`app/history.rs`) narrows the list across
+  all storage kinds via the `favorite_only` parameter. ROUND35_FINAL verified the tab and
+  favorite-row star keys structurally (19-combination batch).
 
 **Unverified.** Tray icon activation: `Shell_NotifyIconW` error 5 under the sandbox; windows are
 opened via tray menu in code, but that click path needs a normal desktop session. Login item is
@@ -715,18 +750,29 @@ still need explicit user confirmation. **Conclusion: the Rune preview is a spike
 replacement** — "full rune_adaptor" is far from complete, and this matrix is the honest basis for
 deciding whether to continue or archive.
 
-### Freeze decision (2026-12-06)
+ROUND5 does **not** re-judge this matrix: its 8 new-capability PASS results are functional/structural
+evidence only, not an equivalence sign-off. F15 stays `unverified`, F10/F09 stay `degraded` (no
+equivalent upgrade), F61 stage C/D (CLI/GUI byte-backup entry points) remain undone, and the external
+C-class conditions are not closed.
 
-Per the user's A choice recorded in [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md),
-the Rune preview is **frozen as a spike — not a shipping replacement**; no further work toward 2.0
-delivery is claimed. The authoritative headless validation is **ROUND2** at committed
-**HEAD `761a5624`**: **487 tests pass**, 58 combinations with **67/67 structural tree assertions
-PASS** and API **29/29** checks PASS; ROUND3 is pending. ROUND37_FINAL (360 tests, 24 combinations
-at `03255ed7`) remains historical evidence only; its single `npm run format:check` exit 1 was caused
-by the untracked `pnpm-lock.yaml`, not HEAD code.
-Ctrl+1..5 is being reassigned to the released app's quick-copy semantics in `main.rs` by agent-267 —
-**decided, pending commit** at this HEAD; do not read the freeze baseline as already carrying that
-change. The 10/44/21/6 equivalence split above is unchanged by the freeze: CI/packaging credentials,
-real-hardware platforms, IME, OCR and human-eye visual sign-off remain `unverified`/`missing`, and
-headless structural evidence must not be read as visual or real-device approval. ADR-05/06 keep the
-preview out of the release line.
+### Freeze decision (2026-12-08)
+
+Per the user's 2026-12-08 decision ("apply all your recommendations"), the Rune preview is
+**frozen as a spike — not a shipping replacement**; no further work toward 2.0 delivery is claimed.
+The original A choice is recorded in
+[`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md); the locally closable items
+were exhausted by ROUND5. **ROUND5 is the final authoritative structural evidence**
+(`rune/target/unified-style-check/out/ROUND5_REPORT.md`): 562 tests, one build, 67 combinations,
+10 CLI calls, 8 new capabilities functionally PASS. Its only two strict FAILs are the bench
+first-run jitter (rerun green, then fixed by best-of-3 at HEAD `78897c98` with the 300 ms ceiling
+unchanged) and the ROUND4-pre-existing F16 split-column 520×400 overflow (contract-outside debt,
+rect byte-identical). ROUND1–4, including ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`),
+remain historical only; the untracked `pnpm-lock.yaml` caused an environmental
+`npm run format:check` exit 1, not a HEAD defect.
+Ctrl+1..9 quick-copy now follows the released app's semantics in `app/input.rs` (committed after the
+older freeze wording); ROUND5's keyboard batch does not enumerate Ctrl+1..9, so no extra claim is
+made. The 10/44/21/6 equivalence split above is a historical snapshot and is not re-judged by
+ROUND5: CI/packaging credentials, real-hardware platforms, IME, OCR and human-eye visual sign-off
+remain `unverified`/`missing`; F15 stays `unverified`, F10/F09 stay `degraded`, F61 stage C/D are
+not done, and the external C-class conditions are not closed. Headless structural evidence must not
+be read as visual or real-device approval. ADR-05/06 keep the preview out of the release line.
