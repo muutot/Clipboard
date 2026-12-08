@@ -20,6 +20,7 @@ pub mod logging;
 pub mod ocr;
 pub mod ocr_queue;
 pub mod paths;
+pub mod perf;
 pub mod platform;
 #[cfg(test)]
 pub mod platform_matrix;
