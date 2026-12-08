@@ -111,6 +111,42 @@ pub fn current_release_target() -> Option<&'static str> {
     }
 }
 
+/// Pure LANGID → primary subtag mapping (the FFI wrapper below is the only OS-dependent part).
+/// Windows LANGIDs are `primary | (sub << 10)` (winnt.h `LANGIDFROMLCID`), so masking the low ten
+/// bits covers every zh/en locale variant (zh-CN 0x0804, zh-TW 0x0404, en-US 0x0409, en-GB 0x0809, …).
+#[cfg(any(target_os = "windows", test))]
+fn ui_language_from_langid(lang_id: u16) -> Option<&'static str> {
+    const LANGID_PRIMARY_MASK: u16 = 0x03FF;
+    const LANG_CHINESE: u16 = 0x0004;
+    const LANG_ENGLISH: u16 = 0x0009;
+    match lang_id & LANGID_PRIMARY_MASK {
+        LANG_CHINESE => Some("zh"),
+        LANG_ENGLISH => Some("en"),
+        _ => None,
+    }
+}
+
+/// F56: Windows UI language as a primary BCP-47 subtag (`"zh"` / `"en"`), or `None` when the OS
+/// hint is unavailable or neither Chinese nor English. Uses `GetUserDefaultUILanguage` (user32),
+/// which — unlike `LANG`/`LC_ALL` — is actually set on a stock Chinese Windows (verified on this
+/// host: no locale env vars, UI culture `zh-CN`, OSLanguage 2052). FFI is confined to this crate:
+/// `clipboard-app` has `#![forbid(unsafe_code)]` and calls only this safe wrapper.
+#[cfg(target_os = "windows")]
+pub fn ui_language_hint() -> Option<&'static str> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    ui_language_from_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
+/// Non-Windows targets currently have no OS-locale probe in this preview; the caller falls back
+/// to its env keys / English default.
+#[cfg(not(target_os = "windows"))]
+pub fn ui_language_hint() -> Option<&'static str> {
+    None
+}
+
 /// F30 quick-paste target: the window that was in the foreground when the user summoned the
 /// preview. Enter copies the selected detail text and, on Windows, synthesizes Ctrl+V into this
 /// window so the text lands in the app the user came from. The owning process id is captured at
@@ -172,6 +208,7 @@ pub fn should_switch_focus(target: QuickPasteTarget, current_foreground: isize) 
 /// concept). The OS call is confined to this crate; callers stay `unsafe_code`-free.
 #[cfg(target_os = "windows")]
 pub fn foreground_window_handle() -> Option<isize> {
+    #[link(name = "user32")]
     unsafe extern "system" {
         fn GetForegroundWindow() -> isize;
     }
@@ -189,6 +226,7 @@ pub fn foreground_window_handle() -> Option<isize> {
 /// capture time and to prove the HWND was not recycled before injecting input.
 #[cfg(target_os = "windows")]
 pub fn window_process_id(handle: isize) -> u32 {
+    #[link(name = "user32")]
     unsafe extern "system" {
         fn GetWindowThreadProcessId(window: isize, process_id: *mut u32) -> u32;
     }
@@ -222,6 +260,7 @@ pub fn restore_window_and_paste(target: QuickPasteTarget) -> Result<(), String> 
     const VK_CONTROL: u8 = 0x11;
     const VK_V: u8 = 0x56;
 
+    #[link(name = "user32")]
     unsafe extern "system" {
         fn IsWindow(window: isize) -> i32;
         fn IsIconic(window: isize) -> i32;
@@ -305,6 +344,25 @@ pub fn restore_window_and_paste(_target: QuickPasteTarget) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F56: real Windows LANGID values map to the primary subtag; unrelated languages stay
+    /// `None` so the app falls back to its env keys / English.
+    #[test]
+    fn ui_language_from_langid_maps_zh_en_variants_and_rejects_others() {
+        for lang_id in [0x0004, 0x0804, 0x0404, 0x0C04] {
+            assert_eq!(ui_language_from_langid(lang_id), Some("zh"), "{lang_id:#x}");
+        }
+        for lang_id in [0x0009, 0x0409, 0x0809, 0x0C09] {
+            assert_eq!(ui_language_from_langid(lang_id), Some("en"), "{lang_id:#x}");
+        }
+        for lang_id in [0x0000, 0x0007, 0x0407, 0x0411] {
+            assert_eq!(ui_language_from_langid(lang_id), None, "{lang_id:#x}");
+        }
+        // The wrapper agrees with the pure mapping on the actual host when there is a hint.
+        if let Some(hint) = ui_language_hint() {
+            assert!(matches!(hint, "zh" | "en"));
+        }
+    }
 
     #[test]
     fn current_platform_declares_all_core_capabilities() {

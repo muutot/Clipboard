@@ -7,10 +7,14 @@
 //!
 //! It deliberately does **not** mirror the write side (`repair_database` -> `VACUUM INTO`
 //! backup refresh, quarantine/rename, search-index reset). Those mutate files and belong to the
-//! released app, not to UI-independent core. Every public function either takes a caller-owned
-//! `Connection` or opens one file strictly read-only; all issue only read-only SQLite statements
-//! and never write a database file. Callers must still pass a preview database: the released
-//! database must never be handed to this module for writing, and this module never writes at all.
+//! released app, not to UI-independent core. Every read-only function below either takes a
+//! caller-owned `Connection` or opens one file strictly read-only, and issues only read-only
+//! SQLite statements.
+//!
+//! The one exception is [`repair_preview_database`]: a narrow, preview-only write helper that
+//! opens the caller-supplied file read-write and runs three conservative SQL cleanups in a single
+//! transaction. It never VACUUMs, never rebuilds an FTS index, and never touches a released
+//! database — the caller must pass a preview path and enforce that with the app's ADR-06 gate.
 
 use std::path::Path;
 
@@ -255,6 +259,135 @@ pub fn check_integrity_detail(conn: &Connection) -> Result<IntegrityDetail, Repa
     })
 }
 
+/// Counts from one conservative, preview-only repair pass.
+///
+/// Only three narrow SQL fixes run; see [`repair_preview_database`]. Anything the helper cannot
+/// decide safely (a duplicate row group) is left intact and reported as zero removed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepairReport {
+    /// `item_tags` rows whose `item_id` has no matching `clipboard_items.id`, deleted.
+    pub orphan_tags_removed: usize,
+    /// Redundant `clipboard_items` rows removed from duplicate-hash groups. Always `0` on a
+    /// schema with `UNIQUE(kind, content_hash)` and on any group that cannot be resolved safely.
+    pub duplicate_rows_removed: usize,
+    /// Rows whose `metadata_json` was non-NULL but invalid JSON, set to NULL (rows kept).
+    pub malformed_metadata_cleared: usize,
+}
+
+/// Opens `path` read-write and runs three conservative cleanups in **one transaction**:
+///
+/// 1. delete `item_tags` rows whose `item_id` no longer exists in `clipboard_items`;
+/// 2. remove redundant `clipboard_items` rows from duplicate `content_hash` groups, keeping the
+///    most recently used row — but only when the whole group is unambiguous (see below);
+/// 3. set invalid, non-NULL `metadata_json` to NULL without deleting any row.
+///
+/// # Caller contract (ADR-06)
+///
+/// This function **writes**. The caller must supply a *preview* database path and must enforce
+/// that with the app's `ensure_writable` gate; the released database must never reach here. A
+/// missing file is reported as a SQLite open failure and is never created (no `CREATE` flag).
+/// No `VACUUM`, no FTS rebuild, and no released-database write is ever performed.
+///
+/// # Duplicate-hash caution
+///
+/// The released schema declares `UNIQUE(kind, content_hash)`, so a legitimate repeated hash is a
+/// cross-kind collision (e.g. the same text stored once as `text` and once as `link`) and both
+/// rows are meaningful. This helper therefore removes a row only from a group that is *entirely*
+/// duplicate (`kind`, `text_content`, `resource_path` and `size_bytes` all identical) and has a
+/// clear newest `last_used_at_ms`; every other duplicate group is left untouched and reported only
+/// by the read-side checker. This keeps data loss impossible for the common collision case.
+///
+/// Every statement is guarded by table/column existence checks, so a legacy profile missing a
+/// table or column degrades to "nothing to do" for that step. Any error rolls the whole transaction
+/// back.
+pub fn repair_preview_database(path: &Path) -> Result<RepairReport, RepairError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut connection = Connection::open_with_flags(path, flags)?;
+    // Wait for a concurrent writer instead of failing instantly with SQLITE_BUSY, matching the
+    // read guard in `open_read_only_guarded`. `query_only` stays OFF: this helper is the deliberate
+    // preview-only write exception.
+    connection.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    repair_preview_connection(&mut connection)
+}
+
+/// Runs the repair statements on an already-open read-write `conn`. Split out so the UTs can drive
+/// the exact SQL against an in-memory database without a file-scratch fixture.
+fn repair_preview_connection(conn: &mut Connection) -> Result<RepairReport, RepairError> {
+    let has_items = has_table(conn, "clipboard_items")?;
+    let has_hash = has_column(conn, "content_hash")?;
+    let has_metadata = has_column(conn, "metadata_json")?;
+    let has_tag_tables = has_table(conn, "item_tags")?;
+    let has_last_used = has_column(conn, "last_used_at_ms")?;
+    let has_kind = has_column(conn, "kind")?;
+    let has_text = has_column(conn, "text_content")?;
+    let has_resource = has_column(conn, "resource_path")?;
+    let has_size = has_column(conn, "size_bytes")?;
+
+    let transaction = conn.transaction()?;
+    let mut report = RepairReport::default();
+
+    // 1. Orphan tag associations. Only when both tables exist.
+    if has_items && has_tag_tables {
+        report.orphan_tags_removed = transaction.execute(
+            "DELETE FROM item_tags
+              WHERE NOT EXISTS (
+                SELECT 1 FROM clipboard_items WHERE clipboard_items.id = item_tags.item_id
+              )",
+            [],
+        )?;
+    }
+
+    // 2. Duplicate hashes. The released schema uses UNIQUE(kind, content_hash), so a repeated hash
+    //    is normally a legitimate cross-kind collision and must be kept. Delete only from groups
+    //    that are fully identical in every content column AND have a unique newest row. `id` is a
+    //    deterministic tie-breaker; rowid is deliberately avoided (WITH WITHOUT ROWID tables).
+    if has_items && has_hash && has_kind && has_text && has_resource && has_size && has_last_used {
+        report.duplicate_rows_removed = transaction.execute(
+            "DELETE FROM clipboard_items
+              WHERE id IN (
+                SELECT keep_row.id FROM (
+                  SELECT id, content_hash,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY content_hash
+                           ORDER BY last_used_at_ms DESC, id DESC
+                         ) AS rn
+                    FROM clipboard_items dup
+                   WHERE content_hash IS NOT NULL AND content_hash <> ''
+                     AND NOT EXISTS (
+                       SELECT 1 FROM clipboard_items peer
+                        WHERE peer.content_hash = dup.content_hash
+                          AND peer.id <> dup.id
+                          AND (peer.kind <> dup.kind
+                               OR peer.text_content IS NOT dup.text_content
+                               OR peer.resource_path IS NOT dup.resource_path
+                               OR peer.size_bytes <> dup.size_bytes)
+                     )
+                ) AS keep_row
+                JOIN (
+                  SELECT content_hash, COUNT(*) AS n
+                    FROM clipboard_items
+                   WHERE content_hash IS NOT NULL AND content_hash <> ''
+                   GROUP BY content_hash HAVING COUNT(*) > 1
+                ) AS groups ON groups.content_hash = keep_row.content_hash
+                WHERE keep_row.rn > 1
+              )",
+            [],
+        )?;
+    }
+
+    // 3. Malformed metadata_json: clear the cell, never the row.
+    if has_items && has_metadata {
+        report.malformed_metadata_cleared = transaction.execute(
+            "UPDATE clipboard_items SET metadata_json = NULL
+              WHERE metadata_json IS NOT NULL AND NOT json_valid(metadata_json)",
+            [],
+        )?;
+    }
+
+    transaction.commit()?;
+    Ok(report)
+}
+
 /// Outcome of an FTS reindex request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReindexOutcome {
@@ -305,9 +438,9 @@ fn quote_identifier(name: &str) -> String {
 mod tests {
     use super::{
         DuplicateHashCounts, IntegrityDetail, IntegrityReport, OrphanTagCounts, ReindexOutcome,
-        check_duplicate_hashes, check_integrity, check_integrity_detail, check_integrity_file,
-        check_integrity_file_with_detail, check_malformed_metadata_json, check_orphan_tags,
-        reindex_fts, report_from_messages,
+        RepairReport, check_duplicate_hashes, check_integrity, check_integrity_detail,
+        check_integrity_file, check_integrity_file_with_detail, check_malformed_metadata_json,
+        check_orphan_tags, reindex_fts, repair_preview_database, report_from_messages,
     };
     use rusqlite::Connection;
 
@@ -608,6 +741,143 @@ mod tests {
             }
         );
         assert_eq!(detail, IntegrityDetail::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A dirty scratch database is repaired in one pass: orphan tag rows are deleted, the fully
+    /// duplicated row is dropped while the newest copy survives, and invalid `metadata_json` is
+    /// cleared without deleting the row. Re-checking with the read-only helpers reports zero.
+    #[test]
+    fn repair_preview_database_cleans_dirty_data_and_rechecks_clean() {
+        let dir = crate::test_support::scratch("repair-preview-dirty");
+        let path = dir.join("dirty.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clipboard_items (
+                     id TEXT PRIMARY KEY, kind TEXT NOT NULL, content_hash TEXT,
+                     text_content TEXT, resource_path TEXT, size_bytes INTEGER NOT NULL DEFAULT 0,
+                     last_used_at_ms INTEGER, metadata_json TEXT DEFAULT '{}');
+                 CREATE TABLE tags (name TEXT PRIMARY KEY);
+                 CREATE TABLE item_tags (item_id TEXT NOT NULL, tag TEXT NOT NULL,
+                                         PRIMARY KEY (item_id, tag));
+                 INSERT INTO clipboard_items
+                     (id, kind, content_hash, text_content, last_used_at_ms, metadata_json)
+                 VALUES
+                     ('keep', 'text', 'dup', 'same', 100, '{bad json'),
+                     ('old',  'text', 'dup', 'same',  50, '{}'),
+                     ('live', 'text', 'ok',  'healthy', 200, '{}');
+                 INSERT INTO tags (name) VALUES ('work');
+                 INSERT INTO item_tags (item_id, tag) VALUES
+                     ('live', 'work'), ('ghost', 'orphan');",
+            )
+            .unwrap();
+        }
+
+        let report = repair_preview_database(&path).expect("repair succeeds");
+        assert_eq!(
+            report,
+            RepairReport {
+                orphan_tags_removed: 1,
+                duplicate_rows_removed: 1,
+                malformed_metadata_cleared: 1,
+            }
+        );
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            let ids: Vec<String> = {
+                let mut statement = conn
+                    .prepare("SELECT id FROM clipboard_items ORDER BY id")
+                    .unwrap();
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(ids, vec!["keep".to_owned(), "live".to_owned()]);
+            let metadata: Option<String> = conn
+                .query_row(
+                    "SELECT metadata_json FROM clipboard_items WHERE id = 'keep'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(metadata, None, "invalid metadata was cleared, not dropped");
+            let tags: Vec<String> = {
+                let mut statement = conn
+                    .prepare("SELECT item_id FROM item_tags ORDER BY item_id")
+                    .unwrap();
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(tags, vec!["live".to_owned()]);
+            assert_eq!(
+                check_integrity_detail(&conn).unwrap(),
+                IntegrityDetail::default()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A legitimate cross-kind hash collision (same hash, different `kind`) must be preserved:
+    /// removing either row would lose a distinct representation. Only the orphan/metadata fixes
+    /// apply; `duplicate_rows_removed` stays zero.
+    #[test]
+    fn repair_preview_database_preserves_cross_kind_hash_collisions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clipboard_items (
+                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, content_hash TEXT,
+                 text_content TEXT, resource_path TEXT, size_bytes INTEGER NOT NULL DEFAULT 0,
+                 last_used_at_ms INTEGER, metadata_json TEXT DEFAULT '{}');
+             INSERT INTO clipboard_items (id, kind, content_hash, text_content, last_used_at_ms)
+             VALUES ('a', 'text', 'same', 'body', 100), ('b', 'link', 'same', 'body', 200);",
+        )
+        .unwrap();
+
+        let report = super::repair_preview_connection(&mut conn).unwrap();
+        assert_eq!(
+            report,
+            RepairReport::default(),
+            "cross-kind collision is legitimate; no row is deleted"
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clipboard_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2, "both representations survive");
+    }
+
+    /// A legacy profile missing tag tables, `content_hash` and `metadata_json` degrades to a
+    /// no-op instead of failing with "no such table/column". An empty database is still healthy.
+    #[test]
+    fn repair_preview_database_is_a_noop_on_a_legacy_schema() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE clipboard_items (id TEXT PRIMARY KEY);")
+            .unwrap();
+        assert_eq!(
+            super::repair_preview_connection(&mut conn).unwrap(),
+            RepairReport::default()
+        );
+        assert!(check_integrity(&conn).unwrap().ok);
+    }
+
+    /// A malformed database file must fail the repair without ever creating a file: the open uses
+    /// READ_WRITE without CREATE, so a missing path is a SQLite error.
+    #[test]
+    fn repair_preview_database_never_creates_a_missing_file() {
+        let dir = crate::test_support::scratch("repair-preview-missing");
+        let path = dir.join("absent.sqlite3");
+        assert!(!path.exists());
+        assert!(matches!(
+            repair_preview_database(&path),
+            Err(super::RepairError::Sqlite(_))
+        ));
+        assert!(!path.exists(), "repair must not materialize a new database");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

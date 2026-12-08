@@ -345,6 +345,19 @@ impl HistoryReader {
         } else {
             "0"
         };
+        // Raw bodies travel beside the booleans so callers can clean rich text to plain text.
+        // Legacy profiles without the columns yield SQL NULL -> `None`, with zero fallback: the
+        // existing `has_html`/`has_rtf` classification above is unchanged.
+        let html_body_expr = if has_html_column {
+            "html_content"
+        } else {
+            "NULL"
+        };
+        let rtf_body_expr = if has_rtf_column {
+            "rtf_content"
+        } else {
+            "NULL"
+        };
         let metadata_expr = if has_metadata_column {
             "metadata_json"
         } else {
@@ -361,7 +374,8 @@ impl HistoryReader {
             "SELECT COALESCE(title, ''), text_content, COALESCE(source_app, ''),
                     COALESCE(created_at_ms, 0), COALESCE(last_used_at_ms, 0),
                     COALESCE(kind, 'text'), COALESCE(resource_path, ''),
-                    {html_expr}, {rtf_expr}, {metadata_expr}, {size_expr}
+                    {html_expr}, {rtf_expr}, {metadata_expr}, {size_expr},
+                    {html_body_expr}, {rtf_body_expr}
              FROM clipboard_items WHERE id = ?1 AND deleted = 0"
         );
         self.connection
@@ -378,6 +392,8 @@ impl HistoryReader {
                     has_rtf: row.get::<_, i32>(8)? != 0,
                     metadata_json: row.get::<_, Option<String>>(9)?,
                     size_bytes: row.get::<_, i64>(10)?,
+                    html_body: row.get::<_, Option<String>>(11)?,
+                    rtf_body: row.get::<_, Option<String>>(12)?,
                 })
             })
             .optional()
@@ -418,6 +434,10 @@ pub struct HistoryDetail {
     /// Rich formats available on this row. False on legacy profiles without those columns.
     pub has_html: bool,
     pub has_rtf: bool,
+    /// Raw rich payloads for plain-text cleaning (`crate::html`). `None` when the profile has no
+    /// such column or the row stores no payload; `has_html`/`has_rtf` remain the presence flags.
+    pub html_body: Option<String>,
+    pub rtf_body: Option<String>,
     /// Raw metadata blob; parsed into file entries by `crate::file_entries`.
     pub metadata_json: Option<String>,
     /// Byte size of the stored payload (0 on legacy rows without the column).
@@ -823,6 +843,59 @@ mod tests {
                 .to_path_buf(),
             connection,
         )
+    }
+
+    #[test]
+    fn detail_returns_rich_bodies_and_falls_back_to_none_on_legacy_schema() {
+        let (root, connection) =
+            fixture("detail-rich", &[("rich", "Rich", "plain body", 300, false)]);
+
+        // Legacy profile: no html/rtf columns at all. Detail must still open with zero fallback.
+        let reader = HistoryReader::open(&root).expect("open legacy read-only");
+        let legacy = reader
+            .detail("rich")
+            .expect("legacy detail")
+            .expect("row exists");
+        assert!(!legacy.has_html && !legacy.has_rtf);
+        assert!(legacy.html_body.is_none() && legacy.rtf_body.is_none());
+        drop(reader);
+
+        // Current profile: add the two columns and store raw payloads on the same row.
+        connection
+            .execute_batch(
+                "ALTER TABLE clipboard_items ADD COLUMN html_content TEXT;
+                 ALTER TABLE clipboard_items ADD COLUMN rtf_content TEXT;",
+            )
+            .expect("add rich columns");
+        connection
+            .execute(
+                "UPDATE clipboard_items SET html_content = ?1, rtf_content = ?2 WHERE id = 'rich'",
+                rusqlite::params!["<p>Hello <b>rich</b></p>", r"{\rtf1 Hello rich}"],
+            )
+            .expect("store rich payloads");
+        let reader = HistoryReader::open(&root).expect("reopen read-only");
+        let detail = reader.detail("rich").expect("detail").expect("row exists");
+        assert!(detail.has_html && detail.has_rtf);
+        assert_eq!(
+            detail.html_body.as_deref(),
+            Some("<p>Hello <b>rich</b></p>")
+        );
+        assert_eq!(detail.rtf_body.as_deref(), Some(r"{\rtf1 Hello rich}"));
+        assert_eq!(detail.text, "plain body", "text is the stored plain body");
+        drop(reader);
+
+        // NULL payload: presence flags stay false and bodies stay None (malformed/empty input).
+        connection
+            .execute(
+                "UPDATE clipboard_items SET html_content = NULL, rtf_content = NULL WHERE id = 'rich'",
+                [],
+            )
+            .expect("clear rich payloads");
+        let reader = HistoryReader::open(&root).expect("reopen after clear");
+        let cleared = reader.detail("rich").expect("detail").expect("row exists");
+        assert!(!cleared.has_html && !cleared.has_rtf);
+        assert!(cleared.html_body.is_none() && cleared.rtf_body.is_none());
+        drop(connection);
     }
 
     #[test]

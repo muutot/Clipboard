@@ -123,6 +123,99 @@ impl WriteStore {
         Ok(WriteOutcome { id, inserted })
     }
 
+    /// Stores text plus optional raw rich payloads and returns the surviving row id.
+    ///
+    /// The content hash still comes from `text` alone, so dedup stays on
+    /// `UNIQUE(kind, content_hash)` exactly as [`Self::capture`] does: the same plain text copied
+    /// with different formatting resolves to one row. On conflict the rich columns are
+    /// **overwritten** (like `text_content`), so a later capture refreshes the stored payload.
+    /// Callers with no rich payload should still use [`Self::capture`]; passing `None` for both
+    /// here writes SQL NULLs, which is correct but needlessly touches the rich columns and — on a
+    /// dedup hit — clears any payload a previous `capture_rich` stored.
+    pub fn capture_rich(
+        &self,
+        text: &str,
+        html: Option<&str>,
+        rtf: Option<&str>,
+        source_app: &str,
+        is_link: bool,
+    ) -> Result<WriteOutcome, WriteError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(WriteError::Invalid("empty text".into()));
+        }
+        let kind = if is_link { "link" } else { "text" };
+        let hash = content_hash(text);
+        let now = now_ms();
+        let id = format!("{kind}-{hash}");
+        let title = text.chars().take(80).collect::<String>();
+
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let previous: Option<(i64, i64)> = transaction
+            .query_row(
+                "SELECT created_at_ms, COALESCE(last_used_at_ms, created_at_ms)
+                  FROM clipboard_items WHERE kind = ?1 AND content_hash = ?2",
+                params![kind, hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let inserted = previous.is_none();
+
+        // Same reuse semantics as `capture` (custom title kept, creation frozen, newer capture
+        // recorded as usage). The only difference is the two rich columns: written on INSERT and
+        // refreshed on conflict, so a recapture with new formatting updates the stored payload.
+        transaction
+            .execute(
+                "INSERT INTO clipboard_items
+                    (id, kind, title, text_content, html_content, rtf_content, content_hash,
+                     source_app, size_bytes, created_at_ms, last_used_at_ms, is_favorite, deleted,
+                     metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, '{}')
+                 ON CONFLICT(kind, content_hash) DO UPDATE SET
+                     title = CASE
+                         WHEN json_valid(clipboard_items.metadata_json)
+                              AND json_extract(clipboard_items.metadata_json, '$.customTitle') = 1
+                         THEN clipboard_items.title ELSE excluded.title END,
+                     text_content = excluded.text_content,
+                     html_content = excluded.html_content,
+                     rtf_content = excluded.rtf_content,
+                     source_app = excluded.source_app,
+                     size_bytes = excluded.size_bytes,
+                     created_at_ms = clipboard_items.created_at_ms,
+                     last_used_at_ms = MAX(
+                         COALESCE(clipboard_items.last_used_at_ms, excluded.created_at_ms),
+                         excluded.created_at_ms
+                     ),
+                     is_favorite = MAX(clipboard_items.is_favorite, excluded.is_favorite),
+                     deleted = 0,
+                     deleted_at_ms = NULL",
+                params![
+                    id,
+                    kind,
+                    title,
+                    text,
+                    html,
+                    rtf,
+                    hash,
+                    source_app,
+                    text.len() as i64,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+
+        debug_assert!(previous.is_none_or(|(created, _)| created <= now));
+        Ok(WriteOutcome { id, inserted })
+    }
+
     pub fn set_favorite(&self, id: &str, favorite: bool) -> Result<(), WriteError> {
         self.exists(id)?;
         self.conn()
@@ -405,6 +498,102 @@ mod tests {
         );
         assert_eq!(second.id, first.id);
         assert_eq!(store.list_live().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn capture_rich_writes_all_three_columns_and_falls_back_to_plain_text() {
+        let (_root, store) = store("capture-rich");
+        let outcome = store
+            .capture_rich(
+                "hello rich",
+                Some("<p>hello <b>rich</b></p>"),
+                Some(r"{\rtf1 hello rich}"),
+                "test",
+                false,
+            )
+            .expect("rich capture");
+        assert!(outcome.inserted);
+        let (text, html, rtf): (String, Option<String>, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT text_content, html_content, rtf_content FROM clipboard_items WHERE id = ?1",
+                [&outcome.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read rich columns");
+        assert_eq!(text, "hello rich");
+        assert_eq!(html.as_deref(), Some("<p>hello <b>rich</b></p>"));
+        assert_eq!(rtf.as_deref(), Some(r"{\rtf1 hello rich}"));
+
+        // No rich payload: SQL NULLs, text still stored and hash still text-based.
+        let plain = store
+            .capture_rich("plain body", None, None, "test", false)
+            .expect("plain capture");
+        let (text, html, rtf): (String, Option<String>, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT text_content, html_content, rtf_content FROM clipboard_items WHERE id = ?1",
+                [&plain.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read plain columns");
+        assert_eq!(text, "plain body");
+        assert!(
+            html.is_none() && rtf.is_none(),
+            "rich columns fall back to NULL"
+        );
+        assert_eq!(plain.id, format!("text-{}", content_hash("plain body")));
+    }
+
+    #[test]
+    fn capture_rich_dedups_on_text_and_overwrites_rich_columns() {
+        let (_root, store) = store("capture-rich-dedup");
+        let first = store
+            .capture_rich("shared text", Some("<i>old</i>"), None, "test", false)
+            .expect("first capture");
+        assert!(first.inserted);
+        let second = store
+            .capture_rich(
+                "shared text",
+                Some("<b>new</b>"),
+                Some(r"{\rtf1 new}"),
+                "test",
+                false,
+            )
+            .expect("second capture");
+        assert!(!second.inserted, "text-based hash must dedup");
+        assert_eq!(second.id, first.id);
+        assert_eq!(store.list_live().expect("list").len(), 1);
+        let (html, rtf): (Option<String>, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT html_content, rtf_content FROM clipboard_items WHERE id = ?1",
+                [&first.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read overwritten columns");
+        assert_eq!(
+            html.as_deref(),
+            Some("<b>new</b>"),
+            "rich payload refreshed"
+        );
+        assert_eq!(rtf.as_deref(), Some(r"{\rtf1 new}"));
+        // Recapturing the same text with no payload clears the rich columns (documented above).
+        store
+            .capture_rich("shared text", None, None, "test", false)
+            .expect("clear capture");
+        let (html, rtf): (Option<String>, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT html_content, rtf_content FROM clipboard_items WHERE id = ?1",
+                [&first.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read cleared columns");
+        assert!(
+            html.is_none() && rtf.is_none(),
+            "recapture with None clears"
+        );
     }
 
     #[test]
