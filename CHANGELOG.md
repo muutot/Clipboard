@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.8.6 (2026-12-08)
+
+### ✨ Features
+
+- **settings**: add configurable ocr idle release threshold (fccc1b45)
+
+### 🐛 Bug Fixes
+
+- **release**: link Clang runtime on macOS (873ad931)
+- **paste**: harden previous-window delivery (c212eb3d)
+- **editor**: transfer favorites and restore recycled survivors on merge (fbea2421)
+- **editor**: merge collision edits into the existing duplicate instead of failing (f53bf3b4)
+- **prettier**: ignore local dsh research directory (282b4a84)
+- **paste**: fall back to copied when restoring the previous application fails (c01ef703)
+
+### 🚀 Performance
+
+- **ocr**: release idle ppocr session after 10 minutes without work (5dce1008)
+
+### 🎨 Styling
+
+- **svelte**: reformat components for Prettier 3.10 (29779301)
+
+### 📝 Documentation
+
+- **deps**: record bincode replacement evaluation and refresh version baseline (b581819c)
+
+### 🔧 Chores
+
+- **deps**: upgrade npm and Rust dependencies to latest compatible (ef27a6e1)
+
 ## 1.8.5 (2026-11-21)
 
 ### ✨ Features
