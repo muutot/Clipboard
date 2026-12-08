@@ -1,12 +1,15 @@
 # Rune preview workspace
 
-> **Rune preview is frozen as a spike per the user's 2026-12-08 decision ("apply all your
-> recommendations"); not a shipping replacement.** Final authoritative structural evidence:
-> `rune/target/unified-style-check/out/ROUND5_REPORT.md` — **562 tests** (app 262 + core 299 +
-> bench 1), one build, 67 combinations, 10 CLI calls; the two strict FAILs are the P95 bench
-> first-run jitter (rerun green; fixed by best-of-3 at HEAD `78897c98` with the 300 ms ceiling
-> unchanged) and the ROUND4-pre-existing F16 split-column 520×400 overflow. Original decision
-> record: [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md).
+> **Freeze decision revoked (2026-12-08).** Muu's latest direction: "do not freeze, continue the full
+> scope, Windows only". The Rune preview is **no longer frozen**; work continues Windows-only toward
+> the full scope. Latest authoritative structural evidence:
+> `rune/target/unified-style-check/out/ROUND15_REPORT.md` (agent-434, 2026-12-09) — serial gate
+> **722 tests** (app 377 + core 344 + bench 1) at HEAD `872afa8e`, **98/98 tree assertions PASS**,
+> 75 combinations, 77-tree global scan zero violations, one build; current tree HEAD `7a1aba6a`
+> (188 commits) has **740 tests** (app 384 + core 349 + bench 1) after 3 further commits. No product
+> FAIL. Headless structure is **not** human-eye or real-device proof; external gates (CI/credentials,
+> real hardware, IME, OCR, visual sign-off) remain open. Original (revoked) decision record:
+> [`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md).
 
 `rune/` is an independent Cargo workspace: a migration **spike** for the Rune UI path, deliberately
 separate from the shipped Tauri build in `src-tauri/`. It does not touch, replace, or affect the
@@ -156,10 +159,12 @@ the honest data-export half of `copy`: it prints one live row's full text to std
 gate). Unknown commands, malformed options and non-UTF-8 arguments fail closed with a non-zero exit
 (`app/setup.rs::run_pre_gui_exits()` and `cli::extract_cli_args()`). No platform clipboard write is
 faked. ROUND35_FINAL (HEAD `cfed9726`) verified `stats` and `list` output against an isolated fixture
-(4/4 assertions); this is historical. The export date bounds and `get`/`delete` are committed, and
-**ROUND5** verified the CLI end-to-end: **10 calls all exit 0**, including `stats`, `list`, `search`,
-`import`/`export` round-trip and `backup-create`/`backup-inspect`. ROUND5 is the final authoritative
-headless evidence (**562 tests**); the earlier 507-test run was gate-only and is historical.
+(4/4 assertions); this is historical. The export date bounds and `get`/`delete` are committed. ROUND5
+verified the CLI end-to-end (10 calls all exit 0, including `stats`, `list`, `search`,
+`import`/`export` round-trip and `backup-create`/`backup-inspect`); the latest authoritative headless
+evidence is **ROUND15** (98/98 assertions, 75 combinations, 722 tests at HEAD `872afa8e`; current
+tree HEAD `9ef6f14d` has 740 tests). ROUND15's batch does not enumerate CLI calls, so ROUND5 remains
+the CLI reference; earlier 507-test runs were gate-only and are historical.
 
 Round-37 additions (now **committed** and covered by ROUND5's CLI/runtime batch; the boundaries
 below are capability limits, not missing verification of the stated paths):
@@ -283,8 +288,11 @@ was changed. Do not act without a deliberate decision and re-verification.
    (`app/setup.rs::run()`). Let the "dsh" notes serve as historical
    research; this README is the current-source command surface.
 
-> **Freeze status (2026-12-08).** This README documents a frozen spike, not a delivery version.
-> Final authoritative structural evidence is ROUND5 (562 tests; one build; 67 combinations; 10 CLI
-> calls). Headless structure is **not** human-eye or real-device proof: F15 stays `unverified`,
-> F10/F09 stay `degraded` (no equivalent upgrade), F61 stage C/D are not done, and the external
-> C-class conditions (CI/credentials, real hardware, IME, OCR, visual sign-off) stay open.
+> **Status (2026-12-09).** The 2026-12-08 freeze decision is revoked; this README documents a
+> Windows-only preview under continued full-scope development, not a delivery version. Latest
+> authoritative structural evidence is ROUND15 (722 tests at HEAD `872afa8e`; 98/98 assertions; 75
+> combinations; one build; current tree HEAD `7a1aba6a` has 740 tests). Headless structure is **not**
+> human-eye or real-device proof: F15 stays `unverified`, F10/F09 stay `degraded` (no equivalent
+> upgrade), F61 byte-backup stages C/D are not done, and the external C-class conditions (CI/credentials,
+> real hardware, IME, OCR, visual sign-off) are open. Locally closable items keep converging; those
+> external gates await the user.

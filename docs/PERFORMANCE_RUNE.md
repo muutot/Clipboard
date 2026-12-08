@@ -10,10 +10,12 @@ Content is organised by milestone (M0–M7), not by commit date. Each section re
 evidence (numbers / paths / commands), and anything not yet proven, explicitly marked `unverified`.
 Some older paragraphs still describe in-flight or uncommitted batches as historical snapshots; where
 such a statement conflicts with [Current verification baseline](#current-verification-baseline),
-ROUND5 and current HEAD `78897c98` govern. Superseded build-up (earlier test counts and intermediate
-"test result: ok / clippy clean" restatements) has been removed; see
+the current HEAD `7a1aba6a` / ROUND15 verdict governs. Superseded build-up (earlier test counts and
+intermediate "test result: ok / clippy clean" restatements) has been removed; see
 [Current verification baseline](#current-verification-baseline) for the one authoritative test
-result.
+result. The 2026-12-08 "freeze the spike" decision has been **revoked** (2026-12-08 Muu: "do not
+freeze, continue the full scope, Windows only"); see the same section and
+[Acceptance status](#acceptance-status-121-functional-equivalence).
 
 > Legend — **verified**: backed by a recorded local run or a structural/runtime check on Windows.
 > **unverified**: implementation may exist, but the required runtime, visual, platform, packaging,
@@ -23,35 +25,35 @@ result.
 ## Current verification baseline
 
 This is the single authoritative validation statement for the preview; it supersedes every
-per-commit "tests ok / clippy clean" line in the former dated log. Per the user's **2026-12-08**
-decision ("apply all your recommendations"), the spike is **frozen** and **ROUND5 is the final
-authoritative structural evidence**: `rune/target/unified-style-check/out/ROUND5_REPORT.md`
-(agent-366, 2026-12-08 19:55–20:12). It records **562 tests (app 262 + core 299 + bench 1)**, one
-tooling release build (exit 0, exe mtime covers the final tree), **67 UI combinations** (all exit 0,
-clean stderr) and **10 CLI calls** (all exit 0) from that single build, with the **8 new
-capabilities** (regex F45/F25, F58 six-step onboarding, F10 relevance sort, F09 n-gram, F15
-benchmark capability, Cow source rendering, F61 stage-B byte backup) all functionally PASS. The
-strict verdict has two FAILs, **neither introduced by this batch**: the first-run P95 bench jitter
-(`cargo test --workspace` exit 101; rerun exit 0; subsequently fixed at HEAD `78897c98` by best-of-3
-sampling with the 300 ms ceiling unchanged) and the pre-existing F16 split-column 520×400 overflow
-already recorded in ROUND4 (rect byte-identical, contract-outside debt). ROUND4's own bulk-colour
-520 overflow was fixed in this batch and verified at zero.
+per-commit "tests ok / clippy clean" line in the former dated log. Per Muu's **2026-12-08** direction
+("do not freeze, continue the full scope, Windows only"), the earlier **freeze decision is revoked**:
+the Rune preview is **no longer frozen** and work continues Windows-only toward the full scope. The
+latest authoritative structural evidence is **ROUND15** (`agent-434`, 2026-12-09,
+`rune/target/unified-style-check/out/ROUND15_REPORT.md`, gitignored), executed at HEAD `872afa8e`:
+**722 tests (app 377 + core 344 + bench 1)** under a serial gate, **98/98 tree assertions PASS**,
+**75 UI combinations** (all exit 0, clean stderr), **77-tree global invariant scan** with zero
+warnings / zero horizontal overflow / zero duplicate-key violations, and one tooling release build
+(exe covers the final tree). Its verdict is **PASS**, no product FAIL.
 
-ROUND5 was executed at HEAD `4f9924c3`; the only later commit is `78897c98`, the test-only P95
-stabilisation above, so the **current tree HEAD is `78897c98` (159 commits on the rune-relative
-baseline)** and the ROUND5 structural evidence still describes it. This is headless structural
-evidence — **not** human-visual or real-device proof; macOS/Linux, CI packaging, real OS clipboard,
-IME, OCR and human-eye visual sign-off remain unverified (see Acceptance). ROUND2/3/4 (487 / 507 /
-529 tests), ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`) and the gate-only runs below
-are historical and do not replace this verdict; `rune/README.md` §§3/5 is the current-source CLI/API
-surface if a milestone section below still carries an older round's wording.
+**Current tree HEAD is `7a1aba6a` (short `7a1aba6a`, 188 commits on
+the rune-relative baseline `v1.8.6..HEAD`).** ROUND15 was executed at HEAD `872afa8e`; the three
+commits after it (`9288ef91` path-namespaced file-payload write API, `28307b50` fullscreen drag pan
+
+- export kind filters, `9ef6f14d` docs) add 12 unit tests, and later commits (F01 file-payload UI button) bring the current test count to **740 tests
+  (app 384 + core 349 + bench 1 + doc 0)**; those three commits are source + test + docs only and do
+  not change the ROUND15 structural verdict's conclusions. This is headless structural evidence —
+  **not** human-visual or real-device proof; macOS/Linux, CI packaging, real OS clipboard, IME, OCR and
+  human-eye visual sign-off remain unverified (see Acceptance). ROUND5 (562 tests / 67 combinations /
+  10 CLI), ROUND2–4, ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`) and the gate-only runs
+  below are historical and do not replace this verdict; `rune/README.md` §§3/5 is the current-source
+  CLI/API surface if a milestone section below still carries an older round's wording.
 
 > **Gate-only ≠ headless evidence:** `fmt` / `clippy -D warnings` / `cargo test --workspace` alone
-> prove source and tests only. A bare 507/562 test count, without the one-build + 67-combination +
-> 10-CLI batch, is **not** a replacement for ROUND5's runtime-structure verdict and never implies
-> human-visual or real-device approval. The untracked `pnpm-lock.yaml` makes `npm run format:check`
-> exit 1 (environmental, not a HEAD defect); ROUND3–5 gates treat the three cargo commands as
-> authoritative.
+> prove source and tests only. A bare 722/734 test count, without the one-build + 75-combination +
+> 98-assertion batch and 77-tree global scan, is **not** a replacement for ROUND15's runtime-structure
+> verdict and never implies human-visual or real-device approval. The untracked `pnpm-lock.yaml`
+> makes `npm run format:check` exit 1 (environmental, not a HEAD defect); ROUND12–15 gates treat the
+> three cargo commands as authoritative.
 
 ROUND36_FINAL (agent-241, 307 tests at `97f7ba45`) with its two explicitly-not-covered items
 (density+font-size 10k frame variant, F58 onboarding overlay) and ROUND35_FINAL (273 at
@@ -71,8 +73,19 @@ cargo build --release -p clipboard-app --features headless-tooling
 
 Results, latest first:
 
-- **ROUND5 headless verification (agent-366; executed at HEAD `4f9924c3`, current tree HEAD
-  `78897c98`; authoritative)**: **562 tests (262 app + 299 core + 1 bench)**; gate `fmt`=0 /
+- **ROUND15 headless verification (agent-434; executed at HEAD `872afa8e`; current tree HEAD
+  `9ef6f14d`; authoritative)**: serial gate **722 tests (377 app + 344 core + 1 bench)**, `fmt`=0 /
+  `clippy -D warnings`=0; one tooling release build (exit 0, 6 s, exe mtime covers the final tree);
+  **75 UI combinations** (all exit 0, clean stderr) and **98/98 tree assertions PASS**; 77-tree global
+  invariant scan with zero warnings / zero horizontal overflow / zero duplicate-key violations.
+  Verdict **PASS**, no product FAIL. Not human-visual or real-device proof. Evidence:
+  `rune/target/unified-style-check/out/ROUND15_REPORT.md`.
+- **Current tree HEAD `9ef6f14d` (188 commits, 740 tests = app 384 + core 349 + bench 1)**: three
+  commits after ROUND15 (`9288ef91` path-namespaced file-payload write API, `28307b50` fullscreen
+  drag pan + export kind filters, `9ef6f14d` docs) add 12 UTs; no new full round has run against this
+  HEAD, so ROUND15 remains the authoritative structural verdict and 734 is the current test count.
+- **ROUND5 headless verification (agent-366; executed at HEAD `4f9924c3`; historical, superseded by
+  ROUND15)**: **562 tests (262 app + 299 core + 1 bench)**; gate `fmt`=0 /
   `clippy -D warnings`=0, first `cargo test --workspace` exit 101 on the P95 bench jitter and rerun
   exit 0 (stabilised by best-of-3 at `78897c98`, 300 ms budget unchanged). One tooling release build
   (exit 0, exe covers the final tree), **67 combinations** all exit 0 with clean stderr, **10 CLI**
@@ -180,13 +193,12 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 
 Latest runtime / fixture facts worth retaining:
 
-- **Authoritative full run: 562 tests (262 app + 299 core + 1 bench)** (agent-366 ROUND5, executed
-  at HEAD `4f9924c3`, current tree HEAD `78897c98`): 67 combinations and 10 CLI calls from one
-  build; the strict test FAIL on the first-run P95 bench jitter (rerun PASS, then fixed by best-of-3
-  at `78897c98` with the 300 ms ceiling unchanged) and the ROUND4-pre-existing F16 split-column
-  520×400 overflow are the only two exceptions. Older totals (ROUND4 529, ROUND3 507, ROUND2 487,
-  ROUND36_FINAL 307, ROUND35_FINAL 273, 173, 144, 128, 118, 115, 109, 97, 94, 90, 83, 79, 76,
-  75, 50, 45, 37, 27, 17) are historical and intentionally omitted.
+- **Authoritative full run: 722 tests (377 app + 344 core + 1 bench) at ROUND15 HEAD `872afa8e`
+  (current tree HEAD `7a1aba6a`, 740 tests)** (agent-434, `ROUND15_REPORT.md`): 75 combinations,
+  98/98 tree assertions, 77-tree global scan zero violations, one build; no product FAIL. Older
+  totals (ROUND5 562, ROUND4 529, ROUND3 507, ROUND2 487, ROUND36_FINAL 307, ROUND35_FINAL 273,
+  173, 144, 128, 118, 115, 109, 97, 94, 90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical
+  and intentionally omitted.
 - **Headless long path**: zero overflow nodes; the settings status-bar originally printed a full
   absolute data path and overflowed the 730 px window. Fixed by showing a short suffix with a
   regression test; `rune/target/agent12-longpath/` holds the post-fix snap + tree.
@@ -207,6 +219,38 @@ Latest runtime / fixture facts worth retaining:
   on `--snap`/`--tree` — confirming no side effect on the ordinary shipping build. Headless snap is
   therefore available in debug and in release built with `--features headless-tooling`; a plain
   release cannot serve those flags by design (shipping size/behaviour unchanged).
+
+### F51 real performance / memory probe (Windows process-level)
+
+This is the authoritative **real-probe** data for the F51 statistics view; it is process-level,
+measured on this machine with Win32 `GetProcessMemoryInfo` / `Get-CimInstance`, not extrapolated.
+Evidence: `ROUND12_REPORT.md` / `ROUND13_REPORT.md` under
+`rune/target/unified-style-check/out/` (gitignored).
+
+- **Memory (F51 "Statistics" card)**: `memory.current-working-set` = **12.0 MiB** and
+  `memory.current-private-bytes` = **2.4 MiB** (ROUND13, HEAD at that round); `process-details`
+  mirrors both values ("Private commit 2.4 MiB / working set 12.0 MiB"). ROUND12 first observed
+  11.9 MiB / 2.4 MiB. These are genuine `GetProcessMemoryInfo` readings from the headless Windows
+  process — distinct from the larger idle/visible-window working-set figures in M0/M1/M7, which are
+  sampled with a different fixture/lifecycle.
+- **Startup (F51 "performance.startup-total" / "uptime")**: **2.6 ms**, a real probe from
+  `main()`→`State::new` (`perf.rs:163-190`, per ROUND13).
+- **Search timing (F51 "search-input"/"search-average"/"search-count"/"search-p95")**: the
+  headless F51 verification process ran no settled query, so the card honestly shows
+  `Preview: not measured` for all six performance fields. The real-ms formatting path is covered by
+  a source UT (`secondary/info.rs:814-887`, `timing_performance_field` with
+  `TimingMetrics{ startup_ms: 120.4, last_search_ms: 0.8, search_average_ms: 1.24,
+search_p95_ms: 3.5, ... }`); a `None` sample correctly yields `not measured`. **No search latency
+  number is claimed for the headless F51 process.**
+- **Search P95 bench (F15 / `search_p95_bench.rs`)**: the 80k-fixture bench enforces a **300 ms
+  debounce budget** (`P95_BUDGET_MS = 300.0`), with the product's stated yardstick being 300 ms
+  debounce + 16 ms frame budget. ROUND5's first run hit a jitter outlier (wildcard p95 452.20 ms,
+  exit 101); reruns measured OVERALL p95 **58.60–81.41 ms** (same order as the user's 66.58 ms),
+  and HEAD `78897c98` stabilised the test with best-of-3 sampling at an unchanged 300 ms ceiling.
+  ROUND12/ROUND15 gates ran the bench green. The product-facing 50 ms figure appears as a per-query
+  budget reference in the bench design; the enforced ceiling is 300 ms — do not present 50 ms as a
+  separately measured result. F15 remains `unverified` for equivalence (LIKE full-scan is not the
+  released Tantivy BM25), regardless of bench green.
 
 Evidence paths below are **gitignored temporary artifacts** (`rune/target/` is ignored in
 `.gitignore`); they are reproducible with the re-run commands in `rune/scripts/`. The scripts
@@ -728,51 +772,56 @@ preview binary self-reports which platform gates it can possibly cover.
 
 An evidence-based audit (agent-77) ticked all 81 function points from the `README.md` feature table
 and `docs/USER_GUIDE.md` main flows. The full matrix with per-row source, evidence, difference and
-confirmation flag is in `dsh/rune-equivalence-matrix.md` (research output, not committed). Counts:
+confirmation flag is in `dsh/rune-equivalence-matrix.md` (research output, not committed). The
+**current** matrix counts (§2 of that file) are:
 
-| Status     | Count | Meaning                                                                                        |
-| ---------- | ----- | ---------------------------------------------------------------------------------------------- |
-| equivalent | 10    | implementation + UT/headless/documented evidence                                               |
-| degraded   | 44    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)               |
-| missing    | 21    | no implementation (OCR pipeline, platform clipboard FFI, installers, auto-update, backup/sync) |
-| unverified | 6     | code exists but no real-hardware/CI/visual evidence                                            |
+| Status     | Count | Meaning                                                                                      |
+| ---------- | ----- | -------------------------------------------------------------------------------------------- |
+| equivalent | 33    | implementation + UT/headless/documented evidence                                             |
+| degraded   | 33    | implemented but reduced (e.g. Tantivy→SQL LIKE, HTML/RTF→plain text, CSS→tokens)             |
+| missing    | 9     | no implementation (some OCR pipeline, platform clipboard FFI, installers, auto-update, sync) |
+| unverified | 6     | code exists but no real-hardware/CI/visual evidence                                          |
 
-**Current matrix:** `dsh/rune-equivalence-matrix.md` is **Updated at HEAD `4831af34`, 173 tests**
-with the refreshed 10/44/21/6 split over 81 function points (seven items moved missing→degraded).
-After agent-109, nine more items were
-**status-unchanged but evidence-refreshed** (matrix §2): F11 (date phrases → degraded), F14 (search
-suggestions → degraded), F16 (detail overlay → degraded, side-by-side split still absent), F28
-(body edit + title rename → degraded, save-as-new absent), F59 (three export formats → degraded),
-F48 (settings-search empty state), F66/F67 (runtime theme toggle), F63/F64 (CLI only a read-only
-subset; API only a minimal `/health` endpoint → degraded, not equivalent). Only a handful of
-degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS notarisation); 69
-still need explicit user confirmation. **Conclusion: the Rune preview is a spike, not a shipping
-replacement** — "full rune_adaptor" is far from complete, and this matrix is the honest basis for
-deciding whether to continue or archive.
+**Current matrix:** `dsh/rune-equivalence-matrix.md` §2 records **equivalent 33 / degraded 34 /
+missing 9 / unverified 6 = 81** (48 differences, of which 2 are ADR-approved and 46 still need new
+confirmation). The older 10/44/21/6 split (at HEAD `4831af34`, 173 tests) and the intermediate
+23/81 split (at `761a5624`) are **historical snapshots**, not the current baseline. Only a handful
+of degradations are ADR-approved (ADR-01 CSS→tokens, ADR-05/06 spike swap, macOS notarisation).
+**Conclusion: headless structural equivalence has grown substantially (33/81 equivalent), but the
+Rune preview is still not a shipping replacement** — external gates (CI/credentials, real hardware,
+IME, OCR, human-eye visual sign-off) remain open and "full rune_adaptor" is not yet met. Per Muu's
+2026-12-08 direction, work continues Windows-only rather than freezing.
 
-ROUND5 does **not** re-judge this matrix: its 8 new-capability PASS results are functional/structural
+ROUND15 does **not** re-judge this matrix: its structural PASS results are functional/structural
 evidence only, not an equivalence sign-off. F15 stays `unverified`, F10/F09 stay `degraded` (no
-equivalent upgrade), F61 stage C/D (CLI/GUI byte-backup entry points) remain undone, and the external
-C-class conditions are not closed.
+equivalent upgrade), F61 byte-backup stages C/D and the external C-class conditions are not closed.
 
-### Freeze decision (2026-12-08)
+### 2026-12-08 freeze decision — **REVOKED (historical snapshot)**
 
-Per the user's 2026-12-08 decision ("apply all your recommendations"), the Rune preview is
-**frozen as a spike — not a shipping replacement**; no further work toward 2.0 delivery is claimed.
-The original A choice is recorded in
-[`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md); the locally closable items
-were exhausted by ROUND5. **ROUND5 is the final authoritative structural evidence**
-(`rune/target/unified-style-check/out/ROUND5_REPORT.md`): 562 tests, one build, 67 combinations,
-10 CLI calls, 8 new capabilities functionally PASS. Its only two strict FAILs are the bench
-first-run jitter (rerun green, then fixed by best-of-3 at HEAD `78897c98` with the 300 ms ceiling
-unchanged) and the ROUND4-pre-existing F16 split-column 520×400 overflow (contract-outside debt,
-rect byte-identical). ROUND1–4, including ROUND37_FINAL (360 tests, 24 combinations at `03255ed7`),
-remain historical only; the untracked `pnpm-lock.yaml` caused an environmental
+> **Revoked.** Muu's latest direction (2026-12-08): "do not freeze, continue the full scope, Windows
+> only". The paragraph below is the original freeze decision retained as a historical record; it is
+> **not** the current stance.
+
+Per the user's 2026-12-08 decision ("apply all your recommendations"), the Rune preview was
+**frozen as a spike — not a shipping replacement**; the original A choice is recorded in
+[`dsh/rune-completion-decision.md`](../dsh/rune-completion-decision.md), and the locally closable
+items had been exhausted by ROUND5. At that time **ROUND5 was the final authoritative structural
+evidence** (`rune/target/unified-style-check/out/ROUND5_REPORT.md`): 562 tests, one build, 67
+combinations, 10 CLI calls, 8 new capabilities functionally PASS; its only two strict FAILs were the
+bench first-run jitter (rerun green, then fixed by best-of-3 at HEAD `78897c98` with the 300 ms
+ceiling unchanged) and the ROUND4-pre-existing F16 split-column 520×400 overflow (contract-outside
+debt, rect byte-identical). ROUND1–4, including ROUND37_FINAL (360 tests, 24 combinations at
+`03255ed7`), remain historical only; the untracked `pnpm-lock.yaml` caused an environmental
 `npm run format:check` exit 1, not a HEAD defect.
 Ctrl+1..9 quick-copy now follows the released app's semantics in `app/input.rs` (committed after the
-older freeze wording); ROUND5's keyboard batch does not enumerate Ctrl+1..9, so no extra claim is
-made. The 10/44/21/6 equivalence split above is a historical snapshot and is not re-judged by
-ROUND5: CI/packaging credentials, real-hardware platforms, IME, OCR and human-eye visual sign-off
-remain `unverified`/`missing`; F15 stays `unverified`, F10/F09 stay `degraded`, F61 stage C/D are
-not done, and the external C-class conditions are not closed. Headless structural evidence must not
-be read as visual or real-device approval. ADR-05/06 keep the preview out of the release line.
+older freeze wording). The 10/44/21/6 equivalence split above was a historical snapshot and was not
+re-judged by ROUND5: CI/packaging credentials, real-hardware platforms, IME, OCR and human-eye visual
+sign-off remain `unverified`/`missing`. Headless structural evidence must not be read as visual or
+real-device approval. ADR-05/06 keep the preview out of the release line.
+
+**Current stance:** the freeze is revoked; work continues Windows-only toward the full scope.
+Locally closable items keep converging (F61 backup chain, F37 OCR end-to-end, F04 rich text +
+F01/F36 payloads, F77 autostart, F34 double-click, F30 paste, F53/F52/F56/F59/F64/F68/F18, F51 real
+probe); external gates (CI/credentials, real hardware, IME, OCR engine/model, human-eye sign-off) are
+**awaiting the user**. Headless structural evidence must not be read as visual or real-device
+approval; ADR-05/06 keep the preview out of the release line.
