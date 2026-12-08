@@ -412,6 +412,12 @@ struct State {
     /// as `detail_draft`/`title_draft`/`source_*_draft` (agent-115/199).
     pub export_from_edit: TextEdit,
     pub export_to_edit: TextEdit,
+    /// F67: custom-name input for the theme-preset save row. Rune's `text_input.on_edit` must bind
+    /// a State-owned `TextEdit`, so the "Custom preset name" field binds here (a view-local
+    /// thread-local would be a fake control). The "Save as named" button reads this draft, trims and
+    /// validates it, persists the active `theme_pack` through `save_theme_preset`, and clears the
+    /// draft on success. Separate from every other draft so typing never leaks across fields.
+    pub theme_preset_name_edit: TextEdit,
     /// F05: ordered web-source mapping rules. The single source of truth for every `source_app`
     /// display name (list rows and detail pane); loaded from the settings store at startup and
     /// persisted on every mutation. Core's `SourceRule` has no serde derives, so the JSON codec

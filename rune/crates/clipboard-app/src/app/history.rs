@@ -181,6 +181,8 @@ impl State {
             // fields; the view mirrors edits into its thread_local drafts and parses them on Export.
             export_from_edit: TextEdit::new(""),
             export_to_edit: TextEdit::new(""),
+            // F67: State-owned carrier for the custom-name theme-preset input (text_input.on_edit).
+            theme_preset_name_edit: TextEdit::new(""),
             source_rules: Vec::new(),
             source_pattern_draft: DraftEdit::default(),
             source_replacement_draft: DraftEdit::default(),
