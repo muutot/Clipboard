@@ -72,6 +72,15 @@ use commands::*;
 pub(crate) use commands::{run_export_csv, run_export_json_filtered, run_export_text};
 use parse::*;
 
+/// F59 GUI arbitrary-date export: re-expose the CLI's `--from`/`--to` boundary parser to the
+/// main-window export action so the GUI accepts exactly the same `YYYY-MM-DD` (UTC midnight) and
+/// UTC-epoch-millisecond forms the CLI does — one parser, no divergent copy. The wrapper lives in
+/// `cli.rs` because `parse_boundary` itself is `pub(super)` inside the private `parse` submodule;
+/// keeping it here avoids widening that submodule's API just for the view.
+pub(crate) fn parse_export_boundary(value: &str, name: &str) -> Result<i64, String> {
+    parse_boundary(value, name)
+}
+
 /// Release CLI default from `src-tauri/src/cli/mod.rs:97`; `HistoryReader` clamps to 1..500
 /// (`rune/crates/clipboard-core/src/history.rs:105`), matching the page-size cap.
 const DEFAULT_LIST_LIMIT: u32 = 20;

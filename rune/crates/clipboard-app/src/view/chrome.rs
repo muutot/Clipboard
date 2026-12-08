@@ -3,11 +3,11 @@
 //! Split out of `view.rs` (§2.3 refactor). Everything here is view-shell logic that
 //! sits outside the search/filter/list/detail content columns.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate};
 use rune::tok::type_;
-use rune::{El, el, row, text};
+use rune::{El, col, edit_access, el, row, text, text_input};
 
 use crate::State;
 use crate::app::setup::now_ms;
@@ -40,6 +40,17 @@ thread_local! {
     /// with real, injectable UTC half-open bounds. Rune has no date picker, so only fixed relative
     /// presets are offered (never a fake date input); full ISO dates stay CLI-only.
     static EXPORT_RANGE: Cell<ExportRange> = const { Cell::new(ExportRange::Any) };
+
+    /// F59 GUI arbitrary-date export: authoritative draft strings for the From/To text inputs.
+    /// Kept view-local and session-only like `EXPORT_KIND` (out of `State`, which would need
+    /// `main.rs` changes beyond the original scope). Rune's `text_input.on_edit` must bind a
+    /// State-owned `TextEdit`, so `State::export_from_edit`/`export_to_edit` are the typing carriers
+    /// and every input change mirrors its text here through `on_input_change`; Export reads these
+    /// drafts, never the transient element. This is a plain text input, NOT a calendar widget. Both
+    /// reset to empty on a window restart and are never persisted. Main and settings share one UI
+    /// thread, so one cell per draft is consistent.
+    static EXPORT_FROM_DRAFT: RefCell<String> = const { RefCell::new(String::new()) };
+    static EXPORT_TO_DRAFT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// F01/F36 (Windows, manual trigger): stable headless key for the real-clipboard capture entry.
@@ -319,6 +330,94 @@ fn set_export_filter_preset(preset: ExportFilterPreset) {
     EXPORT_RANGE.with(|r| r.set(preset.range));
 }
 
+/// F59 GUI arbitrary-date export: read the two view-local drafts (trimmed) from the UI thread.
+fn export_date_drafts() -> (String, String) {
+    (
+        EXPORT_FROM_DRAFT.with(|d| d.borrow().clone()),
+        EXPORT_TO_DRAFT.with(|d| d.borrow().clone()),
+    )
+}
+
+/// F59 GUI arbitrary-date export: mirror a `text_input` edit into its authoritative draft cell.
+/// The `on_edit` closure writes `State::export_*_edit`; `on_input_change` calls this so the draft
+/// always tracks what the user typed, frame after frame (never a transient element snapshot).
+fn set_export_date_draft(which: ExportDateInput, value: &str) {
+    let cell = match which {
+        ExportDateInput::From => &EXPORT_FROM_DRAFT,
+        ExportDateInput::To => &EXPORT_TO_DRAFT,
+    };
+    cell.with(|d| {
+        let mut d = d.borrow_mut();
+        d.clear();
+        d.push_str(value);
+    });
+}
+
+/// Which of the two arbitrary-date inputs a mirror write targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportDateInput {
+    From,
+    To,
+}
+
+/// Resolve the final `[from, to)` bounds from the preset plus the two arbitrary-date drafts.
+/// Explicit, valid input overrides the corresponding preset bound; an empty draft falls back to
+/// the preset; a malformed value is an error (no export, surfaced in `last_action`); and the pair
+/// is rejected when `from > to`. Parsing goes through the CLI's `parse_boundary` so the GUI accepts
+/// exactly `YYYY-MM-DD` (UTC midnight) or UTC-epoch milliseconds, with no second implementation.
+fn resolve_export_bounds(
+    preset: ExportFilterPreset,
+    from_draft: &str,
+    to_draft: &str,
+    now_ms: u128,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let (preset_from, preset_to) = preset.date_bounds(now_ms);
+    let parse = |value: &str, name: &'static str| -> Result<Option<i64>, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            crate::cli::parse_export_boundary(trimmed, name).map(Some)
+        }
+    };
+    let from = parse(from_draft, "--from")?.or(preset_from);
+    let to = parse(to_draft, "--to")?.or(preset_to);
+    if let (Some(a), Some(b)) = (from, to)
+        && a > b
+    {
+        return Err(format!(
+            "export date range is invalid: from ({a}) is after to ({b})"
+        ));
+    }
+    Ok((from, to))
+}
+
+/// Stable status caption for the resolved date bounds: only shown when a bound is actually in
+/// effect (explicit input or an active preset), so the status line never claims a range that is
+/// not applied. Uses UTC `YYYY-MM-DD` for calendar-aligned values and raw ms otherwise.
+fn export_date_bounds_caption(bounds: (Option<i64>, Option<i64>)) -> Option<String> {
+    let (from, to) = bounds;
+    if from.is_none() && to.is_none() {
+        return None;
+    }
+    let fmt = |ms: i64| {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        if ms.rem_euclid(DAY_MS) == 0 {
+            DateTime::from_timestamp_millis(ms)
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| ms.to_string())
+        } else {
+            ms.to_string()
+        }
+    };
+    Some(match (from, to) {
+        (Some(a), Some(b)) => format!("[{}..{})", fmt(a), fmt(b)),
+        (Some(a), None) => format!("[{}, ∞)", fmt(a)),
+        (None, Some(b)) => format!("(−∞, {})", fmt(b)),
+        (None, None) => unreachable!(),
+    })
+}
+
 /// Stable human-readable caption for the active preset, composed from the same fields that drive
 /// the writer dispatch so the status line can never disagree with what gets exported. Every axis
 /// that differs from its reset contributes one labelled segment.
@@ -341,6 +440,58 @@ fn export_filter_caption(preset: ExportFilterPreset) -> String {
     parts.join(" · ")
 }
 
+/// F59 GUI arbitrary-date export: the two plain-text date inputs. Both are `text_input`s bound to
+/// State-owned `TextEdit` carriers (`on_edit`) and mirror every change into the thread-local drafts
+/// (`on_input_change`), so the value survives the per-frame element rebuild. They are NOT a
+/// calendar widget: Rune has no date picker; the labels advertise the accepted text formats. Keys
+/// `m2-export-from-input` / `m2-export-to-input` are new and stable (byte-pinned by a UT), and the
+/// row is elastic so 520/730 keep every control on-window.
+fn export_date_inputs(state: &State, palette: Palette) -> El {
+    row()
+        .key("m2-export-date-row")
+        .h(28.0)
+        .gap(6.0)
+        .shrink_by(0.0)
+        .child(
+            text_input(&state.export_from_edit, type_::LABEL)
+                .key("m2-export-from-input")
+                .role("textbox")
+                .label("From YYYY-MM-DD / UTC-ms")
+                .placeholder("From (YYYY-MM-DD)", palette.text_faint)
+                .single_line()
+                .h(26.0)
+                .w(120.0)
+                .min_w(0.0)
+                .px(6.0)
+                .fill(palette.input_bg)
+                .color(palette.text_primary)
+                .on_edit(edit_access(|state: &mut State| &mut state.export_from_edit))
+                .on_input_change(|state: &mut State, _| {
+                    let value = state.export_from_edit.text.clone();
+                    set_export_date_draft(ExportDateInput::From, &value);
+                }),
+        )
+        .child(
+            text_input(&state.export_to_edit, type_::LABEL)
+                .key("m2-export-to-input")
+                .role("textbox")
+                .label("To YYYY-MM-DD / UTC-ms")
+                .placeholder("To (YYYY-MM-DD)", palette.text_faint)
+                .single_line()
+                .h(26.0)
+                .w(120.0)
+                .min_w(0.0)
+                .px(6.0)
+                .fill(palette.input_bg)
+                .color(palette.text_primary)
+                .on_edit(edit_access(|state: &mut State| &mut state.export_to_edit))
+                .on_input_change(|state: &mut State, _| {
+                    let value = state.export_to_edit.text.clone();
+                    set_export_date_draft(ExportDateInput::To, &value);
+                }),
+        )
+}
+
 /// Whether the write-action bar is mounted. Released `BulkBar.svelte:29` mounts only when
 /// `selectedCount > 0`; the Rune preview also needs the bar while a detail is open, because its
 /// single-row Copy/Favorite/Delete/Restore callbacks live there. Idle windows render an empty
@@ -354,10 +505,7 @@ pub(super) fn action_bar_visible(state: &State) -> bool {
 /// `input-bg` surface, top border, 8/14 padding, 30pt buttons and a trailing deselect control.
 /// Preview/debug-only controls (Switch DB / Capture / Delete forever / Empty recycle bin) live in
 /// the filter toolbar instead, so they never occupy the idle main area.
-pub(super) fn action_bar(state: &State, palette: Palette) -> El {
-    if !action_bar_visible(state) {
-        return el().key("m2-actions-hidden");
-    }
+fn action_bar_controls(state: &State, palette: Palette) -> El {
     let has_selection = !state.selected_ids().is_empty();
     row()
         .key("m2-actions")
@@ -527,7 +675,18 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 let format = export_format();
                 let out_path = root.join(export_output_file_name(format));
                 let preset = export_filter_preset();
-                let (from_ms, to_ms) = preset.date_bounds(now_ms());
+                let (from_draft, to_draft) = export_date_drafts();
+                // Explicit valid dates override the preset; empty drafts fall back to it; a
+                // malformed value or from > to aborts the export with an honest status message
+                // instead of crashing or silently exporting the wrong range.
+                let (from_ms, to_ms) =
+                    match resolve_export_bounds(preset, &from_draft, &to_draft, now_ms()) {
+                        Ok(bounds) => bounds,
+                        Err(error) => {
+                            state.last_action = Some(format!("Export cancelled: {error}"));
+                            return;
+                        }
+                    };
                 let kind_token = preset.kind.cli_token();
                 // Only the exact no-filter JSON path keeps `run_export`'s `<stem>.stats.json`
                 // sidecar byte-for-byte; any active preset (or non-JSON format) uses the shared
@@ -562,10 +721,14 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 };
                 match result {
                     Ok(()) => {
+                        let range = export_date_bounds_caption((from_ms, to_ms))
+                            .map(|caption| format!(" ({caption})"))
+                            .unwrap_or_default();
                         state.last_action = Some(format!(
-                            "Exported {} ({}) to {}",
+                            "Exported {} ({}){} to {}",
                             format.label(),
                             export_filter_caption(preset),
+                            range,
                             out_path.display()
                         ))
                     }
@@ -595,6 +758,26 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 .focusable(true)
                 .child(text("×").font(type_::TITLE).color(palette.text_muted)),
         )
+}
+
+/// Write-action bar shell: the primary control row plus the F59 arbitrary-date input row stacked
+/// vertically. Stacking keeps every control on-window at the 520pt fixture and 730pt native
+/// minimum (a single 520pt row with two extra inputs would overflow); the bar grows from 46pt to
+/// ~80pt only while mounted, matching the released app's multi-row bulk bar philosophy.
+pub(super) fn action_bar(state: &State, palette: Palette) -> El {
+    if !action_bar_visible(state) {
+        return el().key("m2-actions-hidden");
+    }
+    col()
+        .key("m2-actions")
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .gap(4.0)
+        .fill(palette.input_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_subtle)
+        .child(action_bar_controls(state, palette).key("m2-actions-controls"))
+        .child(export_date_inputs(state, palette))
 }
 
 /// Footer mirroring `StatusBar.svelte`: a small live dot + runtime label on the left, a flexible
@@ -638,16 +821,28 @@ pub(super) fn status_bar(state: &State, palette: Palette) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        // F59: stable key; always shows the currently selected format, filter preset and the exact
-        // target path, not just after an export. Shrinks/truncates so the 520pt detail breakpoint
-        // still fits.
+        // F59: stable key; always shows the currently selected format, filter preset, the exact
+        // target path and the actually-applied date range (explicit input overrides the preset),
+        // not just after an export. Shrinks/truncates so the 520pt detail breakpoint still fits.
         .child(
-            text(format!(
-                "Export: {} · {} → {}",
-                export_format().label(),
-                export_filter_caption(export_filter_preset()),
-                export_output_file_name(export_format())
-            ))
+            text({
+                let preset = export_filter_preset();
+                let (from_draft, to_draft) = export_date_drafts();
+                // An invalid draft cannot produce a range here: the Export click already reports
+                // it in `last_action`; the status line simply shows no range rather than guessing.
+                let bounds = resolve_export_bounds(preset, &from_draft, &to_draft, now_ms()).ok();
+                let range = bounds
+                    .and_then(export_date_bounds_caption)
+                    .map(|caption| format!(" · {caption}"))
+                    .unwrap_or_default();
+                format!(
+                    "Export: {} · {} → {}{}",
+                    export_format().label(),
+                    export_filter_caption(preset),
+                    export_output_file_name(export_format()),
+                    range
+                )
+            })
             .key("m1-status-export")
             .font(type_::LABEL)
             .color(palette.text_faint)
@@ -713,9 +908,11 @@ pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 mod tests {
     use super::{
         CAPTURE_CLIPBOARD_KEY, CAPTURE_FILES_KEY, CAPTURE_IMAGE_KEY, EXPORT_FAVORITES_ONLY,
-        EXPORT_FORMAT, EXPORT_KIND, EXPORT_RANGE, ExportFilterPreset, ExportKind, ExportRange,
-        cycle_export_format, export_filter_caption, export_filter_preset, export_format,
-        export_output_file_name, set_export_filter_preset, theme_is_dark, theme_label,
+        EXPORT_FORMAT, EXPORT_FROM_DRAFT, EXPORT_KIND, EXPORT_RANGE, EXPORT_TO_DRAFT,
+        ExportDateInput, ExportFilterPreset, ExportKind, ExportRange, cycle_export_format,
+        export_date_bounds_caption, export_date_drafts, export_filter_caption,
+        export_filter_preset, export_format, export_output_file_name, resolve_export_bounds,
+        set_export_date_draft, set_export_filter_preset, theme_is_dark, theme_label,
     };
     use crate::cli::ExportFormat;
     use rune::{Env, Runtime};
@@ -933,6 +1130,115 @@ mod tests {
             assert_eq!(from.rem_euclid(DAY), 0);
             assert_eq!(to.rem_euclid(DAY), 0);
         }
+    }
+
+    /// F59 GUI arbitrary dates: the parse boundary is wired through `cli::parse_export_boundary`
+    /// (which reuses the CLI's `parse_boundary`) so the GUI accepts exactly `YYYY-MM-DD` (UTC
+    /// midnight) and UTC-epoch-ms. Both `None` (empty) drafts fall back to the preset bounds;
+    /// an explicit valid value overrides just its own side; malformed input aborts without panic.
+    #[test]
+    fn export_arbitrary_dates_parse_via_cli_and_override_preset() {
+        const WEDNESDAY_MS: u128 = 1_765_280_096_000; // 2026-12-09 12:34:56 UTC
+        let none = ExportFilterPreset::NONE;
+
+        // Empty drafts fall back to the preset (unfiltered → (None, None)).
+        assert_eq!(
+            resolve_export_bounds(none, "", "", WEDNESDAY_MS).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_export_bounds(none, "   ", "\t", WEDNESDAY_MS).unwrap(),
+            (None, None)
+        );
+
+        // YYYY-MM-DD is parsed at UTC midnight, exactly as the CLI's --from/--to.
+        let (from, to) =
+            resolve_export_bounds(none, "2026-01-01", "2026-01-31", WEDNESDAY_MS).unwrap();
+        assert_eq!(from, Some(1_767_225_600_000));
+        assert_eq!(to, Some(1_769_817_600_000));
+        assert!(from.unwrap() < to.unwrap());
+
+        // UTC-epoch-ms form is accepted too.
+        let (from, to) = resolve_export_bounds(none, "1000", "2000", WEDNESDAY_MS).unwrap();
+        assert_eq!((from, to), (Some(1000), Some(2000)));
+
+        // An explicit value overrides only its side; the empty side uses the preset bound. Use
+        // injected-ms values strictly inside the injected week so neither pair inverts, independent
+        // of which calendar year the injected `now` happens to fall in.
+        let week = none.toggle_this_week();
+        let (preset_from, preset_to) = week.date_bounds(WEDNESDAY_MS);
+        let inside = ((preset_from.unwrap() + preset_to.unwrap()) / 2).to_string();
+        let (from, to) = resolve_export_bounds(week, &inside, "", WEDNESDAY_MS).unwrap();
+        assert_eq!(from, Some(inside.parse().unwrap()));
+        assert_eq!(to, preset_to);
+        let (from, to) = resolve_export_bounds(week, "", &inside, WEDNESDAY_MS).unwrap();
+        assert_eq!(from, preset_from);
+        assert_eq!(to, Some(inside.parse().unwrap()));
+
+        // Malformed values are rejected (never guessed or silently ignored) on either side.
+        assert!(resolve_export_bounds(none, "abc", "2026-01-31", WEDNESDAY_MS).is_err());
+        assert!(resolve_export_bounds(none, "2026-01-01", "2026-13-40", WEDNESDAY_MS).is_err());
+        assert!(resolve_export_bounds(none, "2026-01-01", "not-a-date", WEDNESDAY_MS).is_err());
+    }
+
+    /// F59 GUI arbitrary dates: from > to is rejected (the half-open range would be empty);
+    /// from == to is an allowed empty window and both `None` stays unbounded. The caption shows
+    /// the actually-applied range only when a bound is present, so the status line never claims a
+    /// range that is not in effect.
+    #[test]
+    fn export_arbitrary_dates_reject_inverted_range_and_caption_matches() {
+        let none = ExportFilterPreset::NONE;
+        assert!(resolve_export_bounds(none, "2026-02-01", "2026-01-01", 0).is_err());
+        // Equal bounds are a valid empty interval, not an inversion.
+        assert_eq!(
+            resolve_export_bounds(none, "2026-01-01", "2026-01-01", 0).unwrap(),
+            (Some(1_767_225_600_000), Some(1_767_225_600_000))
+        );
+        // Open-ended ranges are legal.
+        assert_eq!(
+            resolve_export_bounds(none, "2026-01-01", "", 0).unwrap(),
+            (Some(1_767_225_600_000), None)
+        );
+        assert_eq!(
+            resolve_export_bounds(none, "", "2026-01-31", 0).unwrap(),
+            (None, Some(1_769_817_600_000))
+        );
+
+        // Caption: unbounded → None; calendar-aligned ms → YYYY-MM-DD; exact UTC days shown.
+        assert_eq!(export_date_bounds_caption((None, None)), None);
+        assert_eq!(
+            export_date_bounds_caption((Some(1_767_225_600_000), Some(1_769_817_600_000))),
+            Some("[2026-01-01..2026-01-31)".to_owned())
+        );
+        assert_eq!(
+            export_date_bounds_caption((Some(1000), None)),
+            Some("[1000, ∞)".to_owned())
+        );
+    }
+
+    /// F59 GUI arbitrary dates: the thread-local drafts are real, resettable cells (same pattern
+    /// as `EXPORT_KIND`). Pin empty first so the assertion is order-independent, then prove both
+    /// inputs mirror independently and `export_date_drafts()` reads them back.
+    #[test]
+    fn export_date_drafts_round_trip_through_thread_local() {
+        set_export_date_draft(ExportDateInput::From, "");
+        set_export_date_draft(ExportDateInput::To, "");
+        assert_eq!(export_date_drafts(), (String::new(), String::new()));
+        set_export_date_draft(ExportDateInput::From, "2026-01-01");
+        assert_eq!(
+            export_date_drafts(),
+            ("2026-01-01".to_owned(), String::new())
+        );
+        set_export_date_draft(ExportDateInput::To, "1769817600000");
+        assert_eq!(
+            export_date_drafts(),
+            ("2026-01-01".to_owned(), "1769817600000".to_owned())
+        );
+        // Reset so this test is order-independent.
+        set_export_date_draft(ExportDateInput::From, "");
+        set_export_date_draft(ExportDateInput::To, "");
+        EXPORT_FROM_DRAFT.with(|d| d.borrow_mut().clear());
+        EXPORT_TO_DRAFT.with(|d| d.borrow_mut().clear());
     }
 
     /// The view-local cells are real, resettable state. Pin the starting values first so the
@@ -1274,6 +1580,22 @@ mod tests {
             );
         }
 
+        // F59 GUI arbitrary dates: the two plain-text inputs mount exactly once, stay textboxes,
+        // and remain on-window at both breakpoints (the bar stacks them below the control row).
+        for key in ["m2-export-from-input", "m2-export-to-input"] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{key} must mount exactly once at {width}pt");
+            assert_eq!(found[0].role, "textbox", "{key} stays a text input");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "{key} overflows the {width}pt window: {:?}",
+                found[0].rect
+            );
+        }
+
         // Zero regression: every pre-existing action-bar key survives and stays on-window.
         for key in [
             "m2-actions",
@@ -1304,8 +1626,8 @@ mod tests {
     }
 
     #[test]
-    fn export_filter_buttons_mount_and_fit_520_and_720() {
+    fn export_filter_buttons_mount_and_fit_520_and_730() {
         assert_action_bar_export_keys_at_width(520.0);
-        assert_action_bar_export_keys_at_width(720.0);
+        assert_action_bar_export_keys_at_width(crate::DEFAULT_WIDTH);
     }
 }

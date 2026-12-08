@@ -405,6 +405,13 @@ struct State {
     /// Owned here so Rune's `text_input.on_edit` can bind it and the Span highlighter can read the
     /// query straight from `state` instead of a view-local thread-local. Cleared on `close_detail`.
     pub detail_find: TextEdit,
+    /// F59 GUI arbitrary-date export: Rune's `text_input.on_edit` must bind State-owned `TextEdit`
+    /// fields, so the From/To inputs each get their own carrier. The authoritative draft text is
+    /// mirrored into `view::chrome`'s thread_local `EXPORT_FROM_DRAFT`/`EXPORT_TO_DRAFT` on every
+    /// input change; these fields only carry typing/caret, never persisted. Same per-field lesson
+    /// as `detail_draft`/`title_draft`/`source_*_draft` (agent-115/199).
+    pub export_from_edit: TextEdit,
+    pub export_to_edit: TextEdit,
     /// F05: ordered web-source mapping rules. The single source of truth for every `source_app`
     /// display name (list rows and detail pane); loaded from the settings store at startup and
     /// persisted on every mutation. Core's `SourceRule` has no serde derives, so the JSON codec

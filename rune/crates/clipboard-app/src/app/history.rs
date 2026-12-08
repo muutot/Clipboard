@@ -177,6 +177,10 @@ impl State {
             detail_draft: DraftEdit::default(),
             title_draft: DraftEdit::default(),
             detail_find: TextEdit::new(""),
+            // F59 GUI arbitrary-date export: dedicated State-owned carriers for the two text_input
+            // fields; the view mirrors edits into its thread_local drafts and parses them on Export.
+            export_from_edit: TextEdit::new(""),
+            export_to_edit: TextEdit::new(""),
             source_rules: Vec::new(),
             source_pattern_draft: DraftEdit::default(),
             source_replacement_draft: DraftEdit::default(),
