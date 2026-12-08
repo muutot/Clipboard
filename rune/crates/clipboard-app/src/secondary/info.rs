@@ -498,13 +498,11 @@ pub(super) fn autostart_status_label(status: &PlatformAutostartStatus) -> String
 pub(super) fn autostart_info_card(_state: &State, palette: Palette) -> El {
     let status = crate::app::autostart::autostart_status();
     let label = autostart_status_label(&status);
-    // Only a known Windows state can be toggled. On Unsupported/Error there is no safe action to
-    // take, so the button is omitted rather than offering a write that cannot succeed.
+    // A known Windows state can always be toggled, and an Error is also actionable: reg.exe may
+    // have failed for a transient reason, so let the user retry enabling. Only `Unsupported` is
+    // omitted — on a non-Windows host there is no Run key to write at all.
     let enabled = matches!(status, PlatformAutostartStatus::Enabled);
-    let actionable = matches!(
-        status,
-        PlatformAutostartStatus::Enabled | PlatformAutostartStatus::Disabled
-    );
+    let actionable = !matches!(status, PlatformAutostartStatus::Unsupported);
 
     let mut body = info_card_parts(
         "Autostart registration",

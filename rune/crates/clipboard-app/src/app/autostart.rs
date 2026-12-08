@@ -88,47 +88,44 @@ fn quoted_run_value(path: &std::path::Path) -> String {
     format!("\"{}\"", path.to_string_lossy().replace('"', "\\\""))
 }
 
-/// Parse `reg.exe query ... /v ClipboardRune` text into a status. Pure so it can be tested with
-/// captured output samples without ever running `reg.exe`.
+/// Parse `reg.exe query ... /v ClipboardRune` into a status using the process **exit code** as
+/// the authoritative signal, so the verdict never depends on the OS display language, locale or
+/// code page (notably zh-CN / GBK 936, where `from_utf8_lossy` turns the error text into mojibake).
 ///
-/// `reg query /v` exits non-zero when the value is missing, so success is the primary "enabled"
-/// signal. The non-success branch recognises common English and Simplified-Chinese "not found"
-/// markers as `Disabled`; anything else (access denied, policy block, corrupt output) becomes
-/// `Error`. Locale coverage is intentionally best-effort — see the report's honesty note.
+/// `reg query /v` semantics:
+/// - exit `0` and stdout lists our value name → `Enabled`;
+/// - exit `0` without the value line → `Disabled` (defensive);
+/// - exit `1` → key/value not found → `Disabled`, regardless of the localised error text;
+/// - any other exit code → `Error`, carrying reg.exe's own diagnostic text.
+///
+/// `VALUE_NAME` is ASCII, so it survives `String::from_utf8_lossy` unchanged in every code page;
+/// stderr/stdout are used only for the `Error` display string, never for the decision.
 #[cfg(any(target_os = "windows", test))]
-fn parse_query_output(success: bool, stdout: &str, stderr: &str) -> AutostartStatus {
-    if success {
-        let registered = stdout.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed == VALUE_NAME
-                || trimmed.starts_with(&format!("{VALUE_NAME} "))
-                || trimmed.starts_with(&format!("{VALUE_NAME}\t"))
-        });
-        return if registered {
-            AutostartStatus::Enabled
-        } else {
-            AutostartStatus::Disabled
-        };
+fn parse_query_output(exit_code: i32, stdout: &str, stderr: &str) -> AutostartStatus {
+    match exit_code {
+        0 => {
+            let registered = stdout.lines().any(|line| {
+                let trimmed = line.trim_start();
+                trimmed == VALUE_NAME
+                    || trimmed.starts_with(&format!("{VALUE_NAME} "))
+                    || trimmed.starts_with(&format!("{VALUE_NAME}\t"))
+            });
+            if registered {
+                AutostartStatus::Enabled
+            } else {
+                AutostartStatus::Disabled
+            }
+        }
+        1 => AutostartStatus::Disabled,
+        _ => {
+            let detail = [stderr.trim(), stdout.trim()]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or("reg.exe query failed")
+                .to_owned();
+            AutostartStatus::Error(detail)
+        }
     }
-
-    let combined = format!("{stdout}\n{stderr}").to_lowercase();
-    let not_found = [
-        "unable to find the specified registry key or value",
-        "the system was unable to find",
-        "not found",
-        "找不到",
-        "无法找到",
-    ];
-    if not_found.iter().any(|marker| combined.contains(marker)) {
-        return AutostartStatus::Disabled;
-    }
-
-    let detail = [stderr.trim(), stdout.trim()]
-        .into_iter()
-        .find(|text| !text.is_empty())
-        .unwrap_or("reg.exe query failed")
-        .to_owned();
-    AutostartStatus::Error(detail)
 }
 
 // --- Platform implementation ---------------------------------------------
@@ -139,11 +136,16 @@ pub fn autostart_status() -> AutostartStatus {
         .args(query_args())
         .output()
     {
-        Ok(output) => parse_query_output(
-            output.status.success(),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
-        ),
+        Ok(output) => {
+            // `from_utf8_lossy` may mangle GBK/localised text, but it is used only for the Error
+            // display string; the verdict itself is derived from the raw process exit code.
+            let code = output.status.code().unwrap_or(-1);
+            parse_query_output(
+                code,
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+            )
+        }
         Err(error) => AutostartStatus::Error(format!("failed to launch reg.exe: {error}")),
     }
 }
@@ -257,10 +259,7 @@ mod tests {
             "    ClipboardRune    REG_SZ    \"C:\\Program Files\\Clipboard\\clipboard-rune.exe\"\r\n",
             "\r\n"
         );
-        assert_eq!(
-            parse_query_output(true, stdout, ""),
-            AutostartStatus::Enabled
-        );
+        assert_eq!(parse_query_output(0, stdout, ""), AutostartStatus::Enabled);
     }
 
     #[test]
@@ -269,13 +268,13 @@ mod tests {
         let stderr =
             "ERROR: The system was unable to find the specified registry key or value.\r\n";
         assert_eq!(
-            parse_query_output(false, "", stderr),
+            parse_query_output(1, "", stderr),
             AutostartStatus::Disabled,
-            "missing value is the common non-zero case and must not look like an error"
+            "exit 1 means 'value not found' and must not look like an error"
         );
         // A success exit with no matching value line is also Disabled (defensive).
         assert_eq!(
-            parse_query_output(true, "HKEY_CURRENT_USER\\...\\Run\r\n", ""),
+            parse_query_output(0, "HKEY_CURRENT_USER\\...\\Run\r\n", ""),
             AutostartStatus::Disabled
         );
     }
@@ -285,19 +284,44 @@ mod tests {
         let stderr =
             "ERROR: Access is denied. An enterprise policy may block registry changes.\r\n";
         assert_eq!(
-            parse_query_output(false, "", stderr),
+            parse_query_output(5, "", stderr),
             AutostartStatus::Error(stderr.trim().to_owned()),
             "an unrecognised failure is surfaced, never reported as Enabled/Disabled"
         );
     }
 
     #[test]
-    fn parse_query_output_accepts_chinese_not_found_marker() {
+    fn parse_query_output_exit_one_ignores_gbk_mojibake() {
+        // Real GBK bytes of "错误: 系统找不到指定的注册表项或值。\r\n" (zh-CN reg.exe, code page 936).
+        // `String::from_utf8_lossy` turns these into mojibake; the old locale-text matcher failed
+        // to recognise it and fell into Error. Exit-code 1 must yield Disabled regardless of the
+        // decoded text.
+        let gbk = [
+            0xb4, 0xed, 0xce, 0xf3, 0x3a, 0x20, 0xcf, 0xb5, 0xcd, 0xb3, 0xd5, 0xd2, 0xb2, 0xbb,
+            0xb5, 0xbd, 0xd6, 0xb8, 0xb6, 0xa8, 0xb5, 0xc4, 0xd7, 0xa2, 0xb2, 0xe1, 0xb1, 0xed,
+            0xcf, 0xee, 0xbb, 0xf2, 0xd6, 0xb5, 0xa1, 0xa3, 0x0d, 0x0a,
+        ];
+        let mojibake = String::from_utf8_lossy(&gbk);
+        assert!(
+            !mojibake.contains("找不到"),
+            "sanity: GBK bytes are mojibake in UTF-8"
+        );
+        assert_eq!(
+            parse_query_output(1, "", &mojibake),
+            AutostartStatus::Disabled,
+            "exit 1 = value absent even when the localised stderr is undecodable"
+        );
+    }
+
+    #[test]
+    fn parse_query_output_accepts_utf8_chinese_text_zero_regression() {
+        // The previous UTF-8 Chinese sample must still pass — proves no regression for the
+        // already-handled case and that the exit-code path is authoritative either way.
         let stderr = "错误: 系统找不到指定的注册表项或值。\r\n";
         assert_eq!(
-            parse_query_output(false, "", stderr),
+            parse_query_output(1, "", stderr),
             AutostartStatus::Disabled,
-            "zh-CN reg.exe missing-value text is recognised on a Chinese Windows install"
+            "UTF-8 zh-CN text still maps to Disabled on exit 1"
         );
     }
 }
