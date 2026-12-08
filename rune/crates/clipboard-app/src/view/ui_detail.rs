@@ -23,8 +23,8 @@ use crate::palette::Palette;
 use self::actions::detail_actions;
 use self::editors::{title_editor, title_row};
 use self::meta::image_preview;
-use self::presentation::{classify, ocr_unavailable_note, presentation};
-use self::tabs::{DetailTab, detail_details_tab, detail_tab_bar, sync_detail_tab};
+use self::presentation::{classify, presentation};
+use self::tabs::{DetailTab, detail_details_tab, detail_ocr_tab, detail_tab_bar, sync_detail_tab};
 use self::tags::tag_chips;
 /// Builds the scrollable detail body for the selected row (or an honest empty state).
 pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
@@ -93,19 +93,6 @@ pub(super) fn detail_body(state: &State, palette: Palette, dark: bool) -> El {
                 .min_w(0.0)
                 .gap(8.0)
                 .child(tag_chips(detail, palette)),
-            DetailTab::Ocr => col()
-                .key("m5-detail-tab-content-ocr")
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(if detail.kind == "image" {
-                    ocr_unavailable_note(palette)
-                } else {
-                    text("OCR is only available for image items in the released app.")
-                        .key("m5-ocr-not-image")
-                        .font(type_::LABEL)
-                        .color(palette.text_muted)
-                        .wrap()
-                }),
+            DetailTab::Ocr => detail_ocr_tab(state, detail, palette),
         })
 }

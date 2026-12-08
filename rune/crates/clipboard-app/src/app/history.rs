@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use clipboard_core::history::{HistoryReader, HistoryRow};
@@ -163,6 +164,8 @@ impl State {
                 image_status: None,
                 files: Vec::new(),
             },
+            ocr_result: Arc::new(Mutex::new(None)),
+            ocr_busy: false,
             active_filter: HistoryFilterKind::All,
             tag_filter: None,
             update_manifest: None,

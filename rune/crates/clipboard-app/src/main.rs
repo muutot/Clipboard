@@ -24,6 +24,7 @@ use chrono::{Local, Offset};
 use clipboard_core::PreviewConfig;
 use clipboard_core::history::{HistoryDetail, HistoryRow};
 use clipboard_core::history_write::{StoreStats, WriteStore};
+use clipboard_core::ocr::OcrResult;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_inventory::SettingsInventory;
 use clipboard_core::settings_search::SearchIndex;
@@ -35,6 +36,7 @@ pub(crate) use app::setup::run_export;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, Image, ImageCache, TextEdit, Waker};
@@ -366,6 +368,13 @@ struct State {
     settings: SettingsState,
     // M5 media preview state, grouped so the God State does not scatter image/file concerns.
     media: MediaState,
+    /// F37 Windows OCR: result slot written by the recognition worker, read on the render path.
+    /// `None` means no recognition has finished for the current selection. Wrapped in `Arc<Mutex>`
+    /// so the worker can publish without touching `State` or UI.
+    pub(crate) ocr_result: Arc<Mutex<Option<OcrResult>>>,
+    /// F37 Windows OCR: true while a recognition worker is in flight; the OCR tab renders a
+    /// "Recognising…" status instead of a stale result.
+    pub(crate) ocr_busy: bool,
     /// M5/Tauri Toolbar parity: the active history group filter.
     pub active_filter: HistoryFilterKind,
     /// F24: tag chip filter. When set, `refresh()` keeps only rows whose `metadata_json.tags`

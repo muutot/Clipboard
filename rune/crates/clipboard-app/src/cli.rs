@@ -22,6 +22,13 @@
 //! §4): they never carry image/file resource bytes and never claim to restore them. No GUI, window
 //! or event loop is started by anything in this module.
 //!
+//! F61 stage B/C/D are also wired here, with the ADR-06 preview-root gate on both write paths:
+//! - `backup-create-zip` builds a Rune-native byte ZIP from `export_all()` into the preview root;
+//! - `backup-preview <zip-path>` reads a ZIP's manifest counts without extracting or writing;
+//! - `backup-restore <zip-path>` verifies the ZIP and restores text/link rows into the preview
+//!   store only. These never touch the released library. The three new subcommands take exactly
+//!   one path and reject export/import flags like the stage-A backup commands.
+//!
 //! Output intentionally matches the release CLI so scripts see the same shape: `list`/`search`
 //! print `[id] title - text` (`src-tauri/src/cli/mod.rs:188-207`) and `stats` prints
 //! `total clipboard items: N` (`src-tauri/src/cli/mod.rs:181-184`). The release format is
@@ -38,10 +45,13 @@
 //! match it; this flag does NOT claim F10 ranking equivalence.
 
 use chrono::NaiveDate;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clipboard_core::Paths;
-use clipboard_core::backup::{create_metadata_snapshot, validate_metadata_snapshot};
+use clipboard_core::backup::{
+    RestoreReport, create_backup_zip, create_metadata_snapshot, preview_backup_zip,
+    restore_backup_zip, validate_metadata_snapshot,
+};
 use clipboard_core::export_text::render_plain_text;
 use clipboard_core::history::{HistoryReader, HistoryRow};
 use clipboard_core::history_write::{ImportReport, WriteStore};
@@ -61,7 +71,7 @@ const PASTE_UNSUPPORTED: &str = "paste unsupported: needs platform clipboard rea
 const PREVIEW_ROOT_DENIED: &str = "ADR-06: refused - the released data root is read-only; \
      --cli get/delete only run against the preview data root";
 
-const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit] [--sort recency|relevance]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|copy|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
+const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit] [--sort recency|relevance]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|backup-create-zip|backup-preview <zip-path>|backup-restore <zip-path>|copy|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
 
 /// Export format selected by `export --format`. Defaults to `Json` for backwards compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +175,16 @@ pub(crate) enum Command {
     BackupInspect {
         path: PathBuf,
     },
+    /// F61 stage B: build a Rune-native byte ZIP from `export_all()` in the preview root.
+    BackupCreateZip,
+    /// F61 stage C: read a ZIP manifest's counts without extracting or writing anything.
+    BackupPreview {
+        path: PathBuf,
+    },
+    /// F61 stage D: verify a ZIP and restore text/link rows into the preview store only.
+    BackupRestore {
+        path: PathBuf,
+    },
     /// Export one live row's full text: the honest preview-only half of the released `copy`.
     Get {
         id: String,
@@ -220,6 +240,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
         "import" => parse_import(rest),
         "backup-create" => parse_backup(rest, "backup-create"),
         "backup-inspect" => parse_backup(rest, "backup-inspect"),
+        "backup-create-zip" => parse_backup_zip(rest, "backup-create-zip"),
+        "backup-preview" => parse_backup_zip(rest, "backup-preview"),
+        "backup-restore" => parse_backup_zip(rest, "backup-restore"),
         "get" => parse_get(rest),
         "delete" => parse_delete(rest),
         // Still validate options, but never pretend these platform writes are supported.
@@ -297,6 +320,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         Command::Import { path, format } => run_import(&path, format),
         Command::BackupCreate { path } => run_backup_create(&path),
         Command::BackupInspect { path } => run_backup_inspect(&path),
+        Command::BackupCreateZip => run_backup_create_zip(),
+        Command::BackupPreview { path } => run_backup_preview(&path),
+        Command::BackupRestore { path } => run_backup_restore(&path),
         Command::Get { id, output_path } => run_get(&id, output_path.as_deref()),
         Command::Delete { id, permanent } => run_delete(&id, permanent),
         Command::Copy => Err(COPY_UNSUPPORTED.to_owned()),
@@ -387,7 +413,12 @@ fn write_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
 
 /// JSON export with filters. Mirrors `run_export` but passes the filter to the store and omits
 /// the `<stem>.stats.json` sidecar (that sidecar belongs to the exact default invocation only).
-fn run_export_json_filtered(
+///
+/// `pub(crate)` for the main-window export action (`view/chrome.rs`): when any GUI filter preset is
+/// active, the action delegates here with the exact same `(favorite_only, kind, from_ms, to_ms)`
+/// tuple the CLI passes, instead of pretending the unfiltered `crate::run_export` honoured it.
+/// With no filters active the GUI keeps the original `run_export` path byte-for-byte.
+pub(crate) fn run_export_json_filtered(
     data_root: &std::path::Path,
     path: &std::path::Path,
     favorite_only: bool,
@@ -522,6 +553,88 @@ fn run_backup_inspect(path: &std::path::Path) -> Result<(), String> {
 /// Pure formatter for `backup-inspect`, kept separate from file I/O for unit tests.
 fn format_backup_inspect(kind: &str, count: u64) -> String {
     format!("backup_kind: {kind}, item_count: {count}")
+}
+
+/// F61 stage B: build a Rune-native byte ZIP from `export_all()` in the preview data root. ADR-06:
+/// the released read-only root is refused before any database or file work.
+fn run_backup_create_zip() -> Result<(), String> {
+    run_backup_create_zip_for_paths(&Paths::for_current_executable())
+}
+
+/// ADR-06 gate seam for `backup-create-zip`, parameterised by `Paths` so a UT can prove the
+/// released root is refused before any database or file work.
+fn run_backup_create_zip_for_paths(paths: &Paths) -> Result<(), String> {
+    let root = preview_write_root(paths)?;
+    run_backup_create_zip_at(&root)
+}
+
+/// File/DB half of `backup-create-zip`, parameterised by `data_root` so UTs use a disposable
+/// preview store without mutating process-global env vars (same shape as `run_get_at`).
+fn run_backup_create_zip_at(data_root: &Path) -> Result<(), String> {
+    let export = filtered_store(data_root)?
+        .export_all()
+        .map_err(|error| error.to_string())?;
+    let count = export["items"].as_array().map_or(0, Vec::len) as u64;
+    let zip_path = create_backup_zip(&export, data_root).map_err(|error| error.to_string())?;
+    println!("{}", format_backup_create_zip(&zip_path, count));
+    Ok(())
+}
+
+/// Pure formatter for `backup-create-zip`: the artifact path and its item count.
+fn format_backup_create_zip(path: &Path, count: u64) -> String {
+    format!(
+        "created backup zip at {} with {count} item(s)",
+        path.display()
+    )
+}
+
+/// F61 stage C: read a byte archive's manifest counts. Read-only — no extraction, no data-root
+/// write, and no released-library access. A corrupt or unsafe manifest fails closed.
+fn run_backup_preview(path: &std::path::Path) -> Result<(), String> {
+    let preview = preview_backup_zip(path).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        format_backup_preview(
+            &preview.backup_kind,
+            preview.item_count,
+            preview.resource_count
+        )
+    );
+    Ok(())
+}
+
+/// Pure formatter for `backup-preview`, kept separate from ZIP I/O for unit tests.
+fn format_backup_preview(kind: &str, item_count: usize, resource_count: usize) -> String {
+    format!("backup_kind: {kind}, item_count: {item_count}, resource_count: {resource_count}")
+}
+
+/// F61 stage D: verify a byte archive and restore text/link rows into the preview store. ADR-06:
+/// only the preview root is accepted; the released read-only root is refused before any work.
+fn run_backup_restore(path: &Path) -> Result<(), String> {
+    run_backup_restore_for_paths(path, &Paths::for_current_executable())
+}
+
+/// ADR-06 gate seam for `backup-restore`, parameterised by `Paths` so a UT can prove the released
+/// root is refused before any archive read or store write.
+fn run_backup_restore_for_paths(path: &Path, paths: &Paths) -> Result<(), String> {
+    let root = preview_write_root(paths)?;
+    run_backup_restore_at(path, &root)
+}
+
+/// File/DB half of `backup-restore`, parameterised by `data_root` so UTs use a disposable preview
+/// store without mutating process-global env vars (same shape as `run_get_at`).
+fn run_backup_restore_at(path: &Path, data_root: &Path) -> Result<(), String> {
+    let report = restore_backup_zip(path, data_root).map_err(|error| error.to_string())?;
+    println!("{}", format_restore_report(&report));
+    Ok(())
+}
+
+/// Pure formatter for the restore report, mirroring `format_import_report`'s count-line shape.
+fn format_restore_report(report: &RestoreReport) -> String {
+    format!(
+        "restored {}, skipped {}, failed {}",
+        report.restored, report.skipped, report.failed
+    )
 }
 
 /// Pure formatter for the CLI report line, kept separate from file/DB I/O for unit tests.
@@ -989,10 +1102,38 @@ fn parse_backup(rest: &[String], command: &str) -> Result<Command, String> {
     }
 }
 
+/// Parses the F61 byte-archive subcommands. `backup-create-zip` takes no arguments at all (the
+/// archive name is fixed); `backup-preview` and `backup-restore` take exactly one positional zip
+/// path. All three reject export/import flags and the other commands' aliases so an option typo
+/// cannot silently change their meaning.
+fn parse_backup_zip(rest: &[String], command: &str) -> Result<Command, String> {
+    let flags = collect(rest)?;
+    reject_export_flags(&flags, command)?;
+    if flags.query.is_some() || flags.limit.is_some() {
+        return Err(format!("{command} does not accept --query or --limit"));
+    }
+    if flags.output_path.is_some() {
+        return Err(format!("{command} does not accept --output-path"));
+    }
+    if command == "backup-create-zip" {
+        if !flags.positionals.is_empty() {
+            return Err("backup-create-zip takes no arguments".to_owned());
+        }
+        return Ok(Command::BackupCreateZip);
+    }
+    let positional = one_positional(&flags.positionals, "path")?;
+    let path = positional.ok_or_else(|| format!("{command} requires <zip-path>"))?;
+    let path = PathBuf::from(path);
+    match command {
+        "backup-preview" => Ok(Command::BackupPreview { path }),
+        "backup-restore" => Ok(Command::BackupRestore { path }),
+        _ => unreachable!("parse_backup_zip is only called for the three byte-archive subcommands"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -1595,5 +1736,163 @@ mod tests {
         assert_eq!(ExportFormat::Json.extension(), "json");
         assert_eq!(ExportFormat::Csv.extension(), "csv");
         assert_eq!(ExportFormat::Text.extension(), "txt");
+    }
+
+    // ---- F61 stage B/C/D: byte-archive CLI wiring ----
+
+    #[test]
+    fn backup_zip_subcommands_route_one_path_and_reject_unrelated_flags() {
+        assert_eq!(
+            parse(&args(&["backup-create-zip"])).unwrap(),
+            Command::BackupCreateZip
+        );
+        assert_eq!(
+            parse(&args(&["backup-preview", "backup-v1.zip"])).unwrap(),
+            Command::BackupPreview {
+                path: PathBuf::from("backup-v1.zip"),
+            }
+        );
+        assert_eq!(
+            parse(&args(&["backup-restore", "backup-v1.zip"])).unwrap(),
+            Command::BackupRestore {
+                path: PathBuf::from("backup-v1.zip"),
+            }
+        );
+        // Strict grammar: exactly one positional path; `--output-path` is an export/get alias and
+        // must not silently widen these commands (stage-A backup-create/inspect keep their alias).
+        assert!(parse(&args(&["backup-restore", "--output-path", "in.zip"])).is_err());
+        assert!(parse(&args(&["backup-preview", "--output-path", "in.zip"])).is_err());
+        // `backup-create-zip` takes no arguments at all; the artifact name is fixed in core.
+        assert!(parse(&args(&["backup-create-zip", "x.zip"])).is_err());
+        assert!(parse(&args(&["backup-create-zip", "--format", "json"])).is_err());
+        for command in ["backup-create-zip", "backup-preview", "backup-restore"] {
+            for flags in [
+                vec!["--format", "json"],
+                vec!["--favorite"],
+                vec!["--kind", "text"],
+                vec!["--from", "1"],
+                vec!["--to", "1"],
+                vec!["--query", "x"],
+                vec!["--limit", "2"],
+            ] {
+                let mut invoked = vec![command];
+                invoked.extend(flags);
+                if command != "backup-create-zip" {
+                    invoked.push("in.zip");
+                }
+                assert!(
+                    parse(&args(&invoked)).is_err(),
+                    "{command} must reject export/import flags: {invoked:?}"
+                );
+            }
+        }
+        assert!(parse(&args(&["backup-preview"])).is_err());
+        assert!(parse(&args(&["backup-restore"])).is_err());
+        assert!(parse(&args(&["backup-preview", "a", "b"])).is_err());
+        assert!(parse(&args(&["backup-restore", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn backup_zip_report_lines_match_the_release_aligned_count_shape() {
+        assert_eq!(
+            format_backup_create_zip(Path::new("root/backup-v1.zip"), 3),
+            "created backup zip at root/backup-v1.zip with 3 item(s)"
+        );
+        assert_eq!(
+            format_backup_preview("bytes-v1", 3, 2),
+            "backup_kind: bytes-v1, item_count: 3, resource_count: 2"
+        );
+        assert_eq!(
+            format_restore_report(&RestoreReport {
+                restored: 2,
+                skipped: 1,
+                failed: 1,
+            }),
+            "restored 2, skipped 1, failed 1"
+        );
+        assert_eq!(
+            format_restore_report(&RestoreReport::default()),
+            "restored 0, skipped 0, failed 0"
+        );
+    }
+
+    #[test]
+    fn backup_zip_write_commands_refuse_the_released_root() {
+        use crate::test_support;
+        let scratch_root = test_support::scratch("cli-backup-zip-root-gate");
+        let preview = Paths::resolve(Some(scratch_root.clone()), None);
+        assert_ne!(preview.data_root(), preview.existing_data_root());
+
+        // A released root must be refused before any database or file work, even with a bogus zip
+        // path: the ADR-06 gate runs first in both write commands.
+        let collapsed = Paths::resolve(Some(scratch_root.clone()), Some(scratch_root.clone()));
+        assert_eq!(collapsed.data_root(), collapsed.existing_data_root());
+        let bogus = scratch_root.join("does-not-exist.zip");
+        let create_error = run_backup_create_zip_for_paths(&collapsed).expect_err("create refused");
+        assert!(
+            create_error.contains("ADR-06"),
+            "unexpected: {create_error}"
+        );
+        let restore_error =
+            run_backup_restore_for_paths(&bogus, &collapsed).expect_err("restore refused");
+        assert!(
+            restore_error.contains("ADR-06"),
+            "unexpected: {restore_error}"
+        );
+        // No artifact was created at the released root by the refused create.
+        assert!(!collapsed.data_root().join("backup-v1.zip").exists());
+    }
+
+    #[test]
+    fn backup_zip_preview_reports_bad_zip_path_gracefully() {
+        let missing = Path::new("definitely-missing-backup-v1.zip");
+        let error = run_backup_preview(missing).expect_err("missing zip is an error");
+        assert!(!error.is_empty(), "error must carry a diagnostic");
+        assert!(
+            error.to_lowercase().contains("backup")
+                || error.to_lowercase().contains("i/o")
+                || error.to_lowercase().contains("file"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn backup_zip_create_preview_restore_round_trip_in_preview_store() {
+        use crate::test_support;
+        let scratch_root = test_support::scratch("cli-backup-zip-round-trip");
+        let source = scratch_root.join("source");
+        let target = scratch_root.join("target");
+
+        // Seed a preview store with two text rows plus a tag, then archive it through the same
+        // `export_all()` path the CLI uses.
+        let store = WriteStore::open(&source).expect("open source store");
+        let first = store
+            .capture("alpha body", "test", false)
+            .expect("capture alpha");
+        store
+            .capture("beta body", "test", true)
+            .expect("capture beta");
+        store.add_tag(&first.id, "work").expect("tag alpha");
+        run_backup_create_zip_at(&source).expect("create zip");
+
+        let zip_path = source.join("backup-v1.zip");
+        assert!(zip_path.is_file(), "archive written to preview data root");
+        // Preview is read-only: no target store is created just by reading the manifest.
+        run_backup_preview(&zip_path).expect("preview zip");
+        assert!(!target.exists(), "preview must not create a data root");
+
+        // Restore into a fresh preview root: only the two text/link rows are writeable through
+        // the public API; the count line reflects the core's restore report.
+        run_backup_restore_at(&zip_path, &target).expect("restore zip");
+        let restored = WriteStore::open(&target).expect("open target store");
+        let live = restored.list_live().expect("list live");
+        assert_eq!(live.len(), 2, "both text/link rows restored");
+        // Re-restoring is dedup-safe: the same rows are skipped, none fail.
+        run_backup_restore_at(&zip_path, &target).expect("idempotent restore");
+        assert_eq!(
+            restored.list_live().expect("list live again").len(),
+            2,
+            "dedup keeps exactly two rows"
+        );
     }
 }

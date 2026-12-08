@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 use clipboard_core::content::ContentType;
 use clipboard_core::history::HistoryDetail;
+use clipboard_core::ocr::{OcrResult, OcrStatus};
 use rune::tok::type_;
 use rune::{El, Tx, col, el, row, text};
 
@@ -189,9 +190,210 @@ pub(super) fn detail_details_tab(
         )
 }
 
+/// F37 OCR result → one of the four honest render states. Pure so the mapping is unit-testable
+/// without a Rune runtime or a Windows COM worker. `None` + busy means a worker is in flight;
+/// `None` + !busy means no recognition has been requested for this selection yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OcrViewState {
+    Idle,
+    Busy,
+    Completed,
+    Failed,
+}
+
+pub(super) fn ocr_view_state(result: Option<&OcrResult>, busy: bool) -> OcrViewState {
+    match result.map(|result| result.status) {
+        // A terminal result always wins: the worker publishes into the slot but cannot clear
+        // `ocr_busy` (it never touches State), so the sticky busy flag must not hide a finished
+        // result.
+        Some(OcrStatus::Completed) => OcrViewState::Completed,
+        Some(OcrStatus::Failed) => OcrViewState::Failed,
+        // Pending/processing are non-terminal: show the busy status while the worker is running.
+        Some(OcrStatus::Pending | OcrStatus::Processing) => OcrViewState::Busy,
+        None if busy => OcrViewState::Busy,
+        None => OcrViewState::Idle,
+    }
+}
+
+/// Stable keys for the two OCR actions, pinned by a unit test so the headless tree contract and
+/// any external automation cannot drift silently.
+pub(super) const OCR_RECOGNISE_KEY: &str = "m5-ocr-recognise";
+pub(super) const OCR_COPY_KEY: &str = "m5-ocr-copy";
+
+/// OCR tab body. When the selected row is an image with a resource path, mount a real
+/// "Recognise image" button (`state.start_ocr` spawns a worker) and render the published result:
+/// busy → "Recognising…", completed → selectable full text + block count + Copy text, failed →
+/// the original error message. Non-image rows and image rows without a path get an honest note.
+pub(super) fn detail_ocr_tab(state: &State, detail: &HistoryDetail, palette: Palette) -> El {
+    let mut body = col()
+        .key("m5-detail-tab-content-ocr")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0);
+    if detail.kind != "image" {
+        return body.child(
+            text("OCR is only available for image items.")
+                .key("m5-ocr-not-image")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .wrap(),
+        );
+    }
+    let path = detail.resource_path.clone();
+    if path.is_empty() {
+        return body.child(
+            text("This image has no resource path to recognise.")
+                .key("m5-ocr-no-path")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .wrap(),
+        );
+    }
+
+    body = body.child(super::presentation::action_button(
+        OCR_RECOGNISE_KEY,
+        "Recognise image",
+        palette,
+        move |state: &mut State, _tx: &mut Tx| state.start_ocr(path.clone()),
+    ));
+
+    let result = state
+        .ocr_result
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    match ocr_view_state(result.as_ref(), state.ocr_busy) {
+        OcrViewState::Idle => body.child(
+            text("No OCR result yet. Press Recognise image to start.")
+                .key("m5-ocr-idle")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .wrap(),
+        ),
+        OcrViewState::Busy => body.child(
+            text("Recognising…")
+                .key("m5-ocr-busy")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .wrap(),
+        ),
+        OcrViewState::Failed => {
+            let message = result
+                .as_ref()
+                .and_then(|result| result.error_message.as_deref())
+                .unwrap_or("OCR failed");
+            body.child(
+                text(format!("OCR failed: {message}"))
+                    .key("m5-ocr-failed")
+                    .font(type_::LABEL)
+                    .color(palette.warning)
+                    .wrap(),
+            )
+        }
+        OcrViewState::Completed => {
+            let result = result.expect("completed state has a result");
+            let full_text = result.full_text.clone();
+            let block_count = result.blocks.len();
+            body.child(
+                text(format!("{block_count} text block(s)"))
+                    .key("m5-ocr-block-count")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint),
+            )
+            .child(
+                text(full_text.clone())
+                    .key("m5-ocr-full-text")
+                    .font(type_::BODY)
+                    .color(palette.text_primary)
+                    .wrap()
+                    .selectable(true),
+            )
+            .child(super::presentation::action_button(
+                OCR_COPY_KEY,
+                "Copy text",
+                palette,
+                move |_state: &mut State, tx: &mut Tx| {
+                    tx.copy_then(full_text.clone(), |state: &mut State, outcome, _| {
+                        state.last_action = Some(if outcome.is_ok() {
+                            "copied OCR text".into()
+                        } else {
+                            format!("error: {}", state.t("toast.copyFailed"))
+                        });
+                    });
+                },
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    /// Headless root for the OCR tab alone: reads the selected image detail from State so the
+    /// runtime exercises the real `detail_ocr_tab` builder (button mount + rect bounds).
+    fn ocr_tab_root(state: &State, cx: &mut Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        detail_ocr_tab(
+            state,
+            state.detail.as_ref().expect("fixture detail"),
+            palette,
+        )
+    }
+
+    fn image_detail_with_path(path: &str) -> HistoryDetail {
+        let mut detail = detail_with_metadata(None);
+        detail.kind = "image".into();
+        detail.resource_path = path.into();
+        detail
+    }
+
+    /// Frame the real OCR tab headlessly at the 520 pt fixture and 720 pt detail breakpoints with
+    /// an image selection. Prove "Recognise image" mounts once as a button, stays on-window at
+    /// both widths, and the pre-existing tab keys survive. The completed-state "Copy text" button
+    /// is proven by the pure state mapping plus the stable key const; pressing it would touch the
+    /// OS clipboard, which headless tests deliberately avoid (same rule as chrome.rs).
+    fn assert_ocr_tab_at_width(width: f32) {
+        let mut state = State::placeholder_init();
+        state.detail = Some(image_detail_with_path("B:/fixture/image.png"));
+        let mut runtime = Runtime::new(state, ocr_tab_root, (width, 700.0), Env::new(true, 1.0));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let recognise = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some(OCR_RECOGNISE_KEY))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recognise.len(),
+            1,
+            "recognise button mounts once at {width}pt"
+        );
+        assert_eq!(recognise[0].role, "button");
+        assert_eq!(recognise[0].label.as_deref(), Some("Recognise image"));
+        assert!(
+            recognise[0].rect[0] >= 0.0
+                && recognise[0].rect[0] + recognise[0].rect[2] <= width + 0.5,
+            "recognise button overflows the {width}pt window: {:?}",
+            recognise[0].rect
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("m5-detail-tab-content-ocr"))
+                .count(),
+            1,
+            "OCR tab root key is stable at {width}pt"
+        );
+    }
+
+    #[test]
+    fn ocr_tab_buttons_mount_and_fit_520_and_720() {
+        assert_ocr_tab_at_width(520.0);
+        assert_ocr_tab_at_width(720.0);
+    }
 
     fn detail_with_metadata(metadata: Option<&str>) -> HistoryDetail {
         HistoryDetail {
@@ -224,6 +426,33 @@ mod tests {
             set_detail_tab(tab);
             assert_eq!(detail_tab(), tab);
         }
+    }
+
+    #[test]
+    fn ocr_action_keys_are_stable() {
+        // The headless tree and any external automation pin these two strings.
+        assert_eq!(OCR_RECOGNISE_KEY, "m5-ocr-recognise");
+        assert_eq!(OCR_COPY_KEY, "m5-ocr-copy");
+        assert_ne!(OCR_RECOGNISE_KEY, OCR_COPY_KEY);
+    }
+
+    #[test]
+    fn ocr_view_state_maps_result_and_busy_to_four_states() {
+        let completed =
+            OcrResult::completed("id", "item", "windows-ocr", "", None, "hi", vec![], "h", 1);
+        let failed = OcrResult::failed("id", "item", "h", "boom", 1);
+        assert_eq!(ocr_view_state(None, false), OcrViewState::Idle);
+        assert_eq!(ocr_view_state(None, true), OcrViewState::Busy);
+        assert_eq!(
+            ocr_view_state(Some(&completed), false),
+            OcrViewState::Completed
+        );
+        // A published terminal result wins over the sticky busy flag (the worker cannot clear it).
+        assert_eq!(
+            ocr_view_state(Some(&completed), true),
+            OcrViewState::Completed
+        );
+        assert_eq!(ocr_view_state(Some(&failed), false), OcrViewState::Failed);
     }
 
     #[test]

@@ -5,10 +5,12 @@
 
 use std::cell::Cell;
 
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate};
 use rune::tok::type_;
 use rune::{El, el, row, text};
 
 use crate::State;
+use crate::app::setup::now_ms;
 use crate::cli::ExportFormat;
 use crate::palette::Palette;
 
@@ -21,6 +23,14 @@ thread_local! {
     /// persisted; the format button label and the status line are its honest reflection. Rune
     /// drives the main and settings windows on one UI thread, so a single cell is consistent.
     static EXPORT_FORMAT: Cell<ExportFormat> = const { Cell::new(ExportFormat::Json) };
+
+    /// Debt (F59 GUI export filter presets): like `EXPORT_FORMAT`, a view-local, session-only
+    /// toggle kept out of `State` because `main.rs` / `app/*` are outside this task's three-file
+    /// scope. It resets to `All` on a window restart and is never persisted; the filter button
+    /// label, the status line and the export call are its honest reflection. Rune drives the main
+    /// and settings windows on one UI thread, so a single cell is consistent.
+    static EXPORT_FAVORITES_ONLY: Cell<bool> = const { Cell::new(false) };
+    static EXPORT_THIS_WEEK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// F01/F36 (Windows, manual trigger): stable headless key for the real-clipboard capture entry.
@@ -45,6 +55,106 @@ fn cycle_export_format() -> ExportFormat {
 /// Pure filename mapping so the button's advertised suffix and the writer's actual output agree.
 fn export_output_file_name(format: ExportFormat) -> String {
     format!("export.{}", format.extension())
+}
+
+/// F59 GUI filter presets, mirroring the CLI's `--favorite` / `--from` / `--to` tuple. Kept as a
+/// small copyable struct so the toggle logic, the status caption and the writer dispatch all read
+/// one value; no date picker is faked (preset ranges only, full ISO dates stay CLI-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExportFilterPreset {
+    favorite_only: bool,
+    this_week: bool,
+}
+
+impl ExportFilterPreset {
+    /// The reset state: no filters, reproducing the exact unfiltered `run_export` path.
+    const NONE: Self = Self {
+        favorite_only: false,
+        this_week: false,
+    };
+
+    /// Pure toggle: pressing the same preset again clears it (independent axes).
+    fn toggle_favorites(self) -> Self {
+        Self {
+            favorite_only: !self.favorite_only,
+            ..self
+        }
+    }
+
+    fn toggle_this_week(self) -> Self {
+        Self {
+            this_week: !self.this_week,
+            ..self
+        }
+    }
+
+    fn active(self) -> bool {
+        self.favorite_only || self.this_week
+    }
+
+    /// Stable, short caption key fragment for the status line (never the raw flag names).
+    fn caption_key(self) -> &'static str {
+        match (self.favorite_only, self.this_week) {
+            (false, false) => "export.filter.all",
+            (true, false) => "export.filter.favorite",
+            (false, true) => "export.filter.week",
+            (true, true) => "export.filter.favorite_week",
+        }
+    }
+
+    /// Resolve the `[from, to)` UTC-ms bounds for "This week": midnight UTC of the most recent
+    /// Monday (ISO week, inclusive) to midnight UTC of the next Monday (exclusive). `now_ms` is
+    /// injected so the boundary arithmetic is pure and unit-testable.
+    fn date_bounds(self, now_ms: u128) -> (Option<i64>, Option<i64>) {
+        if !self.this_week {
+            return (None, None);
+        }
+        let today = DateTime::from_timestamp((now_ms / 1000) as i64, 0)
+            .unwrap_or_default()
+            .date_naive();
+        let days_since_monday = today.weekday().num_days_from_monday() as i64;
+        let monday = today - ChronoDuration::days(days_since_monday);
+        let next_monday = monday + ChronoDuration::days(7);
+        let to_ms = |date: NaiveDate| {
+            date.and_hms_opt(0, 0, 0)
+                .map(|dt| dt.and_utc().timestamp_millis())
+                .unwrap_or(0)
+        };
+        (Some(to_ms(monday)), Some(to_ms(next_monday)))
+    }
+}
+
+fn export_filter_preset() -> ExportFilterPreset {
+    EXPORT_FAVORITES_ONLY.with(|f| {
+        EXPORT_THIS_WEEK.with(|w| {
+            if !f.get() && !w.get() {
+                // Single canonical reset value; keeps the no-filter path byte-identical to the
+                // original `run_export` dispatch and gives `NONE` a production use.
+                ExportFilterPreset::NONE
+            } else {
+                ExportFilterPreset {
+                    favorite_only: f.get(),
+                    this_week: w.get(),
+                }
+            }
+        })
+    })
+}
+
+fn set_export_filter_preset(preset: ExportFilterPreset) {
+    EXPORT_FAVORITES_ONLY.with(|f| f.set(preset.favorite_only));
+    EXPORT_THIS_WEEK.with(|w| w.set(preset.this_week));
+}
+
+/// Stable human-readable caption for the active preset. Keyed off the pure `caption_key()` so the
+/// wording lives in one place and the status line can never disagree with the writer dispatch.
+fn export_filter_caption(preset: ExportFilterPreset) -> &'static str {
+    match preset.caption_key() {
+        "export.filter.favorite" => "Favorites only",
+        "export.filter.week" => "This week",
+        "export.filter.favorite_week" => "Favorites only · This week",
+        _ => "All items",
+    }
 }
 
 /// Whether the write-action bar is mounted. Released `BulkBar.svelte:29` mounts only when
@@ -145,10 +255,46 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
         // F59 GUI export entry. Rune has no save-file dialog, so the output stays the fixed default
         // `<preview data root>/export.<suffix>` (ADR-06: preview store only). The adjacent
         // `m2-export-format` button is the honest selector: clicking Export never silently changes
-        // the format. JSON keeps the exact `crate::run_export` path (plus its `<stem>.stats.json`
-        // sidecar); CSV/TXT call the same core-backed writers the CLI uses, so there is no fake
-        // format button. The selected format and the exact path are reported through `last_action`
-        // and the status bar's stable `m1-status-export` line.
+        // the format. JSON with no active preset keeps the exact `crate::run_export` path (plus its
+        // `<stem>.stats.json` sidecar); CSV/TXT and any filtered JSON call the same core-backed
+        // writers the CLI uses. `m2-export-favorites` / `m2-export-week` are session-only filter
+        // presets; the selected format, filter and path are reported through `last_action` and the
+        // status bar's stable `m1-status-export` line.
+        // F59 GUI export filter presets. Both are independent, session-only toggles of the exact
+        // flags the CLI exposes (`--favorite`, `--from`/`--to`), so the Export button never claims
+        // to filter when it does not. `secondary_button` is elastic (min_w(0)/shrink/truncate),
+        // keeping both new controls on-window at 520/730; keys are new and stable (`m2-export-*`),
+        // no existing key is renamed. Full ISO date ranges and `--kind` remain CLI-only.
+        .child(secondary_button(
+            "m2-export-favorites",
+            if export_filter_preset().favorite_only {
+                "Favorites only: on"
+            } else {
+                "Favorites only"
+            },
+            palette,
+            |state, _| {
+                let preset = export_filter_preset().toggle_favorites();
+                set_export_filter_preset(preset);
+                state.last_action =
+                    Some(format!("Export filter: {}", export_filter_caption(preset)));
+            },
+        ))
+        .child(secondary_button(
+            "m2-export-week",
+            if export_filter_preset().this_week {
+                "This week: on"
+            } else {
+                "This week"
+            },
+            palette,
+            |state, _| {
+                let preset = export_filter_preset().toggle_this_week();
+                set_export_filter_preset(preset);
+                state.last_action =
+                    Some(format!("Export filter: {}", export_filter_caption(preset)));
+            },
+        ))
         .child(action_button(
             "m2-export-format",
             &format!("Format: {}", export_format().label()),
@@ -170,20 +316,44 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 let root = std::path::PathBuf::from(state.data_root.as_str());
                 let format = export_format();
                 let out_path = root.join(export_output_file_name(format));
+                let preset = export_filter_preset();
+                let (from_ms, to_ms) = preset.date_bounds(now_ms());
+                // Only the exact no-filter JSON path keeps `run_export`'s `<stem>.stats.json`
+                // sidecar byte-for-byte; any active preset (or non-JSON format) uses the shared
+                // filtered writers with the same tuple the CLI passes.
                 let result = match format {
-                    ExportFormat::Json => crate::run_export(&root, &out_path),
-                    ExportFormat::Csv => {
-                        crate::cli::run_export_csv(&root, &out_path, false, None, None, None)
-                    }
-                    ExportFormat::Text => {
-                        crate::cli::run_export_text(&root, &out_path, false, None, None, None)
-                    }
+                    ExportFormat::Json if !preset.active() => crate::run_export(&root, &out_path),
+                    ExportFormat::Json => crate::cli::run_export_json_filtered(
+                        &root,
+                        &out_path,
+                        preset.favorite_only,
+                        None,
+                        from_ms,
+                        to_ms,
+                    ),
+                    ExportFormat::Csv => crate::cli::run_export_csv(
+                        &root,
+                        &out_path,
+                        preset.favorite_only,
+                        None,
+                        from_ms,
+                        to_ms,
+                    ),
+                    ExportFormat::Text => crate::cli::run_export_text(
+                        &root,
+                        &out_path,
+                        preset.favorite_only,
+                        None,
+                        from_ms,
+                        to_ms,
+                    ),
                 };
                 match result {
                     Ok(()) => {
                         state.last_action = Some(format!(
-                            "Exported {} to {}",
+                            "Exported {} ({}) to {}",
                             format.label(),
+                            export_filter_caption(preset),
                             out_path.display()
                         ))
                     }
@@ -256,12 +426,14 @@ pub(super) fn status_bar(state: &State, palette: Palette) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        // F59: stable key; always shows the currently selected format and the exact target path,
-        // not just after an export. Shrinks/truncates so the 520pt detail breakpoint still fits.
+        // F59: stable key; always shows the currently selected format, filter preset and the exact
+        // target path, not just after an export. Shrinks/truncates so the 520pt detail breakpoint
+        // still fits.
         .child(
             text(format!(
-                "Export: {} → {}",
+                "Export: {} · {} → {}",
                 export_format().label(),
+                export_filter_caption(export_filter_preset()),
                 export_output_file_name(export_format())
             ))
             .key("m1-status-export")
@@ -328,8 +500,10 @@ pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPTURE_CLIPBOARD_KEY, EXPORT_FORMAT, cycle_export_format, export_format,
-        export_output_file_name, theme_is_dark, theme_label,
+        CAPTURE_CLIPBOARD_KEY, EXPORT_FAVORITES_ONLY, EXPORT_FORMAT, EXPORT_THIS_WEEK,
+        ExportFilterPreset, cycle_export_format, export_filter_caption, export_filter_preset,
+        export_format, export_output_file_name, set_export_filter_preset, theme_is_dark,
+        theme_label,
     };
     use crate::cli::ExportFormat;
     use rune::{Env, Runtime};
@@ -353,6 +527,106 @@ mod tests {
         assert_eq!(export_output_file_name(ExportFormat::Json), "export.json");
         assert_eq!(export_output_file_name(ExportFormat::Csv), "export.csv");
         assert_eq!(export_output_file_name(ExportFormat::Text), "export.txt");
+    }
+
+    /// F59 GUI filter presets are independent, self-clearing toggles. Pin the pure transition
+    /// table so the two buttons can never diverge from the flags handed to the export writers.
+    #[test]
+    fn export_filter_preset_toggles_independently_and_self_clears() {
+        let none = ExportFilterPreset::NONE;
+        assert!(!none.active());
+        let favorites = none.toggle_favorites();
+        assert!(favorites.favorite_only);
+        assert!(!favorites.this_week);
+        // Pressing the same preset again clears it.
+        assert_eq!(favorites.toggle_favorites(), none);
+        let week = none.toggle_this_week();
+        assert!(week.this_week);
+        assert!(!week.favorite_only);
+        assert_eq!(week.toggle_this_week(), none);
+        // The two axes combine and clear independently.
+        let both = favorites.toggle_this_week();
+        assert_eq!(both, week.toggle_favorites());
+        assert!(both.active());
+        assert_eq!(both.toggle_favorites(), week);
+        assert_eq!(both.toggle_this_week(), favorites);
+        assert_eq!(both.toggle_favorites().toggle_this_week(), none);
+    }
+
+    /// Caption keys are byte-stable and map one-to-one to honest, non-empty labels; wording is
+    /// derived from `caption_key()` so the status line and the writer dispatch cannot drift.
+    #[test]
+    fn export_filter_caption_keys_are_stable_and_unique() {
+        let cases = [
+            (ExportFilterPreset::NONE, "export.filter.all", "All items"),
+            (
+                ExportFilterPreset::NONE.toggle_favorites(),
+                "export.filter.favorite",
+                "Favorites only",
+            ),
+            (
+                ExportFilterPreset::NONE.toggle_this_week(),
+                "export.filter.week",
+                "This week",
+            ),
+            (
+                ExportFilterPreset::NONE
+                    .toggle_favorites()
+                    .toggle_this_week(),
+                "export.filter.favorite_week",
+                "Favorites only · This week",
+            ),
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for (preset, key, caption) in cases {
+            assert_eq!(preset.caption_key(), key);
+            assert_eq!(export_filter_caption(preset), caption);
+            assert!(!caption.is_empty());
+            assert!(keys.insert(key), "duplicate caption key {key}");
+        }
+    }
+
+    /// "This week" is a half-open UTC `[Monday 00:00, next Monday 00:00)` interval, independent of
+    /// locale and DST (UTC calendar). Injecting `now_ms` keeps the arithmetic pure. With no week
+    /// preset both bounds stay `None`, reproducing the CLI's unfiltered tuple.
+    #[test]
+    fn export_this_week_bounds_are_half_open_utc_weeks() {
+        assert_eq!(ExportFilterPreset::NONE.date_bounds(0), (None, None));
+        let week = ExportFilterPreset::NONE.toggle_this_week();
+        // Wed 2026-12-09 12:34:56 UTC => Mon 2026-12-07 .. Mon 2026-12-14 (UTC).
+        const WEDNESDAY_MS: u128 = 1_765_280_096_000;
+        let (from, to) = week.date_bounds(WEDNESDAY_MS);
+        let (monday, next_monday) = (from.unwrap(), to.unwrap());
+        assert!(monday < next_monday);
+        assert_eq!(next_monday - monday, 7 * 24 * 60 * 60 * 1000);
+        // Midnight UTC boundaries, i.e. exact multiples of a day.
+        assert_eq!(monday.rem_euclid(24 * 60 * 60 * 1000), 0);
+        assert_eq!(next_monday.rem_euclid(24 * 60 * 60 * 1000), 0);
+        // Same instant expressed one week later shifts both bounds by exactly one week.
+        let (from2, to2) = week.date_bounds(WEDNESDAY_MS + 7 * 24 * 60 * 60 * 1000);
+        assert_eq!(from2.unwrap() - monday, 7 * 24 * 60 * 60 * 1000);
+        assert_eq!(to2.unwrap() - next_monday, 7 * 24 * 60 * 60 * 1000);
+    }
+
+    /// The view-local cells are real, resettable state. Pin the starting values first so the
+    /// assertion is order-independent, then prove the toggle round-trips through both cells.
+    #[test]
+    fn export_filter_preset_cell_round_trips() {
+        set_export_filter_preset(ExportFilterPreset::NONE);
+        assert_eq!(export_filter_preset(), ExportFilterPreset::NONE);
+        set_export_filter_preset(
+            ExportFilterPreset::NONE
+                .toggle_favorites()
+                .toggle_this_week(),
+        );
+        assert_eq!(
+            export_filter_preset(),
+            ExportFilterPreset::NONE
+                .toggle_favorites()
+                .toggle_this_week()
+        );
+        EXPORT_FAVORITES_ONLY.with(|c| c.set(false));
+        EXPORT_THIS_WEEK.with(|c| c.set(false));
     }
 
     #[test]
@@ -532,5 +806,81 @@ mod tests {
     fn capture_clipboard_button_mounts_without_overflow_at_520_and_730() {
         assert_toolbar_keys_at_width(520.0);
         assert_toolbar_keys_at_width(crate::DEFAULT_WIDTH);
+    }
+
+    /// F59 GUI filter presets: frame the action bar with a live selection at both the 520pt
+    /// detail/fixture breakpoint and 720pt, proving both new toggles mount exactly once, stay a
+    /// button, keep their caption, stay on-window, and that no pre-existing action-bar key is lost.
+    fn assert_action_bar_export_keys_at_width(width: f32) {
+        let mut state = crate::State::placeholder_init();
+        // A single checked id mounts the bulk action bar (no detail needed).
+        state.toggle_selected_id("fixture-row");
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+
+        for (key, caption) in [
+            ("m2-export-favorites", "Favorites only"),
+            ("m2-export-week", "This week"),
+            ("m2-export-format", "Format: JSON"),
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "{key} must mount exactly once at {width}pt");
+            assert_eq!(found[0].role, "button", "{key} stays a button");
+            assert_eq!(
+                found[0].label.as_deref(),
+                Some(caption),
+                "{key} caption must survive shrink/truncate"
+            );
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "{key} overflows the {width}pt window: {:?}",
+                found[0].rect
+            );
+        }
+
+        // Zero regression: every pre-existing action-bar key survives and stays on-window.
+        for key in [
+            "m2-actions",
+            "m2-db",
+            "m2-copy",
+            "m2-favorite",
+            "m2-delete",
+            "m2-restore",
+            "m2-export",
+            "m2-spacer",
+            "m2-deselect",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found.len(),
+                1,
+                "existing key {key} must stay unique at {width}pt"
+            );
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "{key} overflows the {width}pt window: {:?}",
+                found[0].rect
+            );
+        }
+    }
+
+    #[test]
+    fn export_filter_buttons_mount_and_fit_520_and_720() {
+        assert_action_bar_export_keys_at_width(520.0);
+        assert_action_bar_export_keys_at_width(720.0);
     }
 }

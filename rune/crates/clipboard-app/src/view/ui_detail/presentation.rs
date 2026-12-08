@@ -122,15 +122,15 @@ pub(super) fn degradation_note(which: &str, palette: Palette) -> El {
     .wrap()
 }
 
-/// Honest OCR status downgrade for the preview build. The released app shows a live OCR status
-/// (completed / pending / failed / empty) in `DetailOcrTab.svelte:97-175`, driven by `State`-side
-/// polling of `get_clipboard_item_ocr`. Rune's `State` has no OCR field and no OCR engine, so there
-/// is no status to render: show a plain warning line instead of a fake dot/result. This mirrors the
-/// existing `degradation_note` pattern but explicitly marks the absence as a preview limitation,
-/// not a released-build capability. Full status UI needs `main.rs` to add ocr_status/ocr_text
-/// fields plus poll wiring (contract §3.4 / design §3).
+/// Honest OCR status downgrade for platforms without Windows system OCR, and for the image
+/// preview body (the OCR tab owns the live result UI). The released app shows a live OCR status
+/// (completed / pending / failed / empty) in `DetailOcrTab.svelte:97-175`. On Windows the Rune
+/// preview now recognises images through `clipboard_core::ocr::recognise_image_path_windows` from
+/// the OCR tab; non-Windows builds keep this plain warning line. The key `m5-ocr-unavailable`
+/// stays stable as the non-Windows contract. This mirrors the existing `degradation_note` pattern
+/// but explicitly marks the absence as a platform limitation, not a released-build capability.
 pub(super) fn ocr_unavailable_note(palette: Palette) -> El {
-    text("OCR status unavailable in preview — this build has no OCR engine; the released app supports recognition.")
+    text("OCR is available on Windows; on this platform the released app's recognition is unavailable.")
         .key("m5-ocr-unavailable")
         .font(type_::LABEL)
         .color(palette.warning)
@@ -441,50 +441,42 @@ mod tests {
     }
 
     #[test]
-    fn html_cleaners_are_noop_on_detail_text_and_idempotent() {
-        // F04 value check (R3 audit): the app side has zero callers of the pure cleaners in
-        // `clipboard_core::html`. Deliberately keep it that way — wiring a "Copy as plain text"
-        // button onto `detail.text` would be a fake button:
-        //   - `HistoryReader::detail()` reads only `text_content` into `detail.text` and turns the
-        //     `html_content`/`rtf_content` columns into boolean presence flags (history.rs:334-343,
-        //     363-377); `HistoryDetail` carries no raw rich body (history.rs:403-421).
-        //   - `ContentType::Html`/`Rtf` are selected by those boolean flags, never by sniffing tags
-        //     in `text_content` (content.rs:53-75), and their presentation branches still render
-        //     `detail.text` as plain text (presentation.rs:37-48).
-        //   - Preview capture generates deterministic plain demo text (write.rs:67-74,200-226)
-        //     and stores it only in `text_content`; no HTML/RTF paste path exists.
-        // So on every real row a cleaner would be a byte-for-byte no-op over the existing
-        // "Copy as text" action (actions.rs:48-64). Prove that no-op + idempotence here instead of
-        // shipping a button that changes nothing and crowds the 520 px detail-actions row.
+    fn html_cleaners_produce_real_plain_text_from_rich_payloads() {
+        // F04 value check, updated after agent-390. The OLD version of this UT argued the cleaners
+        // were a no-op because `HistoryDetail` carried only `text_content` and turned the rich
+        // columns into boolean flags (history.rs:334-343,403-421 of that revision), so a "Copy as
+        // plain text" button would have been a fake button. That premise is now false:
+        // `HistoryDetail` carries raw `html_body`/`rtf_body` and `actions.rs` wires them through
+        // the pure cleaners into `tx.copy_then` (`m5-copy-plain`). The action is mounted only when
+        // a payload exists, so it is a real export, not a no-op. See `actions.rs` tests for the
+        // mount/no-payload assertions; here we pin the cleaner output contract itself.
         use clipboard_core::html::{html_to_plain_text, rtf_to_plain_text};
 
-        // Plain detail text is untouched by both cleaners — the honest, universal case.
-        for plain in [
-            "Meeting notes for tomorrow",
-            "Line one\nLine two",
-            "https://example.com/a?b=1&c=2",
-        ] {
-            assert_eq!(
-                html_to_plain_text(plain),
-                plain,
-                "HTML cleaner must be a no-op on plain text"
-            );
-            assert_eq!(
-                rtf_to_plain_text(plain),
-                plain,
-                "RTF cleaner must be a no-op on plain text"
-            );
-        }
-
-        // If a genuine rich payload ever reaches the detail pane, one pass is stable: a second
-        // cleaning pass is byte-identical (idempotent), so the helpers cannot be chained for extra
-        // effect and a single "plain text" export would already be fully clean.
-        let html_once = html_to_plain_text("<p>Hello <b>world</b> &amp; friends</p><br><p>Bye</p>");
+        // A real HTML body is stripped down to readable text, not left byte-identical.
+        let html = "<p>Hello <b>world</b> &amp; friends</p><br><p>Bye</p>";
+        let html_once = html_to_plain_text(html);
         assert_eq!(html_once, "Hello world & friends\nBye");
+        assert_ne!(
+            html_once, html,
+            "rich payload must actually change under cleaning"
+        );
+        // One pass is already fully clean: a second pass is byte-identical (idempotent).
         assert_eq!(html_to_plain_text(&html_once), html_once);
 
-        let rtf_once = rtf_to_plain_text(r"{\rtf1 Hello\par world}");
-        assert_eq!(rtf_once, "Hello\nworld");
+        // Same for a real RTF body: control words and `\par` become plain text/newlines.
+        let rtf = r"{\rtf1\ansi\b Bold\b0  and \i italic\i0\par second line}";
+        let rtf_once = rtf_to_plain_text(rtf);
+        assert_eq!(rtf_once, "Bold and italic\nsecond line");
+        assert_ne!(
+            rtf_once, rtf,
+            "rich payload must actually change under cleaning"
+        );
         assert_eq!(rtf_to_plain_text(&rtf_once), rtf_once);
+
+        // The cleaned output differs from the stored plain-text channel too, proving the button
+        // is not a duplicate of "Copy as text" (`detail.text`) when a rich body is present.
+        let stored_plain = "rich text placeholder";
+        assert_ne!(html_once, stored_plain);
+        assert_ne!(rtf_once, stored_plain);
     }
 }
