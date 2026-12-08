@@ -2,10 +2,10 @@
 // Function bodies, keys, callbacks and comments are preserved byte-for-byte; only the
 // module boundary and cross-module visibility changed.
 
-use clipboard_core::auto_tag::MatchKind;
+use clipboard_core::auto_tag::{MatchKind, TagRule};
 use clipboard_core::update::{is_newer, manifest_urls};
 use rune::tok::type_;
-use rune::{El, col, row, text};
+use rune::{El, col, edit_access, row, text, text_input};
 
 use super::cards::small_button;
 use crate::State;
@@ -468,13 +468,63 @@ pub(super) fn statistics_info_card(
     )
 }
 
-/// F25: rule-management card for the preview's auto-tag rules. `State` gains no rule-related
-/// field in this change (main.rs is not owned here), so the list is read back from the settings
-/// store on every render through `State::load_auto_tag_rules`, and Add/Remove run the same CRUD
-/// methods the persistence tests exercise. Free-text pattern/tag editing would need two extra
-/// State-owned `DraftEdit` fields (`auto_tag_pattern_draft` / `auto_tag_tag_draft`) plus a save
-/// handler in main.rs; that is an explicit gap, so the Add form offers fixed demo presets and
-/// says so on the card instead of pretending to be a full editor.
+/// F25 UI: the ordered content-kind cycle values for the condition form. `""` is the first entry
+/// and means "any" (wildcard), matching `TagRule::content_kind = None`; the four storage kinds are
+/// exactly the lowercase strings `apply_rules_for` compares against a row's `kind`.
+pub(super) const AUTO_TAG_KIND_CYCLE: [&str; 5] = ["", "text", "link", "image", "file"];
+
+/// F25 UI: next value in the content-kind cycle (wraps). Kept pure so the button's visible label
+/// and the condition it persists are unit-testable without a Rune runtime.
+pub(super) fn cycle_auto_tag_kind(current: &str) -> &'static str {
+    let trimmed = current.trim();
+    let index = AUTO_TAG_KIND_CYCLE
+        .iter()
+        .position(|value| *value == trimmed)
+        .unwrap_or(0);
+    AUTO_TAG_KIND_CYCLE[(index + 1) % AUTO_TAG_KIND_CYCLE.len()]
+}
+
+/// F25 UI: one rule's visible line. The optional conditions are appended only when present, so a
+/// wildcard rule keeps the original `N. pattern → tag (kind)` text byte-for-byte (zero preset
+/// regression). Kept pure for a focused UT.
+pub(super) fn auto_tag_rule_line(index: usize, rule: &TagRule) -> String {
+    let kind = match rule.kind {
+        MatchKind::Contains => "contains",
+        MatchKind::Prefix => "prefix",
+        MatchKind::Regex => "regex",
+    };
+    let mut line = format!("{}. {} → {} ({kind})", index + 1, rule.pattern, rule.tag);
+    if let Some(source) = &rule.source_app {
+        line.push_str(&format!(" [source: {source}]"));
+    }
+    if let Some(kind) = &rule.content_kind {
+        line.push_str(&format!(" [kind: {kind}]"));
+    }
+    line
+}
+
+/// F25 preset action: with blank condition drafts it delegates to the original
+/// `State::add_auto_tag_rule` so the four fixed buttons remain byte-for-byte identical to the
+/// pre-F25-UI behaviour. With a condition typed above, it calls the conditioned helper instead.
+/// Kept as a module function so both paths are unit-testable without a Rune runtime.
+fn add_preset_rule(state: &mut crate::State, pattern: &str, tag: &str, kind: MatchKind) {
+    let source = state.auto_tag_source_draft.editor.text.trim().to_owned();
+    let content_kind = state.auto_tag_kind_draft.editor.text.trim().to_owned();
+    let (source_app, content_kind) =
+        crate::State::normalize_auto_tag_condition(&source, &content_kind);
+    if source_app.is_none() && content_kind.is_none() {
+        state.add_auto_tag_rule(pattern, tag, kind);
+    } else {
+        state.add_auto_tag_rule_with_conditions(pattern, tag, kind, source_app, content_kind);
+    }
+}
+
+/// F25: rule-management card for the preview's auto-tag rules. `State` owns four dedicated
+/// `DraftEdit` fields (main.rs) for the free-text pattern/tag/source/kind form, so a user can
+/// create a fully conditioned rule without hand-editing settings JSON. The card still reads the
+/// persisted list back from the settings store on every render through `State::load_auto_tag_rules`,
+/// and Add/Remove run the same CRUD methods the persistence tests exercise. The four fixed presets
+/// are preserved: with blank conditions they call the original `add_auto_tag_rule` unchanged.
 pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
     let rules = state.load_auto_tag_rules();
     let mut body = info_card_parts(
@@ -495,11 +545,6 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
         );
     } else {
         for (index, rule) in rules.iter().enumerate() {
-            let kind = match rule.kind {
-                MatchKind::Contains => "contains",
-                MatchKind::Prefix => "prefix",
-                MatchKind::Regex => "regex",
-            };
             body = body.child(
                 row()
                     .key(format!("auto-tag-rule-{index}"))
@@ -507,16 +552,11 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
                     .min_w(0.0)
                     .gap(8.0)
                     .child(
-                        text(format!(
-                            "{}. {} → {} ({kind})",
-                            index + 1,
-                            rule.pattern,
-                            rule.tag
-                        ))
-                        .font(type_::LABEL)
-                        .color(palette.text_primary)
-                        .min_w(0.0)
-                        .wrap(),
+                        text(auto_tag_rule_line(index, rule))
+                            .font(type_::LABEL)
+                            .color(palette.text_primary)
+                            .min_w(0.0)
+                            .wrap(),
                     )
                     .child(small_button(
                         format!("auto-tag-remove-{index}"),
@@ -531,9 +571,144 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
         }
     }
 
+    // F25 UI: free-text rule form. Four dedicated drafts keep pattern/tag/source/kind from
+    // sharing editing state. All fields are full-width and shrinkable, and the action row wraps,
+    // so the form stays inside the 352pt settings scroll at 520px and the 720px detail pane.
     body = body
         .child(
-            text("Add preset rule — pattern/tag/kind are offered as fixed presets; free-text editing needs two State draft fields (main.rs), which is out of scope here.")
+            text("Add a rule — type a pattern and tag (prefix pattern with `regex:` for case-sensitive regex mode); source/kind conditions are optional.")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            col()
+                .key("auto-tag-rule-form")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    text_input(&state.auto_tag_pattern_draft.editor, type_::BODY)
+                        .key("auto-tag-pattern-input")
+                        .label("Pattern (prefix `regex:` for regex mode)")
+                        .w_full()
+                        .shrink()
+                        .h(28.0)
+                        .on_edit(edit_access(|state: &mut crate::State| {
+                            state.auto_tag_pattern_draft.editor_mut()
+                        })),
+                )
+                .child(
+                    text_input(&state.auto_tag_tag_draft.editor, type_::BODY)
+                        .key("auto-tag-tag-input")
+                        .label("Tag")
+                        .w_full()
+                        .shrink()
+                        .h(28.0)
+                        .on_edit(edit_access(|state: &mut crate::State| {
+                            state.auto_tag_tag_draft.editor_mut()
+                        })),
+                )
+                .child(
+                    row()
+                        .key("auto-tag-rule-form-actions")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(small_button(
+                            "auto-tag-add-rule",
+                            "Add rule",
+                            palette,
+                            |state: &mut crate::State| {
+                                state.add_auto_tag_rule_from_drafts();
+                            },
+                            true,
+                        )),
+                ),
+        );
+
+    // F25 UI: optional conditions. Both inputs bind their own State-owned draft so the source
+    // text and the content-kind cycle never share editing state. Full-width + shrink/limit keep
+    // the form inside the 352pt settings scroll at 520px and the 720px detail pane.
+    let kind_draft = state.auto_tag_kind_draft.editor.text.clone();
+    let kind_value = kind_draft.trim();
+    body = body
+        .child(
+            text("Optional conditions (applied to the rule above and to any preset you add; blank = any):")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            col()
+                .key("auto-tag-condition-form")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    text_input(&state.auto_tag_source_draft.editor, type_::BODY)
+                        .key("auto-tag-condition-source-input")
+                        .label("Source app contains (blank = any)")
+                        .w_full()
+                        .shrink()
+                        .h(28.0)
+                        .on_edit(edit_access(|state: &mut crate::State| {
+                            state.auto_tag_source_draft.editor_mut()
+                        })),
+                )
+                .child(
+                    row()
+                        .key("auto-tag-condition-kind-row")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(
+                            text(format!(
+                                "Content kind: {}",
+                                if kind_value.is_empty() {
+                                    "any"
+                                } else {
+                                    kind_value
+                                }
+                            ))
+                            .key("auto-tag-condition-kind-label")
+                            .font(type_::LABEL)
+                            .color(palette.text_primary)
+                            .min_w(0.0)
+                            .wrap(),
+                        )
+                        .child(small_button(
+                            "auto-tag-condition-kind-cycle",
+                            "Cycle kind",
+                            palette,
+                            |state: &mut crate::State| {
+                                let current = state.auto_tag_kind_draft.editor.text.clone();
+                                let next = cycle_auto_tag_kind(&current).to_owned();
+                                state.set_auto_tag_condition_draft(
+                                    &state.auto_tag_source_draft.editor.text.clone(),
+                                    &next,
+                                );
+                            },
+                            false,
+                        )),
+                )
+                .child(
+                    text(state.last_action.as_deref().unwrap_or(""))
+                        .key("auto-tag-condition-status")
+                        .font(type_::LABEL)
+                        .color(palette.text_faint)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+
+    body = body
+        .child(
+            text("Add preset rule — with blank conditions above these are byte-for-byte the original presets; any typed source/kind condition is attached to the preset you add.")
                 .font(type_::LABEL)
                 .color(palette.text_muted)
                 .min_w(0.0)
@@ -553,41 +728,41 @@ pub(super) fn auto_tag_rules_info_card(state: &State, palette: Palette) -> El {
                     "auto-tag-add-todo-task",
                     "TODO → task",
                     palette,
-                    |state: &mut crate::State| {
-                        state.add_auto_tag_rule("TODO", "task", MatchKind::Contains);
-                    },
+                    move |state: &mut crate::State| add_preset_rule(
+                        state, "TODO", "task", MatchKind::Contains,
+                    ),
                     false,
                 ))
                 .child(small_button(
                     "auto-tag-add-https-link",
                     "https:// → link",
                     palette,
-                    |state: &mut crate::State| {
-                        state.add_auto_tag_rule("https://", "link", MatchKind::Contains);
-                    },
+                    move |state: &mut crate::State| add_preset_rule(
+                        state, "https://", "link", MatchKind::Contains,
+                    ),
                     false,
                 ))
                 .child(small_button(
                     "auto-tag-add-note-prefix",
                     "NOTE → note (prefix)",
                     palette,
-                    |state: &mut crate::State| {
-                        state.add_auto_tag_rule("NOTE", "note", MatchKind::Prefix);
-                    },
+                    move |state: &mut crate::State| add_preset_rule(
+                        state, "NOTE", "note", MatchKind::Prefix,
+                    ),
                     false,
                 ))
                 .child(small_button(
                     "auto-tag-add-todo-fixme-regex",
                     "TODO|FIXME → task (regex)",
                     palette,
-                    |state: &mut crate::State| {
-                        state.add_auto_tag_rule("TODO|FIXME", "task", MatchKind::Regex);
-                    },
+                    move |state: &mut crate::State| add_preset_rule(
+                        state, "TODO|FIXME", "task", MatchKind::Regex,
+                    ),
                     false,
                 )),
         )
         .child(
-            text("Boundary: Contains/Prefix stay case-insensitive literal checks; the Regex preset uses regex_lite case-sensitively like the release (invalid patterns are skipped). Kind here is preset-only, not free-form; source-app and type conditions are not modelled.")
+            text("Boundary: Contains/Prefix stay case-insensitive literal checks; a `regex:` pattern uses regex_lite case-sensitively like the release (invalid patterns are skipped). Source app is a case-insensitive substring; content kind is one of text/link/image/file, compared exactly. Blank conditions are wildcards.")
                 .font(type_::LABEL)
                 .color(palette.text_faint)
                 .min_w(0.0)
@@ -1012,5 +1187,127 @@ mod tests {
         assert_eq!(tag_count_label(1), "1 tag in use");
         assert_eq!(tag_count_label(0), "0 tags in use");
         assert_eq!(tag_count_label(3), "3 tags in use");
+    }
+
+    /// F25 UI: content-kind cycle starts at any, wraps after file, and unknown values normalize to
+    /// any on the next press (a hand-edited draft can never persist an arbitrary kind).
+    #[test]
+    fn auto_tag_kind_cycle_is_stable_and_wraps() {
+        assert_eq!(AUTO_TAG_KIND_CYCLE, ["", "text", "link", "image", "file"]);
+        for (current, next) in [
+            ("", "text"),
+            ("text", "link"),
+            ("link", "image"),
+            ("image", "file"),
+            ("file", ""),
+            // Uppercase is not a storage kind; it is treated like an unknown value and steps
+            // from "any" to the first real kind.
+            (" FILE ", "text"),
+            ("video", "text"),
+        ] {
+            assert_eq!(cycle_auto_tag_kind(current), next, "current={current:?}");
+        }
+    }
+
+    /// F25 UI: the rule display keeps the original wildcard text byte-for-byte and appends
+    /// source/kind only when present (F25 conditions become visible in the card).
+    #[test]
+    fn auto_tag_rule_line_shows_conditions_when_present() {
+        let wildcard = TagRule::new("TODO", "task", MatchKind::Contains);
+        assert_eq!(
+            auto_tag_rule_line(0, &wildcard),
+            "1. TODO → task (contains)"
+        );
+        let conditioned = TagRule::with_conditions(
+            "https://",
+            "link",
+            MatchKind::Regex,
+            Some("Chrome".into()),
+            Some("link".into()),
+        );
+        assert_eq!(
+            auto_tag_rule_line(2, &conditioned),
+            "3. https:// → link (regex) [source: Chrome] [kind: link]"
+        );
+        let source_only = TagRule::with_conditions(
+            "NOTE",
+            "note",
+            MatchKind::Prefix,
+            Some("Notepad".into()),
+            None,
+        );
+        assert_eq!(
+            auto_tag_rule_line(0, &source_only),
+            "1. NOTE → note (prefix) [source: Notepad]"
+        );
+    }
+
+    /// F25 UI: headless root that frames the real `auto_tag_rules_info_card` at a given width so
+    /// its stable keys and on-window bounds are proven at both 520 and 720 px (same pattern as the
+    /// other secondary card mount tests).
+    fn auto_tag_card_root(state: &State, cx: &mut rune::Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        auto_tag_rules_info_card(state, palette)
+    }
+
+    fn assert_auto_tag_card_at_width(width: f32) {
+        use rune::{Env, Runtime};
+        let mut state = crate::State::placeholder_init();
+        // Seed one conditioned rule so the rule row and its display are framed too.
+        state.add_auto_tag_rule_with_conditions(
+            "TODO",
+            "notepad-task",
+            MatchKind::Contains,
+            Some("Notepad".to_owned()),
+            Some("text".to_owned()),
+        );
+        let mut runtime = Runtime::new(
+            state,
+            auto_tag_card_root,
+            (width, 700.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "auto-tag-rules-info",
+            "auto-tag-rules-info-body",
+            "auto-tag-rule-0",
+            "auto-tag-remove-0",
+            "auto-tag-rule-form",
+            "auto-tag-pattern-input",
+            "auto-tag-tag-input",
+            "auto-tag-add-rule",
+            "auto-tag-condition-form",
+            "auto-tag-condition-source-input",
+            "auto-tag-condition-kind-row",
+            "auto-tag-condition-kind-cycle",
+            "auto-tag-condition-status",
+            "auto-tag-add-presets",
+            "auto-tag-add-todo-task",
+            "auto-tag-add-https-link",
+            "auto-tag-add-note-prefix",
+            "auto-tag-add-todo-fixme-regex",
+            "auto-tag-retag-row",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "card key {key} mounts once at {width}px");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "card key {key} overflows the {width}px window: {:?}",
+                found[0].rect
+            );
+        }
+    }
+
+    #[test]
+    fn auto_tag_rules_card_mounts_and_fits_520_and_720() {
+        assert_auto_tag_card_at_width(520.0);
+        assert_auto_tag_card_at_width(720.0);
     }
 }

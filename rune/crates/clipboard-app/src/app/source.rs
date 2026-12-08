@@ -19,23 +19,35 @@ const AUTO_TAG_RULES_KEY: &str = "tags.autoTagRules";
 /// `ONBOARDING_COMPLETED_KEY` (`settings_state.rs:9-14`). This is the durable source of truth.
 const AUTO_TAG_RULES_MIRROR_KEY: &str = "tags.autoTagRulesPreview";
 
-/// F25: encode one core `TagRule` (no serde derives in core) to the release-shaped object
-/// `{"pattern","tag","kind"}`, with `kind` as lowercase `"contains"` / `"prefix"` / `"regex"`.
+/// F25: encode one core `TagRule` to the release-shaped object
+/// `{"pattern","tag","kind","sourceApp","contentKind"}`, with `kind` as lowercase
+/// `"contains"` / `"prefix"` / `"regex"`. The two conditions mirror the release's
+/// `AutoTagRule` fields (`source_app`, `kind`) and are emitted only when present, so a wildcard
+/// rule serializes to the original three-key object (backward compatible with saved JSON).
 fn encode_auto_tag_rule(rule: &TagRule) -> serde_json::Value {
     let kind = match rule.kind {
         MatchKind::Contains => "contains",
         MatchKind::Prefix => "prefix",
         MatchKind::Regex => "regex",
     };
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "pattern": rule.pattern,
         "tag": rule.tag,
         "kind": kind,
-    })
+    });
+    if let Some(source_app) = &rule.source_app {
+        value["sourceApp"] = serde_json::json!(source_app);
+    }
+    if let Some(content_kind) = &rule.content_kind {
+        value["contentKind"] = serde_json::json!(content_kind);
+    }
+    value
 }
 
 /// F25: decode one rule, skipping anything that is not a well-shaped object with non-blank
-/// `pattern`/`tag` and a known `kind` (fail-closed, mirroring `load_source_rules`).
+/// `pattern`/`tag` and a known `kind` (fail-closed, mirroring `load_source_rules`). The optional
+/// `sourceApp`/`contentKind` fields default to `None` (wildcard) when missing — the equivalent of
+/// `#[serde(default)]` for the hand-written codec — so old JSON without them still parses.
 fn decode_auto_tag_rule(entry: &serde_json::Value) -> Option<TagRule> {
     let pattern = entry.get("pattern")?.as_str()?;
     let tag = entry.get("tag")?.as_str()?;
@@ -48,7 +60,21 @@ fn decode_auto_tag_rule(entry: &serde_json::Value) -> Option<TagRule> {
     if pattern.trim().is_empty() || tag.trim().is_empty() {
         return None;
     }
-    Some(TagRule::new(pattern, tag, kind))
+    let source_app = entry
+        .get("sourceApp")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let content_kind = entry
+        .get("contentKind")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Some(TagRule::with_conditions(
+        pattern,
+        tag,
+        kind,
+        source_app,
+        content_kind,
+    ))
 }
 
 /// F25: whole-list codec. A non-array value decodes to an empty list; bad entries are skipped
@@ -325,7 +351,14 @@ impl State {
             let Some(detail) = reader.detail(&id).map_err(|error| error.to_string())? else {
                 continue;
             };
-            let tags = clipboard_core::auto_tag::apply_rules(&detail.text, &rules);
+            // F25 conditions: Retag evaluates each row against its real stored source_app and
+            // kind, so a rule with a source/type condition is honoured on historical rows too.
+            let tags = clipboard_core::auto_tag::apply_rules_for(
+                &detail.text,
+                Some(&detail.source_app),
+                Some(&detail.kind),
+                &rules,
+            );
             for tag in &tags {
                 store.add_tag(&id, tag).map_err(|error| error.to_string())?;
             }
@@ -628,6 +661,48 @@ mod tests {
         assert_eq!(decode_auto_tag_rules(&value), rules);
     }
 
+    /// F25 conditions: the codec round-trips optional source-app / content-kind conditions, and
+    /// a wildcard rule still encodes to the original three-key object (byte-compatible JSON).
+    #[test]
+    fn auto_tag_rule_codec_round_trips_conditions() {
+        let conditioned = TagRule::with_conditions(
+            "TODO",
+            "notepad-text",
+            MatchKind::Contains,
+            Some("Notepad".into()),
+            Some("text".into()),
+        );
+        let value = encode_auto_tag_rules(std::slice::from_ref(&conditioned));
+        let entry = &value[0];
+        assert_eq!(entry["sourceApp"], serde_json::json!("Notepad"));
+        assert_eq!(entry["contentKind"], serde_json::json!("text"));
+        assert_eq!(decode_auto_tag_rules(&value), vec![conditioned]);
+
+        let wildcard = TagRule::new("TODO", "task", MatchKind::Regex);
+        let value = encode_auto_tag_rules(std::slice::from_ref(&wildcard));
+        assert_eq!(
+            value[0],
+            serde_json::json!({"pattern": "TODO", "tag": "task", "kind": "regex"}),
+            "no condition keys on a wildcard rule"
+        );
+        assert_eq!(decode_auto_tag_rules(&value), vec![wildcard]);
+    }
+
+    /// F25 conditions: an old saved JSON object without `sourceApp`/`contentKind` still decodes
+    /// to a wildcard rule — the `#[serde(default)]` equivalent for the hand-written codec.
+    #[test]
+    fn legacy_auto_tag_json_decodes_to_wildcard_rule() {
+        let decoded = decode_auto_tag_rules(&serde_json::json!([
+            {"pattern": "TODO", "tag": "task", "kind": "contains"}
+        ]));
+        assert_eq!(
+            decoded,
+            vec![TagRule::new("TODO", "task", MatchKind::Contains)]
+        );
+        assert_eq!(decoded[0].source_app, None);
+        assert_eq!(decoded[0].content_kind, None);
+    }
+
     /// F25: a malformed persisted value never becomes a rule. Non-arrays, non-objects, missing or
     /// blank fields, wrong types and unknown kinds are skipped; valid entries keep their order.
     #[test]
@@ -772,6 +847,59 @@ mod tests {
             store.all_tags().expect("all tags"),
             vec!["user-task"],
             "global inventory still holds one tag"
+        );
+    }
+
+    /// F25 conditions: Retag matches a conditioned rule only on rows whose stored source_app and
+    /// kind satisfy the rule. Uses the real settings codec + persist path so the whole wiring is
+    /// exercised, and stays idempotent through `INSERT OR IGNORE`.
+    #[test]
+    fn retag_existing_history_honours_source_and_kind_conditions() {
+        let scratch = test_support::scratch("auto-tag-retag-conditions");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        let (matching, wrong_source, wrong_kind) = {
+            let store = state.store.as_ref().expect("preview store");
+            (
+                store
+                    .capture("TODO: conditional", "Notepad", false)
+                    .expect("matching row")
+                    .id,
+                store
+                    .capture("TODO: wrong source", "Browser", false)
+                    .expect("wrong-source row")
+                    .id,
+                store
+                    .capture("TODO: link row", "Notepad", true)
+                    .expect("wrong-kind row")
+                    .id,
+            )
+        };
+
+        let rules = vec![TagRule::with_conditions(
+            "TODO",
+            "notepad-text",
+            MatchKind::Contains,
+            Some("Notepad".into()),
+            Some("text".into()),
+        )];
+        state.persist_auto_tag_rules(&rules).expect("persist rules");
+
+        assert_eq!(state.retag_existing_history().expect("retag"), 1);
+        let store = state.store.as_ref().expect("preview store");
+        assert_eq!(
+            store.tags(&matching).expect("tags"),
+            vec!["notepad-text"],
+            "only the row with both conditions matched"
+        );
+        assert!(
+            store.tags(&wrong_source).expect("tags").is_empty(),
+            "source condition suppressed the Browser row"
+        );
+        assert!(
+            store.tags(&wrong_kind).expect("tags").is_empty(),
+            "kind condition suppressed the link row"
         );
     }
 

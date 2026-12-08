@@ -1,5 +1,6 @@
 //! Settings-window state: text drafts, load/save, theme JSON validation/export.
 
+use clipboard_core::auto_tag::MatchKind;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_search::SearchIndex;
 use rune::TextEdit;
@@ -381,6 +382,125 @@ impl State {
         let next = !self.api_token_revealed();
         self.settings.text_draft.editor.set_revealed(next);
     }
+
+    /// F25 UI: normalized condition values from the two auto-tag drafts. Blank input means a
+    /// wildcard (`None`), so an empty source/kind never creates a condition that can only match
+    /// missing context. Source app is trimmed (matching the add path's `trim`); the content kind
+    /// is lowercased because storage kinds are lowercase (`text`/`link`/`image`/`file`) and the
+    /// codec compares them exactly (`auto_tag.rs::apply_rules_for`). Kept pure for a focused UT.
+    pub(crate) fn normalize_auto_tag_condition(
+        source: &str,
+        kind: &str,
+    ) -> (Option<String>, Option<String>) {
+        let source = source.trim();
+        let source = if source.is_empty() {
+            None
+        } else {
+            Some(source.to_owned())
+        };
+        let kind = kind.trim();
+        let kind = if kind.is_empty() {
+            None
+        } else {
+            Some(kind.to_lowercase())
+        };
+        (source, kind)
+    }
+
+    /// F25 UI: seeds the condition drafts from the currently typed values, preserving in-progress
+    /// typing on re-entry (`preserve_if_same_id = true`). Kept separate from `begin_text_edit` so
+    /// this form never reuses the settings card's shared `text_draft`.
+    pub(crate) fn set_auto_tag_condition_draft(&mut self, source: &str, kind: &str) {
+        self.auto_tag_source_draft
+            .begin("auto-tag-source", source, true);
+        self.auto_tag_kind_draft.begin("auto-tag-kind", kind, true);
+    }
+
+    /// F25 UI: clears all four form drafts after a successful Add, so the next rule starts blank.
+    /// The pattern/tag editors revert to empty; the source/kind drafts are cancelled so their
+    /// active ids drop and the cycle button relabels to "any".
+    pub(crate) fn clear_auto_tag_rule_drafts(&mut self) {
+        for draft in [
+            &mut self.auto_tag_pattern_draft,
+            &mut self.auto_tag_tag_draft,
+            &mut self.auto_tag_source_draft,
+            &mut self.auto_tag_kind_draft,
+        ] {
+            draft.cancel();
+        }
+    }
+
+    /// F25 UI: adds one rule built entirely from the four form drafts. Pattern/tag come from
+    /// their dedicated drafts; the conditions are normalized through
+    /// [`Self::normalize_auto_tag_condition`] so blank means wildcard. The match kind is `Regex`
+    /// only when the user prefixes the pattern with `regex:`; otherwise `Contains` — the card
+    /// states this explicitly, so there is no hidden mode switch. Returns whether a rule was
+    /// written; on success the drafts are cleared.
+    pub(crate) fn add_auto_tag_rule_from_drafts(&mut self) -> bool {
+        let mut pattern = self.auto_tag_pattern_draft.editor.text.trim().to_owned();
+        let tag = self.auto_tag_tag_draft.editor.text.trim().to_owned();
+        let source = self.auto_tag_source_draft.editor.text.trim().to_owned();
+        let kind = self.auto_tag_kind_draft.editor.text.trim().to_owned();
+        let (source_app, content_kind) = Self::normalize_auto_tag_condition(&source, &kind);
+        let match_kind = if let Some(rest) = pattern.strip_prefix("regex:") {
+            pattern = rest.trim().to_owned();
+            MatchKind::Regex
+        } else {
+            MatchKind::Contains
+        };
+        if self.add_auto_tag_rule_with_conditions(
+            &pattern,
+            &tag,
+            match_kind,
+            source_app,
+            content_kind,
+        ) {
+            self.clear_auto_tag_rule_drafts();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// F25 UI: appends one conditioned rule through the same store/persist/report path as
+    /// `add_auto_tag_rule` (`source.rs:288-302`), but builds it with `TagRule::with_conditions`.
+    /// Blank pattern/tag is refused without writing; both conditions are normalized through
+    /// [`Self::normalize_auto_tag_condition`] so a blank draft stays a wildcard. Unlike the
+    /// preset helper, this reports the outcome through `last_action` as well, so the card has a
+    /// visible success/failure line (the preset buttons keep their existing zero-feedback path).
+    pub(crate) fn add_auto_tag_rule_with_conditions(
+        &mut self,
+        pattern: &str,
+        tag: &str,
+        kind: MatchKind,
+        source_app: Option<String>,
+        content_kind: Option<String>,
+    ) -> bool {
+        let (pattern, tag) = (pattern.trim(), tag.trim());
+        if pattern.is_empty() || tag.is_empty() {
+            self.last_action = Some("auto-tag rule needs a pattern and tag".to_owned());
+            return false;
+        }
+        let mut rules = self.load_auto_tag_rules();
+        rules.push(clipboard_core::auto_tag::TagRule::with_conditions(
+            pattern,
+            tag,
+            kind,
+            source_app,
+            content_kind,
+        ));
+        match self.persist_auto_tag_rules(&rules) {
+            Ok(()) => {
+                self.last_action = Some("auto-tag rule added".to_owned());
+                true
+            }
+            Err(error) => {
+                self.report(Err(error.clone()));
+                self.last_action = Some(format!("auto-tag rule save failed: {error}"));
+                false
+            }
+        }
+    }
 }
 
 impl SettingsState {
@@ -608,6 +728,7 @@ mod tests {
         api_settings_status_line, parse_api_port, theme_preset_key,
     };
     use crate::{State, ThemePack};
+    use clipboard_core::auto_tag::MatchKind;
     use clipboard_core::{Paths, PreviewConfig};
     use rune::TextEdit;
     use std::path::PathBuf;
@@ -1384,6 +1505,178 @@ mod tests {
             released_bytes,
             "ADR-06: the released config was not written"
         );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F25 UI: the four form drafts start empty, the condition setter seeds source/kind without
+    /// touching pattern/tag, re-entry preserves typing, and clear resets every draft.
+    #[test]
+    fn auto_tag_rule_drafts_start_empty_seed_and_clear() {
+        let mut state = State::placeholder_init();
+        for draft in [
+            &state.auto_tag_pattern_draft,
+            &state.auto_tag_tag_draft,
+            &state.auto_tag_source_draft,
+            &state.auto_tag_kind_draft,
+        ] {
+            assert!(draft.active_id().is_none(), "draft starts closed");
+            assert!(draft.editor.text.is_empty(), "draft starts empty");
+        }
+
+        state.set_auto_tag_condition_draft("Notepad", "text");
+        assert_eq!(state.auto_tag_source_draft.editor.text, "Notepad");
+        assert_eq!(state.auto_tag_kind_draft.editor.text, "text");
+        assert_eq!(
+            state.auto_tag_source_draft.active_id(),
+            Some("auto-tag-source")
+        );
+        assert_eq!(state.auto_tag_kind_draft.active_id(), Some("auto-tag-kind"));
+        assert!(state.auto_tag_pattern_draft.editor.text.is_empty());
+
+        // Re-entry preserves in-progress typing (`preserve_if_same_id = true`).
+        state.auto_tag_source_draft.editor = TextEdit::new("Notepad++");
+        state.set_auto_tag_condition_draft("Notepad", "text");
+        assert_eq!(state.auto_tag_source_draft.editor.text, "Notepad++");
+
+        state.clear_auto_tag_rule_drafts();
+        for draft in [
+            &state.auto_tag_pattern_draft,
+            &state.auto_tag_tag_draft,
+            &state.auto_tag_source_draft,
+            &state.auto_tag_kind_draft,
+        ] {
+            assert!(draft.active_id().is_none(), "draft closed after clear");
+            assert!(draft.editor.text.is_empty(), "draft emptied after clear");
+        }
+    }
+
+    /// F25 UI: normalization maps blank source/kind to wildcards, trims source and lowercases kind
+    /// (storage kinds are lowercase in the codec), and keeps a non-blank source verbatim.
+    #[test]
+    fn auto_tag_condition_normalization_blank_is_wildcard() {
+        assert_eq!(
+            State::normalize_auto_tag_condition("  ", "  "),
+            (None, None)
+        );
+        assert_eq!(
+            State::normalize_auto_tag_condition("  NotePad  ", " TEXT "),
+            (Some("NotePad".to_owned()), Some("text".to_owned()))
+        );
+        assert_eq!(
+            State::normalize_auto_tag_condition("Chrome", ""),
+            (Some("Chrome".to_owned()), None)
+        );
+    }
+
+    /// F25 UI: conditioned rule round-trips through the release-shaped key and the preview mirror,
+    /// survives a reload, and keeps both conditions. A blank-condition rule stays a three-key
+    /// object in the JSON (backward compatible with saved settings).
+    #[test]
+    fn auto_tag_rule_with_conditions_round_trips_through_codec() {
+        let scratch = crate::test_support::scratch("auto-tag-ui-conditions");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+
+        assert!(state.add_auto_tag_rule_with_conditions(
+            "TODO",
+            "notepad-task",
+            MatchKind::Contains,
+            Some("Notepad".to_owned()),
+            Some("text".to_owned()),
+        ));
+        assert_eq!(state.last_action.as_deref(), Some("auto-tag rule added"));
+        let rules = state.load_auto_tag_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].source_app.as_deref(), Some("Notepad"));
+        assert_eq!(rules[0].content_kind.as_deref(), Some("text"));
+
+        // Both keys carry the full five-field shape.
+        for key in ["tags.autoTagRules", "tags.autoTagRulesPreview"] {
+            let value = state.settings.values.values.get(key).expect("key written");
+            assert_eq!(value[0]["sourceApp"], serde_json::json!("Notepad"));
+            assert_eq!(value[0]["contentKind"], serde_json::json!("text"));
+        }
+
+        // Reload from disk: the preview mirror survives validate_store.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        let reloaded_rules = reloaded.load_auto_tag_rules();
+        assert_eq!(reloaded_rules, rules, "conditions survive a restart");
+
+        // A wildcard rule emits only the original three keys.
+        assert!(state.add_auto_tag_rule_with_conditions(
+            "https://",
+            "link",
+            MatchKind::Contains,
+            None,
+            None
+        ));
+        let value = state
+            .settings
+            .values
+            .values
+            .get("tags.autoTagRulesPreview")
+            .expect("mirror key");
+        assert_eq!(
+            value[1].as_object().expect("rule object").len(),
+            3,
+            "wildcard rule keeps the original three-key shape"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F25 UI: the Add-from-drafts path builds the rule from the four drafts, honours the
+    /// `regex:` pattern prefix, rejects blank pattern/tag without writing, and clears on success.
+    #[test]
+    fn auto_tag_rule_from_drafts_adds_and_clears() {
+        let scratch = crate::test_support::scratch("auto-tag-ui-drafts");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+
+        // Blank drafts are refused with no write.
+        assert!(!state.add_auto_tag_rule_from_drafts());
+        assert!(state.load_auto_tag_rules().is_empty());
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("auto-tag rule needs a pattern and tag")
+        );
+
+        state.auto_tag_pattern_draft.editor = TextEdit::new("  regex:TODO|FIXME  ");
+        state.auto_tag_tag_draft.editor = TextEdit::new("  urgent  ");
+        state.set_auto_tag_condition_draft(" Notepad ", "TEXT");
+
+        assert!(state.add_auto_tag_rule_from_drafts());
+        let rules = state.load_auto_tag_rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "TODO|FIXME");
+        assert_eq!(rules[0].tag, "urgent");
+        assert_eq!(rules[0].kind, MatchKind::Regex);
+        assert_eq!(rules[0].source_app.as_deref(), Some("Notepad"));
+        assert_eq!(rules[0].content_kind.as_deref(), Some("text"));
+        // Drafts cleared after success.
+        assert!(state.auto_tag_pattern_draft.editor.text.is_empty());
+        assert!(state.auto_tag_source_draft.active_id().is_none());
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

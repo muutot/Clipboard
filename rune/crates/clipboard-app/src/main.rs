@@ -424,6 +424,16 @@ struct State {
     /// detail/title/settings/source drafts so an in-progress rename never shares text or cancel
     /// state with them.
     pub tag_draft: DraftEdit,
+    /// F25 UI: free-text auto-tag rule form drafts. Each field is a dedicated `DraftEdit` so
+    /// pattern, tag, source app and content kind bind independent `TextEdit`s (agent-115/199's
+    /// per-field lesson); none shares text or cancel state with the detail, title, settings,
+    /// source-rule or tag drafts. All start empty and are consumed by a single "Add rule" button
+    /// through `add_auto_tag_rule_with_conditions`.
+    pub auto_tag_pattern_draft: DraftEdit,
+    pub auto_tag_tag_draft: DraftEdit,
+    /// F25 UI: optional rule conditions. Blank source/kind means a wildcard (`None`).
+    pub auto_tag_source_draft: DraftEdit,
+    pub auto_tag_kind_draft: DraftEdit,
     /// F55: locally loaded `data_root/conf/latest.json` manifest, if one is present and valid.
     /// This is a *local file only*: the preview has no network check, download or installer, so a
     /// manifest here never means "an online update is available". Populated at startup by

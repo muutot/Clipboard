@@ -182,6 +182,10 @@ impl State {
             source_replacement_draft: DraftEdit::default(),
             source_rule_keyword: false,
             tag_draft: DraftEdit::default(),
+            auto_tag_pattern_draft: DraftEdit::default(),
+            auto_tag_tag_draft: DraftEdit::default(),
+            auto_tag_source_draft: DraftEdit::default(),
+            auto_tag_kind_draft: DraftEdit::default(),
             settings: SettingsState {
                 section: 0,
                 query: TextEdit::new(""),

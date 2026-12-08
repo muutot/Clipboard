@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use clipboard_core::auto_tag::{MatchKind, TagRule, apply_rules};
+use clipboard_core::auto_tag::{MatchKind, TagRule, apply_rules_for};
 use clipboard_core::capture_gate::{self, CapturePolicy, CaptureVerdict, SensitiveMatchMode};
 use clipboard_core::history::HistoryReader;
 use clipboard_core::history_write::WriteStore;
@@ -18,7 +18,7 @@ use crate::app::setup::now_ms;
 /// F25 fallback rule set. Used only when the user has saved no auto-tag rules: the ordered user
 /// rules from `State::load_auto_tag_rules` take priority for both new captures and the Retag
 /// action. Keeping this set as the empty-list fallback preserves the original preview demo
-/// behaviour and its unit tests; source-app / kind conditions are still not modelled here.
+/// behaviour and its unit tests; the demo rules carry no source/type conditions (wildcards).
 ///
 /// The first rule is a `Regex` demo (`TODO|FIXME`) that reproduces the release's
 /// `regex_lite::Regex::new` matching case-sensitively; an invalid pattern is skipped fail-closed
@@ -52,9 +52,11 @@ fn auto_tag_capture(
     store: &WriteStore,
     id: &str,
     text: &str,
+    source_app: &str,
+    content_kind: &str,
     rules: &[TagRule],
 ) -> Result<Vec<String>, String> {
-    let tags = apply_rules(text, rules);
+    let tags = apply_rules_for(text, Some(source_app), Some(content_kind), rules);
     for tag in &tags {
         store.add_tag(id, tag).map_err(|error| error.to_string())?;
     }
@@ -764,7 +766,11 @@ impl State {
         // the released database). `add_tag` is `INSERT OR IGNORE`, so a reused id keeps its
         // original associations without duplicates.
         let rules = effective_auto_tag_rules(self);
-        let tags = auto_tag_capture(store, &outcome.id, text, &rules)?;
+        // F25 conditions: this capture path always writes with `is_link = false`, so the stored
+        // row's kind is `"text"`. `source` is the real caller-supplied source name (demo button,
+        // "clipboard" for the real clipboard read). Pass both to the context-aware engine so a
+        // rule with a source-app / kind condition is evaluated against the real values.
+        let tags = auto_tag_capture(store, &outcome.id, text, source, "text", &rules)?;
         if tags.is_empty() {
             status.push_str("; no auto-tags");
         } else {
@@ -1299,8 +1305,15 @@ mod tests {
 
         // Two calls through the same helper (the production path) must leave one association.
         for _ in 0..2 {
-            let tags = super::auto_tag_capture(store, &seeded, text, &super::demo_auto_tag_rules())
-                .expect("tag capture");
+            let tags = super::auto_tag_capture(
+                store,
+                &seeded,
+                text,
+                "Notepad",
+                "text",
+                &super::demo_auto_tag_rules(),
+            )
+            .expect("tag capture");
             assert_eq!(tags, vec!["task"]);
         }
         let tags = store.tags(&seeded).expect("read tags");
@@ -1310,8 +1323,15 @@ mod tests {
         // `reused` branch also leaves the tag set unchanged.
         let reused = store.capture(text, "Notepad", false).expect("reuse");
         assert!(!reused.inserted && reused.id == seeded);
-        let _ = super::auto_tag_capture(store, &reused.id, text, &super::demo_auto_tag_rules())
-            .expect("retag reused id");
+        let _ = super::auto_tag_capture(
+            store,
+            &reused.id,
+            text,
+            "Notepad",
+            "text",
+            &super::demo_auto_tag_rules(),
+        )
+        .expect("retag reused id");
         assert_eq!(store.tags(&seeded).expect("read tags"), vec!["task"]);
     }
 
