@@ -314,6 +314,10 @@ struct State {
     /// `detail_open`. A view reads this alongside `media.preview_image` to mount the root-last
     /// overlay; selection changes that drop the image leave it set but render it closed.
     image_fullscreen: bool,
+    /// F18 Step ②: fullscreen image zoom factor, clamped to `0.5..=4.0` in 0.25 steps by the
+    /// overlay's `+ / - / Reset` buttons and the wheel handler. Session-only, reset to 1.0 when
+    /// the overlay closes. Kept in State (not a `Live`) so headless frames need no live plumbing.
+    image_zoom: f32,
     /// F16: detail display mode, hydrated from the dedicated preview settings-store key
     /// `general.detailDisplayMode` (Tauri parity: `general.detailDisplayMode`, options
     /// `overlay`/`split`, default `overlay`). `"split"` enables the two-column list+detail grid

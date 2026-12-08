@@ -154,6 +154,7 @@ impl State {
             detail: None,
             detail_open: false,
             image_fullscreen: false,
+            image_zoom: 1.0,
             detail_display_mode: "overlay".to_owned(),
             history_error: None,
             applied_query: String::new(),

@@ -10,7 +10,7 @@ use crate::HistoryFilterKind;
 use crate::State;
 use crate::palette::Palette;
 
-use super::chrome::{CAPTURE_CLIPBOARD_KEY, theme_toggle_button};
+use super::chrome::{CAPTURE_CLIPBOARD_KEY, CAPTURE_IMAGE_KEY, theme_toggle_button};
 use super::widgets::{action_button, button, secondary_button};
 
 /// The Toolbar group filters, in render order. Drives the tab strip in `filter_toolbar`;
@@ -164,9 +164,9 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         } else {
             el().key("m1-toolbar-selected-hidden")
         })
-        // Every right-side control is elastic: the toolbar carries 12 controls (incl. the new
-        // capture button) plus the count, which over-commits the 520pt fixture/detail breakpoint
-        // (the native main window minimum is 730). `secondary_button` already sets shrink/min_w(0)/
+        // Every right-side control is elastic: the toolbar carries 13 controls (incl. both the
+        // text and image capture buttons) plus the count, which over-commits the 520pt fixture/detail
+        // breakpoint (the native main window minimum is 730). `secondary_button` already sets shrink/min_w(0)/
         // truncate; a small `shrink_by` bias keeps the fixed-width Hide/Quit on-window at 520 while
         // captions truncate. Keys/labels/callbacks stay byte-stable, so headless gates still find
         // and press every control at both 520 and 730.
@@ -246,6 +246,26 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
             palette,
             |state, _| {
                 let result = state.capture_from_clipboard();
+                state.report(result);
+            },
+        ))
+        // F01/F36 (Windows, manual trigger): read the REAL OS clipboard's PNG payload on an
+        // explicit click, mirroring the text capture button immediately above. Also lives in the
+        // always-mounted filter toolbar (not the selection-gated action bar), so it is reachable
+        // before any row is selected. Calls `State::capture_image_from_clipboard`, which runs the
+        // ADR-06 writable gate *first*, then the injected PNG reader / 32 MiB ceiling, stores via
+        // `WriteStore::capture_image`, and writes every status through `last_action`; `report` is a
+        // no-op on Ok and only covers the rare DB-write Err path the method does not report itself.
+        // Deliberately distinct key `m2-capture-image`; `action_button` gives role="button" plus
+        // min_w(0)/shrink()/truncate() so the extra caption absorbs shrink at the 520pt fixture
+        // breakpoint without pushing Hide/Quit out. Only meaningful with `use_preview = true`
+        // (ADR-06 refuses the released read-only DB). No automatic capture / per-frame poll.
+        .child(action_button(
+            CAPTURE_IMAGE_KEY,
+            "Capture image",
+            palette,
+            |state, _| {
+                let result = state.capture_image_from_clipboard();
                 state.report(result);
             },
         ))

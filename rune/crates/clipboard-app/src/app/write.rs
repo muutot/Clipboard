@@ -368,10 +368,6 @@ impl State {
     /// keeps the release's text-only policy on purpose — widening the judgment to rich bodies
     /// would change capture semantics and risk false positives. Store raw payloads; never render
     /// them (ADR §8.4 whitelist renderer is not implemented).
-    ///
-    /// Reserved for the UI trigger reported to the main thread (toolbar button / hotkey); no
-    /// production caller is wired in this change, which is why `dead_code` is allowed here.
-    #[allow(dead_code)]
     pub(crate) fn capture_from_clipboard(&mut self) -> Result<(), String> {
         const PLAIN_TEXT_MIME: &str = "text/plain;charset=utf-8";
         const HTML_MIME: &str = "text/html";
@@ -448,9 +444,8 @@ impl State {
 
     /// Real Windows clipboard entry point for the PNG payload. `clipboard_read_format` runs on
     /// Rune's shared worker with a 5 s timeout, so the intended trigger is a deliberate user
-    /// action, not a per-frame poll. Reserved for the UI trigger reported to the main thread; no
-    /// production caller is wired in this change (same status as `capture_from_clipboard`).
-    #[allow(dead_code)]
+    /// action, not a per-frame poll. Wired to the always-mounted `m2-capture-image` toolbar button
+    /// (same status as `capture_from_clipboard`).
     pub(crate) fn capture_image_from_clipboard(&mut self) -> Result<(), String> {
         self.capture_image_with_reader(rune::clipboard::clipboard_read_format)
     }
