@@ -3,8 +3,8 @@
 //! The released build resolves tags from an ordered list of user rules:
 //! `src-tauri/src/tags/mod.rs:22-41` compiles each rule's `pattern` with
 //! `regex_lite::Regex::new`, and `:44-62` tags an item when the pattern matches
-//! the captured text (with conjunctive source-app / kind conditions that are
-//! owned by the caller here). Matching is case-sensitive in the release and
+//! the captured text (with conjunctive source-app / kind conditions; the core engine now models
+//! those conditions explicitly through [`TagRule::with_conditions`] and [`apply_rules_for`]). Matching is case-sensitive in the release and
 //! uses a regex, tags are emitted in rule order without duplicates, and
 //! invalid patterns are skipped at compile time (`tags/mod.rs:32-38`).
 //! Persisted rules are bounded, trimmed, blank/duplicate-dropped
@@ -31,19 +31,45 @@ pub enum MatchKind {
 }
 
 /// One auto-tag rule: when `pattern` matches per `kind`, `tag` is emitted.
+///
+/// `source_app` and `content_kind` are optional conjunctive conditions owned by
+/// [`apply_rules_for`]. `None` is a wildcard (the released build's empty `source_app`
+/// and `kind: None`); the 3-argument [`TagRule::new`] always sets both to `None`, so every
+/// existing construction site and its behaviour are unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagRule {
     pub pattern: String,
     pub tag: String,
     pub kind: MatchKind,
+    /// Case-insensitive substring of the capture's source app. `None` = wildcard.
+    pub source_app: Option<String>,
+    /// Storage-kind string (`text`/`link`/`image`/`file`) compared to the row's kind.
+    /// Named `content_kind` to avoid confusion with the `MatchKind` field. `None` = wildcard.
+    pub content_kind: Option<String>,
 }
 
 impl TagRule {
+    /// Backward-compatible constructor: a rule with no source/type conditions (both wildcard).
+    /// All pre-existing callers and tests use this signature unchanged.
     pub fn new(pattern: impl Into<String>, tag: impl Into<String>, kind: MatchKind) -> Self {
+        Self::with_conditions(pattern, tag, kind, None, None)
+    }
+
+    /// Constructs a rule with conjunctive source-app / content-kind conditions. `None` for either
+    /// condition means wildcard, matching the released build's `AutoTagRule` defaults.
+    pub fn with_conditions(
+        pattern: impl Into<String>,
+        tag: impl Into<String>,
+        kind: MatchKind,
+        source_app: Option<String>,
+        content_kind: Option<String>,
+    ) -> Self {
         Self {
             pattern: pattern.into(),
             tag: tag.into(),
             kind,
+            source_app,
+            content_kind,
         }
     }
 }
@@ -68,6 +94,20 @@ impl TagRule {
 /// tag is emitted at most once even if both match. Zero I/O: no logging, no
 /// capture, no state.
 pub fn apply_rules(text: &str, rules: &[TagRule]) -> Vec<String> {
+    // No context is supplied, so both optional conditions are wildcards: a rule carrying a
+    // source/type condition still matches on `text` alone. This is the legacy contract — zero
+    // fallback and zero regression for every pre-existing caller.
+    apply_rules_with(text, rules, |_| true)
+}
+
+/// Shared matcher. `condition_ok` decides whether a rule's optional conditions are satisfied;
+/// the text match, rule order, de-duplication and invalid-regex handling are identical for both
+/// public entry points.
+fn apply_rules_with(
+    text: &str,
+    rules: &[TagRule],
+    condition_ok: impl Fn(&TagRule) -> bool,
+) -> Vec<String> {
     let lowered = text.to_lowercase();
     let mut tags: Vec<String> = Vec::new();
     for rule in rules {
@@ -82,11 +122,40 @@ pub fn apply_rules(text: &str, rules: &[TagRule]) -> Vec<String> {
                 Err(_) => false, // fail-closed: an invalid regex never matches
             },
         };
-        if matched && !tags.iter().any(|tag| tag == &rule.tag) {
+        if matched && condition_ok(rule) && !tags.iter().any(|tag| tag == &rule.tag) {
             tags.push(rule.tag.clone());
         }
     }
     tags
+}
+
+/// Context-aware variant of [`apply_rules`] implementing the released build's conjunctive
+/// source-app / content-kind conditions (`src-tauri/src/tags/mod.rs:44-62`).
+///
+/// For each rule, every condition present on the rule must hold:
+///
+/// - `source_app`: compared to `source_app` exactly and case-insensitively (`None` context never
+///   satisfies a rule that requires a source).
+/// - `content_kind`: compared to `content_kind` as a string (storage kinds are lowercase
+///   `text`/`link`/`image`/`file`; an unknown kind never satisfies a rule).
+/// - A `None` condition on the rule is a wildcard: it matches any context, including `None`.
+///
+/// The text match, rule order, first-occurrence de-duplication and fail-closed invalid-regex
+/// handling are unchanged from [`apply_rules`]. Zero I/O: no logging, no state.
+pub fn apply_rules_for(
+    text: &str,
+    source_app: Option<&str>,
+    content_kind: Option<&str>,
+    rules: &[TagRule],
+) -> Vec<String> {
+    apply_rules_with(text, rules, |rule| {
+        rule.source_app.as_ref().is_none_or(|expected| {
+            source_app.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        }) && rule
+            .content_kind
+            .as_ref()
+            .is_none_or(|expected| content_kind.is_some_and(|actual| actual == expected))
+    })
 }
 
 #[cfg(test)]
@@ -271,5 +340,165 @@ mod tests {
             vec!["regex-task", "prefix"]
         );
         assert!(apply_rules("nothing relevant", &rules).is_empty());
+    }
+
+    fn conditional_rules() -> Vec<TagRule> {
+        vec![
+            TagRule::with_conditions(
+                "TODO",
+                "notepad-task",
+                MatchKind::Contains,
+                Some("notepad".into()),
+                None,
+            ),
+            TagRule::with_conditions(
+                "TODO",
+                "text-task",
+                MatchKind::Contains,
+                None,
+                Some("text".into()),
+            ),
+            TagRule::with_conditions(
+                "TODO",
+                "notepad-text-task",
+                MatchKind::Contains,
+                Some("notepad".into()),
+                Some("text".into()),
+            ),
+        ]
+    }
+
+    #[test]
+    fn source_condition_hits_and_misses_case_insensitively() {
+        let rules = conditional_rules();
+        // Case-insensitive exact match on source_app fires the source rule only.
+        assert_eq!(
+            apply_rules_for("TODO item", Some("NOTEPAD"), None, &rules),
+            vec!["notepad-task".to_owned()]
+        );
+        // A different source misses the source rule; no kind context so the kind rules miss too.
+        assert!(apply_rules_for("TODO item", Some("browser"), None, &rules).is_empty());
+        // No source context never satisfies a rule that requires one.
+        assert!(apply_rules_for("TODO item", None, None, &rules).is_empty());
+    }
+
+    #[test]
+    fn content_kind_condition_hits_and_misses() {
+        let rules = conditional_rules();
+        assert_eq!(
+            apply_rules_for("TODO item", None, Some("text"), &rules),
+            vec!["text-task".to_owned()]
+        );
+        assert!(apply_rules_for("TODO item", None, Some("image"), &rules).is_empty());
+        assert!(apply_rules_for("TODO item", None, None, &rules).is_empty());
+    }
+
+    #[test]
+    fn two_conditions_combine_with_and() {
+        let rules = conditional_rules();
+        // Both conditions hold: the AND rule fires alongside the two single-condition rules.
+        assert_eq!(
+            apply_rules_for("TODO item", Some("notepad"), Some("text"), &rules),
+            vec![
+                "notepad-task".to_owned(),
+                "text-task".to_owned(),
+                "notepad-text-task".to_owned(),
+            ]
+        );
+        // Only one of the two holds: the AND rule is suppressed.
+        assert_eq!(
+            apply_rules_for("TODO item", Some("notepad"), Some("image"), &rules),
+            vec!["notepad-task".to_owned()]
+        );
+        assert_eq!(
+            apply_rules_for("TODO item", Some("browser"), Some("text"), &rules),
+            vec!["text-task".to_owned()]
+        );
+    }
+
+    #[test]
+    fn none_conditions_are_wildcards_in_both_entry_points() {
+        let rules = vec![TagRule::new("TODO", "wildcard", MatchKind::Contains)];
+        // No conditions: matches regardless of context, including both contexts absent.
+        assert_eq!(
+            apply_rules_for("TODO item", Some("notepad"), Some("text"), &rules),
+            vec!["wildcard"]
+        );
+        assert_eq!(
+            apply_rules_for("TODO item", None, None, &rules),
+            vec!["wildcard"]
+        );
+    }
+
+    #[test]
+    fn legacy_apply_rules_ignores_conditions_with_zero_fallback() {
+        let rules = conditional_rules();
+        // Without context, `apply_rules` keeps its original behaviour: text match alone decides,
+        // so all three rules fire even though they carry conditions. This proves no regression
+        // for pre-existing callers that pass no context.
+        assert_eq!(
+            apply_rules("TODO item", &rules),
+            vec![
+                "notepad-task".to_owned(),
+                "text-task".to_owned(),
+                "notepad-text-task".to_owned(),
+            ]
+        );
+        assert_eq!(
+            apply_rules("nothing relevant", &rules),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn unknown_content_kind_never_satisfies_a_kind_condition() {
+        let rules = vec![TagRule::with_conditions(
+            "TODO",
+            "text-only",
+            MatchKind::Contains,
+            None,
+            Some("text".into()),
+        )];
+        // An arbitrary/unknown kind string must not match a known rule's kind condition.
+        assert!(apply_rules_for("TODO item", None, Some("video"), &rules).is_empty());
+        assert!(apply_rules_for("TODO item", None, Some(""), &rules).is_empty());
+        // The exact lowercase storage kind still matches.
+        assert_eq!(
+            apply_rules_for("TODO item", None, Some("text"), &rules),
+            vec!["text-only"]
+        );
+    }
+
+    #[test]
+    fn conditioned_rules_keep_order_dedup_and_fail_closed_regex() {
+        let rules = vec![
+            TagRule::with_conditions(
+                r"TODO|FIXME",
+                "urgent",
+                MatchKind::Regex,
+                Some("notepad".into()),
+                None,
+            ),
+            TagRule::with_conditions(
+                r"([",
+                "broken",
+                MatchKind::Regex,
+                Some("notepad".into()),
+                None,
+            ),
+            TagRule::with_conditions(
+                "TODO",
+                "urgent",
+                MatchKind::Contains,
+                Some("notepad".into()),
+                None,
+            ),
+        ];
+        assert_eq!(
+            apply_rules_for("TODO item", Some("notepad"), None, &rules),
+            vec!["urgent".to_owned()],
+            "first match wins; invalid regex and duplicate tag are skipped"
+        );
+        assert!(apply_rules_for("TODO item", Some("browser"), None, &rules).is_empty());
     }
 }
