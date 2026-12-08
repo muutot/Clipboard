@@ -310,6 +310,10 @@ struct State {
     /// overlay `DetailPanel` with an `onclose` button. This flag tracks that open/closed state;
     /// `detail` may stay loaded underneath after closing without painting the panel.
     detail_open: bool,
+    /// F18 Step ①: fullscreen image viewer open flag. Session-only (not persisted), like
+    /// `detail_open`. A view reads this alongside `media.preview_image` to mount the root-last
+    /// overlay; selection changes that drop the image leave it set but render it closed.
+    image_fullscreen: bool,
     /// F16: detail display mode, hydrated from the dedicated preview settings-store key
     /// `general.detailDisplayMode` (Tauri parity: `general.detailDisplayMode`, options
     /// `overlay`/`split`, default `overlay`). `"split"` enables the two-column list+detail grid

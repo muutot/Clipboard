@@ -92,6 +92,34 @@ fn decode_rich_payload(bytes: Option<Vec<u8>>) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Per-format ceiling of Rune's clipboard read service (`offer.rs:14`, 32 MiB). Mirrored here so
+/// an oversized image is rejected *before* anything is written, with the same number the core
+/// store enforces defensively.
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const PNG_MIME: &str = "image/png";
+
+/// Pure verdict for one injected `image/png` read. Kept separate from the OS call so the empty /
+/// oversized degradation rules can be unit-tested headlessly. A malformed PNG is deliberately
+/// *not* validated here: the read API already returns PNG bytes, and the image decoder reports a
+/// bad payload as a preview error rather than rejecting an otherwise valid capture.
+enum ImagePayload {
+    Ready(Vec<u8>),
+    Absent(&'static str),
+}
+
+fn classify_image_payload(bytes: Option<Vec<u8>>) -> ImagePayload {
+    match bytes {
+        None => ImagePayload::Absent("clipboard image capture: no PNG on clipboard"),
+        Some(bytes) if bytes.is_empty() => {
+            ImagePayload::Absent("clipboard image capture: empty PNG payload")
+        }
+        Some(bytes) if bytes.len() > MAX_IMAGE_BYTES => {
+            ImagePayload::Absent("clipboard image capture: PNG payload exceeds 32 MiB limit")
+        }
+        Some(bytes) => ImagePayload::Ready(bytes),
+    }
+}
+
 impl State {
     /// Switches between the released read-only view (M1) and the preview's own writable store
     /// (M2). ADR-06 forbids writing the released database, so writes are only possible here.
@@ -371,6 +399,60 @@ impl State {
         let html = read_rich_payload(HTML_MIME);
         let rtf = read_rich_payload(RTF_MIME);
         self.capture_rich_text_with_source("clipboard", &text, html.as_deref(), rtf.as_deref())
+    }
+
+    /// F01/F36 (Windows, manual trigger): stores a real PNG payload through a caller-supplied
+    /// reader seam. The ADR-06 writable gate runs **first**, before the reader is even called, so
+    /// a request in the released read-only view can neither read the clipboard nor write bytes.
+    /// Every rejection (no image, empty, oversized) is a non-error `last_action` status and writes
+    /// nothing, matching the text capture's graceful-degradation contract. Images have no text
+    /// body, so auto-tag rules are intentionally skipped (no `text` to match); the row is stored
+    /// through `WriteStore::capture_image` and the list is refreshed like every other write.
+    ///
+    /// PRIVACY BLIND SPOT: `capture_gate::evaluate` only inspects text, so no privacy verdict is
+    /// applied to image bytes — the release's text-only policy is preserved on purpose.
+    fn capture_image_with_reader(
+        &mut self,
+        mut reader: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        // ADR-06: refuse before touching either the clipboard reader or the filesystem.
+        let store = match self.ensure_writable() {
+            Ok(store) => store,
+            Err(error) => {
+                self.last_action = Some(format!("error: {error}"));
+                return Err(error);
+            }
+        };
+        let bytes = match classify_image_payload(reader(PNG_MIME)) {
+            ImagePayload::Ready(bytes) => bytes,
+            ImagePayload::Absent(status) => {
+                self.last_action = Some(status.to_owned());
+                return Ok(());
+            }
+        };
+        let outcome = store
+            .capture_image(&bytes, "clipboard")
+            .map_err(|error| error.to_string())?;
+        self.last_action = Some(format!(
+            "{} image {}",
+            if outcome.inserted {
+                "captured"
+            } else {
+                "reused"
+            },
+            outcome.id
+        ));
+        self.refresh();
+        Ok(())
+    }
+
+    /// Real Windows clipboard entry point for the PNG payload. `clipboard_read_format` runs on
+    /// Rune's shared worker with a 5 s timeout, so the intended trigger is a deliberate user
+    /// action, not a per-frame poll. Reserved for the UI trigger reported to the main thread; no
+    /// production caller is wired in this change (same status as `capture_from_clipboard`).
+    #[allow(dead_code)]
+    pub(crate) fn capture_image_from_clipboard(&mut self) -> Result<(), String> {
+        self.capture_image_with_reader(rune::clipboard::clipboard_read_format)
     }
 
     pub(crate) fn toggle_favorite_selected(&mut self) -> Result<(), String> {
@@ -1177,6 +1259,131 @@ mod tests {
             state.last_action
         );
         assert_eq!(state.rows.len(), 1, "sensitive payload wrote nothing");
+    }
+
+    /// F01/F36 (Windows): an injected PNG reader stores an image row through the shared ADR-06
+    /// path. The OS clipboard is never touched headlessly; the thin `capture_image_from_clipboard`
+    /// wrapper only supplies the real reader. Recapture of identical bytes reuses one row.
+    #[test]
+    fn capture_image_with_reader_writes_and_dedups_bytes() {
+        use clipboard_core::history::HistoryReader;
+
+        let scratch = test_support::scratch("image-capture-write");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.rows.is_empty(), "preview store starts empty");
+
+        let bytes = b"\x89PNG\r\n\x1a\ninjected-png-bytes".to_vec();
+        let mut reader = |_mime: &str| Some(bytes.clone());
+        state
+            .capture_image_with_reader(&mut reader)
+            .expect("injected image stored");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.starts_with("captured image image-img_")),
+            "status reports the image id: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "one image row listed after refresh");
+        assert_eq!(state.rows[0].kind, "image");
+
+        // The DB row points at a real PNG file that holds the injected bytes verbatim.
+        let detail = HistoryReader::open_file(&state.preview_database_path)
+            .expect("open preview store")
+            .detail(&state.rows[0].id)
+            .expect("read detail")
+            .expect("row exists");
+        assert_eq!(detail.kind, "image");
+        assert!(!detail.resource_path.is_empty(), "resource path is stored");
+        assert_eq!(
+            std::fs::read(&detail.resource_path).expect("stored PNG exists"),
+            bytes,
+            "injected bytes landed on disk"
+        );
+
+        // Identical bytes reuse the same row (byte-based dedup, no auto-tagging of image bodies).
+        state
+            .capture_image_with_reader(&mut reader)
+            .expect("recapture reuses");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.starts_with("reused image ")),
+            "recapture reports reuse: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "no duplicate image row");
+    }
+
+    /// F01/F36: a missing, empty or oversized image read is a non-error status that writes
+    /// nothing, and an ADR-06 read-only request short-circuits *before* the reader is called.
+    #[test]
+    fn capture_image_with_reader_rejects_bad_payloads_and_read_only_view() {
+        let scratch = test_support::scratch("image-capture-reject");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // ADR-06 gate first: in the released read-only view the reader must never run.
+        let mut called = false;
+        let error = state
+            .capture_image_with_reader(|_mime| {
+                called = true;
+                Some(b"\x89PNG\r\n\x1a\n".to_vec())
+            })
+            .expect_err("read-only view refuses image capture");
+        assert!(
+            error.contains("preview database"),
+            "gate names the switch: {error}"
+        );
+        assert!(!called, "reader not called when the writable gate refuses");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("error:")),
+            "refusal reported: {:?}",
+            state.last_action
+        );
+
+        state.use_preview = true;
+        state.refresh();
+        // Missing / empty / oversized all degrade to status with zero writes.
+        for (read, expected) in [
+            (None, "no PNG on clipboard"),
+            (Some(Vec::new()), "empty PNG payload"),
+            (
+                Some(vec![0u8; super::MAX_IMAGE_BYTES + 1]),
+                "exceeds 32 MiB",
+            ),
+        ] {
+            state
+                .capture_image_with_reader(|_mime| read.clone())
+                .expect("degradation is a status, not an error");
+            assert!(
+                state
+                    .last_action
+                    .as_deref()
+                    .is_some_and(|s| s.contains(expected)),
+                "status names the reason: {:?}",
+                state.last_action
+            );
+        }
+        assert_eq!(state.rows.len(), 0, "bad payloads wrote no rows");
+        let images_dir = state
+            .preview_database_path
+            .parent()
+            .and_then(|parent| parent.parent())
+            .expect("database has storage parent")
+            .join("images");
+        assert!(
+            !images_dir.exists(),
+            "no image directory was created by rejected payloads"
+        );
     }
 
     /// F27: the single-row hard delete refreshes the list, clears the selection cascade, reports

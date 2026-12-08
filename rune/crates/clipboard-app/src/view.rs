@@ -20,7 +20,7 @@ mod ui_detail;
 mod widgets;
 
 use rune::tok::{TextStyle, type_};
-use rune::{Cx, El, Key, col, el, row, text};
+use rune::{Cx, El, Key, Tx, col, el, row, text};
 
 use crate::State;
 use crate::app::settings_state::ONBOARDING_STEP_COUNT;
@@ -109,6 +109,115 @@ fn onboarding_gate(step_open: bool, completed: bool, replay: bool, headless: boo
     step_open && (replay || (!completed && !headless))
 }
 
+/// F18 Step ① pure gate for the image fullscreen overlay. `open` is the raw State flag; the
+/// overlay only mounts when there is a decoded image to show, so a selection change that drops
+/// `preview_image` closes the view without touching the flag (a stale flag cannot blank the
+/// screen). Headless frames suppress the overlay to keep `--tree` snapshots byte-stable; the
+/// optional replay env lets a scripted headless run inspect the real overlay. Kept pure so the
+/// four open/headless/replay combinations are unit-testable without mutating the process env.
+fn image_fullscreen_gate(open: bool, has_image: bool, headless: bool, replay: bool) -> bool {
+    open && has_image && (replay || !headless)
+}
+
+/// Name of the headless switch that suppresses the fullscreen overlay by default. Mirrors
+/// `detail::DETAIL_HEADLESS_ENV` and `app/setup.rs`'s `CLIPBOARD_RUNE_HEADLESS` usage.
+const IMAGE_FULLSCREEN_HEADLESS_ENV: &str = "CLIPBOARD_RUNE_HEADLESS";
+/// Script-only override so a headless `--script` run can mount the fullscreen overlay for
+/// structural assertions without a real window. Mirrors `CLIPBOARD_RUNE_REPLAY_ONBOARDING`.
+const IMAGE_FULLSCREEN_REPLAY_ENV: &str = "CLIPBOARD_RUNE_IMAGE_FULLSCREEN_REPLAY";
+
+/// Callback for the fullscreen Close button: idempotent, mirrors `close_detail`'s flag-only
+/// semantics so the overlay's `on_escape`, the modal dismissal and the window-level Escape
+/// guard can all call the same state transition without ordering hazards.
+fn close_image_fullscreen(state: &mut State) {
+    state.image_fullscreen = false;
+}
+
+fn image_fullscreen_close_click(state: &mut State, _: &mut Tx) {
+    close_image_fullscreen(state);
+}
+
+/// F18 Step ① skeleton: a window-filling modal overlay that reuses the current thumbnail
+/// handle (`State.media.preview_image`) — no re-decode, no new cache. Mounted LAST on `m1-root`
+/// (after the onboarding overlay) so its out-of-flow `absolute` + `pin` subtree paints above
+/// both the detail overlay and the guide, exactly like `detail_overlay`'s root-last pattern.
+/// The scrim uses `palette.modal_scrim` (the same token as onboarding) and a centred pinned panel
+/// keeps the image and controls inside the window at 520/730 without overflow. Zoom/pan are
+/// Step ②/③ and deliberately absent here; the 320pt thumbnail magnified to fullscreen is
+/// necessarily soft — a high-resolution image is Step ④.
+fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
+    let (window_w, window_h) = cx.window_size();
+    // Reserve margins so the pinned panel stays on-window at both the 520pt fixture and 730pt
+    // released widths. `min` keeps the 520 case sane; `max` avoids a zero-size panel.
+    let panel_w = (window_w - 48.0).max(120.0);
+    let panel_h = (window_h - 48.0).max(120.0);
+
+    el().key("m1-image-fullscreen")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(palette.modal_scrim)
+        .modal(true, close_image_fullscreen)
+        .on_escape(|state: &mut State, _tx: &mut Tx| close_image_fullscreen(state))
+        .hit()
+        .child(
+            col()
+                .key("m1-image-fullscreen-panel")
+                .pin(None, None, None, None)
+                .center()
+                .w(panel_w)
+                .h(panel_h)
+                .max_w(panel_w)
+                .max_h(panel_h)
+                .px(16.0)
+                .py(16.0)
+                .gap(12.0)
+                .fill(palette.bg_settings)
+                .radius(12.0)
+                .border(1.0, palette.border_color)
+                .shadow(0.0, 32.0, palette.bg_app.alpha(0.5))
+                .child(
+                    text("Image Fullscreen")
+                        .key("m1-image-fullscreen-title")
+                        .font(rune::tok::type_::TITLE)
+                        .color(palette.text_primary),
+                )
+                .child(match &state.media.preview_image {
+                    // Reuse the handle; Fit letterboxes the whole thumbnail without cropping.
+                    Some(image) => el()
+                        .key("m1-image-fullscreen-image")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .radius(6.0)
+                        .role("img")
+                        .label("Fullscreen image preview")
+                        .fill(palette.card_bg)
+                        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+                    None => text("no image loaded")
+                        .key("m1-image-fullscreen-empty")
+                        .color(palette.text_muted)
+                        .wrap(),
+                })
+                .child(
+                    row()
+                        .key("m1-image-fullscreen-controls")
+                        .gap(8.0)
+                        .center()
+                        .child(
+                            button(
+                                "m1-image-fullscreen-close",
+                                "Close",
+                                palette,
+                                image_fullscreen_close_click,
+                            )
+                            .h(28.0)
+                            .px(10.0),
+                        ),
+                ),
+        )
+}
+
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let alpha = state.config.general.window_transparency as f32 / 100.0;
@@ -179,6 +288,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 onboarding_overlay(state, palette, window_w)
             } else {
                 el().key("m1-onboarding-overlay-hidden")
+            },
+        )
+        // F18 Step ①: mount LAST on the root so its out-of-flow absolute+pin subtree paints above
+        // both the detail overlay and the onboarding guide. Default-hidden with a stable `-hidden`
+        // key keeps the headless tree byte-stable; the gate also requires a live preview image so a
+        // selection change closes the view without touching the State flag.
+        .child(
+            if image_fullscreen_gate(
+                state.image_fullscreen,
+                state.media.preview_image.is_some(),
+                std::env::var_os(IMAGE_FULLSCREEN_HEADLESS_ENV).is_some(),
+                std::env::var_os(IMAGE_FULLSCREEN_REPLAY_ENV).is_some(),
+            ) {
+                image_fullscreen_overlay(state, palette, cx)
+            } else {
+                el().key("m1-image-fullscreen-hidden")
             },
         )
 }
@@ -346,12 +471,13 @@ fn short_data_root(data_root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ONBOARDING_STEPS, ROW_HEIGHT_BASE, onboarding_gate, row_line_height, short_data_root,
-        sized, virtual_row_height,
+        ONBOARDING_STEPS, ROW_HEIGHT_BASE, image_fullscreen_gate, onboarding_gate, row_line_height,
+        short_data_root, sized, virtual_row_height,
     };
     use crate::app::settings_state::ONBOARDING_STEP_COUNT;
     use crate::tokens::NumberTokens;
     use rune::tok::type_;
+    use rune::{Env, Runtime};
 
     #[test]
     fn virtual_row_height_is_uniform_and_scales_with_density() {
@@ -444,5 +570,136 @@ mod tests {
             "no absolute prefix in the status bar"
         );
         assert!(short.ends_with("preview-data"));
+    }
+
+    /// F18 Step ①: the root-last overlay gate is a pure function of the flag, the live image
+    /// handle and the two env switches. Headless suppresses by default, replay overrides it, and
+    /// a missing image closes the view even with the flag/replay set (selection-change safety).
+    #[test]
+    fn image_fullscreen_gate_respects_flag_image_headless_and_replay() {
+        assert!(
+            image_fullscreen_gate(true, true, false, false),
+            "open on a normal frame with an image"
+        );
+        assert!(
+            !image_fullscreen_gate(true, true, true, false),
+            "headless suppresses by default"
+        );
+        assert!(
+            image_fullscreen_gate(true, true, true, true),
+            "replay overrides headless"
+        );
+        assert!(
+            !image_fullscreen_gate(true, false, false, false),
+            "no image closes the overlay"
+        );
+        assert!(
+            !image_fullscreen_gate(true, false, true, true),
+            "no image wins even over replay"
+        );
+        assert!(
+            !image_fullscreen_gate(false, true, false, true),
+            "closed flag wins even over replay"
+        );
+    }
+
+    /// F18 Step ①: the fullscreen keys must stay distinct from every other overlay/button key so
+    /// a headless `--tree` assertion that counts by key cannot see a collision.
+    #[test]
+    fn image_fullscreen_keys_are_unique() {
+        for key in [
+            "m1-image-fullscreen",
+            "m1-image-fullscreen-hidden",
+            "m1-image-fullscreen-close",
+            "m5-image-fullscreen",
+        ] {
+            assert_ne!(key, "m1-detail-overlay");
+            assert_ne!(key, "m1-onboarding-overlay");
+            assert_ne!(key, "m5-image-preview");
+        }
+        let all = [
+            "m1-image-fullscreen",
+            "m1-image-fullscreen-hidden",
+            "m1-image-fullscreen-close",
+            "m5-image-fullscreen",
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in all.iter().skip(i + 1) {
+                assert_ne!(a, b, "duplicate fullscreen key");
+            }
+        }
+    }
+
+    /// F18 Step ①: frame the real view headlessly at both the 520pt fixture and 730pt released
+    /// widths. The fullscreen entry button is only mounted for an actual image selection, so seed
+    /// a decoded 1×1 thumbnail handle (never re-decode a file). Assert the default-hidden stable
+    /// placeholder is present (tree-stable) and that no fullscreen overlay leaks into a normal
+    /// frame. The overlay geometry itself is covered by the pure panel-width math below.
+    fn assert_fullscreen_default_mount_at_width(width: f32) {
+        use crate::DEFAULT_HEIGHT;
+
+        let mut state = crate::State::placeholder_init();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        state.media.preview_image = Some(cache.rgba(1, 1, vec![255u8; 4]));
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("m1-image-fullscreen-hidden"))
+                .count(),
+            1,
+            "default-hidden placeholder must mount exactly once at {width}pt"
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("m1-image-fullscreen"))
+                .count(),
+            0,
+            "fullscreen overlay must be absent on a normal headless frame at {width}pt"
+        );
+        // Every other root overlay key still survives the new last child. `placeholder_init`
+        // starts with `onboarding_step: Some(0)`, so the guide is mounted (not its -hidden key).
+        for key in [
+            "m1-root",
+            "m1-detail-overlay-hidden",
+            "m1-onboarding-overlay",
+        ] {
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .count(),
+                1,
+                "existing key {key} must stay unique at {width}pt"
+            );
+        }
+    }
+
+    #[test]
+    fn image_fullscreen_default_mount_is_tree_stable_at_520_and_730() {
+        assert_fullscreen_default_mount_at_width(520.0);
+        assert_fullscreen_default_mount_at_width(crate::DEFAULT_WIDTH);
+    }
+
+    /// F18 Step ①: the pinned panel width mirrors `onboarding_overlay`'s clamp and must stay
+    /// positive and on-window at both breakpoints, so the overlay cannot overflow a narrow frame.
+    #[test]
+    fn image_fullscreen_panel_width_stays_inside_520_and_730() {
+        for width in [520.0_f32, crate::DEFAULT_WIDTH] {
+            let panel_w = (width - 48.0).max(120.0);
+            assert!(panel_w > 0.0, "panel width must be positive at {width}pt");
+            assert!(48.0 + panel_w <= width + 0.5, "panel overflows {width}pt");
+        }
     }
 }

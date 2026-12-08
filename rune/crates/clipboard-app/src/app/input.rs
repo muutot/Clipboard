@@ -405,12 +405,14 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> 
             }
             true
         }
-        // F31: Escape peels one layer at a time — detail overlay, then multi-selection, then
-        // the active list filter, and only on a completely pristine main view closes the window.
-        // The detail overlay's own `on_escape` (view.rs detail_overlay) also calls close_detail,
-        // so both paths are idempotent (close_detail merely clears the flag).
+        // F18 Step ①: the fullscreen viewer is mounted LAST on the root, so it is the topmost
+        // modal and its Escape must peel before detail/selection/filter/window. Mirror the view
+        // gate (open flag + a live image) so a stale flag after a selection change cannot swallow
+        // a normal Escape. The overlay's own `on_escape` clears the same flag — idempotent.
         Key::Escape => {
-            if state.detail_open {
+            if state.image_fullscreen && state.media.preview_image.is_some() {
+                state.image_fullscreen = false;
+            } else if state.detail_open {
                 state.close_detail();
             } else if !state.selected_ids.is_empty() {
                 state.clear_selected_ids();

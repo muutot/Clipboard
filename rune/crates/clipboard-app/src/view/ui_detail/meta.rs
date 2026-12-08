@@ -1,24 +1,47 @@
 //! Shared formatting helpers for the detail pane.
 
-use rune::{El, el};
+use rune::{El, Tx, col, el};
 
 use crate::State;
 use crate::palette::Palette;
 
+use super::presentation::action_button;
+
+/// Image preview plus the F18 fullscreen entry. The 180pt preview box keeps its exact
+/// `m5-image-preview` key; the new button lives in a sibling row so no existing headless
+/// assertion changes. `action_button` shares the detail-pane chip language and its
+/// `min_w(0)+shrink()+truncate()` keeps the 520pt pane inside the window.
 pub(super) fn image_preview(state: &State, palette: Palette) -> El {
     let image = match &state.media.preview_image {
         Some(image) => image,
         None => return el().key("m5-image-empty"),
     };
-    el().key("m5-image-preview")
+    col()
+        .key("m5-image-preview-wrap")
         .w_full()
-        .h(180.0)
-        .radius(6.0)
-        .role("img")
-        .label("Image preview")
-        .fill(palette.card_bg)
-        .border(1.0, palette.border_subtle)
-        .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            el().key("m5-image-preview")
+                .w_full()
+                .h(180.0)
+                .radius(6.0)
+                .role("img")
+                .label("Image preview")
+                .fill(palette.card_bg)
+                .border(1.0, palette.border_subtle)
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+        )
+        .child(action_button(
+            "m5-image-fullscreen",
+            "Fullscreen",
+            palette,
+            |state: &mut State, _: &mut Tx| {
+                if state.media.preview_image.is_some() {
+                    state.image_fullscreen = true;
+                }
+            },
+        ))
 }
 
 pub(super) fn format_size(bytes: u64) -> String {
@@ -103,5 +126,53 @@ mod tests {
         let clipped = truncate(&long, 32);
         assert_eq!(clipped.chars().count(), 32);
         assert!(clipped.ends_with('…'));
+    }
+
+    /// F18 Step ①: the fullscreen entry must mount exactly once (as a button, with the advertised
+    /// caption) on a loaded image and keep the original `m5-image-preview` key. A 1×1 decoded
+    /// handle keeps this structural — no file decode or OS clipboard access. Framed directly so
+    /// the assertion does not depend on a selected detail row.
+    fn assert_fullscreen_button_on_image() {
+        use rune::{El, Env, Runtime};
+
+        fn preview_view(state: &crate::State, cx: &mut rune::Cx<crate::State>) -> El {
+            let palette = state.palette(cx.system_dark());
+            super::image_preview(state, palette)
+        }
+
+        let mut state = crate::State::placeholder_init();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        state.media.preview_image = Some(cache.rgba(1, 1, vec![255u8; 4]));
+        let mut runtime = Runtime::new(
+            state,
+            preview_view,
+            (520.0, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+
+        let button = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("m5-image-fullscreen"))
+            .collect::<Vec<_>>();
+        assert_eq!(button.len(), 1, "fullscreen button must mount exactly once");
+        assert_eq!(button[0].role, "button", "entry stays a button");
+        assert_eq!(button[0].label.as_deref(), Some("Fullscreen"));
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("m5-image-preview"))
+                .count(),
+            1,
+            "original m5-image-preview key must survive"
+        );
+    }
+
+    #[test]
+    fn fullscreen_entry_key_is_stable_on_a_loaded_image() {
+        assert_fullscreen_button_on_image();
     }
 }
