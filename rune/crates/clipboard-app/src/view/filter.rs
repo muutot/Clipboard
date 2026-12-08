@@ -393,6 +393,29 @@ mod tests {
     }
 
     #[test]
+    fn filter_icon_names_are_pinned_to_each_tab() {
+        // The released Toolbar.svelte gives each group a fixed icon. Pin the exact static name so
+        // a future refactor cannot silently swap two tabs' glyphs; the El key stays byte-stable
+        // (pinned by `filter_labels_use_dictionary_keys_without_changing_el_keys` above).
+        let cases = [
+            (HistoryFilterKind::All, "filter-all"),
+            (HistoryFilterKind::Text, "filter-text"),
+            (HistoryFilterKind::Links, "filter-link"),
+            (HistoryFilterKind::Images, "filter-image"),
+            (HistoryFilterKind::Files, "filter-file"),
+            (HistoryFilterKind::Favorite, "filter-favorite"),
+            (HistoryFilterKind::Recycle, "filter-recycle"),
+        ];
+        for (kind, name) in cases {
+            assert_eq!(
+                filter_icon(kind).name,
+                name,
+                "icon name drifted for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
     fn filter_icon_names_and_bodies_are_unique_per_tab() {
         // The seven toolbar tabs get one static SVG glyph each. `Icon::svg` is const, so no GPU
         // work is needed to check the wiring: every tab must have a distinct icon name *and* a

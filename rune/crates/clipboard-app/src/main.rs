@@ -481,6 +481,11 @@ impl HistoryFilterKind {
 }
 
 fn main() {
+    // F-timing: record the process-entry instant before any setup work. The matching ready mark
+    // fires at the end of `State::new` (app/history.rs), giving an honest `main()` → state-ready
+    // startup duration. This is the Rune preview's own `Instant` timing — local-only, never
+    // uploaded, and not equivalent to the released Tauri build's telemetry.
+    clipboard_core::perf::begin_startup();
     app::setup::run();
 }
 

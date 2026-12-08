@@ -113,6 +113,88 @@ pub(super) fn process_memory_field(
     }
 }
 
+/// F-timing: human-readable duration for a statistics.performance.* field. `None` (no datum) and
+/// a non-finite value degrade to "not measured" — a real `Instant` duration is always >= 0 and
+/// finite, so a fabricated zero is never shown. Sub-millisecond values keep two decimals; larger
+/// ones keep one, so a 0.03 ms LIKE query and a 120.4 ms cold startup are both readable.
+pub(super) fn format_ms(value: Option<f64>) -> Option<String> {
+    match value {
+        Some(ms) if ms.is_finite() && ms > 0.0 => Some(if ms < 1.0 {
+            format!("{ms:.2} ms")
+        } else {
+            format!("{ms:.1} ms")
+        }),
+        _ => None,
+    }
+}
+
+/// F-timing: value + provenance for one `statistics.performance.*` field, backed by the preview's
+/// own `Instant` timing slot. Only the fields the preview actually measures show a number; the
+/// startup sub-phases, peak memory and p99 have no local probe and keep the honest label. Kept as a
+/// pure `Option<TimingMetrics>` function so every branch is unit-testable without a live process.
+pub(super) fn timing_performance_field(
+    field_id: &str,
+    timing: Option<clipboard_core::perf::TimingMetrics>,
+) -> (String, String) {
+    let not_measured = |why: &str| ("Preview: not measured".to_owned(), why.to_owned());
+    let timed = |value: Option<f64>, what: &str| match format_ms(value) {
+        Some(label) => (
+            label,
+            format!(
+                "{what} Measured from this Rune preview process only; local display, never uploaded."
+            ),
+        ),
+        None => not_measured("No timing sample for this field in this session."),
+    };
+    let Some(timing) = timing else {
+        return not_measured("No timing sample available in this session.");
+    };
+    match field_id {
+        "statistics.performance.startup-total" => timed(
+            Some(timing.startup_ms),
+            "Time from main() entry to State::new completing (initial list loaded).",
+        ),
+        "statistics.performance.uptime" => timed(
+            Some(timing.uptime_ms),
+            "Time since this preview process began.",
+        ),
+        "statistics.performance.search-input" => timed(
+            Some(timing.last_search_ms),
+            "Most recent settled text query (SQL + in-memory filter/order).",
+        ),
+        "statistics.performance.search-average" => timed(
+            Some(timing.search_average_ms),
+            "Mean duration of recent completed text queries.",
+        ),
+        "statistics.performance.search-p95" => timed(
+            Some(timing.search_p95_ms),
+            "P95 duration of recent completed text queries (ceil(0.95*n)-1 rule).",
+        ),
+        "statistics.performance.search-count" => {
+            if timing.search_count > 0 {
+                (
+                    format!("{} searches", timing.search_count),
+                    "Completed text-query samples recorded in this session (recent 1,000 window). Local only.".to_owned(),
+                )
+            } else {
+                not_measured("No completed text searches recorded in this session.")
+            }
+        }
+        "statistics.performance.database-open" | "statistics.performance.search-init" => {
+            not_measured(
+                "No separate startup-phase probe in this preview; only total startup is timed.",
+            )
+        }
+        "statistics.performance.peak-memory" => {
+            not_measured("No peak-memory probe in this preview (only per-refresh samples).")
+        }
+        "statistics.performance.search-p99" => {
+            not_measured("No p99 sample in this preview; only p95 is published.")
+        }
+        _ => not_measured("No local data source for this performance field."),
+    }
+}
+
 /// Pluralised count line for the read-only tag inventory (kept pure for a focused UT).
 pub(super) fn tag_count_label(count: usize) -> String {
     format!("{count} tag{} in use", if count == 1 { "" } else { "s" })
@@ -244,11 +326,12 @@ pub(super) fn update_info_card(
 /// `State::stats_snapshot`), the preview database file's byte length, and per-kind counts from the
 /// loaded/filtered rows. Three `statistics.memory.*` fields (current-working-set,
 /// current-private-bytes, process-details) now show the current process's real Windows counters
-/// sampled once per refresh via [`process_memory_field`]; the remaining memory fields, all 10
-/// `statistics.performance.*` entries and search-index size have no local source and stay honestly
-/// "Preview: not measured". No timing, process-group, system-wide or WebView number is fabricated.
-/// One card is still rendered per field so the 29-section navigation, 163-field count and search
-/// hits stay intact.
+/// sampled once per refresh via [`process_memory_field`]. The measured `statistics.performance.*`
+/// fields (total startup, uptime, last search, count, average, p95) show this Rune preview's own
+/// `Instant` timings via [`timing_performance_field`]; the unmeasured ones (startup sub-phases,
+/// peak memory, p99) and search-index size stay honestly "Preview: not measured". No timing,
+/// process-group, system-wide or WebView number is fabricated or uploaded. One card is still
+/// rendered per field so the 29-section navigation, 163-field count and search hits stay intact.
 pub(super) fn statistics_info_card(
     state: &State,
     field: &clipboard_core::settings_inventory::FieldDef,
@@ -331,9 +414,9 @@ pub(super) fn statistics_info_card(
             "Preview: not measured".to_owned(),
             "No search-index file in this preview (SQL LIKE, no Tantivy index).".to_owned(),
         ),
-        id if id.starts_with("statistics.performance.") => (
-            "Preview: not measured".to_owned(),
-            "No timing probe in this preview.".to_owned(),
+        id if id.starts_with("statistics.performance.") => timing_performance_field(
+            id,
+            clipboard_core::perf::timing_snapshot(),
         ),
         id if id.starts_with("statistics.memory.") => {
             process_memory_field(id, clipboard_core::perf::process_metrics_snapshot())
@@ -710,6 +793,99 @@ mod tests {
         // 1.2 MiB as the spec's example: 1.2 * 1024 * 1024.
         assert_eq!(format_bytes(1_258_291), "1.2 MiB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GiB");
+    }
+
+    #[test]
+    fn format_ms_formats_real_durations_and_degrades_honestly() {
+        assert_eq!(format_ms(Some(0.03)), Some("0.03 ms".to_owned()));
+        assert_eq!(format_ms(Some(0.5)), Some("0.50 ms".to_owned()));
+        assert_eq!(format_ms(Some(1.0)), Some("1.0 ms".to_owned()));
+        assert_eq!(format_ms(Some(120.44)), Some("120.4 ms".to_owned()));
+        // No datum, zero, negative or non-finite never become a fabricated number.
+        assert_eq!(format_ms(None), None);
+        assert_eq!(format_ms(Some(0.0)), None);
+        assert_eq!(format_ms(Some(-1.0)), None);
+        assert_eq!(format_ms(Some(f64::NAN)), None);
+        assert_eq!(format_ms(Some(f64::INFINITY)), None);
+    }
+
+    #[test]
+    fn timing_performance_field_reports_real_values_only_for_measured_fields() {
+        use clipboard_core::perf::TimingMetrics;
+        let timing = TimingMetrics {
+            startup_ms: 120.4,
+            last_search_ms: 0.8,
+            search_count: 42,
+            search_average_ms: 1.24,
+            search_p95_ms: 3.5,
+            uptime_ms: 60_000.0,
+        };
+        let measured = |id: &str| timing_performance_field(id, Some(timing));
+        assert_eq!(
+            measured("statistics.performance.startup-total").0,
+            "120.4 ms"
+        );
+        assert_eq!(measured("statistics.performance.uptime").0, "60000.0 ms");
+        assert_eq!(measured("statistics.performance.search-input").0, "0.80 ms");
+        assert_eq!(
+            measured("statistics.performance.search-average").0,
+            "1.2 ms"
+        );
+        assert_eq!(measured("statistics.performance.search-p95").0, "3.5 ms");
+        assert_eq!(
+            measured("statistics.performance.search-count").0,
+            "42 searches"
+        );
+        // Provenance is local-only for every measured field.
+        assert!(
+            measured("statistics.performance.search-p95")
+                .1
+                .contains("never uploaded")
+        );
+    }
+
+    #[test]
+    fn timing_performance_field_keeps_unmeasured_fields_honest() {
+        use clipboard_core::perf::TimingMetrics;
+        let timing = TimingMetrics {
+            startup_ms: 10.0,
+            last_search_ms: 2.0,
+            search_count: 3,
+            search_average_ms: 1.0,
+            search_p95_ms: 2.0,
+            uptime_ms: 100.0,
+        };
+        // No sample at all: every field stays "not measured".
+        for id in [
+            "statistics.performance.startup-total",
+            "statistics.performance.uptime",
+            "statistics.performance.search-input",
+            "statistics.performance.search-average",
+            "statistics.performance.search-p95",
+        ] {
+            let (value, provenance) = timing_performance_field(id, None);
+            assert_eq!(value, "Preview: not measured", "field={id}");
+            assert!(!provenance.is_empty(), "field={id}");
+        }
+        // Fields with no local probe stay "not measured" even with a populated timing snapshot.
+        for id in [
+            "statistics.performance.database-open",
+            "statistics.performance.search-init",
+            "statistics.performance.peak-memory",
+            "statistics.performance.search-p99",
+        ] {
+            assert_eq!(
+                timing_performance_field(id, Some(timing)).0,
+                "Preview: not measured",
+                "field={id}"
+            );
+        }
+        // Zero samples means search-count has no datum, not "0 searches".
+        let zero = TimingMetrics::default();
+        assert_eq!(
+            timing_performance_field("statistics.performance.search-count", Some(zero)).0,
+            "Preview: not measured"
+        );
     }
 
     #[test]

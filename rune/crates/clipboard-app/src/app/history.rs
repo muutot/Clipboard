@@ -75,6 +75,13 @@ pub(crate) fn effective_sort_relevance_from(value: Option<&str>) -> bool {
 
 const SORT_RELEVANCE_ENV: &str = "CLIPBOARD_RUNE_SORT_RELEVANCE";
 
+/// F-timing: whether a `refresh()` contributes a search-latency sample. Only a successful query
+/// with a non-empty text term counts; filter toggles / write refreshes (no term) and failed queries
+/// do not. Pure so the rule is unit-tested without a database or the process-wide slot.
+fn search_timing_applies(text: &str, succeeded: bool) -> bool {
+    succeeded && !text.trim().is_empty()
+}
+
 /// Pure ordering step for `refresh()`. With the switch off the SQL recency order is returned
 /// unchanged; with it on, core's approximate ranker reorders the already fetched page. Kept out
 /// of the database path so both branches are unit-testable without a fixture database.
@@ -205,12 +212,20 @@ impl State {
         // normal case; a malformed file is reported through `update_status` and never panics.
         state.load_local_update_manifest();
         state.refresh();
+        // F-timing: `State::new` completing is the honest "startup ready" boundary. The mark is a
+        // no-op without `main()`'s `begin_startup()` (unit/headless paths), so no zero is fabricated.
+        clipboard_core::perf::mark_startup_ready();
         state
     }
 
     /// Re-reads the list from the released database. Cheap at M1: one short-lived read-only
     /// connection and at most 500 rows. Full bodies are loaded only on selection.
     pub(crate) fn refresh(&mut self) {
+        // F-timing: an `Instant` here measures the real query path — DB open + SQL + in-memory
+        // filter/order. `poll()` only calls `refresh()` on a settled edit (never on debounce idle
+        // frames), so every sample is an actually-executed query, not a no-op frame.
+        let query_started = Instant::now();
+        let mut query_succeeded = false;
         let path = if self.use_preview {
             &self.preview_database_path
         } else {
@@ -254,6 +269,7 @@ impl State {
                 };
                 match result {
                     Ok(rows) => {
+                        query_succeeded = true;
                         self.history_error = None;
                         // F24: the tag filter is applied in memory after the core query, so the
                         // read-only SQL contract and the two shared column lists stay untouched.
@@ -300,6 +316,12 @@ impl State {
         self.applied_query = applied;
         self.pending_query = None;
         self.query_changed_at = None;
+        // F-timing: record one real search sample only for a successful query with a non-empty
+        // text term — this is the settled-query path, never a debounce idle frame. Duration covers
+        // DB open + SQL + in-memory filter/order, but not the 300 ms debounce wait itself.
+        if search_timing_applies(&self.search.text, query_succeeded) {
+            clipboard_core::perf::record_search(query_started.elapsed());
+        }
         // F51: refresh the statistics snapshot off the render path. `refresh()` is already a
         // debounced/infrequent path (settled search, filters, writes), so neither the whole-
         // database `stats()` SQL query nor the file metadata read ever runs per frame.
@@ -320,6 +342,8 @@ impl State {
     /// the statistics card reports "not measured" rather than inventing a value.
     pub(crate) fn refresh_perf_snapshot(&mut self) {
         clipboard_core::perf::refresh_process_metrics_snapshot();
+        // F-timing: recompute process uptime / published aggregates off the render path too.
+        clipboard_core::perf::refresh_timing_snapshot();
     }
 
     /// F51: refresh the two local statistics facts for the panel.
@@ -654,7 +678,7 @@ impl State {
 mod tests {
     use super::{
         backup_zip_path, effective_sort_relevance_from, format_backup_preview_counts,
-        format_import_report, format_restore_report, order_rows_for_refresh,
+        format_import_report, format_restore_report, order_rows_for_refresh, search_timing_applies,
     };
     use crate::cli::ImportFormat;
     use crate::{
@@ -1373,6 +1397,27 @@ mod tests {
         }
         // On Windows the probe normally succeeds; a failure is an honest `None`, never a
         // fabricated number, so both outcomes are acceptable for the wiring test.
+    }
+
+    #[test]
+    fn search_timing_records_only_successful_text_queries() {
+        assert!(search_timing_applies("alpha", true));
+        assert!(
+            search_timing_applies("  alpha  ", true),
+            "trimmed non-empty term"
+        );
+        assert!(
+            !search_timing_applies("", true),
+            "empty term is not a search"
+        );
+        assert!(
+            !search_timing_applies("   ", true),
+            "whitespace-only is not a search"
+        );
+        assert!(
+            !search_timing_applies("alpha", false),
+            "failed query is not a sample"
+        );
     }
 
     /// F60: the report line is byte-for-byte the CLI's `format_import_report`.

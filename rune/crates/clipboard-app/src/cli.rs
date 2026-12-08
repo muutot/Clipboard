@@ -6,21 +6,27 @@
 //! `--favorite` / `--kind` / `--from` / `--to` filters). The default json path reuses the headless
 //! export path. `--from`/`--to` accept UTC epoch milliseconds or `YYYY-MM-DD` (midnight UTC) and
 //! use a half-open `[from, to)` interval; the calendar form is parsed with `chrono`.
-//! Two preview-only write-side commands are also closed locally:
+//! Three write-side commands are also closed locally:
 //! - `get <id> [--output-path PATH]` exports one live row's **full text** from the preview store
-//!   to stdout (or a file). It is named `get` rather than `copy` on purpose: the released `copy`
-//!   writes the OS clipboard (`dsh/rune-cli-contract.md:19,98`), which Rune has no adapter for.
-//!   Printing the text is only the data-export half of that contract; the platform half stays a
-//!   declared gap. `copy` keeps an "unsupported" diagnostic that points here.
+//!   to stdout (or a file), the data-export half of the released `copy` contract.
+//! - `copy <id>` goes one step further: it writes that text to the OS clipboard through Rune's
+//!   synchronous, process-level clipboard worker (`rune::clipboard::clipboard_write_formats`) and
+//!   prints `copied item: {id}`. It needs no `App`, `Tx`, event loop or startup-order change; the
+//!   worker spawns its own OS thread on first use. Reading the row stays read-only, so ADR-06 does
+//!   not apply. The released `copy` also stamps `last_used_at_ms`; that usage side effect is not
+//!   reproduced here (the preview core has no such write API).
 //! - `delete <id> [--permanent]` soft-deletes a live row, or hard-deletes a row **already in the
-//!   recycle bin** when `--permanent` is given (`WriteStore::list_deleted` gate). Both refuse the
-//!   released app's read-only root via the same predicate as `app/setup.rs::api_write_capable`.
+//!   recycle bin** when `--permanent` is given (`WriteStore::list_deleted` gate).
 //!
-//! `paste` needs platform clipboard read AND the privacy gate
-//! (`dsh/rune-cli-contract.md:56-70`), neither of which exists in Rune. `backup-create` and
-//! `backup-inspect` implement only the F61 stage-A **metadata snapshot** (`dsh/rune-backup-contract.md`
-//! §4): they never carry image/file resource bytes and never claim to restore them. No GUI, window
-//! or event loop is started by anything in this module.
+//! `paste` reads plain text from the same lazy worker, runs the pure
+//! `clipboard_core::capture_gate::evaluate` privacy decision (paused → too large → sensitive →
+//! allow) with policy values from the preview `conf/settings.json` in **Regex** sensitive mode,
+//! and captures allowed text through `WriteStore::capture(text, "CLI", false)`. Rejections return
+//! the release reason and write nothing. Like `delete`, `paste` refuses the released app's
+//! read-only root through the same predicate as `app/setup.rs::api_write_capable` (ADR-06).
+//! `backup-create` and `backup-inspect` implement only the F61 stage-A **metadata snapshot**
+//! (`dsh/rune-backup-contract.md` §4): they never carry image/file resource bytes and never claim
+//! to restore them. No GUI, window or event loop is started by anything in this module.
 //!
 //! F61 stage B/C/D are also wired here, with the ADR-06 preview-root gate on both write paths:
 //! - `backup-create-zip` builds a Rune-native byte ZIP from `export_all()` into the preview root;
@@ -52,9 +58,12 @@ use clipboard_core::backup::{
     RestoreReport, create_backup_zip, create_metadata_snapshot, preview_backup_zip,
     restore_backup_zip, validate_metadata_snapshot,
 };
+use clipboard_core::capture_gate::{self, CapturePolicy, CaptureVerdict, SensitiveMatchMode};
 use clipboard_core::export_text::render_plain_text;
 use clipboard_core::history::{HistoryReader, HistoryRow};
 use clipboard_core::history_write::{ImportReport, WriteStore};
+use clipboard_core::settings::SettingsStore;
+use rune::clipboard::ClipboardOffer;
 
 /// Release CLI default from `src-tauri/src/cli/mod.rs:97`; `HistoryReader` clamps to 1..500
 /// (`rune/crates/clipboard-core/src/history.rs:105`), matching the page-size cap.
@@ -62,16 +71,47 @@ const DEFAULT_LIST_LIMIT: u32 = 20;
 /// Release CLI default from `src-tauri/src/cli/mod.rs:111`.
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
-const COPY_UNSUPPORTED: &str = "copy unsupported: writing the system clipboard needs a platform \
-     adapter that Rune does not have (dsh/rune-cli-contract.md:98); use `get <id>` to export one \
-     row's text instead";
-const PASTE_UNSUPPORTED: &str = "paste unsupported: needs platform clipboard read AND the privacy \
-     gate (capture pause, sensitive patterns, max_text_capture_bytes); Rune has no execution \
-     switch for either (dsh/rune-cli-contract.md:56-70,100)";
 const PREVIEW_ROOT_DENIED: &str = "ADR-06: refused - the released data root is read-only; \
-     --cli get/delete only run against the preview data root";
+     --cli get/delete/paste/backup only run against the preview data root";
 
-const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit] [--sort recency|relevance]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|backup-create-zip|backup-preview <zip-path>|backup-restore <zip-path>|copy|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
+/// Plain-text UTF-8 MIME read by Rune's clipboard worker. Windows maps this to `CF_UNICODETEXT`
+/// (decoded to UTF-8) before falling back to a registered format of the same name.
+const CLIPBOARD_TEXT_MIME: &str = "text/plain;charset=utf-8";
+/// Released inventory keys mirrored by `app/write.rs::capture_policy`.
+const SETTINGS_MAX_BYTES_KEY: &str = "general.max-text-capture-size";
+const SETTINGS_PAUSE_KEY: &str = "recording.pause";
+const SETTINGS_SENSITIVE_KEY: &str = "capture.sensitive-patterns";
+/// Released settings-file path under the preview data root (ADR-06: never the released root).
+const SETTINGS_RELATIVE_PATH: &str = "conf/settings.json";
+
+/// Rejection reasons aligned with the released `ManualTextRejection::message`
+/// (`src-tauri/src/state.rs:256-263`). The CLI returns them as errors and writes nothing.
+fn format_paste_rejection(verdict: CaptureVerdict) -> String {
+    match verdict {
+        CaptureVerdict::Paused => "clipboard capture is paused".to_owned(),
+        CaptureVerdict::TooLarge { .. } => {
+            "text exceeds the configured maximum capture size".to_owned()
+        }
+        CaptureVerdict::Sensitive { .. } => {
+            "clipboard text matches a sensitive-content pattern".to_owned()
+        }
+        CaptureVerdict::Allow => {
+            unreachable!("format_paste_rejection is only called for non-allow verdicts")
+        }
+    }
+}
+
+/// Release-aligned success lines, kept as pure formatters so output shape is unit-testable
+/// (`src-tauri/src/cli/mod.rs:124` and `:148`).
+fn format_copied_line(id: &str) -> String {
+    format!("copied item: {id}")
+}
+
+fn format_saved_clipboard_line(id: &str) -> String {
+    format!("saved clipboard item: {id}")
+}
+
+const USAGE: &str = "usage: clipboard-rune --cli <list [limit]|search <query> [limit] [--sort recency|relevance]|stats|export [--format json|csv|text] [--favorite] [--kind <kind>] [--from <utc-ms|YYYY-MM-DD>] [--to <utc-ms|YYYY-MM-DD>] <path>|import <path> [--format json|csv]|backup-create <path>|backup-inspect <path>|backup-create-zip|backup-preview <zip-path>|backup-restore <zip-path>|copy <id> [--query ID]|paste|get <id> [--output-path PATH]|delete <id> [--permanent]>";
 
 /// Export format selected by `export --format`. Defaults to `Json` for backwards compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,18 +225,22 @@ pub(crate) enum Command {
     BackupRestore {
         path: PathBuf,
     },
-    /// Export one live row's full text: the honest preview-only half of the released `copy`.
+    /// Export one live row's full text: the preview-only half of the released `copy`.
     Get {
         id: String,
         output_path: Option<PathBuf>,
     },
+    /// Writes one live row's full text to the OS clipboard (released `copy` contract).
+    Copy {
+        id: String,
+    },
+    /// Reads OS clipboard text through the privacy gate and captures it into the preview store.
+    Paste,
     /// Soft-delete a live row, or hard-delete a recycle-bin row with `--permanent`.
     Delete {
         id: String,
         permanent: bool,
     },
-    Copy,
-    Paste,
 }
 
 /// Read the process arguments and return the tail after `--cli`. Returns `None` when this is a
@@ -245,17 +289,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Command, String> {
         "backup-restore" => parse_backup_zip(rest, "backup-restore"),
         "get" => parse_get(rest),
         "delete" => parse_delete(rest),
-        // Still validate options, but never pretend these platform writes are supported.
-        "copy" => {
-            let flags = collect(rest)?;
-            reject_export_flags(&flags, "copy")?;
-            Ok(Command::Copy)
-        }
-        "paste" => {
-            let flags = collect(rest)?;
-            reject_export_flags(&flags, "paste")?;
-            Ok(Command::Paste)
-        }
+        "copy" => parse_copy(rest),
+        "paste" => parse_paste(rest),
         other => Err(format!("unknown command '{other}'; {USAGE}")),
     }
 }
@@ -324,9 +359,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         Command::BackupPreview { path } => run_backup_preview(&path),
         Command::BackupRestore { path } => run_backup_restore(&path),
         Command::Get { id, output_path } => run_get(&id, output_path.as_deref()),
+        Command::Copy { id } => run_copy(&id),
+        Command::Paste => run_paste(),
         Command::Delete { id, permanent } => run_delete(&id, permanent),
-        Command::Copy => Err(COPY_UNSUPPORTED.to_owned()),
-        Command::Paste => Err(PASTE_UNSUPPORTED.to_owned()),
     }
 }
 
@@ -371,6 +406,126 @@ fn run_get_at(
         }
         None => println!("{}", detail.text),
     }
+    Ok(())
+}
+
+/// `copy <id>`: write one live row's full text to the OS clipboard through Rune's synchronous,
+/// process-level clipboard worker (no `App`, `Tx`, event loop or startup-order change needed), then
+/// print the release-aligned `copied item: {id}`. The row read is the same read-only `HistoryReader`
+/// path `get` uses, so ADR-06 does not apply. The released `copy` also stamps `last_used_at_ms`;
+/// that usage side effect has no preview write API and is deliberately not reproduced.
+fn run_copy(id: &str) -> Result<(), String> {
+    let reader = HistoryReader::open_file(&database_path()?).map_err(|error| error.to_string())?;
+    let detail = reader
+        .detail(id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("no live item {id}"))?;
+    run_copy_with(&detail.text, id, |offer| {
+        rune::clipboard::clipboard_write_formats(offer).map_err(|error| error.to_string())
+    })
+}
+
+/// Injectable tail of `run_copy`: builds the offer from the resolved text and writes it through the
+/// supplied sink. `id` is forwarded only for the output line. Parameterising the write keeps UTs
+/// off the real OS clipboard while still exercising id/output/error propagation.
+fn run_copy_with<F>(text: &str, id: &str, write: F) -> Result<(), String>
+where
+    F: FnOnce(ClipboardOffer) -> Result<(), String>,
+{
+    let offer = ClipboardOffer::new().text(text.to_owned());
+    write(offer)?;
+    println!("{}", format_copied_line(id));
+    Ok(())
+}
+
+/// `paste`: read plain text from the OS clipboard, run the pure privacy gate, and capture allowed
+/// text into the preview store. ADR-06: the released read-only root is refused before any clipboard
+/// read or store write. Rejections (paused / too large / sensitive) return the release reason and
+/// never write a row or a last-action marker.
+fn run_paste() -> Result<(), String> {
+    run_paste_for_paths(&Paths::for_current_executable(), || {
+        let bytes = rune::clipboard::clipboard_read_format(CLIPBOARD_TEXT_MIME)?;
+        String::from_utf8(bytes).ok()
+    })
+}
+
+/// ADR-06 gate seam for `paste`, parameterised by `Paths` so a UT can prove the released root is
+/// refused before any clipboard read or store write.
+fn run_paste_for_paths<F>(paths: &Paths, read: F) -> Result<(), String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let root = preview_write_root(paths)?;
+    run_paste_at(&root, read)
+}
+
+/// Reads the preview settings from `<data_root>/conf/settings.json`, falling back to
+/// `CapturePolicy::default()` on a missing or malformed file. Sensitive patterns are compiled in
+/// **Regex** mode (`SensitiveMatchMode::Regex`), matching the released `regex_lite::Regex::new`
+/// semantics; `CapturePolicy::default()` is Literal (see `capture_gate.rs:85`).
+fn load_capture_policy(data_root: &std::path::Path) -> CapturePolicy {
+    let mut policy = CapturePolicy {
+        sensitive_mode: SensitiveMatchMode::Regex,
+        ..CapturePolicy::default()
+    };
+    let Ok(bytes) = std::fs::read(data_root.join(SETTINGS_RELATIVE_PATH)) else {
+        return policy;
+    };
+    let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes) else {
+        return policy;
+    };
+    if let Some(paused) = store
+        .values
+        .get(SETTINGS_PAUSE_KEY)
+        .and_then(serde_json::Value::as_bool)
+    {
+        policy.paused = paused;
+    }
+    if let Some(max) = store
+        .values
+        .get(SETTINGS_MAX_BYTES_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+    {
+        policy.max_text_bytes = max;
+    }
+    if let Some(patterns) = store
+        .values
+        .get(SETTINGS_SENSITIVE_KEY)
+        .and_then(serde_json::Value::as_str)
+    {
+        policy.sensitive_patterns = patterns
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    policy
+}
+
+/// Injectable core of `paste`: `read` supplies the clipboard text so UTs never touch the OS
+/// clipboard. The gate runs before any store write; `Allow` captures with `source_app = "CLI"` and
+/// `is_link = false` (no link-marker detection in Rune core), printing the release-aligned
+/// `saved clipboard item: {id}`.
+fn run_paste_at<F>(data_root: &std::path::Path, read: F) -> Result<(), String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    let text = read().filter(|text| !text.trim().is_empty());
+    let Some(text) = text else {
+        return Err("system clipboard does not contain text".to_owned());
+    };
+    let policy = load_capture_policy(data_root);
+    match capture_gate::evaluate(&text, &policy) {
+        CaptureVerdict::Allow => {}
+        verdict => return Err(format_paste_rejection(verdict)),
+    }
+    let store = filtered_store(data_root)?;
+    let outcome = store
+        .capture(&text, "CLI", false)
+        .map_err(|error| error.to_string())?;
+    println!("{}", format_saved_clipboard_line(&outcome.id));
     Ok(())
 }
 
@@ -1042,6 +1197,43 @@ fn parse_get(rest: &[String]) -> Result<Command, String> {
     })
 }
 
+/// Parses `copy <id> [--query ID]`. Shares `one_id` with `get`/`delete` so both the positional
+/// and released `--query` alias forms are accepted; export filters and limits are rejected so the
+/// grammar cannot silently widen.
+fn parse_copy(rest: &[String]) -> Result<Command, String> {
+    let flags = collect(rest)?;
+    reject_export_flags(&flags, "copy")?;
+    if flags.limit.is_some() {
+        return Err("copy does not accept --limit".to_owned());
+    }
+    if flags.output_path.is_some() {
+        return Err("copy does not accept --output-path".to_owned());
+    }
+    Ok(Command::Copy {
+        id: one_id(&flags, "copy")?,
+    })
+}
+
+/// Parses `paste` (no arguments). Reuses the shared scanner so an option typo is rejected instead
+/// of silently ignored, matching the released paste grammar.
+fn parse_paste(rest: &[String]) -> Result<Command, String> {
+    let flags = collect(rest)?;
+    reject_export_flags(&flags, "paste")?;
+    if !flags.positionals.is_empty() {
+        return Err("paste takes no arguments".to_owned());
+    }
+    if flags.limit.is_some() {
+        return Err("paste does not accept --limit".to_owned());
+    }
+    if flags.query.is_some() {
+        return Err("paste does not accept --query".to_owned());
+    }
+    if flags.output_path.is_some() {
+        return Err("paste does not accept --output-path".to_owned());
+    }
+    Ok(Command::Paste)
+}
+
 /// Parses `delete <id> [--permanent]`. `--permanent` is a valueless flag stripped before the
 /// shared scanner so it cannot steal the positional id; a duplicate, `--permanent=value`, or a
 /// flag after `--` is rejected instead of being silently ignored.
@@ -1331,7 +1523,7 @@ mod tests {
         assert!(parse(&args(&["export"])).is_err());
         assert_eq!(
             parse(&args(&["copy", "--query", "id"])).unwrap(),
-            Command::Copy
+            Command::Copy { id: "id".into() }
         );
         assert_eq!(parse(&args(&["paste"])).unwrap(), Command::Paste);
         assert_eq!(
@@ -1894,5 +2086,240 @@ mod tests {
             2,
             "dedup keeps exactly two rows"
         );
+    }
+
+    // ---- CLI copy / paste (F63) ----
+
+    #[test]
+    fn copy_routes_both_id_forms_and_rejects_widening_flags() {
+        assert_eq!(
+            parse(&args(&["copy", "text-abc"])).unwrap(),
+            Command::Copy {
+                id: "text-abc".into()
+            }
+        );
+        assert_eq!(
+            parse(&args(&["copy", "--query", "text-abc"])).unwrap(),
+            Command::Copy {
+                id: "text-abc".into()
+            }
+        );
+        // Missing/duplicate id and flags that would silently widen the grammar.
+        assert!(parse(&args(&["copy"])).is_err());
+        assert!(parse(&args(&["copy", "a", "b"])).is_err());
+        assert!(parse(&args(&["copy", "a", "--query", "b"])).is_err());
+        assert!(parse(&args(&["copy", "a", "--limit", "2"])).is_err());
+        assert!(parse(&args(&["copy", "a", "--output-path", "x"])).is_err());
+        assert!(parse(&args(&["copy", "a", "--permanent"])).is_err());
+        assert!(parse(&args(&["copy", "a", "--format", "json"])).is_err());
+    }
+
+    #[test]
+    fn paste_accepts_no_arguments_and_rejects_every_option() {
+        assert_eq!(parse(&args(&["paste"])).unwrap(), Command::Paste);
+        for flags in [
+            vec!["--query", "x"],
+            vec!["--limit", "2"],
+            vec!["--output-path", "x"],
+            vec!["--format", "csv"],
+            vec!["--favorite"],
+            vec!["--kind", "text"],
+            vec!["--from", "1"],
+            vec!["--to", "1"],
+        ] {
+            let mut invoked = vec!["paste"];
+            invoked.extend(flags);
+            assert!(
+                parse(&args(&invoked)).is_err(),
+                "paste must reject its flags: {invoked:?}"
+            );
+        }
+        assert!(parse(&args(&["paste", "positional"])).is_err());
+    }
+
+    #[test]
+    fn copy_success_and_failure_lines_and_offer_payload_are_release_aligned() {
+        assert_eq!(format_copied_line("id-1"), "copied item: id-1");
+        assert_eq!(
+            format_saved_clipboard_line("text-abc"),
+            "saved clipboard item: text-abc"
+        );
+
+        // Success: the injected sink receives an offer carrying the full text in both plain-text
+        // MIME forms, and the id appears verbatim in the output line (asserted via the formatter).
+        let mut seen = None;
+        run_copy_with("full body text", "text-abc", |offer| {
+            seen = Some(offer);
+            Ok(())
+        })
+        .expect("copy through injected sink");
+        let offer = seen.expect("sink was called");
+        assert!(!offer.is_empty());
+        assert_eq!(
+            offer.resolve(CLIPBOARD_TEXT_MIME).as_deref(),
+            Some(b"full body text".as_slice())
+        );
+
+        // Failure: a write error is propagated, not swallowed into a success line.
+        let error = run_copy_with("body", "id-1", |_| {
+            Err("clipboard worker stopped".to_owned())
+        })
+        .expect_err("write failure propagates");
+        assert_eq!(error, "clipboard worker stopped");
+    }
+
+    /// Writes a minimal settings.json under `root`. `SettingsStore` deserializes a `values` map,
+    /// so the caller's flat key/value object is nested under that field.
+    fn seed_settings(root: &std::path::Path, values: serde_json::Value) {
+        let conf = root.join("conf");
+        std::fs::create_dir_all(&conf).expect("conf dir");
+        let document = serde_json::json!({ "values": values });
+        std::fs::write(
+            conf.join("settings.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .expect("settings file");
+    }
+
+    #[test]
+    fn load_capture_policy_defaults_and_reads_preview_settings_in_regex_mode() {
+        use crate::test_support;
+        let root = test_support::scratch("cli-paste-policy");
+        // Missing file: release defaults with Regex sensitive mode (not CapturePolicy's Literal).
+        let policy = load_capture_policy(&root);
+        assert_eq!(
+            policy,
+            CapturePolicy {
+                sensitive_mode: SensitiveMatchMode::Regex,
+                ..CapturePolicy::default()
+            }
+        );
+        assert_eq!(SensitiveMatchMode::default(), SensitiveMatchMode::Literal);
+
+        seed_settings(
+            &root,
+            serde_json::json!({
+                "recording.pause": true,
+                "general.max-text-capture-size": 4,
+                "capture.sensitive-patterns": "SECRET\n\n\\d{3}-\\d{2}-\\d{4}"
+            }),
+        );
+        let policy = load_capture_policy(&root);
+        assert!(policy.paused);
+        assert_eq!(policy.max_text_bytes, 4);
+        assert_eq!(
+            policy.sensitive_patterns,
+            vec!["SECRET", "\\d{3}-\\d{2}-\\d{4}"]
+        );
+        assert_eq!(policy.sensitive_mode, SensitiveMatchMode::Regex);
+
+        // Regex semantics are active: the SSN pattern matches a real SSN under Regex mode.
+        assert_eq!(
+            capture_gate::evaluate("SSN 123-45-6789", &policy),
+            CaptureVerdict::Paused, // paused wins the short-circuit before sensitive
+        );
+        let unpaused = CapturePolicy {
+            paused: false,
+            max_text_bytes: 500_000,
+            ..policy
+        };
+        assert_eq!(
+            capture_gate::evaluate("SSN 123-45-6789", &unpaused),
+            CaptureVerdict::Sensitive {
+                pattern: "\\d{3}-\\d{2}-\\d{4}".to_owned()
+            }
+        );
+        // A malformed settings file is ignored, not guessed into a permissive policy.
+        std::fs::write(root.join("conf").join("settings.json"), b"not json").unwrap();
+        assert_eq!(load_capture_policy(&root).max_text_bytes, 500_000);
+    }
+
+    #[test]
+    fn paste_rejects_blank_text_and_all_four_rejection_classes_without_writing() {
+        use crate::test_support;
+        let root = test_support::scratch("cli-paste-rejections");
+        let store = WriteStore::open(&root).expect("open preview store");
+
+        // Blank / non-text clipboard: no row, release-aligned error.
+        let error = run_paste_at(&root, || Some("  \n ".to_owned()))
+            .expect_err("blank clipboard text is rejected");
+        assert_eq!(error, "system clipboard does not contain text");
+        let error = run_paste_at(&root, || None).expect_err("missing text is rejected");
+        assert_eq!(error, "system clipboard does not contain text");
+        assert!(store.list_live().expect("live").is_empty(), "zero writes");
+
+        // Paused: wins over every other rule (short-circuit), zero writes.
+        seed_settings(&root, serde_json::json!({"recording.pause": true}));
+        let error =
+            run_paste_at(&root, || Some("ordinary text".to_owned())).expect_err("paused rejects");
+        assert_eq!(error, "clipboard capture is paused");
+        assert!(store.list_live().expect("live").is_empty());
+
+        // Too large: UTF-8 bytes, strict >, wins over sensitive.
+        seed_settings(
+            &root,
+            serde_json::json!({
+                "general.max-text-capture-size": 4,
+                "capture.sensitive-patterns": "secret"
+            }),
+        );
+        let error =
+            run_paste_at(&root, || Some("secret long".to_owned())).expect_err("oversize rejects");
+        assert_eq!(error, "text exceeds the configured maximum capture size");
+        assert!(store.list_live().expect("live").is_empty());
+
+        // Sensitive: regex-mode pattern hit (case-sensitive, metacharacters active).
+        seed_settings(
+            &root,
+            serde_json::json!({
+                "capture.sensitive-patterns": "\\d{3}-\\d{2}-\\d{4}"
+            }),
+        );
+        let error = run_paste_at(&root, || Some("SSN 123-45-6789".to_owned()))
+            .expect_err("sensitive rejects");
+        assert_eq!(error, "clipboard text matches a sensitive-content pattern");
+        assert!(store.list_live().expect("live").is_empty());
+    }
+
+    #[test]
+    fn paste_allows_and_captures_one_cli_row_in_preview_store() {
+        use crate::test_support;
+        let root = test_support::scratch("cli-paste-allow");
+        // Explicitly allow: default policy is unpaused, 500k ceiling, no patterns.
+        run_paste_at(&root, || Some("  hello from CLI  ".to_owned())).expect("allow captures");
+        let store = WriteStore::open(&root).expect("open preview store");
+        let live = store.list_live().expect("live");
+        assert_eq!(live.len(), 1, "exactly one row captured");
+        let detail = HistoryReader::open(&root)
+            .expect("reader")
+            .detail(&live[0])
+            .expect("detail")
+            .expect("row exists");
+        // `capture` trims, stores plain text, source_app = CLI, is_link = false.
+        assert_eq!(detail.text, "hello from CLI");
+        assert_eq!(detail.source_app, "CLI");
+        assert_eq!(detail.kind, "text");
+        // Re-pasting the same text is dedup-safe: no second row.
+        run_paste_at(&root, || Some("hello from CLI".to_owned())).expect("dedup paste");
+        assert_eq!(
+            store.list_live().expect("live again").len(),
+            1,
+            "same content is reused"
+        );
+    }
+
+    #[test]
+    fn paste_refuses_the_released_root_before_any_clipboard_read_or_write() {
+        use crate::test_support;
+        let scratch = test_support::scratch("cli-paste-root-gate");
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch.clone()));
+        assert_eq!(collapsed.data_root(), collapsed.existing_data_root());
+        // The injected reader would panic if called: the ADR-06 gate must short-circuit first.
+        let error = run_paste_for_paths(&collapsed, || -> Option<String> {
+            panic!("clipboard must not be read at the released root")
+        })
+        .expect_err("released root refused");
+        assert!(error.contains("ADR-06"), "unexpected gate error: {error}");
+        assert!(!collapsed.data_root().join("storage").exists());
     }
 }

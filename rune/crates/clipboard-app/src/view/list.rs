@@ -14,6 +14,8 @@ use rune::{
 use crate::State;
 use crate::palette::Palette;
 
+use clipboard_core::content::{ContentType, detect_contact_kind, detect_date_or_currency};
+
 use super::search::display_source;
 use super::{number_tokens, row_line_height, sized, virtual_row_height};
 
@@ -42,14 +44,178 @@ pub static TYPE_ICON_FILE: Icon = Icon::svg(
     r#"<svg viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="none" stroke="currentColor"/><path d="M14 2v5h5" fill="none" stroke="currentColor"/></svg>"#,
 );
 
-/// Same for the four row storage kinds; unknown/fallback kinds take the text glyph, matching
-/// `row_type_badge_color`'s fallback.
-pub(super) fn row_type_icon(kind: &str) -> &'static Icon {
-    match kind {
-        "link" => &TYPE_ICON_LINK,
-        "image" => &TYPE_ICON_IMAGE,
-        "file" => &TYPE_ICON_FILE,
-        _ => &TYPE_ICON_TEXT,
+/// F68 extension: glyphs for the rich content shapes the released detail pane distinguishes.
+/// These are *presentation* icons, not storage kinds: the four storage-kind glyphs above stay the
+/// released shapes/colours byte-for-byte. A plain-text row whose body is a single colour/date/
+/// currency/email/phone/code/markdown value gets one of these instead of the generic text T.
+pub static TYPE_ICON_COLOR: Icon = Icon::svg(
+    "type-color",
+    r#"<svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20v-2a8 8 0 1 1 8-8" fill="none" stroke="currentColor"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>"#,
+);
+pub static TYPE_ICON_DATE: Icon = Icon::svg(
+    "type-date",
+    r#"<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2" fill="none" stroke="currentColor"/><path d="M16 2v4M8 2v4M3 10h18" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static TYPE_ICON_CURRENCY: Icon = Icon::svg(
+    "type-currency",
+    r#"<svg viewBox="0 0 24 24"><path d="M12 2v20M17 6.5C17 4.6 14.8 3 12 3S7 4.6 7 6.5 9.2 10 12 10s5 1.6 5 3.5S14.8 17 12 17s-5-1.6-5-3.5" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static TYPE_ICON_EMAIL: Icon = Icon::svg(
+    "type-email",
+    r#"<svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2" fill="none" stroke="currentColor"/><path d="m22 4-10 8L2 4" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static TYPE_ICON_PHONE: Icon = Icon::svg(
+    "type-phone",
+    r#"<svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.362 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.338 1.85.573 2.81.7A2 2 0 0 1 22 16.92z" fill="none" stroke="currentColor"/></svg>"#,
+);
+pub static TYPE_ICON_CODE: Icon = Icon::svg(
+    "type-code",
+    r#"<svg viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+pub static TYPE_ICON_MARKDOWN: Icon = Icon::svg(
+    "type-markdown",
+    r#"<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2" fill="none" stroke="currentColor"/><path d="M6 15V9l3 3 3-3v6M16 9v6M16 15l3-6 3 6" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+);
+
+/// One resolved badge: stable icon name, fixed released hue and glyph. All three come from the
+/// same decision, and all three are consumed by `row_type_badge`, so none can drift or go dead.
+struct RowBadge {
+    /// Stable icon name (`type-text`, `type-color`, ...). Also feeds the a11y label.
+    key: &'static str,
+    /// Fixed colour from the released `DEFAULT_ICON_COLORS` palette.
+    hex: &'static str,
+    glyph: &'static Icon,
+}
+
+/// Independent rich-type palette. Every value is an existing released `DEFAULT_ICON_COLORS` hue
+/// (`src/lib/types/clipboard.ts:274-328`) that is NOT one of the four storage-kind hues. The
+/// released list only paints `AppIcon name={item.kind}` (text/link/image/file) — it never shows a
+/// rich-type list icon — so these hues are a new, palette-consistent design rather than a direct
+/// replication. Keeping them off the four storage hues means a rich badge can never be mistaken
+/// for a storage badge by colour alone.
+const RICH_PINK: &str = "#ff6fa8"; // released `palette` (colour swatch)
+const RICH_GOLD: &str = "#e2c05d"; // released `filter`/`edit`/`star`
+const RICH_GREEN: &str = "#51b96b"; // released `restore`/`phone`/`code`/`check`
+const RICH_GRAY: &str = "#8a8f98"; // released `lock`/`settings`/`scissors`
+const RICH_RED: &str = "#e85d5d"; // released `trash`/`pin`
+
+/// `link`/`image`/`file` are *locked* to the released shapes and hues (zero regression); `text`
+/// (and unknown/empty) is a body that may carry a single rich value, so it is classified and falls
+/// back to the generic text T when the body is ordinary prose. The four storage hues stay
+/// exactly `#4aa8ff`/`#2cc3a3`/`#a06bff`/`#f0914a`; every rich hue comes from the independent
+/// palette above and never collides with them.
+fn resolve_row_type(kind: &str, text: &str) -> RowBadge {
+    let locked = match kind {
+        "link" => Some(RowBadge {
+            key: "type-link",
+            hex: "#2cc3a3",
+            glyph: &TYPE_ICON_LINK,
+        }),
+        "image" => Some(RowBadge {
+            key: "type-image",
+            hex: "#a06bff",
+            glyph: &TYPE_ICON_IMAGE,
+        }),
+        "file" => Some(RowBadge {
+            key: "type-file",
+            hex: "#f0914a",
+            glyph: &TYPE_ICON_FILE,
+        }),
+        _ => None,
+    };
+    if let Some(locked) = locked {
+        return locked;
+    }
+    match classify_rich_text(text) {
+        RichType::Color => RowBadge {
+            key: "type-color",
+            hex: RICH_PINK,
+            glyph: &TYPE_ICON_COLOR,
+        },
+        RichType::Date => RowBadge {
+            key: "type-date",
+            hex: RICH_GOLD,
+            glyph: &TYPE_ICON_DATE,
+        },
+        RichType::Currency => RowBadge {
+            key: "type-currency",
+            hex: RICH_GREEN,
+            glyph: &TYPE_ICON_CURRENCY,
+        },
+        RichType::Email => RowBadge {
+            key: "type-email",
+            hex: RICH_GRAY,
+            glyph: &TYPE_ICON_EMAIL,
+        },
+        RichType::Phone => RowBadge {
+            key: "type-phone",
+            hex: RICH_GREEN,
+            glyph: &TYPE_ICON_PHONE,
+        },
+        RichType::Code => RowBadge {
+            key: "type-code",
+            hex: RICH_GREEN,
+            glyph: &TYPE_ICON_CODE,
+        },
+        RichType::Markdown => RowBadge {
+            key: "type-markdown",
+            hex: RICH_RED,
+            glyph: &TYPE_ICON_MARKDOWN,
+        },
+        RichType::Plain => RowBadge {
+            key: "type-text",
+            hex: "#4aa8ff",
+            glyph: &TYPE_ICON_TEXT,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RichType {
+    Plain,
+    Color,
+    Date,
+    Currency,
+    Email,
+    Phone,
+    Code,
+    Markdown,
+}
+
+/// Classify a plain-text row body by the same core classifiers the detail pane uses
+/// (`content.rs`): `ContentType` for colour/code/markdown, `detect_contact_kind` for email/phone,
+/// `detect_date_or_currency` for date/currency. Every classifier requires the *whole* trimmed
+/// input to be one value, so ordinary prose still shows the generic text T — no false positives
+/// from a date or email mentioned inside a sentence. Link/image/file storage kinds are filtered
+/// out by `resolve_row_type` before this runs.
+fn classify_rich_text(text: &str) -> RichType {
+    match ContentType::detect("text", text) {
+        ContentType::Color => return RichType::Color,
+        ContentType::Code => return RichType::Code,
+        ContentType::Markdown => return RichType::Markdown,
+        // `ContentType::detect("text", ..)` can also return Link for a bare URL; the released
+        // list stores those as `kind = "link"`, and that case is handled by `resolve_row_type`. A
+        // stray text-kind URL falls back to the text glyph rather than inventing a new key.
+        ContentType::Link
+        | ContentType::PlainText
+        | ContentType::Html
+        | ContentType::Rtf
+        | ContentType::Image
+        | ContentType::MultiFile
+        | ContentType::Folder => {}
+    }
+    if let Some(kind) = detect_contact_kind(text) {
+        return match kind {
+            clipboard_core::content::ContactKind::Email => RichType::Email,
+            clipboard_core::content::ContactKind::Phone => RichType::Phone,
+            clipboard_core::content::ContactKind::Ipv4
+            | clipboard_core::content::ContactKind::Ipv6 => RichType::Plain,
+        };
+    }
+    match detect_date_or_currency(text) {
+        Some(clipboard_core::content::ValueKind::Date) => RichType::Date,
+        Some(clipboard_core::content::ValueKind::Currency) => RichType::Currency,
+        None => RichType::Plain,
     }
 }
 
@@ -245,6 +411,7 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
                 .child(row_type_badge(
                     &history_row_ref.id,
                     &history_row_ref.kind,
+                    &history_row_ref.preview,
                     palette,
                 ))
                 .child(if history_row_ref.is_favorite {
@@ -489,39 +656,29 @@ fn row_text(content: &str, style: rune::tok::TextStyle, color: rune::Color) -> E
         .truncate()
 }
 
-/// Type-swatch colour for a stored row, copied verbatim from the released build's coloured icon
-/// system. `DEFAULT_ICON_COLORS` (`src/lib/types/clipboard.ts:274-328`) paints the released card
-/// icons `text=#4aa8ff`, `link=#2cc3a3`, `image=#a06bff`, `file=#f0914a`; `AppIcon.svelte:15-21`
-/// applies those values when `colorIcons` is on (the default, `defaults.ts:67`). The row badge uses
-/// the same four colours so the Rune preview matches the released palette exactly rather than
-/// approximating it with theme tokens (which collapse `accent`/`selection` in the light theme).
-/// `HistoryRow.kind` only carries these four storage kinds, so the five richer `ContentType`
-/// shapes (HTML/RTF/colour/code/Markdown) remain a detail-pane concern and fall back to the text
-/// blue here. The pure mapping is unit-testable without a GPU; a malformed literal is impossible
-/// because these four constants are fixed, but `.unwrap_or` keeps the function total.
-fn row_type_badge_color(kind: &str, palette: Palette) -> rune::Color {
-    let hex = match kind {
-        "link" => "#2cc3a3",
-        "image" => "#a06bff",
-        "file" => "#f0914a",
-        _ => "#4aa8ff", // text, html, rtf, code, markdown, colour all use the text blue here
-    };
-    rune::color::hex(hex).unwrap_or(palette.accent)
+/// Type-swatch colour for a resolved badge. The released build's four fixed colours come from
+/// `DEFAULT_ICON_COLORS` (`src/lib/types/clipboard.ts:274-328`); the rich-shape hues reuse released
+/// marker icons from the same table (`palette`/`calendar`/`mail`/`phone`/`code`). `.unwrap_or`
+/// keeps the function total even though every `RowBadge.hex` literal is fixed and valid.
+fn row_type_badge_color(badge: &RowBadge, palette: Palette) -> rune::Color {
+    rune::color::hex(badge.hex).unwrap_or(palette.accent)
 }
 
 /// The small type swatch placed before the title. Tauri paints a coloured `AppIcon` here; the
-/// released build's fixed colour lives in `row_type_badge_color` and is kept as the 8x8 dot so
-/// the four kinds stay distinguishable at a glance and the row geometry (52pt text line at
-/// 520px, no reflow) does not change. The matching 10pt monochrome type glyph sits beside it,
-/// tinted in the same released colour, giving the row a real icon without growing the virtual
-/// row height: 10pt < the 8pt dot's 6pt radius + 2pt gap and both are rigid (`.shrink_by(0.0)`),
-/// so a long title still truncates alone. The key stays per id, with a stable `-glyph` suffix.
-fn row_type_badge(id: &str, kind: &str, palette: Palette) -> El {
-    let color = row_type_badge_color(kind, palette);
+/// released build's fixed colour is kept as the 8x8 dot so the four storage kinds stay
+/// distinguishable at a glance and the row geometry (52pt text line at 520px, no reflow) does not
+/// change. The matching 10pt monochrome type glyph sits beside it, tinted in the same released
+/// colour. F68 extension: a text row whose body is one rich value (colour/date/currency/email/
+/// phone/code/markdown) now resolves to its own icon+colour; the four storage kinds stay
+/// byte-identical. Every glyph is rigid (`.shrink_by(0.0)`), so a long title still truncates alone.
+/// The key stays per id, with a stable `-glyph` suffix.
+fn row_type_badge(id: &str, kind: &str, text: &str, palette: Palette) -> El {
+    let badge = resolve_row_type(kind, text);
+    let color = row_type_badge_color(&badge, palette);
     row()
         .key(format!("m1-row-type-{id}"))
         .role("img")
-        .label(format!("{kind} content"))
+        .label(format!("{} content", badge.key))
         .gap(2.0)
         .center_y()
         .shrink_by(0.0)
@@ -533,7 +690,7 @@ fn row_type_badge(id: &str, kind: &str, palette: Palette) -> El {
                 .shrink_by(0.0),
         )
         .child(
-            icon(row_type_icon(kind), 10.0)
+            icon(badge.glyph, 10.0)
                 .key(format!("m1-row-type-glyph-{id}"))
                 .color(color)
                 .shrink_by(0.0),
@@ -575,11 +732,15 @@ pub(super) fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ROW_TAG_CHIP_LIMIT, TagChipMenuAction, display_source, parse_tag_chip_menu_id,
-        row_meta_source_text, row_tag_chip_key, row_text_line, row_type_badge_color,
-        tag_chip_popup_menu,
+        RICH_GOLD, RICH_GRAY, RICH_GREEN, RICH_PINK, RICH_RED, ROW_TAG_CHIP_LIMIT, RichType,
+        TYPE_ICON_CODE, TYPE_ICON_COLOR, TYPE_ICON_CURRENCY, TYPE_ICON_DATE, TYPE_ICON_EMAIL,
+        TYPE_ICON_FILE, TYPE_ICON_IMAGE, TYPE_ICON_LINK, TYPE_ICON_MARKDOWN, TYPE_ICON_PHONE,
+        TYPE_ICON_TEXT, TagChipMenuAction, classify_rich_text, display_source,
+        parse_tag_chip_menu_id, resolve_row_type, row_meta_source_text, row_tag_chip_key,
+        row_text_line, row_type_badge, row_type_badge_color, tag_chip_popup_menu,
     };
-    use rune::PopupEntry;
+    use crate::State;
+    use rune::{El, PopupEntry};
 
     #[test]
     fn row_tag_chip_keys_are_stable_and_capped_at_three() {
@@ -671,32 +832,222 @@ mod tests {
         assert_eq!(parse_tag_chip_menu_id("tagchip:rename:extra"), None);
     }
 
+    /// Released evidence: DEFAULT_ICON_COLORS (src/lib/types/clipboard.ts:274-328) paints
+    /// text/link/image/file icons #4aa8ff/#2cc3a3/#a06bff/#f0914a. The badge reproduces those
+    /// exact values for the four storage kinds, identical in light and dark themes (icon colours
+    /// are fixed hex in the released app too, not theme tokens). Rich-shape body classification
+    /// must NOT change a storage kind's colour — link/image/file stay locked regardless of text.
     #[test]
     fn row_type_badge_matches_released_icon_colours() {
-        // Released evidence: DEFAULT_ICON_COLORS (src/lib/types/clipboard.ts:274-328) paints
-        // text/link/image/file icons #4aa8ff/#2cc3a3/#a06bff/#f0914a. The badge reproduces those
-        // exact values, so it is identical in light and dark themes (icon colours are fixed hex
-        // in the released app too, not theme tokens).
         for palette in [
             crate::palette::Palette::dark(),
             crate::palette::Palette::light(),
         ] {
-            let hex = |kind: &str| row_type_badge_color(kind, palette);
-            assert_eq!(hex("text"), rune::color::hex("#4aa8ff").unwrap());
-            assert_eq!(hex("link"), rune::color::hex("#2cc3a3").unwrap());
-            assert_eq!(hex("image"), rune::color::hex("#a06bff").unwrap());
-            assert_eq!(hex("file"), rune::color::hex("#f0914a").unwrap());
+            let hex = |kind: &str, text: &str| {
+                let badge = resolve_row_type(kind, text);
+                row_type_badge_color(&badge, palette)
+            };
+            let expected = [
+                ("text", rune::color::hex("#4aa8ff").unwrap()),
+                ("link", rune::color::hex("#2cc3a3").unwrap()),
+                ("image", rune::color::hex("#a06bff").unwrap()),
+                ("file", rune::color::hex("#f0914a").unwrap()),
+            ];
+            for (kind, color) in expected {
+                assert_eq!(hex(kind, "plain"), color, "{kind} storage kind colour");
+            }
             // All four distinct: a viewer can tell the kinds apart without the meta line.
-            let all = [hex("text"), hex("link"), hex("image"), hex("file")];
-            for (i, a) in all.iter().enumerate() {
-                for b in all.iter().skip(i + 1) {
+            for (i, (_, a)) in expected.iter().enumerate() {
+                for (_, b) in expected.iter().skip(i + 1) {
                     assert_ne!(a, b, "two storage kinds share one badge colour");
                 }
             }
-            // Unrecognised/empty kinds fall back to the released text blue.
-            assert_eq!(hex("html"), hex("text"));
-            assert_eq!(hex(""), hex("text"));
+            // Storage kinds never reclassify even when their body is a rich value.
+            assert_eq!(hex("link", "#2576f8"), hex("link", "plain"));
+            assert_eq!(hex("image", "2024-01-15"), hex("image", "plain"));
+            assert_eq!(hex("file", "user@example.com"), hex("file", "plain"));
+            // Unknown/empty kinds with ordinary prose fall back to the released text blue.
+            assert_eq!(hex("html", "plain"), hex("text", "plain"));
+            assert_eq!(hex("", "plain"), hex("text", "plain"));
         }
+    }
+
+    /// Every icon key is unique and every rich shape resolves to its dedicated glyph. The four
+    /// storage kinds keep the exact released static glyphs so the existing list look is untouched.
+    #[test]
+    fn row_type_icons_are_unique_and_storage_kinds_are_byte_stable() {
+        let cases = [
+            ("text", "plain text", &TYPE_ICON_TEXT),
+            ("link", "plain", &TYPE_ICON_LINK),
+            ("image", "plain", &TYPE_ICON_IMAGE),
+            ("file", "plain", &TYPE_ICON_FILE),
+            ("text", "#2576f8", &TYPE_ICON_COLOR),
+            ("text", "2024-01-15", &TYPE_ICON_DATE),
+            ("text", "$99.99", &TYPE_ICON_CURRENCY),
+            ("text", "user@example.com", &TYPE_ICON_EMAIL),
+            ("text", "13812345678", &TYPE_ICON_PHONE),
+            ("text", "fn main() { let x = 1; }", &TYPE_ICON_CODE),
+            ("text", "# Heading\n- item", &TYPE_ICON_MARKDOWN),
+        ];
+        let mut names = Vec::new();
+        for (kind, text, expected) in cases {
+            let badge = resolve_row_type(kind, text);
+            assert_eq!(
+                badge.glyph.name, expected.name,
+                "glyph for kind={kind:?} text={text:?}"
+            );
+            assert_eq!(
+                badge.glyph.body, expected.body,
+                "glyph body for kind={kind:?} text={text:?}"
+            );
+            assert!(!badge.key.is_empty(), "badge needs a stable key");
+            names.push(badge.key);
+        }
+        // All eleven icon keys distinct; no two presentation types share an icon name.
+        for (i, a) in names.iter().enumerate() {
+            for b in names.iter().skip(i + 1) {
+                assert_ne!(a, b, "two row types share one icon key: {a}");
+            }
+        }
+    }
+
+    /// Rich hues come from the independent palette (released `DEFAULT_ICON_COLORS` hues that are
+    /// NOT the four storage hues) and stay constant across light/dark themes. Every rich hue is
+    /// distinct from every storage hue — a rich badge can never be confused with a storage badge
+    /// by colour alone.
+    #[test]
+    fn row_type_rich_colours_are_unique_and_theme_stable() {
+        let palette = crate::palette::Palette::dark();
+        let samples = [
+            ("#2576f8", RICH_PINK),
+            ("2024-01-15", RICH_GOLD),
+            ("$99.99", RICH_GREEN),
+            ("user@example.com", RICH_GRAY),
+            ("13812345678", RICH_GREEN),
+            ("fn main() { let x = 1; }", RICH_GREEN),
+            ("# Heading\n- item", RICH_RED),
+        ];
+        let storage = ["#4aa8ff", "#2cc3a3", "#a06bff", "#f0914a"];
+        for (text, expected) in samples {
+            let badge = resolve_row_type("text", text);
+            assert_eq!(badge.hex, expected, "rich hue for {text:?}");
+            assert!(
+                !storage.contains(&expected),
+                "rich hue {expected} collides with a storage hue for {text:?}"
+            );
+            assert_eq!(
+                row_type_badge_color(&badge, palette),
+                rune::color::hex(expected).unwrap()
+            );
+        }
+        // Four released storage hues stay mutually distinct (the early agent-288 contract).
+        for (i, a) in storage.iter().enumerate() {
+            for b in storage.iter().skip(i + 1) {
+                assert_ne!(a, b, "released storage hue collision");
+            }
+        }
+        // The independent palette itself has no collisions with the storage palette.
+        for rich in [RICH_PINK, RICH_GOLD, RICH_GREEN, RICH_GRAY, RICH_RED] {
+            assert!(
+                !storage.contains(&rich),
+                "rich hue {rich} collides with storage"
+            );
+        }
+    }
+
+    /// Classification is conservative: every core classifier requires the whole trimmed body to be
+    /// one value, so prose that merely mentions a date/email stays a plain text T.
+    #[test]
+    fn rich_text_classification_matches_core_detectors() {
+        assert_eq!(classify_rich_text("#2576f8"), RichType::Color);
+        assert_eq!(classify_rich_text("rgb(30, 40, 50)"), RichType::Color);
+        assert_eq!(classify_rich_text("2024-01-15"), RichType::Date);
+        assert_eq!(classify_rich_text("$99.99"), RichType::Currency);
+        assert_eq!(classify_rich_text("user@example.com"), RichType::Email);
+        assert_eq!(classify_rich_text("13812345678"), RichType::Phone);
+        assert_eq!(
+            classify_rich_text("fn main() {\n    let x = 1;\n}"),
+            RichType::Code
+        );
+        assert_eq!(classify_rich_text("# Heading\n- item"), RichType::Markdown);
+        // Prose / IP / ambiguous date stay plain; no icon-key fallback to a rich type.
+        assert_eq!(classify_rich_text("Meeting notes"), RichType::Plain);
+        assert_eq!(classify_rich_text("192.168.1.1"), RichType::Plain);
+        assert_eq!(classify_rich_text("03/04/2024"), RichType::Plain);
+        assert_eq!(classify_rich_text(""), RichType::Plain);
+    }
+
+    /// Frame a real row badge at both the 520pt fixture and 730pt released widths. The dot and
+    /// glyph keep their stable keys, mount exactly once, and stay inside the window; a rich body
+    /// selects the rich glyph without changing the row geometry.
+    fn assert_row_badge_at_width(width: f32) {
+        use rune::{Cx, Env, Runtime};
+
+        // The root closure reads the fixture from a thread-local so it can stay a plain fn item
+        // (Runtime::new takes a fn pointer) while the loop below varies kind/text per case.
+        thread_local! {
+            static FIXTURE: std::cell::RefCell<(String, String)> =
+                const { std::cell::RefCell::new((String::new(), String::new())) };
+        }
+
+        fn root(state: &State, cx: &mut Cx<State>) -> El {
+            let palette = state.palette(cx.system_dark());
+            let (kind, text) = FIXTURE.with(|f| {
+                let f = f.borrow();
+                (f.0.clone(), f.1.clone())
+            });
+            row_type_badge("r1", &kind, &text, palette)
+        }
+
+        for (kind, text, glyph_name) in [
+            ("link", "plain", "type-link"),
+            ("text", "#2576f8", "type-color"),
+            ("text", "user@example.com", "type-email"),
+        ] {
+            FIXTURE.with(|f| {
+                *f.borrow_mut() = (kind.into(), text.into());
+            });
+            let state = crate::State::placeholder_init();
+            let mut runtime = Runtime::new(state, root, (width, 700.0), Env::new(true, 1.0));
+            for _ in 0..2 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let elements = runtime.elements();
+            for key in [
+                "m1-row-type-r1",
+                "m1-row-type-dot-r1",
+                "m1-row-type-glyph-r1",
+            ] {
+                assert_eq!(
+                    elements
+                        .iter()
+                        .filter(|e| e.key.as_deref() == Some(key))
+                        .count(),
+                    1,
+                    "{key} mounts once at {width}pt"
+                );
+            }
+            let badge = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("m1-row-type-r1"))
+                .expect("badge root");
+            let expected_label = format!("{glyph_name} content");
+            assert_eq!(badge.label.as_deref(), Some(expected_label.as_str()));
+            for element in elements.iter() {
+                assert!(
+                    element.rect[0] >= 0.0 && element.rect[0] + element.rect[2] <= width + 0.5,
+                    "row badge element overflows the {width}pt window: {:?}",
+                    element.rect
+                );
+            }
+            assert_eq!(resolve_row_type(kind, text).glyph.name, glyph_name);
+        }
+    }
+
+    #[test]
+    fn row_type_badge_mounts_and_fits_520_and_730() {
+        assert_row_badge_at_width(520.0);
+        assert_row_badge_at_width(730.0);
     }
 
     #[test]
