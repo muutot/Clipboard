@@ -56,6 +56,14 @@ pub(super) const CAPTURE_CLIPBOARD_KEY: &str = "m2-capture-clipboard";
 /// lives in the always-mounted filter toolbar beside the text capture entry.
 pub(super) const CAPTURE_IMAGE_KEY: &str = "m2-capture-image";
 
+/// F01 (Windows, manual trigger): stable headless key for the real-clipboard **file** entry
+/// (`text/uri-list` / CF_HDROP). Mirrors [`CAPTURE_CLIPBOARD_KEY`] and [`CAPTURE_IMAGE_KEY`]: a
+/// const shared by the button builder (`view::filter::filter_toolbar`) and this module's headless
+/// tests, so a future rename is a test failure instead of a silent break. No existing `m2-*` key is
+/// renamed or removed; the control lives in the always-mounted filter toolbar beside its text and
+/// image siblings.
+pub(super) const CAPTURE_FILES_KEY: &str = "m2-capture-files";
+
 fn export_format() -> ExportFormat {
     EXPORT_FORMAT.with(Cell::get)
 }
@@ -704,8 +712,8 @@ pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPTURE_CLIPBOARD_KEY, CAPTURE_IMAGE_KEY, EXPORT_FAVORITES_ONLY, EXPORT_FORMAT,
-        EXPORT_KIND, EXPORT_RANGE, ExportFilterPreset, ExportKind, ExportRange,
+        CAPTURE_CLIPBOARD_KEY, CAPTURE_FILES_KEY, CAPTURE_IMAGE_KEY, EXPORT_FAVORITES_ONLY,
+        EXPORT_FORMAT, EXPORT_KIND, EXPORT_RANGE, ExportFilterPreset, ExportKind, ExportRange,
         cycle_export_format, export_filter_caption, export_filter_preset, export_format,
         export_output_file_name, set_export_filter_preset, theme_is_dark, theme_label,
     };
@@ -1043,6 +1051,29 @@ mod tests {
         }
     }
 
+    /// F01: the real-clipboard **file** entry's key is a single pinned const shared by the builder
+    /// and the headless assertion below. Pinning the literal makes any future rename a test failure
+    /// instead of a silent break of gates that press `m2-capture-files`, and the collision list
+    /// proves it cannot shadow its text/image siblings or any other toolbar/action-bar key.
+    #[test]
+    fn capture_files_button_key_is_byte_stable_and_distinct() {
+        assert_eq!(CAPTURE_FILES_KEY, "m2-capture-files");
+        for other in [
+            CAPTURE_CLIPBOARD_KEY,
+            CAPTURE_IMAGE_KEY,
+            "m2-capture",
+            "m2-export",
+            "m2-export-format",
+            "m2-copy",
+            "m2-favorite",
+            "m2-delete",
+            "m2-restore",
+            "m2-deselect",
+        ] {
+            assert_ne!(CAPTURE_FILES_KEY, other, "key collision with {other}");
+        }
+    }
+
     /// F01/F36: frame the real `view` headlessly with an EMPTY state (no selection, no detail), so
     /// the always-mounted filter toolbar is the only place a capture entry could live. Prove the
     /// new button is present exactly once, is labelled as advertised, stays inside the window at
@@ -1114,8 +1145,32 @@ mod tests {
             image.rect
         );
 
-        // Every always-on toolbar control must stay on-window at BOTH breakpoints. With both
-        // capture buttons in the always-mounted toolbar, the right side carries 11 controls plus
+        // F01 file sibling: mounted exactly once, still a labelled button, on-window at both
+        // breakpoints. Framed with an empty state, which proves the entry is idle-reachable.
+        let files = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some(CAPTURE_FILES_KEY))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files.len(),
+            1,
+            "m2-capture-files must mount exactly once at {width}pt even with no selection"
+        );
+        let files = files[0];
+        assert_eq!(files.role, "button", "file capture entry stays a button");
+        assert_eq!(
+            files.label.as_deref(),
+            Some("Capture files"),
+            "advertised caption survives shrink/truncate"
+        );
+        assert!(
+            files.rect[0] >= 0.0 && files.rect[0] + files.rect[2] <= width + 0.5,
+            "file capture button overflows the {width}pt window: {:?}",
+            files.rect
+        );
+
+        // Every always-on toolbar control must stay on-window at BOTH breakpoints. With all three
+        // capture buttons in the always-mounted toolbar, the right side carries 12 controls plus
         // the count: each is elastic (shrink + min_w(0) + truncate) so captions yield instead of
         // pushing Hide/Quit out. The 520pt fixture/detail width is narrower than the native main
         // window minimum (730), but this gate still requires zero overflow there.

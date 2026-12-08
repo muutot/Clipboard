@@ -3,6 +3,9 @@
 //! Every write goes through `ensure_writable` (ADR-06): the released database
 //! is opened read-only and is never written.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use clipboard_core::auto_tag::{MatchKind, TagRule, apply_rules};
 use clipboard_core::capture_gate::{self, CapturePolicy, CaptureVerdict, SensitiveMatchMode};
 use clipboard_core::history::HistoryReader;
@@ -118,6 +121,458 @@ fn classify_image_payload(bytes: Option<Vec<u8>>) -> ImagePayload {
         }
         Some(bytes) => ImagePayload::Ready(bytes),
     }
+}
+
+// ---------------------------------------------------------------------------
+// F01 file payload: uri-list parsing + safe copy + files[] serialization.
+//
+// All helpers here are pure or filesystem-only; the OS clipboard stays behind
+// the `capture_files_from_clipboard` seam at the bottom of this section so the
+// rules can be unit-tested headlessly. The core `capture_files` write API
+// receives only strings: every path below is derived from the preview root
+// (ADR-06), and no released-database path can ever reach it.
+// ---------------------------------------------------------------------------
+
+const URI_LIST_MIME: &str = "text/uri-list";
+/// Reject a whole batch above this count instead of copying an unbounded number of files
+/// (release parity: one drop of hundreds of files must not exhaust preview resources).
+const MAX_FILE_ENTRIES: usize = 256;
+/// Default ceiling from `rune/assets/settings-inventory.json:840-849` (100 MiB). A larger source
+/// is rejected outright rather than copied as an "external reference": unlike the release, this
+/// preview has no UI contract for an uncopied path, so fail closed with zero writes.
+const MAX_FILE_COPY_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_FILE_COPY_BYTES_CAP: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_FILE_COPY_BYTES_KEY: &str = "storage.max-file-copy-size";
+
+/// One copied file, in the exact camelCase shape `clipboard_core::file_entries` reads back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopiedFile {
+    name: String,
+    extension: String,
+    mime_type: String,
+    size_bytes: u64,
+    storage_path: String,
+    original_path: String,
+    content_hash: String,
+    copied: bool,
+}
+
+/// Parses an RFC 2483 `text/uri-list` into local paths. Mirrors Rune's
+/// `clipboard/uri_list.rs:35-76` (`parse` + `file_path`, `pub(crate)` upstream so it cannot be
+/// called from an app crate): trailing NULs, comment/blank lines, non-`file://` schemes, foreign
+/// hosts, malformed percent escapes, query/fragment suffixes and NUL-containing paths are all
+/// skipped rather than inventing a wrong path. The Windows drive-path branch mirrors the
+/// upstream `bytes_to_path`: `file:///C:/x` becomes `C:/x`.
+fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
+    let mut bytes = bytes;
+    while bytes.last() == Some(&0) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    let mut paths = Vec::new();
+    for raw_line in bytes.split(|&byte| byte == b'\n') {
+        let line = raw_line
+            .strip_suffix(b"\r")
+            .unwrap_or(raw_line)
+            .trim_ascii();
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if let Some(path) = file_uri_path(line) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn file_uri_path(uri: &[u8]) -> Option<PathBuf> {
+    if uri.len() < 8 || !uri[..7].eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let slash = rest.iter().position(|&byte| byte == b'/')?;
+    let host = &rest[..slash];
+    if !host.is_empty() && !host.eq_ignore_ascii_case(b"localhost") {
+        return None;
+    }
+    let path = &rest[slash..];
+    let end = path
+        .iter()
+        .position(|&byte| byte == b'?' || byte == b'#')
+        .unwrap_or(path.len());
+    let decoded = percent_decode(&path[..end])?;
+    if decoded.is_empty() || decoded[0] != b'/' || decoded.contains(&0) {
+        return None;
+    }
+    bytes_to_local_path(decoded)
+}
+
+fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' {
+            let hi = hex_val(*input.get(i + 1)?)?;
+            let lo = hex_val(*input.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn bytes_to_local_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    let mut text = String::from_utf8(bytes).ok()?;
+    let raw = text.as_bytes();
+    if raw.first() == Some(&b'/')
+        && raw.get(1).is_some_and(u8::is_ascii_alphabetic)
+        && raw.get(2) == Some(&b':')
+        && matches!(raw.get(3), None | Some(b'/'))
+    {
+        text.remove(0);
+    }
+    Some(PathBuf::from(text))
+}
+
+#[cfg(not(windows))]
+fn bytes_to_local_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// Incremental SHA-256, lowercase hex. The app crate has no `sha2` dependency and this task may
+/// only touch `write.rs`, so a compact std-only implementation keeps the content-addressed name
+/// stable without expanding the dependency surface. `update` consumes bounded copy chunks and
+/// `finish` applies the length/padding block, so a large file is never buffered in memory.
+/// Known vectors are pinned in the UT below.
+struct Sha256 {
+    state: [u32; 8],
+    buffer: Vec<u8>,
+    length: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: Vec::with_capacity(64),
+            length: 0,
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.length = self.length.wrapping_add(input.len() as u64);
+        while !input.is_empty() {
+            let room = 64 - self.buffer.len();
+            let take = room.min(input.len());
+            self.buffer.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            if self.buffer.len() == 64 {
+                let block: [u8; 64] = self.buffer[..].try_into().expect("64-byte block");
+                self.compress(&block);
+                self.buffer.clear();
+            }
+        }
+    }
+
+    fn finish(mut self) -> String {
+        let bit_length = self.length.wrapping_mul(8);
+        self.buffer.push(0x80);
+        while self.buffer.len() % 64 != 56 {
+            self.buffer.push(0);
+        }
+        self.buffer.extend_from_slice(&bit_length.to_be_bytes());
+        let blocks = std::mem::take(&mut self.buffer);
+        for block in blocks.as_chunks::<64>().0 {
+            self.compress(block);
+        }
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            hex.push_str(&format!("{word:08x}"));
+        }
+        hex
+    }
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut words = [0u32; 64];
+        for (i, word) in words[..16].iter_mut().enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = words[i - 15].rotate_right(7)
+                ^ words[i - 15].rotate_right(18)
+                ^ (words[i - 15] >> 3);
+            let s1 = words[i - 2].rotate_right(17)
+                ^ words[i - 2].rotate_right(19)
+                ^ (words[i - 2] >> 10);
+            words[i] = words[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(words[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+            self.state[6],
+            self.state[7],
+        );
+        for i in 0..64 {
+            let big_sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(big_sigma1)
+                .wrapping_add(choose)
+                .wrapping_add(K[i])
+                .wrapping_add(words[i]);
+            let big_sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_sigma0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+#[cfg(test)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
+/// Sanitized, lowercased extension (`txt`, `png`, …); empty when absent. Only ASCII alphanumerics
+/// survive, so the value can never turn `<hash>.<ext>` into a path component escape.
+fn safe_extension(path: &Path) -> String {
+    let raw = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    raw.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .take(16)
+        .collect()
+}
+
+fn mime_for_extension(extension: &str) -> &'static str {
+    match extension {
+        "txt" | "md" | "log" | "csv" => "text/plain",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Copies one regular file into `<root>/resources/<sha256>.<ext>` with a temp+rename commit and
+/// returns its `files[]` entry. Fail-closed in this order: symlink → non-regular file → oversized
+/// source (checked **before** any bytes are staged) → cap exceeded mid-copy → non-regular target.
+/// The hash is computed over the exact staged bytes, so the content-addressed name always
+/// describes what landed on disk. A pre-existing target is reused byte-for-byte (idempotent).
+fn copy_file_into(root: &Path, src: &Path, cap: u64) -> Result<CopiedFile, String> {
+    use std::io::{Read, Write};
+
+    let metadata = std::fs::symlink_metadata(src)
+        .map_err(|error| format!("cannot inspect {}: {error}", src.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("refusing symlink source: {}", src.display()));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(format!("not a regular file: {}", src.display()));
+    }
+    if metadata.len() > cap {
+        return Err(format!(
+            "file exceeds the copy limit ({} > {cap} bytes)",
+            metadata.len()
+        ));
+    }
+    if root.as_os_str().is_empty() {
+        return Err("empty preview root".to_owned());
+    }
+    let original_path = src.to_string_lossy().into_owned();
+    let name = src
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unnamed".to_owned());
+    let extension = safe_extension(src);
+    let mime_type = mime_for_extension(&extension).to_owned();
+
+    // Stage bytes and hash the same pass. A source that grows past the cap mid-read is rejected
+    // before rename, so a size race cannot fill the disk.
+    let mut source = std::fs::File::open(src)
+        .map_err(|error| format!("cannot open {}: {error}", src.display()))?;
+    let resources = root.join("resources");
+    std::fs::create_dir_all(&resources)
+        .map_err(|error| format!("cannot create {}: {error}", resources.display()))?;
+    let staging = resources.join(format!(
+        ".staging-{}-{}.tmp",
+        std::process::id(),
+        STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let (size_bytes, content_hash) = {
+        let result = (|| -> Result<(u64, String), String> {
+            let mut target = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)
+                .map_err(|error| format!("cannot stage {}: {error}", staging.display()))?;
+            let mut buffer = [0u8; 64 * 1024];
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            loop {
+                let read = source
+                    .read(&mut buffer)
+                    .map_err(|error| format!("cannot read {}: {error}", src.display()))?;
+                if read == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(read as u64)
+                    .ok_or_else(|| "file size overflow".to_owned())?;
+                if total > cap {
+                    return Err(format!(
+                        "file exceeds the copy limit ({total} > {cap} bytes)"
+                    ));
+                }
+                hasher.update(&buffer[..read]);
+                target
+                    .write_all(&buffer[..read])
+                    .map_err(|error| format!("cannot stage {}: {error}", staging.display()))?;
+            }
+            target
+                .sync_all()
+                .map_err(|error| format!("cannot sync {}: {error}", staging.display()))?;
+            Ok((total, hasher.finish()))
+        })();
+        match result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = std::fs::remove_file(&staging);
+                return Err(error);
+            }
+        }
+    };
+
+    let filename = if extension.is_empty() {
+        content_hash.to_string()
+    } else {
+        format!("{content_hash}.{extension}")
+    };
+    let target = resources.join(filename);
+    match std::fs::symlink_metadata(&target) {
+        Ok(existing) if existing.file_type().is_symlink() => {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!("refusing symlink target: {}", target.display()));
+        }
+        Ok(_) => {
+            // Content-addressed: a present target already holds these bytes.
+            let _ = std::fs::remove_file(&staging);
+        }
+        Err(_) => {
+            if let Err(error) = std::fs::rename(&staging, &target) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(format!("cannot commit {}: {error}", target.display()));
+            }
+        }
+    }
+    Ok(CopiedFile {
+        name,
+        extension,
+        mime_type,
+        size_bytes,
+        storage_path: target.to_string_lossy().into_owned(),
+        original_path,
+        content_hash,
+        copied: true,
+    })
+}
+
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Builds the camelCase `metadata_json` blob the read side (`parse_file_entries`) already
+/// accepts; no reader change is needed. `resourcePath` mirrors the release's first storage path.
+fn build_files_json(files: &[CopiedFile]) -> String {
+    let entries: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "name": file.name,
+                "extension": file.extension,
+                "mimeType": file.mime_type,
+                "sizeBytes": file.size_bytes,
+                "storagePath": file.storage_path,
+                "originalPath": file.original_path,
+                "contentHash": file.content_hash,
+                "copied": file.copied,
+            })
+        })
+        .collect();
+    let total: u64 = files.iter().map(|file| file.size_bytes).sum();
+    serde_json::json!({
+        "schemaVersion": 1,
+        "sizeBytes": total,
+        "resourcePath": files.first().map(|file| file.storage_path.as_str()).unwrap_or(""),
+        "files": entries,
+    })
+    .to_string()
 }
 
 impl State {
@@ -450,6 +905,116 @@ impl State {
         self.capture_image_with_reader(rune::clipboard::clipboard_read_format)
     }
 
+    /// F01 (Windows, manual trigger): captures a `text/uri-list` file drop through injected seams.
+    /// The ADR-06 writable gate runs **first**, before the reader or any filesystem work, so a
+    /// request in the released read-only view can neither read the clipboard nor touch disk.
+    ///
+    /// `reader` supplies the uri-list bytes (the real path passes `clipboard_read_format`);
+    /// `copier` performs the safe copy into the preview root (the real path passes
+    /// [`copy_file_into`]). Both are seams so unit tests never read the OS clipboard or copy real
+    /// user files. The copy root is derived from `preview_database_path` (three parents up from
+    /// `<root>/storage/database/clipboard.sqlite3`), identical to the core image path, so no
+    /// caller-supplied path can redirect bytes outside the preview root.
+    ///
+    /// Fail-closed: remote hosts / comments / malformed URIs are dropped by the parser; an empty
+    /// list, over-count batch, symlink, non-regular source, oversized source, or a failed copy all
+    /// produce a non-error `last_action` status with **zero** database writes. Files are staged to
+    /// disk before `capture_files` is called, so a failed copy never leaves a dangling DB row.
+    fn capture_files_with_seams(
+        &mut self,
+        mut reader: impl FnMut(&str) -> Option<Vec<u8>>,
+        mut copier: impl FnMut(&Path, &Path, u64) -> Result<CopiedFile, String>,
+    ) -> Result<(), String> {
+        // ADR-06: refuse before touching either the clipboard reader or the filesystem.
+        let store = match self.ensure_writable() {
+            Ok(store) => store,
+            Err(error) => {
+                self.last_action = Some(format!("error: {error}"));
+                return Err(error);
+            }
+        };
+        let Some(bytes) = reader(URI_LIST_MIME) else {
+            self.last_action = Some("clipboard file capture: no uri-list on clipboard".into());
+            return Ok(());
+        };
+        let paths = parse_uri_list(&bytes);
+        if paths.is_empty() {
+            self.last_action = Some("clipboard file capture: no local file paths".into());
+            return Ok(());
+        }
+        if paths.len() > MAX_FILE_ENTRIES {
+            self.last_action = Some(format!(
+                "clipboard file capture: too many files ({} > {MAX_FILE_ENTRIES})",
+                paths.len()
+            ));
+            return Ok(());
+        }
+        let cap = self.file_copy_cap();
+        let root = self
+            .preview_database_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent);
+        let Some(root) = root else {
+            self.last_action = Some("clipboard file capture: cannot derive preview root".into());
+            return Ok(());
+        };
+        let mut files = Vec::with_capacity(paths.len());
+        for path in &paths {
+            match copier(root, path, cap) {
+                Ok(file) => files.push(file),
+                Err(error) => {
+                    self.last_action = Some(format!("clipboard file capture: {error}"));
+                    return Ok(());
+                }
+            }
+        }
+        let Some(first) = files.first() else {
+            self.last_action = Some("clipboard file capture: no files copied".into());
+            return Ok(());
+        };
+        let files_json = build_files_json(&files);
+        let total: i64 = files
+            .iter()
+            .map(|file| i64::try_from(file.size_bytes).unwrap_or(i64::MAX))
+            .sum();
+        let outcome = store
+            .capture_files(&files_json, &first.storage_path, total, "clipboard")
+            .map_err(|error| error.to_string())?;
+        self.last_action = Some(format!(
+            "{} file(s) {}",
+            if outcome.inserted {
+                "captured"
+            } else {
+                "reused"
+            },
+            outcome.id
+        ));
+        self.refresh();
+        Ok(())
+    }
+
+    /// Effective per-file copy ceiling: the shared settings value, clamped to the release's
+    /// `[1, 2 GiB]` range and defaulting to 100 MiB when unset. The clamp prevents a cleared or
+    /// malicious settings field from disabling the disk-fill guard.
+    fn file_copy_cap(&self) -> u64 {
+        let raw = self
+            .settings
+            .values
+            .values
+            .get(MAX_FILE_COPY_BYTES_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(MAX_FILE_COPY_BYTES);
+        raw.clamp(1, MAX_FILE_COPY_BYTES_CAP)
+    }
+
+    /// Real Windows clipboard entry point for the `text/uri-list` (CF_HDROP) payload. Same
+    /// deliberate-trigger contract as [`Self::capture_image_from_clipboard`]; the `m2-capture-files`
+    /// toolbar button in `view/filter.rs` is the UI entry point.
+    pub(crate) fn capture_files_from_clipboard(&mut self) -> Result<(), String> {
+        self.capture_files_with_seams(rune::clipboard::clipboard_read_format, copy_file_into)
+    }
+
     pub(crate) fn toggle_favorite_selected(&mut self) -> Result<(), String> {
         let id = self.selected_id()?;
         let favorite = self
@@ -657,7 +1222,7 @@ impl State {
 mod tests {
     use crate::{State, test_support};
     use clipboard_core::{Paths, PreviewConfig, history::HistoryRow};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// F25: the first demo capture carries `TODO`, the fixed rules emit `task`, and the tag is
     /// written to the preview row (not just reported in `last_action`).
@@ -1759,5 +2324,369 @@ mod tests {
             reloaded_report.contains("auto-tagged: regex-task"),
             "reloaded regex rule still fires: {reloaded_report}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // F01 file payload UTs — parsing, hashing, safe copy and gated capture.
+    // No OS clipboard read and no user file is touched: the reader/copier are
+    // injected and all filesystem fixtures live under `test_support::scratch`.
+    // -----------------------------------------------------------------------
+
+    /// Mirrors Rune `uri_list.rs:35-76`: comments, blank lines, trailing NULs, remote hosts,
+    /// other schemes, malformed percent escapes and query/fragment suffixes are dropped; only
+    /// local `file://` paths (empty host or `localhost`) survive, percent-decoded.
+    #[test]
+    fn uri_list_parser_accepts_only_local_file_lines() {
+        let expected = vec![
+            PathBuf::from("/tmp/a b.txt"),
+            PathBuf::from("/tmp/report.PDF"),
+            PathBuf::from("/tmp/query.txt"),
+        ];
+
+        // Build the payload at runtime so NUL bytes are explicit and edition-independent.
+        // `/tmp/...` (not a drive path) parses identically on Windows and Unix.
+        let mut bytes = b"# a comment\r\nfile:///tmp/a%20b.txt\r\n\n\
+                          FILE://localhost/tmp/report.PDF\n\
+                          file://evil.example.com/tmp/steal.txt\r\n\
+                          http://host/tmp/page.html\r\n\
+                          file:///tmp/bad/%ZZ.txt\r\n\
+                          file:///tmp/query.txt?token=1\r\n\
+                          file:///tmp/nul"
+            .to_vec();
+        bytes.push(0); // NUL inside a path line makes that line invalid.
+        bytes.extend_from_slice(b".txt\r\n\x00"); // trailing NUL is the codec's trim case.
+        let parsed = super::parse_uri_list(&bytes);
+        assert_eq!(
+            parsed, expected,
+            "only local, well-formed file URIs survive"
+        );
+
+        // A payload with nothing usable yields an empty list (never a fabricated path).
+        assert!(super::parse_uri_list(b"# only a comment\nfile://remote/x\n").is_empty());
+    }
+
+    /// The std-only SHA-256 must match the canonical vectors and be independent of chunking
+    /// (the streaming copy feeds 64 KiB blocks, not one contiguous slice).
+    #[test]
+    fn sha256_matches_known_vectors_and_is_chunk_independent() {
+        assert_eq!(
+            super::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 55 and 56 bytes exercise the padding boundary; streaming in odd chunks must equal
+        // hashing one contiguous slice (the real copy feeds 64 KiB blocks).
+        for size in [0usize, 1, 55, 56, 64, 1000] {
+            let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+            let one_shot = super::sha256_hex(&data);
+            let mut stream = super::Sha256::new();
+            for chunk in data.chunks(7) {
+                stream.update(chunk);
+            }
+            assert_eq!(
+                stream.finish(),
+                one_shot,
+                "chunking must not change the digest ({size})"
+            );
+        }
+    }
+
+    /// `copy_file_into` stages bytes, names the target by content hash, and rejects unsafe
+    /// sources (directory, symlink, oversized) with zero files written to the preview root.
+    #[test]
+    fn copy_file_into_copies_by_content_hash_and_rejects_unsafe_sources() {
+        let scratch = test_support::scratch("file-copy-safe");
+        let root = scratch.join("root");
+        let source_dir = scratch.join("sources");
+        std::fs::create_dir_all(&source_dir).expect("source fixture dir");
+        let source = source_dir.join("notes.txt");
+        let bytes = b"hello rune files";
+        std::fs::write(&source, bytes).expect("source fixture");
+
+        let entry = super::copy_file_into(&root, &source, 1024).expect("regular file copied");
+        assert_eq!(entry.size_bytes, bytes.len() as u64);
+        assert_eq!(entry.mime_type, "text/plain");
+        assert_eq!(entry.extension, "txt");
+        assert!(entry.copied, "managed copy recorded");
+        assert!(entry.content_hash.len() == 64, "sha256 hex");
+        assert_eq!(
+            entry.storage_path,
+            root.join("resources")
+                .join(format!("{}.txt", entry.content_hash))
+                .to_string_lossy(),
+            "content-addressed path under the preview root"
+        );
+        assert_eq!(
+            std::fs::read(&entry.storage_path).expect("stored bytes"),
+            bytes,
+            "staged bytes landed verbatim"
+        );
+
+        // A directory source is not a regular file: refused before any write.
+        let before = read_dir_count(&root.join("resources"));
+        let error = super::copy_file_into(&root, &source_dir, 1024).expect_err("directory refused");
+        assert!(error.contains("not a regular file"), "{error}");
+        assert_eq!(
+            read_dir_count(&root.join("resources")),
+            before,
+            "zero writes"
+        );
+
+        // An oversized source is refused before staging, even when the cap is tiny.
+        let error = super::copy_file_into(&root, &source, 1).expect_err("oversized refused");
+        assert!(error.contains("exceeds the copy limit"), "{error}");
+        assert_eq!(
+            read_dir_count(&root.join("resources")),
+            before,
+            "zero writes"
+        );
+
+        // A symlink source is refused before staging (Windows dev-mode may disallow creation;
+        // in that case the guard is still covered by the non-regular-file assertion above).
+        #[cfg(windows)]
+        {
+            let link = source_dir.join("link.txt");
+            if std::os::windows::fs::symlink_file(&source, &link).is_ok() {
+                let error = super::copy_file_into(&root, &link, 1024).expect_err("symlink refused");
+                assert!(error.contains("refusing symlink source"), "{error}");
+                assert_eq!(
+                    read_dir_count(&root.join("resources")),
+                    before,
+                    "zero writes"
+                );
+            }
+        }
+    }
+
+    fn read_dir_count(path: &Path) -> usize {
+        std::fs::read_dir(path)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    /// The injected reader/copier path stores a `file` row with a camelCase `files[]` blob that
+    /// `parse_file_entries` reads back unchanged, and dedups on the first storage path.
+    #[test]
+    fn capture_files_with_seams_writes_files_json_and_dedups() {
+        use clipboard_core::file_entries::parse_file_entries;
+        use clipboard_core::history::HistoryReader;
+
+        let scratch = test_support::scratch("file-capture-write");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.rows.is_empty(), "preview store starts empty");
+
+        let uri = b"file:///C:/Users/me/note.txt\r\nfile:///C:/Users/me/two.pdf\r\n";
+        let mut reader = |_mime: &str| Some(uri.to_vec());
+        let mut copier =
+            |root: &Path, src: &Path, _cap: u64| -> Result<super::CopiedFile, String> {
+                let name = src
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "unnamed".to_owned());
+                let extension = name
+                    .rsplit_once('.')
+                    .map(|(_, extension)| extension.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let hash = super::sha256_hex(src.to_string_lossy().as_bytes());
+                let storage = root.join("resources").join(format!("{hash}.{extension}"));
+                Ok(super::CopiedFile {
+                    name: name.clone(),
+                    extension: extension.clone(),
+                    mime_type: super::mime_for_extension(&extension).to_owned(),
+                    size_bytes: 12,
+                    storage_path: storage.to_string_lossy().into_owned(),
+                    original_path: src.to_string_lossy().into_owned(),
+                    content_hash: hash,
+                    copied: true,
+                })
+            };
+        state
+            .capture_files_with_seams(&mut reader, &mut copier)
+            .expect("injected file set stored");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.starts_with("captured file(s) file-files_")),
+            "status reports the path-group id: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "one file row listed after refresh");
+        assert_eq!(state.rows[0].kind, "file");
+
+        let detail = HistoryReader::open_file(&state.preview_database_path)
+            .expect("open preview store")
+            .detail(&state.rows[0].id)
+            .expect("read detail")
+            .expect("row exists");
+        assert_eq!(detail.kind, "file");
+        assert!(
+            !detail.resource_path.is_empty(),
+            "first storage path stored"
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_str(detail.metadata_json.as_deref().expect("metadata")).expect("json");
+        assert_eq!(metadata["schemaVersion"], 1);
+        assert_eq!(metadata["sizeBytes"], 24);
+        assert!(
+            metadata["resourcePath"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let files = parse_file_entries(detail.metadata_json.as_deref());
+        assert_eq!(files.len(), 2, "both files round-trip through the reader");
+        assert_eq!(files[0].name, "note.txt");
+        assert_eq!(files[0].extension, "txt");
+        assert_eq!(files[0].mime_type, "text/plain");
+        assert_eq!(files[0].size_bytes, 12);
+        assert!(files[0].copied);
+        assert_eq!(files[1].name, "two.pdf");
+        assert_eq!(files[1].mime_type, "application/pdf");
+
+        // Same first storage path reuses the row (path-group dedup, third hash namespace).
+        state
+            .capture_files_with_seams(&mut reader, &mut copier)
+            .expect("recapture reuses");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.starts_with("reused file(s) ")),
+            "recapture reports reuse: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "no duplicate file row");
+    }
+
+    /// ADR-06 gate first: in the released read-only view neither the reader nor the copier may
+    /// run, and no row/resource is created. Bad uri-lists and over-count batches are non-error
+    /// statuses with zero writes; `copied` failures abort the batch before the DB write.
+    #[test]
+    fn capture_files_with_seams_rejects_read_only_and_bad_payloads_without_writes() {
+        let scratch = test_support::scratch("file-capture-reject");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // Read-only view starts with rows loaded from the released DB; capture must not change
+        // that snapshot, and neither the reader nor the copier may run.
+        let before = state.rows.len();
+        let mut called = false;
+        let error = state
+            .capture_files_with_seams(
+                |_mime| {
+                    called = true;
+                    Some(b"file:///C:/x.txt".to_vec())
+                },
+                |_root, src: &Path, _cap| -> Result<super::CopiedFile, String> {
+                    panic!("copier must not run in read-only view: {}", src.display())
+                },
+            )
+            .expect_err("read-only view refuses file capture");
+        assert!(error.contains("preview database"), "{error}");
+        assert!(!called, "reader not called when the writable gate refuses");
+        assert_eq!(state.rows.len(), before, "no row written in read-only view");
+
+        // Preview view starts empty for this scratch store.
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.rows.is_empty(), "preview store starts empty");
+        let mut copier =
+            |root: &Path, src: &Path, _cap: u64| -> Result<super::CopiedFile, String> {
+                Ok(super::CopiedFile {
+                    name: "x".into(),
+                    extension: "txt".into(),
+                    mime_type: "text/plain".into(),
+                    size_bytes: 1,
+                    storage_path: root
+                        .join("resources")
+                        .join("x.txt")
+                        .to_string_lossy()
+                        .into_owned(),
+                    original_path: src.to_string_lossy().into_owned(),
+                    content_hash: "h".into(),
+                    copied: true,
+                })
+            };
+        for (read, expected) in [
+            (None, "no uri-list on clipboard"),
+            (Some(b"# only comments".to_vec()), "no local file paths"),
+            (
+                Some(b"file://remote.host/x".to_vec()),
+                "no local file paths",
+            ),
+        ] {
+            state
+                .capture_files_with_seams(|_mime| read.clone(), &mut copier)
+                .expect("degradation is a status, not an error");
+            assert!(
+                state
+                    .last_action
+                    .as_deref()
+                    .is_some_and(|s| s.contains(expected)),
+                "status names the reason: {:?}",
+                state.last_action
+            );
+        }
+        assert_eq!(state.rows.len(), 0, "bad payloads wrote no rows");
+
+        // Over-count batch is refused before the copier runs.
+        let many = (0..super::MAX_FILE_ENTRIES + 1)
+            .map(|index| format!("file:///C:/f{index}.txt\r\n"))
+            .collect::<String>();
+        let mut copied = false;
+        state
+            .capture_files_with_seams(
+                |_mime| Some(many.clone().into_bytes()),
+                |root: &Path, src: &Path, _cap: u64| -> Result<super::CopiedFile, String> {
+                    copied = true;
+                    Ok(super::CopiedFile {
+                        name: "x".into(),
+                        extension: "txt".into(),
+                        mime_type: "text/plain".into(),
+                        size_bytes: 1,
+                        storage_path: root
+                            .join("resources")
+                            .join("x")
+                            .to_string_lossy()
+                            .into_owned(),
+                        original_path: src.to_string_lossy().into_owned(),
+                        content_hash: "h".into(),
+                        copied: true,
+                    })
+                },
+            )
+            .expect("over-count is a status");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("too many files")),
+            "over-count reported: {:?}",
+            state.last_action
+        );
+        assert!(!copied, "copier never ran for an over-count batch");
+
+        // A copy failure aborts before any DB write.
+        state
+            .capture_files_with_seams(
+                |_mime| Some(b"file:///C:/x.txt".to_vec()),
+                |_, _, _| Err("refusing symlink source".to_owned()),
+            )
+            .expect("copy failure is a status");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("refusing symlink source")),
+            "copy failure reported: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 0, "failed copy wrote no row");
     }
 }
