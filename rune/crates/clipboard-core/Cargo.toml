@@ -22,3 +22,12 @@ regex-lite = "0.1"
 # bzip2-sys/zstd-sys (C toolchain); `deflate-flate2-zlib-rs` keeps the build offline-friendly.
 # Declared directly (not `.workspace = true`) for the same reason as regex-lite above.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Windows-only system OCR backend (`src/ocr.rs::recognise_image_windows`). The WinRT
+# `Windows.Media.Ocr` engine ships with Windows 11, so no ONNX model download is
+# needed. Pinned to 0.61.x because that is the cached, end-to-end verified binding
+# (`dsh/rune-win-ocr-feasibility.md` §2.2); `windows-future` supplies the blocking
+# `.get()` used by the recognition path. Non-Windows builds leave OCR as the honest
+# no-op/unavailable path and never compile this dependency.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Media_Ocr", "Graphics_Imaging", "Globalization", "Storage_Streams"] }

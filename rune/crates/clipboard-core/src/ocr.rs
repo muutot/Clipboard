@@ -56,6 +56,9 @@ pub enum OcrEngineKind {
     /// Tesseract compatibility fallback.
     #[serde(rename = "tesseract")]
     Tesseract,
+    /// Windows system OCR (`Windows.Media.Ocr`); no downloaded model file.
+    #[serde(rename = "windows-ocr")]
+    WindowsOcr,
     /// Honest empty implementation: no engine available.
     #[serde(rename = "noop")]
     Noop,
@@ -69,6 +72,7 @@ impl OcrEngineKind {
         match self {
             OcrEngineKind::PpOcr => "ppocr",
             OcrEngineKind::Tesseract => "tesseract",
+            OcrEngineKind::WindowsOcr => WINDOWS_OCR_ENGINE,
             OcrEngineKind::Noop => "noop",
             OcrEngineKind::Other(name) => name,
         }
@@ -230,9 +234,281 @@ impl OcrResult {
     }
 }
 
+/// Engine label written by the Windows system-OCR backend.
+///
+/// Kept distinct from the released `ppocr`/`tesseract` strings so a result is
+/// always traceable to the engine that produced it (`dsh/rune-win-ocr-feasibility.md`
+/// §5.6). Exposed as a constant so callers and tests never hand-write the string.
+pub const WINDOWS_OCR_ENGINE: &str = "windows-ocr";
+
+/// Model version for the Windows system-OCR backend: deliberately **empty**.
+///
+/// `Windows.Media.Ocr` has no downloadable model file and therefore no version
+/// string comparable to the released PP-OCRv6 `v6-small` tag. Writing a fake
+/// PP-OCR version here would make the result indistinguishable from the released
+/// engine's output; an empty value honestly means "no model version applies".
+pub const WINDOWS_OCR_MODEL_VERSION: &str = "";
+
+/// Intermediate, engine-agnostic payload produced by the Windows backend.
+///
+/// Pure Rust data so [`build_result`] and the coordinate mapping can be unit
+/// tested without ever constructing a COM/WinRT object.
+#[derive(Debug, Clone, PartialEq)]
+struct OcrPayload {
+    full_text: String,
+    blocks: Vec<OcrTextBlock>,
+    language: Option<String>,
+}
+
+/// Round a WinRT `f32` coordinate to a non-negative `u32` source-image pixel.
+///
+/// `Windows.Foundation.Rect` uses floats while [`OcrTextBlock`] uses `u32`.
+/// Negative, NaN and infinite inputs collapse to `0`; large **finite** values
+/// saturate to `u32::MAX`. Rounding is to the nearest integer (`.5` up).
+fn float_to_u32(value: f32) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        0
+    } else {
+        value.round() as u32
+    }
+}
+
+/// Map a `Windows.Foundation.Rect` (X/Y/Width/Height) onto an [`OcrTextBlock`].
+///
+/// WinRT does **not** expose a per-word confidence score, so `confidence` is
+/// passed through verbatim by the caller (currently `0.0`, meaning "unreported")
+/// rather than fabricated. Kept as a free function on plain `f32` inputs so the
+/// mapping is testable on any platform.
+fn block_from_geo(
+    text: &str,
+    confidence: f32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> OcrTextBlock {
+    OcrTextBlock::new(
+        text,
+        confidence,
+        float_to_u32(x),
+        float_to_u32(y),
+        float_to_u32(width),
+        float_to_u32(height),
+    )
+}
+
+/// Turn a backend outcome into a wire-ready [`OcrResult`].
+///
+/// Success becomes `OcrResult::completed` with the honest `windows-ocr` engine
+/// tag and empty model version; any failure becomes `OcrResult::failed` with the
+/// original error message. This is the single place that decides success vs.
+/// failed status, so the downgrade is fully unit-testable without touching WinRT.
+fn build_result(
+    id: String,
+    item_id: String,
+    image_hash: String,
+    created_at_ms: i64,
+    outcome: Result<OcrPayload, String>,
+) -> OcrResult {
+    match outcome {
+        Ok(payload) => OcrResult::completed(
+            id,
+            item_id,
+            WINDOWS_OCR_ENGINE,
+            WINDOWS_OCR_MODEL_VERSION,
+            payload.language.as_deref(),
+            payload.full_text,
+            payload.blocks,
+            image_hash,
+            created_at_ms,
+        ),
+        Err(message) => OcrResult::failed(id, item_id, image_hash, message, created_at_ms),
+    }
+}
+
+/// Low-level SHA-256 hex digest, reused as the result's `image_hash` identity.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Wall-clock timestamp in milliseconds, mirroring `history_write::now_ms`.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Recognise a clipboard image with the Windows system OCR engine.
+///
+/// # Platform and threading contract
+///
+/// - Compiled **only** on Windows (`#[cfg(target_os = "windows")]`). Other
+///   platforms keep the existing honest no-op / `m5-ocr-unavailable` path.
+/// - `.get()` on `IAsyncOperation` blocks the calling thread. **The caller must
+///   invoke this function on a background thread**, never the UI thread; the
+///   thread should also be COM/WinRT-initialised. The Rune worker thread's COM
+///   apartment state is still an unverified real-device gap
+///   (`dsh/rune-win-ocr-feasibility.md` §5.2 / §7.1) — WinRT may return
+///   `RPC_E_CHANGED_MODE` until that is confirmed or initialised.
+/// - No model download: the engine and language packs ship with Windows 11.
+///   Available languages depend on the system; there is no guarantee that
+///   `en-US` (or any specific language) is installed.
+///
+/// # Return value
+///
+/// Every recognition outcome is returned as `Ok(OcrResult)`: success is
+/// `OcrResult::completed` tagged `windows-ocr`, and any failure (decode error,
+/// no recognizer language, oversized image, `RecognizeAsync` error) is downgraded
+/// to `OcrResult::failed` carrying the error message. The outer `Result` is part
+/// of the specified signature and is reserved for future hard pre-flight errors
+/// that occur before an [`OcrResult`] identity can be formed; it is currently
+/// always `Ok`.
+#[cfg(target_os = "windows")]
+#[allow(clippy::unnecessary_wraps)]
+pub fn recognise_image_windows(bytes: &[u8]) -> Result<OcrResult, String> {
+    let created_at_ms = now_ms();
+    let image_hash = sha256_hex(bytes);
+    let item_id = image_hash.clone();
+    let id = format!("{image_hash}-{created_at_ms}");
+    Ok(build_result(
+        id,
+        item_id,
+        image_hash,
+        created_at_ms,
+        run_windows_ocr(bytes),
+    ))
+}
+
+/// All WinRT interaction lives here so it stays out of unit tests.
+#[cfg(target_os = "windows")]
+fn run_windows_ocr(bytes: &[u8]) -> Result<OcrPayload, String> {
+    use windows::Media::Ocr::OcrEngine;
+
+    let bitmap = decode_bitmap(bytes)?;
+
+    let max_dimension =
+        OcrEngine::MaxImageDimension().map_err(|error| format!("MaxImageDimension: {error}"))?;
+    let width = bitmap
+        .PixelWidth()
+        .map_err(|error| format!("PixelWidth: {error}"))?;
+    let height = bitmap
+        .PixelHeight()
+        .map_err(|error| format!("PixelHeight: {error}"))?;
+    if width <= 0 || height <= 0 {
+        return Err(format!("decoded bitmap has no pixels ({width}x{height})"));
+    }
+    // Conservative: reject oversized input instead of resampling. The released
+    // build scales with coordinate write-back; that needs a real-image test and
+    // is intentionally out of scope for this minimal, compilable backend.
+    if width as u32 > max_dimension || height as u32 > max_dimension {
+        return Err(format!(
+            "image {width}x{height} exceeds Windows OCR MaxImageDimension {max_dimension}; downscale before retry"
+        ));
+    }
+
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+        .map_err(|error| format!("TryCreateFromUserProfileLanguages: {error}"))?;
+    let language = engine
+        .RecognizerLanguage()
+        .and_then(|language| language.LanguageTag())
+        .map(|tag| tag.to_string())
+        .ok();
+
+    let operation = engine
+        .RecognizeAsync(&bitmap)
+        .map_err(|error| format!("RecognizeAsync: {error}"))?;
+    // BLOCKING: must be on a background, COM-initialised thread — see the
+    // threading contract on `recognise_image_windows`.
+    let result = operation
+        .get()
+        .map_err(|error| format!("RecognizeAsync.get: {error}"))?;
+
+    let full_text = result
+        .Text()
+        .map_err(|error| format!("OcrResult.Text: {error}"))?
+        .to_string();
+
+    let mut blocks = Vec::new();
+    if let Ok(lines) = result.Lines() {
+        for line_index in 0..lines.Size().unwrap_or(0) {
+            let Ok(line) = lines.GetAt(line_index) else {
+                continue;
+            };
+            let Ok(words) = line.Words() else {
+                continue;
+            };
+            for word_index in 0..words.Size().unwrap_or(0) {
+                let Ok(word) = words.GetAt(word_index) else {
+                    continue;
+                };
+                let text = word.Text().map(|text| text.to_string()).unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                let rect = word.BoundingRect().unwrap_or_default();
+                // 0.0 = "no confidence reported"; WinRT exposes no score.
+                blocks.push(block_from_geo(
+                    &text,
+                    0.0,
+                    rect.X,
+                    rect.Y,
+                    rect.Width,
+                    rect.Height,
+                ));
+            }
+        }
+    }
+
+    Ok(OcrPayload {
+        full_text,
+        blocks,
+        language,
+    })
+}
+
+/// Decode in-memory image bytes into a `SoftwareBitmap` via WinRT only.
+#[cfg(target_os = "windows")]
+fn decode_bitmap(bytes: &[u8]) -> Result<windows::Graphics::Imaging::SoftwareBitmap, String> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat};
+    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+
+    let stream = InMemoryRandomAccessStream::new()
+        .map_err(|error| format!("InMemoryRandomAccessStream: {error}"))?;
+    let output = stream
+        .GetOutputStreamAt(0)
+        .map_err(|error| format!("GetOutputStreamAt: {error}"))?;
+    let writer = DataWriter::CreateDataWriter(&output)
+        .map_err(|error| format!("CreateDataWriter: {error}"))?;
+    writer
+        .WriteBytes(bytes)
+        .map_err(|error| format!("WriteBytes: {error}"))?;
+    writer
+        .StoreAsync()
+        .and_then(|operation| operation.get())
+        .map_err(|error| format!("StoreAsync: {error}"))?;
+    writer
+        .FlushAsync()
+        .and_then(|operation| operation.get())
+        .map_err(|error| format!("FlushAsync: {error}"))?;
+    stream.Seek(0).map_err(|error| format!("Seek: {error}"))?;
+
+    let decoder = BitmapDecoder::CreateAsync(&stream)
+        .and_then(|operation| operation.get())
+        .map_err(|error| format!("BitmapDecoder::CreateAsync: {error}"))?;
+    decoder
+        .GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied)
+        .and_then(|operation| operation.get())
+        .map_err(|error| format!("GetSoftwareBitmapConvertedAsync: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{OcrEngineKind, OcrResult, OcrStatus, OcrTextBlock};
+    use super::{
+        OcrEngineKind, OcrPayload, OcrResult, OcrStatus, OcrTextBlock, WINDOWS_OCR_ENGINE,
+        WINDOWS_OCR_MODEL_VERSION, block_from_geo, build_result, float_to_u32, sha256_hex,
+    };
 
     fn sample_block() -> OcrTextBlock {
         OcrTextBlock::new("hello", 0.9, 10, 20, 30, 40)
@@ -322,6 +598,7 @@ mod tests {
         for kind in [
             OcrEngineKind::PpOcr,
             OcrEngineKind::Tesseract,
+            OcrEngineKind::WindowsOcr,
             OcrEngineKind::Noop,
             OcrEngineKind::Other("custom".to_owned()),
         ] {
@@ -330,6 +607,11 @@ mod tests {
             assert_eq!(back, kind);
         }
         assert_eq!(OcrEngineKind::PpOcr.as_str(), "ppocr");
+        assert_eq!(OcrEngineKind::WindowsOcr.as_str(), WINDOWS_OCR_ENGINE);
+        assert_eq!(
+            serde_json::to_string(&OcrEngineKind::WindowsOcr).unwrap(),
+            "\"windows-ocr\""
+        );
     }
 
     #[test]
@@ -392,5 +674,107 @@ mod tests {
         result.full_text = "recognized".to_owned();
         assert!(!result.is_empty());
         assert_eq!(result.success_text(), Some("recognized"));
+    }
+
+    // ---- Windows system-OCR pure-logic tests --------------------------------
+    // These exercise only Rust-side conversion/mapping. Real WinRT calls are
+    // deliberately NOT unit tested: they need a COM-initialised worker thread,
+    // whose apartment state in Rune is still a real-device verification gap
+    // (`dsh/rune-win-ocr-feasibility.md` §5.2 / §7.1).
+
+    #[test]
+    fn windows_engine_label_is_stable_and_model_version_is_honest() {
+        assert_eq!(WINDOWS_OCR_ENGINE, "windows-ocr");
+        assert_eq!(WINDOWS_OCR_MODEL_VERSION, "");
+        assert_eq!(OcrEngineKind::WindowsOcr.as_str(), "windows-ocr");
+    }
+
+    #[test]
+    fn float_coordinates_round_to_non_negative_u32() {
+        assert_eq!(float_to_u32(10.4), 10);
+        assert_eq!(float_to_u32(10.5), 11);
+        assert_eq!(float_to_u32(0.0), 0);
+        assert_eq!(float_to_u32(-1.5), 0);
+        assert_eq!(float_to_u32(f32::NAN), 0);
+        assert_eq!(float_to_u32(f32::NEG_INFINITY), 0);
+        assert_eq!(float_to_u32(f32::INFINITY), 0);
+        assert_eq!(float_to_u32(1e20), u32::MAX);
+    }
+
+    #[test]
+    fn block_from_geo_maps_bounding_rect_to_pixel_u32() {
+        let block = block_from_geo("你好", 0.0, 10.49, 20.5, 30.4, 40.6);
+        assert_eq!(block.text, "你好");
+        assert_eq!(block.confidence, 0.0);
+        assert_eq!(
+            (block.left, block.top, block.width, block.height),
+            (10, 21, 30, 41)
+        );
+    }
+
+    #[test]
+    fn build_result_maps_failure_to_failed_ocr_result() {
+        let result = build_result(
+            "id-1".to_owned(),
+            "item-1".to_owned(),
+            "hash-1".to_owned(),
+            1234,
+            Err("no recognizer language".to_owned()),
+        );
+        assert_eq!(result.status, OcrStatus::Failed);
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some("no recognizer language")
+        );
+        assert_eq!(result.success_text(), None);
+        assert_eq!(result.completed_at_ms, Some(1234));
+        assert_eq!(result.id, "id-1");
+        assert_eq!(result.item_id, "item-1");
+        assert_eq!(result.image_hash, "hash-1");
+    }
+
+    #[test]
+    fn build_result_tags_success_with_windows_engine_and_no_fake_model_version() {
+        let payload = OcrPayload {
+            full_text: "你好 world".to_owned(),
+            blocks: vec![block_from_geo("你好", 0.0, 1.5, 2.5, 3.5, 4.5)],
+            language: Some("zh-Hans-CN".to_owned()),
+        };
+        let result = build_result(
+            "id-2".to_owned(),
+            "item-2".to_owned(),
+            "hash-2".to_owned(),
+            5678,
+            Ok(payload),
+        );
+        assert_eq!(result.status, OcrStatus::Completed);
+        assert_eq!(result.engine, WINDOWS_OCR_ENGINE);
+        assert_eq!(result.engine, "windows-ocr");
+        assert_eq!(result.model_version, WINDOWS_OCR_MODEL_VERSION);
+        assert_eq!(result.model_version, "");
+        assert_eq!(result.language.as_deref(), Some("zh-Hans-CN"));
+        assert_eq!(result.success_text(), Some("你好 world"));
+        assert_eq!(result.blocks.len(), 1);
+        assert_eq!(
+            (
+                result.blocks[0].left,
+                result.blocks[0].top,
+                result.blocks[0].width,
+                result.blocks[0].height
+            ),
+            (2, 3, 4, 5)
+        );
+        assert_eq!(result.completed_at_ms, Some(5678));
+        assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn sha256_hex_is_stable_lowercase_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(sha256_hex(b"abc"), sha256_hex(b"abc"));
+        assert_ne!(sha256_hex(b"abc"), sha256_hex(b"abd"));
     }
 }
