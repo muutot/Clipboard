@@ -55,6 +55,64 @@ pub(super) fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// F51: value + provenance for one `statistics.memory.*` field, backed by the current process's
+/// real Windows memory counters (sampled once per refresh into core's snapshot slot). Only the
+/// three fields the process-level probe can honestly answer show a number; process-group totals,
+/// system-wide available memory, the WebView JS heap and OCR model size have no local source here
+/// and keep the "not measured" label. `None` (non-Windows / failed probe) degrades to the same
+/// honest label rather than a fabricated value. Kept as a pure `Option<ProcessMetrics>` function so
+/// every branch is unit-testable without an OS probe.
+pub(super) fn process_memory_field(
+    field_id: &str,
+    snapshot: Option<clipboard_core::perf::ProcessMetrics>,
+) -> (String, String) {
+    let not_measured = |why: &str| ("Preview: not measured".to_owned(), why.to_owned());
+    let Some(metrics) = snapshot else {
+        return not_measured("No process memory sample available in this session.");
+    };
+    let measured = |value: u64, what: &str| {
+        (
+            format_bytes(value),
+            format!(
+                "{what} Measured from this process once per refresh; not a whole-app or system total."
+            ),
+        )
+    };
+    match field_id {
+        "statistics.memory.current-working-set" => measured(
+            metrics.working_set_bytes,
+            "Current process resident (working set) bytes, including shared pages.",
+        ),
+        "statistics.memory.current-private-bytes" => measured(
+            metrics.private_bytes,
+            "Current process private commit bytes (not necessarily resident).",
+        ),
+        "statistics.memory.process-details" => (
+            format!(
+                "Private commit {} / working set {}",
+                format_bytes(metrics.private_bytes),
+                format_bytes(metrics.working_set_bytes)
+            ),
+            "Current process private commit and working set side by side, from one sample. This is the main process only, not a per-child-process breakdown."
+                .to_owned(),
+        ),
+        "statistics.memory.process-group-private-working-set"
+        | "statistics.memory.process-group-working-set" => not_measured(
+            "No process-group enumeration in this preview; only the current process is probed.",
+        ),
+        "statistics.memory.system-available" => {
+            not_measured("No system-wide memory probe in this preview.")
+        }
+        "statistics.memory.javascript-heap" => {
+            not_measured("No WebView JS-heap probe in this preview.")
+        }
+        "statistics.memory.ocr-model" => {
+            not_measured("No OCR model memory probe in this preview.")
+        }
+        _ => not_measured("No local data source for this memory field."),
+    }
+}
+
 /// Pluralised count line for the read-only tag inventory (kept pure for a focused UT).
 pub(super) fn tag_count_label(count: usize) -> String {
     format!("{count} tag{} in use", if count == 1 { "" } else { "s" })
@@ -184,10 +242,13 @@ pub(super) fn update_info_card(
 /// F51: read-only statistics card for every `statistics.*` info field. Storage fields report real
 /// preview facts where a local source exists: whole-database counts from `StoreStats` (taken via
 /// `State::stats_snapshot`), the preview database file's byte length, and per-kind counts from the
-/// loaded/filtered rows. Fields with no local source — the 17 `statistics.performance.*` and
-/// `statistics.memory.*` entries, plus search-index size — stay honestly "Preview: not measured";
-/// no timing, memory or index numbers are fabricated. One card is still rendered per field so the
-/// 29-section navigation, 163-field count and search hits stay intact.
+/// loaded/filtered rows. Three `statistics.memory.*` fields (current-working-set,
+/// current-private-bytes, process-details) now show the current process's real Windows counters
+/// sampled once per refresh via [`process_memory_field`]; the remaining memory fields, all 10
+/// `statistics.performance.*` entries and search-index size have no local source and stay honestly
+/// "Preview: not measured". No timing, process-group, system-wide or WebView number is fabricated.
+/// One card is still rendered per field so the 29-section navigation, 163-field count and search
+/// hits stay intact.
 pub(super) fn statistics_info_card(
     state: &State,
     field: &clipboard_core::settings_inventory::FieldDef,
@@ -205,7 +266,8 @@ pub(super) fn statistics_info_card(
     //  * the loaded/filtered `rows` list (capped at PAGE_SIZE) for per-kind counts, which the
     //    full-database `StoreStats` does not expose.
     // The released read-only view may show stale preview stats but is labelled as preview-only;
-    // every performance/memory field stays "not measured" because this preview has no probes.
+    // the three measurable memory fields use the process-level probe, everything else stays
+    // "not measured" rather than guessing.
     let (value, provenance): (String, String) = match field.id.as_str() {
         "statistics.storage.total-records" => state
             .stats_snapshot
@@ -273,10 +335,9 @@ pub(super) fn statistics_info_card(
             "Preview: not measured".to_owned(),
             "No timing probe in this preview.".to_owned(),
         ),
-        id if id.starts_with("statistics.memory.") => (
-            "Preview: not measured".to_owned(),
-            "No memory probe in this preview.".to_owned(),
-        ),
+        id if id.starts_with("statistics.memory.") => {
+            process_memory_field(id, clipboard_core::perf::process_metrics_snapshot())
+        },
         _ => (
             "Preview: not measured".to_owned(),
             "No local data source for this field.".to_owned(),
@@ -649,6 +710,69 @@ mod tests {
         // 1.2 MiB as the spec's example: 1.2 * 1024 * 1024.
         assert_eq!(format_bytes(1_258_291), "1.2 MiB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GiB");
+    }
+
+    #[test]
+    fn process_memory_field_reports_real_values_only_for_measured_fields() {
+        use clipboard_core::perf::ProcessMetrics;
+        let metrics = ProcessMetrics {
+            private_bytes: 2 * 1024 * 1024,
+            working_set_bytes: 4 * 1024 * 1024,
+            page_fault_count: 42,
+        };
+        assert_eq!(
+            process_memory_field("statistics.memory.current-working-set", Some(metrics)).0,
+            "4.0 MiB"
+        );
+        assert_eq!(
+            process_memory_field("statistics.memory.current-private-bytes", Some(metrics)).0,
+            "2.0 MiB"
+        );
+        let (details, provenance) =
+            process_memory_field("statistics.memory.process-details", Some(metrics));
+        assert_eq!(details, "Private commit 2.0 MiB / working set 4.0 MiB");
+        assert!(provenance.contains("main process only"));
+        // page_fault_count is deliberately not surfaced as a statistics card value.
+    }
+
+    #[test]
+    fn process_memory_field_degrades_honestly_without_a_sample() {
+        for id in [
+            "statistics.memory.current-working-set",
+            "statistics.memory.current-private-bytes",
+            "statistics.memory.process-details",
+            "statistics.memory.process-group-private-working-set",
+            "statistics.memory.system-available",
+            "statistics.memory.javascript-heap",
+            "statistics.memory.ocr-model",
+        ] {
+            let (value, provenance) = process_memory_field(id, None);
+            assert_eq!(value, "Preview: not measured", "field={id}");
+            assert!(!provenance.is_empty(), "field={id}");
+        }
+    }
+
+    #[test]
+    fn process_memory_field_keeps_unmeasurable_fields_not_measured_even_when_sampled() {
+        use clipboard_core::perf::ProcessMetrics;
+        let metrics = ProcessMetrics {
+            private_bytes: 1024,
+            working_set_bytes: 2048,
+            page_fault_count: 1,
+        };
+        for id in [
+            "statistics.memory.process-group-private-working-set",
+            "statistics.memory.process-group-working-set",
+            "statistics.memory.system-available",
+            "statistics.memory.javascript-heap",
+            "statistics.memory.ocr-model",
+        ] {
+            assert_eq!(
+                process_memory_field(id, Some(metrics)).0,
+                "Preview: not measured",
+                "field={id}"
+            );
+        }
     }
 
     #[test]

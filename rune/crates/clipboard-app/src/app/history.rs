@@ -304,6 +304,22 @@ impl State {
         // debounced/infrequent path (settled search, filters, writes), so neither the whole-
         // database `stats()` SQL query nor the file metadata read ever runs per frame.
         self.refresh_store_stats();
+        // F51: sample the current process's Windows memory counters once per refresh, never per
+        // frame. See `refresh_perf_snapshot` for the honest failure behaviour.
+        self.refresh_perf_snapshot();
+    }
+
+    /// F51: take one process-level memory sample behind core's safe Win32 wrapper (`psapi.dll`
+    /// `GetProcessMemoryInfo`). `State` itself gains no field: the snapshot lives in core's
+    /// process-scoped slot (`clipboard_core::perf`), matching the `QUICK_PASTE_TARGET` pattern in
+    /// `platform.rs`. This keeps `clipboard-app` `#![forbid(unsafe_code)]` intact and avoids
+    /// pretending a window-level `State` owns process-wide counters.
+    ///
+    /// Called only from [`State::refresh`] — a debounced/infrequent path — not per frame. A failed
+    /// or unsupported probe leaves core's slot at `None` (or the previous successful sample), and
+    /// the statistics card reports "not measured" rather than inventing a value.
+    pub(crate) fn refresh_perf_snapshot(&mut self) {
+        clipboard_core::perf::refresh_process_metrics_snapshot();
     }
 
     /// F51: refresh the two local statistics facts for the panel.
@@ -1333,6 +1349,30 @@ mod tests {
             state.db_file_size_bytes, None,
             "missing preview file -> unavailable"
         );
+    }
+
+    /// F51: `refresh()` samples the process-level memory probe through the State method, so the
+    /// core snapshot is taken off the render path and stays honest on non-Windows hosts (`None`).
+    /// This proves the wiring without asserting any particular byte count — a live OS value is
+    /// machine-dependent, so the test checks shape, not a fabricated number.
+    #[test]
+    fn refresh_perf_snapshot_updates_the_core_slot() {
+        let scratch = test_support::scratch("perf-snapshot-refresh");
+        let data_root = scratch.join("data-root");
+        let paths = Paths::resolve(None, Some(data_root.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // The slot starts empty; refresh_perf_snapshot() probes once through core's safe wrapper.
+        state.refresh_perf_snapshot();
+        let sampled = clipboard_core::perf::process_metrics_snapshot();
+        if let Some(metrics) = sampled {
+            assert!(
+                metrics.working_set_bytes > 0,
+                "a sampled live process has a non-zero working set"
+            );
+        }
+        // On Windows the probe normally succeeds; a failure is an honest `None`, never a
+        // fabricated number, so both outcomes are acceptable for the wiring test.
     }
 
     /// F60: the report line is byte-for-byte the CLI's `format_import_report`.

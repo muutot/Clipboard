@@ -7,7 +7,8 @@
 //! Kept separate from the views so the UI layer composes these `El`s without owning the
 //! `rune-kit` integration details. The M5 detail pane calls all three helpers.
 
-use rune::{El, Span, rich};
+use rune::{El, Span, oklch, rich};
+use rune_kit::syntax::{Syntax, SyntaxTheme};
 
 /// Renders Markdown with the pinned `rune-kit` implementation. `neutral` avoids requiring a full
 /// `Kit` from the view layer; the theme-pack colours still frame the surrounding detail pane.
@@ -16,12 +17,109 @@ pub fn markdown_el(source: &str, dark: bool) -> El {
     rune_kit::Markdown::new(source).render(&style)
 }
 
-/// Highlights code with the built-in 80-language lexer. Unknown languages stay plain, matching
-/// Rune's documented behaviour (a fence with no language is often prose or program output).
-pub fn code_el(code: &str, language: Option<&str>, dark: bool) -> El {
-    let kit = rune_kit::Kit::neutral(dark);
+/// F17 syntax-colour presets for the code preview.
+///
+/// These are **real** `rune-kit` `SyntaxTheme` variants built through its public builder API
+/// (`SyntaxTheme::neutral` + `with`). The pinned `rune-kit` has no named multi-theme registry of
+/// its own; the released app's five editor themes live in a separate `rune-theme-opencode` crate
+/// that this workspace does not depend on (and `Cargo.toml` is out of this task's scope). So this
+/// is three honest palettes — neutral, a dark tint and a light tint — not a fake theme button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeTheme {
+    /// Follows the app's light/dark base (byte-identical colours to the pre-F17 code preview).
+    #[default]
+    Neutral,
+    /// Dark surface with high-chroma "midnight" token colours.
+    Midnight,
+    /// Light surface with deeper, saturated "daylight" token colours.
+    Daylight,
+}
+
+impl CodeTheme {
+    /// Stable cycle order used by the `m5-code-theme` button.
+    pub const ALL: [CodeTheme; 3] = [CodeTheme::Neutral, CodeTheme::Midnight, CodeTheme::Daylight];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CodeTheme::Neutral => "Neutral",
+            CodeTheme::Midnight => "Midnight",
+            CodeTheme::Daylight => "Daylight",
+        }
+    }
+
+    /// Next preset in `ALL`, wrapping around (a pure state transition, unit-tested below).
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            CodeTheme::Neutral => 0,
+            CodeTheme::Midnight => 1,
+            CodeTheme::Daylight => 2,
+        }
+    }
+
+    /// The concrete `rune-kit` theme. `Neutral` is exactly `SyntaxTheme::neutral(dark)`, which is
+    /// what the old `code_el` used (`SyntaxTheme::from_kit(&Kit::neutral(dark))`) — zero regression.
+    pub fn syntax_theme(self, dark: bool) -> SyntaxTheme {
+        match self {
+            CodeTheme::Neutral => SyntaxTheme::neutral(dark),
+            CodeTheme::Midnight => SyntaxTheme::neutral(true)
+                .with(Syntax::Keyword, oklch(0.78, 0.17, 310.0))
+                .with(Syntax::String, oklch(0.82, 0.15, 145.0))
+                .with(Syntax::Number, oklch(0.85, 0.14, 70.0))
+                .with(Syntax::Type, oklch(0.80, 0.13, 210.0))
+                .with(Syntax::Function, oklch(0.80, 0.14, 255.0)),
+            CodeTheme::Daylight => SyntaxTheme::neutral(false)
+                .with(Syntax::Keyword, oklch(0.42, 0.17, 310.0))
+                .with(Syntax::String, oklch(0.40, 0.14, 145.0))
+                .with(Syntax::Number, oklch(0.38, 0.15, 55.0))
+                .with(Syntax::Type, oklch(0.42, 0.13, 230.0))
+                .with(Syntax::Function, oklch(0.44, 0.14, 265.0)),
+        }
+    }
+}
+
+/// Manual language choices for the `m5-code-language` control. `Auto` (empty id) keeps the
+/// conservative `language_hint` guess; every other id is verified against the pinned
+/// `rune-highlights` alias table (`crates/rune-highlights/src/langs.rs:5-42`), so the button never
+/// offers a language the highlighter cannot colour.
+pub const CODE_LANGUAGES: [(&str, &str); 14] = [
+    ("Auto", ""),
+    ("Rust", "rust"),
+    ("Python", "python"),
+    ("JavaScript", "javascript"),
+    ("TypeScript", "typescript"),
+    ("Go", "go"),
+    ("Java", "java"),
+    ("C", "c"),
+    ("C++", "cpp"),
+    ("C#", "csharp"),
+    ("SQL", "sql"),
+    ("JSON", "json"),
+    ("YAML", "yaml"),
+    ("Shell", "bash"),
+];
+
+/// Highlight id for one `CODE_LANGUAGES` index, or `None` when out of range. An empty id means
+/// "Auto": callers fall back to `language_hint`.
+pub fn code_language_id(index: usize) -> Option<&'static str> {
+    CODE_LANGUAGES.get(index).map(|&(_, id)| id)
+}
+
+/// Display label for one `CODE_LANGUAGES` index ("Auto" when out of range).
+pub fn code_language_label(index: usize) -> &'static str {
+    CODE_LANGUAGES
+        .get(index)
+        .map_or("Auto", |&(label, _)| label)
+}
+
+/// Highlights code with a chosen `CodeTheme`. Unknown languages stay plain, matching Rune's
+/// documented behaviour (a fence with no language is often prose or program output).
+pub fn code_el_themed(code: &str, language: Option<&str>, dark: bool, theme: CodeTheme) -> El {
     let found = rune_kit::syntax::highlight(language, code);
-    let spans: Vec<Span> = rune_kit::syntax::SyntaxTheme::from_kit(&kit).spans(&found, 0);
+    let spans: Vec<Span> = theme.syntax_theme(dark).spans(&found, 0);
     rich(code, spans)
 }
 
@@ -71,14 +169,87 @@ mod tests {
     #[test]
     fn markdown_and_code_helpers_render_without_a_kit() {
         let markdown = markdown_el("# Heading\n\n- item", true);
-        let code = code_el("fn main() {}", Some("rust"), true);
+        let code = code_el_themed("fn main() {}", Some("rust"), true, CodeTheme::Neutral);
         // El is plain data; rendering proof comes from the headless Runtime frame in the view tests.
         let _ = (markdown, code);
     }
 
     #[test]
     fn unknown_language_stays_plain() {
-        let _ = code_el("some text", None, false);
-        let _ = code_el("some text", Some("definitely-not-a-language"), false);
+        let _ = code_el_themed("some text", None, false, CodeTheme::Neutral);
+        let _ = code_el_themed(
+            "some text",
+            Some("definitely-not-a-language"),
+            false,
+            CodeTheme::Neutral,
+        );
+    }
+
+    #[test]
+    fn code_theme_cycles_stably_and_all_three_are_distinct() {
+        assert_eq!(CodeTheme::default(), CodeTheme::Neutral);
+        assert_eq!(CodeTheme::ALL.len(), 3);
+        for (index, theme) in CodeTheme::ALL.iter().enumerate() {
+            assert_eq!(theme.index(), index);
+            assert_eq!(theme.next(), CodeTheme::ALL[(index + 1) % 3]);
+            assert!(!theme.label().is_empty());
+        }
+        // Real colour difference: each preset maps a token kind to a distinct Color via the
+        // public rune-kit builder, so the theme button changes actual highlight ink.
+        let neutral = CodeTheme::Neutral.syntax_theme(true);
+        let midnight = CodeTheme::Midnight.syntax_theme(true);
+        let daylight = CodeTheme::Daylight.syntax_theme(false);
+        let keyword = Syntax::Keyword;
+        assert_ne!(neutral.color(keyword), midnight.color(keyword));
+        assert_ne!(midnight.color(keyword), daylight.color(keyword));
+        assert_ne!(neutral.color(keyword), daylight.color(keyword));
+    }
+
+    #[test]
+    fn neutral_theme_keeps_the_original_colours() {
+        // `SyntaxTheme::neutral` is literally `from_kit(&Kit::neutral(dark))`; pin that the
+        // default code preview is byte-identical to the pre-F17 renderer.
+        let kit = rune_kit::Kit::neutral(true);
+        let from_kit = SyntaxTheme::from_kit(&kit);
+        for kind in [
+            Syntax::Keyword,
+            Syntax::String,
+            Syntax::Number,
+            Syntax::Comment,
+            Syntax::Type,
+            Syntax::Function,
+        ] {
+            assert_eq!(
+                CodeTheme::Neutral.syntax_theme(true).color(kind),
+                from_kit.color(kind)
+            );
+        }
+    }
+
+    #[test]
+    fn manual_language_ids_are_known_to_the_highlighter() {
+        for (label, id) in CODE_LANGUAGES {
+            if id.is_empty() {
+                assert_eq!(label, "Auto");
+                continue;
+            }
+            assert!(
+                rune_kit::syntax::known(id),
+                "language {label} -> {id} must be colourable by the pinned lexer"
+            );
+        }
+        assert_eq!(code_language_id(0), Some(""));
+        assert_eq!(code_language_id(1), Some("rust"));
+        assert_eq!(code_language_id(CODE_LANGUAGES.len()), None);
+        assert_eq!(code_language_label(0), "Auto");
+        assert_eq!(code_language_label(usize::MAX), "Auto");
+    }
+
+    #[test]
+    fn themed_code_preview_renders_all_presets() {
+        let source = "fn main() { let x = \"hi\"; }";
+        for theme in CodeTheme::ALL {
+            let _ = code_el_themed(source, Some("rust"), true, theme);
+        }
     }
 }

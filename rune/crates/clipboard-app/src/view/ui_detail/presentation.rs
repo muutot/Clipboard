@@ -1,6 +1,8 @@
 //! Rich-content presentation: classification, markdown/code/HTML downgrades,
 //! colour/link/contact/date/currency quick actions, and the shared `action_button`.
 
+use std::cell::Cell;
+
 use clipboard_core::content::{
     ContactKind, ContentSignals, ContentType, ValueKind, detect_contact_kind,
     detect_date_or_currency,
@@ -13,7 +15,67 @@ use super::files::file_list;
 use super::find::match_ranges;
 use crate::State;
 use crate::palette::Palette;
-use crate::rich::{code_el, language_hint, markdown_el};
+use crate::rich::{
+    CODE_LANGUAGES, CodeTheme, code_el_themed, code_language_id, code_language_label,
+    language_hint, markdown_el,
+};
+
+// F17 code-preview view controls. `State` has no fields for these and this file owns no `State`
+// fields, so the three choices live here as view-local `Cell`s, reset when the selected entry
+// changes (the same pattern as `tabs.rs::DETAIL_TAB`).
+// DEBT: per-UI-thread, not per-detail-window; two concurrent detail windows on one thread would
+// share these choices. A second concurrent detail window would need real `State` fields.
+thread_local! {
+    static CODE_THEME: Cell<CodeTheme> = const { Cell::new(CodeTheme::Neutral) };
+    static CODE_LANGUAGE_INDEX: Cell<usize> = const { Cell::new(0) }; // 0 = Auto
+    static CODE_WRAP: Cell<bool> = const { Cell::new(true) }; // rich() wraps by default
+    static CODE_FINGERPRINT: Cell<Option<(String, i64)>> = const { Cell::new(None) };
+}
+
+fn code_theme() -> CodeTheme {
+    CODE_THEME.get()
+}
+
+fn code_language_index() -> usize {
+    CODE_LANGUAGE_INDEX.get()
+}
+
+fn code_wrap() -> bool {
+    CODE_WRAP.get()
+}
+
+/// Resets the three code-preview controls to their defaults when a different entry is selected.
+/// Uses the title + last-used timestamp as a cheap identity fingerprint because this file cannot
+/// read `detail.id` (not carried in `HistoryDetail`) and cannot add a State field.
+fn sync_code_controls(detail: &HistoryDetail) {
+    let fingerprint = Some((detail.title.clone(), detail.last_used_at_ms));
+    let previous = CODE_FINGERPRINT.replace(fingerprint.clone());
+    if previous.as_ref() != fingerprint.as_ref() {
+        CODE_THEME.set(CodeTheme::Neutral);
+        CODE_LANGUAGE_INDEX.set(0);
+        CODE_WRAP.set(true);
+    }
+}
+
+/// The three view-local transitions, factored out of the button closures so they are directly
+/// unit-testable without a Rune runtime or a press injection.
+fn next_code_theme() -> CodeTheme {
+    let next = code_theme().next();
+    CODE_THEME.set(next);
+    next
+}
+
+fn next_code_language() -> usize {
+    let next = (code_language_index() + 1) % CODE_LANGUAGES.len();
+    CODE_LANGUAGE_INDEX.set(next);
+    next
+}
+
+fn toggle_code_wrap() -> bool {
+    let next = !code_wrap();
+    CODE_WRAP.set(next);
+    next
+}
 
 /// Classification uses the metadata signals gathered by `State::content_signals` (which include a
 /// parsed file count); the full file list is read from the selection cache.
@@ -31,9 +93,7 @@ pub(super) fn presentation(
     let query = &state.detail_find.text;
     match kind {
         ContentType::Markdown => markdown_el(&detail.text, dark).key("m5-markdown"),
-        ContentType::Code => {
-            code_el(&detail.text, language_hint(&detail.text), dark).key("m5-code")
-        }
+        ContentType::Code => code_view(detail, dark, palette),
         ContentType::Html => col()
             .key("m5-html-plain")
             .w_full()
@@ -88,6 +148,122 @@ pub(super) fn presentation(
             }
         }
     }
+}
+
+/// Stable keys for the three F17 code-preview controls, pinned by a unit test so the headless
+/// tree and external automation cannot drift silently.
+pub(super) const CODE_THEME_KEY: &str = "m5-code-theme";
+pub(super) const CODE_LANGUAGE_KEY: &str = "m5-code-language";
+pub(super) const CODE_WRAP_KEY: &str = "m5-code-wrap";
+
+/// Effective highlight language: a manual override wins; `Auto` keeps the conservative
+/// `language_hint` guess. Pure apart from reading the view-local index, so the UI label and the
+/// highlighter can never disagree.
+fn code_effective_language(text: &str, index: usize) -> Option<&'static str> {
+    match code_language_id(index) {
+        Some("") | None => language_hint(text),
+        other => other,
+    }
+}
+
+/// One compact code-preview control. Unlike `action_button` this takes a dynamic label (it shows
+/// the current theme/language/wrap value) and writes only the view-local `Cell` through
+/// `on_press_tx_any`, so no `State` field or `main.rs` change is needed.
+fn code_control(
+    key: &'static str,
+    label: String,
+    palette: Palette,
+    action: impl Fn(&mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .fill(palette.accent.alpha(0.12))
+        .border(1.0, palette.accent.alpha(0.40))
+        .hover_fill(palette.accent.alpha(0.22))
+        .press_fill(palette.accent.alpha(0.28))
+        .focusable(true)
+        .shrink()
+        .child(text(label).font(type_::LABEL).color(palette.accent))
+        .on_press_tx_any(action)
+}
+
+/// F17 code preview: a control row (theme / language / wrap) above the highlighted body.
+///
+/// - `m5-code-theme` cycles three real rune-kit `SyntaxTheme` palettes (`CodeTheme`).
+/// - `m5-code-language` cycles `CODE_LANGUAGES`, overriding the `language_hint` guess.
+/// - `m5-code-wrap` toggles soft wrap; off puts `nowrap` rich text in a `scroll_x` viewport so
+///   long lines scroll sideways instead of being clipped.
+///
+/// Every press is a normal (non-`live_only`) commit, so Rune rebuilds the view with the new state
+/// on the next frame — the same mechanism `tabs.rs::detail_tab_bar` uses.
+fn code_view(detail: &HistoryDetail, dark: bool, palette: Palette) -> El {
+    sync_code_controls(detail);
+    let theme = code_theme();
+    let language_index = code_language_index();
+    let wrap = code_wrap();
+
+    let controls = row()
+        .key("m5-code-controls")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(code_control(
+            CODE_THEME_KEY,
+            format!("Theme: {}", theme.label()),
+            palette,
+            |_tx: &mut Tx| {
+                next_code_theme();
+            },
+        ))
+        .child(code_control(
+            CODE_LANGUAGE_KEY,
+            format!("Lang: {}", code_language_label(language_index)),
+            palette,
+            |_tx: &mut Tx| {
+                next_code_language();
+            },
+        ))
+        .child(code_control(
+            CODE_WRAP_KEY,
+            format!("Wrap: {}", if wrap { "on" } else { "off" }),
+            palette,
+            |_tx: &mut Tx| {
+                toggle_code_wrap();
+            },
+        ));
+
+    let language = code_effective_language(&detail.text, language_index);
+    let body = code_el_themed(&detail.text, language, dark, theme).key("m5-code");
+    let preview = if wrap {
+        col()
+            .key("m5-code-body")
+            .w_full()
+            .min_w(0.0)
+            .child(body.wrap())
+    } else {
+        col()
+            .key("m5-code-body")
+            .w_full()
+            .min_w(0.0)
+            .scroll_x()
+            .child(body.nowrap())
+    };
+
+    col()
+        .key("m5-code-preview")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(controls)
+        .child(preview)
 }
 
 /// Plain detail text. With a non-empty find query, `rune::Span` decorations paint every
@@ -478,5 +654,170 @@ mod tests {
         let stored_plain = "rich text placeholder";
         assert_ne!(html_once, stored_plain);
         assert_ne!(rtf_once, stored_plain);
+    }
+
+    // ---- F17 code-preview controls -------------------------------------------------------
+
+    fn code_detail(text: &str, title: &str, last_used: i64) -> HistoryDetail {
+        HistoryDetail {
+            title: title.into(),
+            text: text.into(),
+            source_app: "test".into(),
+            created_at_ms: 0,
+            last_used_at_ms: last_used,
+            kind: "text".into(),
+            resource_path: String::new(),
+            has_html: false,
+            has_rtf: false,
+            html_body: None,
+            rtf_body: None,
+            metadata_json: None,
+            size_bytes: text.len() as i64,
+        }
+    }
+
+    #[test]
+    fn code_control_keys_are_stable_and_distinct() {
+        assert_eq!(CODE_THEME_KEY, "m5-code-theme");
+        assert_eq!(CODE_LANGUAGE_KEY, "m5-code-language");
+        assert_eq!(CODE_WRAP_KEY, "m5-code-wrap");
+        for other in [
+            "m5-code",
+            "m5-code-controls",
+            "m5-code-body",
+            "m5-code-preview",
+            "m5-markdown",
+        ] {
+            assert_ne!(CODE_THEME_KEY, other);
+            assert_ne!(CODE_LANGUAGE_KEY, other);
+            assert_ne!(CODE_WRAP_KEY, other);
+        }
+    }
+
+    #[test]
+    fn code_control_transitions_are_pure_and_wrap_around() {
+        // Each transition writes only a view-local Cell; no State field or clipboard touched.
+        CODE_THEME.set(CodeTheme::Neutral);
+        assert_eq!(next_code_theme(), CodeTheme::Midnight);
+        assert_eq!(next_code_theme(), CodeTheme::Daylight);
+        assert_eq!(next_code_theme(), CodeTheme::Neutral);
+        assert_eq!(code_theme(), CodeTheme::Neutral);
+
+        CODE_LANGUAGE_INDEX.set(0);
+        for index in 1..CODE_LANGUAGES.len() {
+            assert_eq!(next_code_language(), index);
+        }
+        assert_eq!(next_code_language(), 0); // wraps Auto <- last option
+        assert_eq!(code_language_index(), 0);
+
+        CODE_WRAP.set(true);
+        assert!(!toggle_code_wrap());
+        assert!(toggle_code_wrap());
+    }
+
+    #[test]
+    fn code_language_override_beats_the_hint_and_auto_keeps_it() {
+        let source = "fn main() { let x = 1; }";
+        assert_eq!(language_hint(source), Some("rust"));
+        // Auto (index 0) follows the conservative guess.
+        assert_eq!(code_effective_language(source, 0), Some("rust"));
+        // A manual choice overrides it, even for source that would guess differently.
+        let python_index = CODE_LANGUAGES
+            .iter()
+            .position(|&(_, id)| id == "python")
+            .expect("python in the manual list");
+        assert_eq!(
+            code_effective_language(source, python_index),
+            Some("python")
+        );
+        // An out-of-range index degrades to Auto instead of panicking.
+        assert_eq!(code_effective_language(source, usize::MAX), Some("rust"));
+    }
+
+    #[test]
+    fn code_controls_reset_when_the_selected_entry_changes() {
+        let first = code_detail("fn main() { let x = 1; }", "first", 100);
+        // First selection establishes the fingerprint without resetting after explicit choices.
+        sync_code_controls(&first);
+        CODE_THEME.set(CodeTheme::Daylight);
+        CODE_LANGUAGE_INDEX.set(2);
+        CODE_WRAP.set(false);
+        sync_code_controls(&first);
+        assert_eq!(
+            code_theme(),
+            CodeTheme::Daylight,
+            "same entry keeps choices"
+        );
+        assert_eq!(code_language_index(), 2);
+        assert!(!code_wrap());
+
+        let second = code_detail("fn main() { let y = 2; }", "second", 200);
+        sync_code_controls(&second);
+        assert_eq!(code_theme(), CodeTheme::Neutral, "new entry resets theme");
+        assert_eq!(code_language_index(), 0);
+        assert!(code_wrap());
+    }
+
+    /// Frame the real `code_view` headlessly at 520 pt and 720 pt. Prove all three controls mount
+    /// once as buttons, stay on-window, and the wrap flag on `m5-code` matches the view-local Cell.
+    fn assert_code_view_at_width(width: f32) {
+        use rune::{Cx, Env, Runtime};
+
+        // A non-capturing fn item: Runtime::new takes a fn pointer, and the detail comes from the
+        // State-owned fixture (the same way the real detail pane builds its preview).
+        fn root(state: &State, cx: &mut Cx<State>) -> El {
+            let palette = state.palette(cx.system_dark());
+            let detail = state.detail.as_ref().expect("fixture detail");
+            code_view(detail, cx.system_dark(), palette)
+        }
+
+        let source = "fn main() { let x = 1; }";
+        let detail = code_detail(source, "fixture", 0);
+        for wrap in [true, false] {
+            CODE_WRAP.set(wrap);
+            let mut state = crate::State::placeholder_init();
+            state.detail = Some(detail.clone());
+            let mut runtime = Runtime::new(state, root, (width, 700.0), Env::new(true, 1.0));
+            for _ in 0..2 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let elements = runtime.elements();
+            for (key, label_prefix) in [
+                (CODE_THEME_KEY, "Theme:"),
+                (CODE_LANGUAGE_KEY, "Lang:"),
+                (CODE_WRAP_KEY, "Wrap:"),
+            ] {
+                let found = elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .collect::<Vec<_>>();
+                assert_eq!(found.len(), 1, "{key} mounts once at {width}pt");
+                assert_eq!(found[0].role, "button");
+                assert!(
+                    found[0]
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.starts_with(label_prefix)),
+                    "{key} label must expose its current value"
+                );
+                assert!(
+                    found[0].rect[0] >= 0.0 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found[0].rect
+                );
+            }
+            let code = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("m5-code"))
+                .expect("m5-code body mounts");
+            assert_eq!(code.wrap, wrap, "m5-code wrap flag follows the toggle");
+        }
+        CODE_WRAP.set(true);
+    }
+
+    #[test]
+    fn code_preview_controls_mount_and_fit_520_and_720() {
+        assert_code_view_at_width(520.0);
+        assert_code_view_at_width(720.0);
     }
 }
