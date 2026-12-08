@@ -22,6 +22,12 @@ impl std::fmt::UpperHex for QuickPasteHandle {
     }
 }
 
+/// A paste target must be a live external window. Our own windows are valid
+/// staging surfaces but never valid Ctrl+V destinations.
+pub fn is_external_paste_target(target: QuickPasteHandle) -> bool {
+    target.window_handle != 0 && target.process_id != 0 && target.process_id != std::process::id()
+}
+
 #[cfg(target_os = "windows")]
 const QUICK_PASTE_FOCUS_TIMEOUT: Duration = Duration::from_millis(400);
 const QUICK_PASTE_FOCUS_POLL: Duration = Duration::from_millis(15);
@@ -142,11 +148,9 @@ pub(super) fn foreground_window_handle() -> Option<isize> {
     None
 }
 
+/// Bring the captured paste target to the foreground and verify that it
+/// actually won the foreground race.
 #[cfg(target_os = "windows")]
-/// Brings the captured paste target back to the foreground. Only valid while
-/// this process still owns the foreground window: Windows refuses the
-/// activation from a hidden window, which is exactly the state the main window
-/// is in after the first bulk paste hides it.
 pub fn focus_quick_paste_target(target: QuickPasteHandle) -> Result<(), String> {
     const SW_RESTORE: i32 = 9;
 
@@ -156,6 +160,10 @@ pub fn focus_quick_paste_target(target: QuickPasteHandle) -> Result<(), String> 
         fn ShowWindow(window: isize, command: i32) -> i32;
         fn BringWindowToTop(window: isize) -> i32;
         fn SetForegroundWindow(window: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(window: isize, process_id: *mut u32) -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn AttachThreadInput(attach_id: u32, attach_to_id: u32, attach: i32) -> i32;
     }
 
     if target.window_handle == 0 || unsafe { IsWindow(target.window_handle) } == 0 {
@@ -164,8 +172,19 @@ pub fn focus_quick_paste_target(target: QuickPasteHandle) -> Result<(), String> 
     // HWNDs are recycled by the OS: a window closed while the main panel was
     // hidden can be reused by an unrelated process. The owner pid captured at
     // remember time proves the handle still names the same window.
-    if target.process_id != 0 && window_process_id(target.window_handle) != target.process_id {
+    let current_pid = window_process_id(target.window_handle);
+    if target.process_id != 0 && current_pid != target.process_id {
         return Err("the previous window's owner changed".to_owned());
+    }
+    if current_pid == 0 {
+        return Err("the previous window has no owning process".to_owned());
+    }
+
+    // The first activation may already have succeeded before the panel was
+    // hidden. Re-activating an already foreground window from a background
+    // process can be denied by Windows; that is not a failure.
+    if unsafe { GetForegroundWindow() } == target.window_handle {
+        return Ok(());
     }
 
     unsafe {
@@ -173,7 +192,38 @@ pub fn focus_quick_paste_target(target: QuickPasteHandle) -> Result<(), String> 
             ShowWindow(target.window_handle, SW_RESTORE);
         }
         BringWindowToTop(target.window_handle);
-        SetForegroundWindow(target.window_handle);
+
+        let foreground = GetForegroundWindow();
+        let foreground_thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+        let current_thread = GetCurrentThreadId();
+        let attached = foreground != 0
+            && foreground_thread != 0
+            && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, 1) != 0;
+        let activated = SetForegroundWindow(target.window_handle) != 0;
+        if attached {
+            AttachThreadInput(current_thread, foreground_thread, 0);
+        }
+        if !activated {
+            // Attaching input queues can make activation succeed asynchronously;
+            // the foreground poll below is the final authority.
+            crate::log_debug!("[paste] SetForegroundWindow was denied; verifying focus");
+        }
+    }
+
+    // Focus changes are asynchronous: poll until the target actually owns the
+    // foreground instead of a single fixed sleep. This remains the authority
+    // for whether Ctrl+V may be injected.
+    let foreground_window = unsafe { GetForegroundWindow() };
+    if foreground_window == target.window_handle {
+        return Ok(());
+    }
+    let deadline = Instant::now() + QUICK_PASTE_FOCUS_TIMEOUT;
+    while unsafe { GetForegroundWindow() } != target.window_handle {
+        if Instant::now() >= deadline {
+            return Err("failed to restore the previous foreground window".to_owned());
+        }
+        thread::sleep(QUICK_PASTE_FOCUS_POLL);
     }
     Ok(())
 }
@@ -185,23 +235,7 @@ pub fn focus_quick_paste_target(_target: QuickPasteHandle) -> Result<(), String>
 
 #[cfg(target_os = "windows")]
 pub fn restore_window_and_paste(target: QuickPasteHandle) -> Result<(), String> {
-    unsafe extern "system" {
-        fn GetForegroundWindow() -> isize;
-    }
-
     focus_quick_paste_target(target)?;
-
-    // Focus changes are asynchronous: poll until the target actually owns the
-    // foreground instead of a single fixed sleep, which both slowed the common
-    // case and still raced on slow focus transitions.
-    let deadline = Instant::now() + QUICK_PASTE_FOCUS_TIMEOUT;
-    while unsafe { GetForegroundWindow() } != target.window_handle {
-        if Instant::now() >= deadline {
-            return Err("failed to restore the previous foreground window".to_owned());
-        }
-        thread::sleep(QUICK_PASTE_FOCUS_POLL);
-    }
-
     send_ctrl_v(target)
 }
 

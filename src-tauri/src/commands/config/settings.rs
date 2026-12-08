@@ -602,6 +602,13 @@ pub fn show_main_window_command(app: tauri::AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window is unavailable".to_owned())?;
+    // A frontend-initiated first show is also a legitimate panel opener:
+    // capture the external foreground before focusing our own window so the
+    // list paste has a real previous application to return to.
+    if !window.is_visible().unwrap_or(false) && !window.is_focused().unwrap_or(false) {
+        crate::platform::show_main_window(&app);
+        return Ok(());
+    }
     crate::platform::restore_main_window(&window).map_err(|error| error.to_string())
 }
 

@@ -93,10 +93,7 @@ pub fn begin_paste_batch(
         return Ok(None);
     };
     #[cfg(target_os = "windows")]
-    if target.window_handle == 0
-        || target.process_id == 0
-        || target.process_id == std::process::id()
-    {
+    if !crate::platform::windows::hotkey::is_external_paste_target(target) {
         crate::dbg_log(&format!(
             "begin_paste_batch: invalid target handle=0x{:X} pid={}",
             target.window_handle, target.process_id

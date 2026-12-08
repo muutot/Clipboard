@@ -7,8 +7,9 @@ use crate::platform::hotkey_common::action_id_base;
 
 use super::double_tap::DoubleModifierTracker;
 use super::paste_target::{
-    EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, QuickPasteTarget, clear_foreground_paste_target,
-    foreground_hook_proc, set_foreground_paste_target,
+    EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, QuickPasteHandle, QuickPasteTarget,
+    clear_foreground_paste_target, foreground_hook_proc, is_external_paste_target,
+    set_foreground_paste_target,
 };
 use super::{FIRST_HOTKEY_ID, FLOAT_HOTKEY_ID_BASE, HotkeyAction, action_for_hotkey_id};
 
@@ -40,6 +41,26 @@ fn quick_paste_target_is_consumed_once() {
 
     assert_eq!(target.take().map(|target| target.window_handle), Some(42));
     assert_eq!(target.take(), None);
+}
+
+#[test]
+fn external_paste_target_rejects_empty_and_own_process() {
+    assert!(!is_external_paste_target(QuickPasteHandle {
+        window_handle: 0,
+        process_id: 42,
+    }));
+    assert!(!is_external_paste_target(QuickPasteHandle {
+        window_handle: 100,
+        process_id: 0,
+    }));
+    assert!(!is_external_paste_target(QuickPasteHandle {
+        window_handle: 100,
+        process_id: std::process::id(),
+    }));
+    assert!(is_external_paste_target(QuickPasteHandle {
+        window_handle: 100,
+        process_id: std::process::id().wrapping_add(1),
+    }));
 }
 
 #[test]

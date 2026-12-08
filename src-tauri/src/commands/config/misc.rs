@@ -477,7 +477,15 @@ pub async fn paste_to_previous_application(
         Some(super::paste_batch::acquire(token)?)
     } else {
         super::paste_batch::refuse_single_during_batch()?;
-        lock_state(&hotkey_manager, "hotkey manager lock is poisoned")?.take_quick_paste_target()
+        let target = lock_state(&hotkey_manager, "hotkey manager lock is poisoned")?
+            .take_quick_paste_target();
+        #[cfg(target_os = "windows")]
+        if target.is_some_and(|target| !platform::windows::hotkey::is_external_paste_target(target))
+        {
+            crate::log_warn!("[paste] rejected non-external target for single paste");
+            return Ok(false);
+        }
+        target
     };
     let Some(target) = target else {
         crate::dbg_log("paste_to_previous_application: no target");
@@ -488,17 +496,20 @@ pub async fn paste_to_previous_application(
     ));
 
     // Windows only lets the current foreground process hand activation to
-    // another window. Do it before hiding the panel, otherwise the first bulk
-    // item hides the window and every later item can no longer focus the target.
+    // another window. Do it before hiding the panel: after the first bulk item
+    // hides the window, later items can no longer focus the target. The
+    // activation helper is now the single authority for focus verification;
+    // input is injected only after this succeeds.
     #[cfg(target_os = "windows")]
     if let Err(error) = platform::windows::hotkey::focus_quick_paste_target(target) {
+        crate::log_warn!("[paste] foreground activation failed: {error}");
         crate::dbg_log(&format!(
             "paste_to_previous_application: focus error={error}"
         ));
         if let Some(token) = &batch_token {
             super::paste_batch::finish(token, false);
         }
-        return Err(error);
+        return Err(format!("foreground activation failed: {error}"));
     }
 
     let main_window = app.get_webview_window("main");
@@ -529,6 +540,7 @@ pub async fn paste_to_previous_application(
             return Err("paste batch was cancelled".into());
         }
         if let Err(error) = platform::windows::hotkey::restore_window_and_paste(target) {
+            crate::log_warn!("[paste] delivery failed: {error}");
             crate::dbg_log(&format!("paste_to_previous_application: error={error}"));
             if let Some(window) = &paste_window {
                 let _ = platform::restore_main_window(window);
