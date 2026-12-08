@@ -43,9 +43,8 @@ fn native_ocr_recognises_text_image() {
     // contract documented on `recognise_image_path_windows` — so this test also
     // proves the RAII COM guard works on a fresh, uninitialised thread.
     let started = Instant::now();
-    let handle = std::thread::spawn(move || {
-        clipboard_core::ocr::recognise_image_path_windows(&path)
-    });
+    let handle =
+        std::thread::spawn(move || clipboard_core::ocr::recognise_image_path_windows(&path));
     let result = handle.join().expect("OCR worker thread panicked");
     let elapsed = started.elapsed();
 
