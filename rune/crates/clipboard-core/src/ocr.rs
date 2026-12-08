@@ -4,6 +4,11 @@
 //! serde casing mirror the released Tauri build (`src-tauri/src/domain/ocr_result.rs`)
 //! and the recommended contract in `dsh/rune-ocr-contract.md` §3.1 so the two
 //! builds can be reconciled field by field later.
+//!
+//! The one Windows-only exception is [`recognise_image_path_windows`]: a thin
+//! path wrapper that reads a preview image from disk, initialises COM on the
+//! calling worker thread with a paired RAII guard, and delegates to the WinRT
+//! engine below. UI wiring is deliberately out of scope for this crate.
 
 use serde::{Deserialize, Serialize};
 
@@ -338,6 +343,192 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---- Windows path wrapper: COM apartment lifetime ---------------------------
+//
+// `windows::Win32::System::Com::{CoInitializeEx, CoUninitialize}` would be the
+// canonical bindings, but that module is gated on the `Win32_System_Com`
+// cargo feature, which is NOT in `clipboard-core`'s resolved windows 0.61
+// feature set (only Foundation / Globalization / Graphics / Media / Storage —
+// verified with `cargo tree -p clipboard-core -e features`). Adding that
+// feature means editing `Cargo.toml`, which is outside this task's scope, so
+// the two imports below are declared locally. They are ABI-identical to
+// windows-link 0.1.3's `link!("ole32.dll" "system" ...)` expansion, so the
+// behaviour matches the documented COM approach and no dependency changes.
+//
+// `COINIT_APARTMENTTHREADED` is windows 0.61's `COINIT(2)` (`Win32/System/
+// Com/mod.rs:1802`). STA is the conventional apartment for WinRT image APIs.
+
+/// `COINIT_APARTMENTTHREADED` from windows 0.61 (`COINIT(2)`).
+#[cfg(target_os = "windows")]
+const COINIT_APARTMENTTHREADED: u32 = 2;
+
+// `import_name_type = "undecorated"` is only valid on 32-bit x86 (matching
+// windows-link 0.1.3's cfg split); x86_64 and other targets omit it.
+#[cfg(all(target_os = "windows", target_arch = "x86"))]
+#[link(
+    name = "ole32",
+    kind = "raw-dylib",
+    modifiers = "+verbatim",
+    import_name_type = "undecorated"
+)]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: *const core::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "x86")))]
+#[link(name = "ole32", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: *const core::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+/// Initialise COM for the calling worker thread.
+///
+/// Returns `true` for S_OK (first init) **and** S_FALSE (already initialised):
+/// both outcomes require exactly one matching `CoUninitialize`. A negative
+/// HRESULT (for example `RPC_E_CHANGED_MODE`, `0x80010106`) is a real failure
+/// and must not be balanced.
+#[cfg(target_os = "windows")]
+fn com_init() -> bool {
+    // SAFETY: a null reserved pointer and a valid COINIT flag are passed. This
+    // runs once per worker thread before any WinRT call, and its success is
+    // tracked by `ComApartmentGuard` for a paired `CoUninitialize`.
+    unsafe { CoInitializeEx(core::ptr::null(), COINIT_APARTMENTTHREADED) >= 0 }
+}
+
+/// Balance one successful [`com_init`] call.
+#[cfg(target_os = "windows")]
+fn com_uninit() {
+    // SAFETY: `ComApartmentGuard::drop` calls this exactly once for each
+    // successful `com_init`; it is never called when initialisation failed.
+    unsafe { CoUninitialize() }
+}
+
+/// RAII guard guaranteeing a paired `CoUninitialize` for a successful
+/// `CoInitializeEx`, including on `?` early returns and panics.
+///
+/// The uninit action is generic so init/drop pairing is unit-testable with
+/// counters without ever entering COM.
+#[cfg(target_os = "windows")]
+struct ComApartmentGuard<F: FnMut()> {
+    uninit: F,
+}
+
+#[cfg(target_os = "windows")]
+impl<F: FnMut()> ComApartmentGuard<F> {
+    /// Run `init` first; only on success build a guard that runs `uninit`.
+    fn enter<I: FnOnce() -> bool>(init: I, uninit: F) -> Result<Self, String> {
+        if !init() {
+            return Err(
+                "CoInitializeEx failed on this thread (COM apartment unavailable)".to_owned(),
+            );
+        }
+        Ok(Self { uninit })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl<F: FnMut()> Drop for ComApartmentGuard<F> {
+    fn drop(&mut self) {
+        (self.uninit)();
+    }
+}
+
+/// Read the image bytes for a pre-flight-failed result.
+///
+/// The path comes from the caller's preview data root and is opened read-only;
+/// this crate never creates, rewrites or cleans up resource files.
+#[cfg(target_os = "windows")]
+fn read_image_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("read image '{}': {error}", path.display()))
+}
+
+/// Build an honest failed result for an error that happened before the WinRT
+/// engine could produce an identity. `identity` is the path string on a read
+/// failure and the file bytes on a COM-init failure.
+#[cfg(target_os = "windows")]
+fn preflight_failure(identity: &[u8], error: impl Into<String>) -> OcrResult {
+    let created_at_ms = now_ms();
+    let image_hash = sha256_hex(identity);
+    let item_id = image_hash.clone();
+    let id = format!("{image_hash}-{created_at_ms}");
+    OcrResult::failed(id, item_id, image_hash, error, created_at_ms)
+}
+
+/// Recognise the image at `path` with the Windows system OCR engine.
+///
+/// # Platform and threading contract
+///
+/// - Compiled **only** on Windows (`#[cfg(target_os = "windows")]`). Other
+///   platforms keep the honest no-op / `m5-ocr-unavailable` path.
+/// - `std::fs::read(path)` reads the original encoded image bytes from the
+///   caller's preview data root (read-only, ADR-06 compliant). The decoded,
+///   downsampled RGBA in `MediaState.preview_image` is deliberately **not**
+///   used: WinRT's `BitmapDecoder` needs the encoded stream.
+/// - COM is initialised here with a paired RAII guard (`ComApartmentGuard`)
+///   via `CoInitializeEx`/`CoUninitialize`, so the apartment is released on
+///   success, error and panic. `recognise_image_windows` blocks inside
+///   `IAsyncOperation::get()`, therefore **the caller must run this function
+///   on a background worker thread**, never on the UI thread. Passing a
+///   shared, reused pool thread is still unsafe because its apartment state
+///   may already be MTA; use a dedicated worker.
+/// - No model download: the engine and language packs ship with Windows.
+///   Available languages depend on the system.
+///
+/// # Return value
+///
+/// Every recognition outcome is returned as `Ok(OcrResult)`: success is
+/// `OcrResult::completed` tagged `windows-ocr`, and any failure (unreadable
+/// path, COM-init failure, decode error, no recognizer language, oversized
+/// image, `RecognizeAsync` error) is downgraded to `OcrResult::failed` with
+/// the error message. `engine` and `model_version` are never fabricated.
+/// The outer `Result` is reserved for hard pre-flight errors before an
+/// `OcrResult` identity can be formed; it is currently always `Ok` here.
+/// Core of the path wrapper, parameterised over COM init/uninit and the
+/// recogniser so the read-failure and guard-pairing logic is unit-testable
+/// without entering COM. The public [`recognise_image_path_windows`] supplies
+/// the real functions.
+#[cfg(target_os = "windows")]
+fn recognise_image_path_with<I, F, R>(
+    path: &std::path::Path,
+    init: I,
+    uninit: F,
+    recognise: R,
+) -> Result<OcrResult, String>
+where
+    I: FnOnce() -> bool,
+    F: FnMut(),
+    R: FnOnce(&[u8]) -> Result<OcrResult, String>,
+{
+    let bytes = match read_image_file(path) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            return Ok(preflight_failure(
+                path.as_os_str().as_encoded_bytes(),
+                message,
+            ));
+        }
+    };
+
+    // Keep the guard alive for the whole blocking recognition. If COM is
+    // already initialised in an incompatible mode we fail honestly rather
+    // than risking RPC_E_CHANGED_MODE later inside WinRT.
+    let _apartment = match ComApartmentGuard::enter(init, uninit) {
+        Ok(guard) => guard,
+        Err(message) => return Ok(preflight_failure(&bytes, message)),
+    };
+
+    // BLOCKING `.get()` inside — this function must be on a worker thread.
+    recognise(&bytes)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::unnecessary_wraps)]
+pub fn recognise_image_path_windows(path: &std::path::Path) -> Result<OcrResult, String> {
+    recognise_image_path_with(path, com_init, com_uninit, recognise_image_windows)
 }
 
 /// Recognise a clipboard image with the Windows system OCR engine.
@@ -776,5 +967,181 @@ mod tests {
         );
         assert_eq!(sha256_hex(b"abc"), sha256_hex(b"abc"));
         assert_ne!(sha256_hex(b"abc"), sha256_hex(b"abd"));
+    }
+
+    // ---- Windows path-wrapper pure-logic tests ------------------------------
+    // These exercise read-failure downgrade, honest metadata and COM-guard
+    // pairing with injected counters. They never call CoInitializeEx,
+    // CoUninitialize or any WinRT API, so they run on any developer machine.
+    #[cfg(target_os = "windows")]
+    mod windows_path_tests {
+        use std::cell::Cell;
+        use std::path::PathBuf;
+
+        use super::super::{ComApartmentGuard, OcrResult, OcrStatus, recognise_image_path_with};
+
+        /// A path that cannot exist: its parent is a file, not a directory.
+        fn impossible_path() -> PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("clipboard-ocr-ut-{}-{}", std::process::id(), {
+                    static COUNTER: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                }));
+            std::fs::write(&dir, b"not a directory").unwrap();
+            dir.join("missing.png")
+        }
+
+        #[test]
+        fn missing_path_downgrades_to_failed_with_error() {
+            let path = impossible_path();
+            let init = Cell::new(0);
+            let uninit = Cell::new(0);
+            let recognise = Cell::new(0);
+
+            let result = recognise_image_path_with(
+                &path,
+                || {
+                    init.set(init.get() + 1);
+                    true
+                },
+                || {
+                    uninit.set(uninit.get() + 1);
+                },
+                |_bytes| {
+                    recognise.set(recognise.get() + 1);
+                    unreachable!("no bytes can be read from a missing path");
+                },
+            )
+            .unwrap();
+
+            assert_eq!(result.status, OcrStatus::Failed);
+            assert!(
+                result
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("read image")
+            );
+            assert_eq!(result.engine, "");
+            assert_eq!(result.model_version, "");
+            assert_eq!(init.get(), 0, "COM must not init when read fails");
+            assert_eq!(uninit.get(), 0, "no init means no uninit");
+            assert_eq!(recognise.get(), 0);
+            std::fs::remove_file(path.parent().unwrap()).unwrap();
+        }
+
+        #[test]
+        fn non_image_bytes_with_fake_com_and_recogniser_fail_honestly() {
+            let dir = std::env::temp_dir().join(format!(
+                "clipboard-ocr-bytes-{}-{}",
+                std::process::id(),
+                {
+                    static COUNTER: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                }
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("not-an-image.png");
+            std::fs::write(&path, b"plain text, not a PNG").unwrap();
+
+            let init_count = Cell::new(0);
+            let uninit_count = Cell::new(0);
+            let seen_bytes = Cell::new(0);
+            let result = recognise_image_path_with(
+                &path,
+                || {
+                    init_count.set(init_count.get() + 1);
+                    true
+                },
+                || {
+                    uninit_count.set(uninit_count.get() + 1);
+                },
+                |bytes| {
+                    seen_bytes.set(bytes.len());
+                    Ok(OcrResult::failed("id", "item", "hash", "decode error", 123))
+                },
+            )
+            .unwrap();
+
+            assert_eq!(result.status, OcrStatus::Failed);
+            assert_eq!(result.error_message.as_deref(), Some("decode error"));
+            assert_eq!(seen_bytes.get(), b"plain text, not a PNG".len());
+            // Paired COM init/uninit even on the recogniser's failure path.
+            assert_eq!(init_count.get(), 1);
+            assert_eq!(uninit_count.get(), 1);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+        }
+
+        #[test]
+        fn com_init_failure_is_downgraded_without_uninit() {
+            let dir = std::env::temp_dir().join(format!(
+                "clipboard-ocr-comfail-{}-{}",
+                std::process::id(),
+                {
+                    static COUNTER: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                }
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("x.png");
+            std::fs::write(&path, b"bytes").unwrap();
+
+            let uninit_count = Cell::new(0);
+            let result = recognise_image_path_with(
+                &path,
+                || false, // CoInitializeEx failed
+                || {
+                    uninit_count.set(uninit_count.get() + 1);
+                },
+                |_| unreachable!("recogniser must not run without COM"),
+            )
+            .unwrap();
+
+            assert_eq!(result.status, OcrStatus::Failed);
+            assert!(
+                result
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("CoInitializeEx failed")
+            );
+            assert_eq!(uninit_count.get(), 0);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+        }
+
+        #[test]
+        fn guard_pairs_uninit_on_success_error_and_panic() {
+            // Success: one init -> exactly one uninit on drop.
+            let drops = Cell::new(0);
+            {
+                let _guard = ComApartmentGuard::enter(|| true, || drops.set(drops.get() + 1))
+                    .expect("init succeeds");
+                assert_eq!(drops.get(), 0, "not yet dropped");
+            }
+            assert_eq!(drops.get(), 1);
+
+            // Failed init: no guard, no uninit.
+            let failed_drops = Cell::new(0);
+            let failed =
+                ComApartmentGuard::enter(|| false, || failed_drops.set(failed_drops.get() + 1));
+            assert!(failed.is_err());
+            assert_eq!(failed_drops.get(), 0);
+
+            // Panic inside the guard's scope still uninitialises exactly once.
+            let panic_drops = Cell::new(0);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard =
+                    ComApartmentGuard::enter(|| true, || panic_drops.set(panic_drops.get() + 1))
+                        .expect("init succeeds");
+                panic!("simulated recogniser panic");
+            }));
+            assert!(outcome.is_err());
+            assert_eq!(panic_drops.get(), 1, "drop runs on unwind");
+        }
     }
 }

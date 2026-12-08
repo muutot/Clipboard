@@ -15,10 +15,19 @@
 //! archive manifest for display. It extracts no bytes and touches no database, data root or
 //! released library.
 //!
+//! Stage D (core write slice) adds [`restore_backup_zip`]: after the same fail-closed preview gate,
+//! it verifies every entry's real bytes against the manifest, publishes resource bytes into the
+//! caller-supplied **preview** `data_root`, and writes text/link rows through the public
+//! [`crate::history_write::WriteStore`] API. It is deliberately **non-atomic**: each row is written
+//! in its own transaction, a failed row is counted in [`RestoreReport::failed`], and already
+//! published resources are removed on failure. No CLI/GUI entry is provided here.
+//!
 //! Honest limitations: the archive is **Rune-native**, not the released app's `.clipbackup`
-//! (different hash/field shapes, no interoperability). There is still no restore path, no CLI/GUI
-//! entry and no fingerprint/TOCTOU protocol — those are stages C/D. The preview and validators
-//! check declared metadata only, never real resource recoverability or byte integrity.
+//! (different hash/field shapes, no interoperability). There is no fingerprint/TOCTOU protocol,
+//! no quota, no whole-batch rollback, no CLI/GUI entry, and image/file rows cannot be written back
+//! by the public `WriteStore` API (their bytes are published, the rows are counted as skipped) —
+//! those are later stages. The manifest validators check declared metadata; restore checks real
+//! resource bytes.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -791,6 +800,272 @@ fn manifest_from_archive(archive: &mut zip::ZipArchive<fs::File>) -> Result<Valu
     Ok(serde_json::from_slice(&manifest)?)
 }
 
+// ---------------------------------------------------------------------------
+// Stage D (core write slice) — verified restore into the preview data root only.
+// ---------------------------------------------------------------------------
+
+/// Counts from one [`restore_backup_zip`] call.
+///
+/// `restored` is the number of text/link rows successfully written through the public
+/// [`crate::history_write::WriteStore`] API; `skipped` covers rows that cannot be written through
+/// that API (image/file/blank text/soft-deleted) and duplicate rows already present; `failed`
+/// counts rows whose individual write failed. A non-zero `failed` never means the batch was
+/// rolled back — see [`restore_backup_zip`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RestoreReport {
+    pub restored: u32,
+    pub skipped: u32,
+    pub failed: u32,
+}
+
+/// Verify that one archive entry's real bytes match the manifest's declared size and SHA-256.
+///
+/// Streams the entry through a 64 KiB buffer so a large resource never needs to be held in memory;
+/// `hex_encode` is the same digest encoder used by the archive writer. Any mismatch returns
+/// `InvalidExport`, which the caller treats as a whole-package rejection before any write.
+fn verify_entry<R: Read>(
+    reader: R,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<(), BackupError> {
+    let mut hasher = <sha2::Sha256 as Digest>::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut reader = reader;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        Digest::update(&mut hasher, &buffer[..count]);
+    }
+    if size != expected_bytes {
+        return Err(BackupError::InvalidExport(format!(
+            "entry '{name}' has {size} bytes, manifest declares {expected_bytes}"
+        )));
+    }
+    let actual = hex_encode(Digest::finalize(hasher));
+    if actual != expected_sha256 {
+        return Err(BackupError::InvalidExport(format!(
+            "entry '{name}' sha256 mismatch: got {actual}, manifest declares {expected_sha256}"
+        )));
+    }
+    Ok(())
+}
+
+/// Restore a Rune-native byte archive into the caller-supplied **preview** `data_root`.
+///
+/// # Safety and write boundary
+///
+/// 1. The archive is re-validated with [`preview_backup_zip`] first (fail-closed), then opened
+///    read-only. Every entry's real bytes are hashed and compared to the manifest before **any**
+///    write: a corrupt or tampered archive is rejected with zero writes.
+/// 2. Resource bytes are published to `data_root/resources/<safe entry name>` via a temp file and
+///    `fs::rename`. Only names admitted by [`parse_manifest`] are ever used, so no entry can escape
+///    the data root. Resources are removed again if a later step fails.
+/// 3. Rows are written to `data_root`'s own `WriteStore` through its public `capture` / `add_tag`
+///    API. This is **non-atomic and row-by-row**: each call opens its own transaction and there is
+///    no whole-batch rollback. A failed row is counted in [`RestoreReport::failed`]; rows already
+///    written are not undone, and their published resources are cleaned up.
+/// 4. The `data_root` must be a preview root chosen by the caller (ADR-06): this function never
+///    opens or guesses the released library's database or data directory.
+///
+/// # Honest limitations
+///
+/// No CLI/GUI entry, no interoperability with the released app's `.clipbackup`, no quota, no
+/// fingerprint/TOCTOU protocol, and no image/file row write-back — the public `WriteStore` API can
+/// only store text/link rows, so image/file rows are counted as [`RestoreReport::skipped`] while
+/// their bytes are still published. Dedup follows `capture`: a row already present (live or
+/// soft-deleted) is skipped, never revived or overwritten.
+pub fn restore_backup_zip(path: &Path, data_root: &Path) -> Result<RestoreReport, BackupError> {
+    // Fail-closed gate: manifest shape, entry-name safety and digest *format* must be sane before
+    // any byte is read or written. This returns the validated view used for the verify pass.
+    let preview = preview_backup_zip(path)?;
+
+    // Read-only archive handle. `ZipArchive::new` never writes to `path`.
+    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+
+    // Pass 1 — verify every declared entry (resource bytes + records.jsonl) against the manifest.
+    // Nothing has been written at this point; any mismatch is a whole-package rejection.
+    for entry in &preview.entries {
+        let reader = archive.by_name(&entry.name)?;
+        verify_entry(reader, entry.bytes, &entry.sha256, &entry.name)?;
+    }
+
+    // Pass 2 — publish resource bytes into the preview data root via temp + rename. Track every
+    // published path so a later failure can remove all of them (best-effort cleanup).
+    let resources_root = data_root.join(RESOURCE_PREFIX.trim_end_matches('/'));
+    fs::create_dir_all(&resources_root)?;
+    let mut published: Vec<PathBuf> = Vec::new();
+    let publish_result = (|| -> Result<(), BackupError> {
+        for entry in preview
+            .entries
+            .iter()
+            .filter(|entry| entry.name.starts_with(RESOURCE_PREFIX))
+        {
+            // `admit_manifest_entry` in `parse_manifest` already proved this is exactly
+            // `resources/<file>` with no traversal; re-derive the leaf defensively.
+            let leaf = entry.name.rsplit('/').next().unwrap_or("");
+            let target = resources_root.join(leaf);
+            let temporary = resources_root.join(format!(
+                "{}.tmp-{}-{}",
+                leaf,
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            let copy_result = (|| -> Result<(), BackupError> {
+                let mut source = archive.by_name(&entry.name)?;
+                let mut file = fs::File::create(&temporary)?;
+                std::io::copy(&mut source, &mut file)?;
+                if target.exists() {
+                    fs::remove_file(&target)?;
+                }
+                fs::rename(&temporary, &target)?;
+                Ok(())
+            })();
+            if let Err(error) = copy_result {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+            published.push(target);
+        }
+        Ok(())
+    })();
+    if let Err(error) = publish_result {
+        for path in &published {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+
+    // Pass 3 — parse records.jsonl and write text/link rows through the public WriteStore API.
+    let mut records = Vec::new();
+    archive.by_name(RECORDS_ENTRY)?.read_to_end(&mut records)?;
+    let lines: Vec<&[u8]> = records
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != preview.item_count {
+        for path in &published {
+            let _ = fs::remove_file(path);
+        }
+        return Err(BackupError::InvalidExport(format!(
+            "records.jsonl has {} lines, manifest declares {} items",
+            lines.len(),
+            preview.item_count
+        )));
+    }
+
+    let store = match crate::history_write::WriteStore::open(data_root) {
+        Ok(store) => store,
+        Err(error) => {
+            for path in &published {
+                let _ = fs::remove_file(path);
+            }
+            return Err(BackupError::Io(format!(
+                "cannot open preview store for restore: {error}"
+            )));
+        }
+    };
+    // Snapshot all ids already stored (live and soft-deleted) before any capture: `capture`
+    // revives a soft-deleted row on a dedup hit, so a pre-existing id must never be touched.
+    // Dedup uses the exact `(kind, SHA256(trim(text)))` key that `capture` itself writes.
+    let mut known: std::collections::HashSet<String> = store
+        .list_live()
+        .map_err(|error| BackupError::Io(format!("cannot list preview store: {error}")))?
+        .into_iter()
+        .collect();
+    known.extend(
+        store
+            .list_deleted()
+            .map_err(|error| BackupError::Io(format!("cannot list preview store: {error}")))?,
+    );
+
+    let mut report = RestoreReport::default();
+    let mut failed = false;
+    for line in lines {
+        let record: Value = match serde_json::from_slice(line) {
+            Ok(record) => record,
+            Err(_) => {
+                report.skipped += 1;
+                continue;
+            }
+        };
+        // Only the public API is available: text/link rows with non-empty text can be written;
+        // image/file rows keep their published bytes but have no row-write path in Rune.
+        let kind = record.get("kind").and_then(Value::as_str).unwrap_or("");
+        let text = record
+            .get("text_content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_link = kind == "link";
+        let writeable = matches!(kind, "text" | "link") && !text.trim().is_empty();
+        if record
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            report.skipped += 1;
+            continue;
+        }
+        if !writeable {
+            report.skipped += 1;
+            continue;
+        }
+
+        let id = format!(
+            "{}-{}",
+            kind,
+            hex_encode(sha2::Sha256::digest(text.trim().as_bytes()))
+        );
+        if !known.insert(id.clone()) {
+            // Duplicate of a row already present (live or soft-deleted), or of an earlier line in
+            // this same archive. Never revive or overwrite an existing row.
+            report.skipped += 1;
+            continue;
+        }
+
+        let source_app = record
+            .get("source_app")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match store.capture(text, source_app, is_link) {
+            Ok(outcome) => {
+                let mut tags_ok = true;
+                if let Some(tags) = record.get("tags").and_then(Value::as_array) {
+                    for tag in tags.iter().filter_map(Value::as_str) {
+                        if store.add_tag(&outcome.id, tag).is_err() {
+                            tags_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if tags_ok {
+                    report.restored += 1;
+                } else {
+                    report.failed += 1;
+                    failed = true;
+                }
+            }
+            Err(_) => {
+                report.failed += 1;
+                failed = true;
+            }
+        }
+    }
+
+    if failed {
+        // Non-atomic restore: already written rows stay, but their resources are cleaned up so no
+        // orphan bytes remain. The report tells the caller exactly how many rows failed.
+        for path in &published {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,5 +1640,163 @@ mod tests {
         fs::write(&path, b"this is not a zip archive").unwrap();
         let error = preview_backup_zip(&path).unwrap_err();
         assert!(matches!(error, BackupError::Zip(_)), "{error}");
+    }
+
+    // ---- Stage D: core write restore ----
+
+    /// Rebuild a ZIP in place, applying `mutate` to its manifest while keeping every other entry
+    /// byte-identical. Used to simulate a tampered manifest without changing the real bytes.
+    fn rebuild_zip_with_manifest(path: &Path, mut mutate: impl FnMut(&mut Value)) {
+        let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            entries.push((name, bytes));
+        }
+        drop(archive);
+
+        let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, bytes) in entries {
+            let payload = if name == MANIFEST_ENTRY {
+                let mut manifest: Value = serde_json::from_slice(&bytes).unwrap();
+                mutate(&mut manifest);
+                serde_json::to_vec(&manifest).unwrap()
+            } else {
+                bytes
+            };
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&payload).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn stage_d_restore_round_trip_writes_rows_tags_and_resource_bytes() {
+        let source = TempRoot::new("restore-source");
+        let image = source.path().join("pic.png");
+        let payload = b"\x89PNG\r\n\x1a\nstage-d-restore-bytes";
+        fs::write(&image, payload).unwrap();
+        let export = json!({
+            "version": 1,
+            "schema_version": 1,
+            "format": "clipboard-rune-preview",
+            "items": [
+                {"id": "img-1", "kind": "image", "resource_path": image.to_string_lossy(), "metadata_json": "{}"},
+                {"id": "txt-1", "kind": "text", "text_content": "  hello restore  ", "source_app": "test", "metadata_json": "{}"}
+            ],
+            "tags": {"txt-1": ["work", "rune"]}
+        });
+        let zip_path = create_backup_zip(&export, source.path()).unwrap();
+
+        let target = TempRoot::new("restore-target");
+        let report = restore_backup_zip(&zip_path, target.path()).unwrap();
+        assert_eq!(report.restored, 1, "{report:?}");
+        assert_eq!(report.skipped, 1, "{report:?}"); // image rows have no public write API
+        assert_eq!(report.failed, 0, "{report:?}");
+
+        let store = crate::history_write::WriteStore::open(target.path()).unwrap();
+        let exported = store.export_all().unwrap();
+        let items = exported["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["text_content"], json!("hello restore")); // capture trims
+        let id = items[0]["id"].as_str().unwrap();
+        assert_eq!(exported["tags"][id], json!(["rune", "work"])); // export_all orders tags
+
+        let resources_dir = target.path().join("resources");
+        let published: Vec<PathBuf> = fs::read_dir(&resources_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(fs::read(&published[0]).unwrap(), payload.to_vec());
+    }
+
+    #[test]
+    fn stage_d_restore_rejects_tampered_sha256_with_zero_writes() {
+        let source = TempRoot::new("restore-tamper-src");
+        let image = source.path().join("a.png");
+        fs::write(&image, b"original bytes").unwrap();
+        let export = export_with(vec![
+            json!({
+                "id": "img",
+                "kind": "image",
+                "resource_path": image.to_string_lossy(),
+                "metadata_json": "{}"
+            }),
+            json!({"id": "txt", "kind": "text", "text_content": "hello", "metadata_json": "{}"}),
+        ]);
+        let zip_path = create_backup_zip(&export, source.path()).unwrap();
+        rebuild_zip_with_manifest(&zip_path, |manifest| {
+            for entry in manifest["entries"].as_array_mut().unwrap().iter_mut() {
+                if entry["name"].as_str().unwrap().starts_with(RESOURCE_PREFIX) {
+                    entry["sha256"] =
+                        json!("1111111111111111111111111111111111111111111111111111111111111111");
+                    break;
+                }
+            }
+        });
+
+        let target = TempRoot::new("restore-tamper-target");
+        let error = restore_backup_zip(&zip_path, target.path()).unwrap_err();
+        assert!(matches!(error, BackupError::InvalidExport(_)), "{error}");
+        assert!(error.to_string().contains("sha256"), "{error}");
+        assert!(!target.path().join("resources").exists());
+        assert!(!target.path().join("storage").exists());
+    }
+
+    #[test]
+    fn stage_d_restore_rejects_traversal_entry_with_zero_writes() {
+        let root = crate::test_support::scratch("restore-traversal");
+        let path = root.join("evil.zip");
+        let hash = "0000000000000000000000000000000000000000000000000000000000000000";
+        let manifest = json!({
+            "version": BACKUP_ZIP_VERSION,
+            "backup_kind": BACKUP_KIND_BYTES,
+            "item_count": 1,
+            "resource_count": 1,
+            "entries": [
+                {"name": RECORDS_ENTRY, "bytes": 0, "sha256": hash},
+                {"name": "../evil.png", "bytes": 0, "sha256": hash}
+            ]
+        });
+        write_preview_zip(&path, &manifest);
+
+        let target = TempRoot::new("restore-traversal-target");
+        let error = restore_backup_zip(&path, target.path()).unwrap_err();
+        assert!(matches!(error, BackupError::InvalidExport(_)), "{error}");
+        assert!(!target.path().join("resources").exists());
+        assert!(!target.path().join("storage").exists());
+    }
+
+    #[test]
+    fn stage_d_restore_without_resources_keeps_row_and_succeeds() {
+        let source = TempRoot::new("restore-missing-src");
+        let missing = source.path().join("gone.png");
+        let export = export_with(vec![
+            json!({
+                "id": "gone",
+                "kind": "image",
+                "resource_path": missing.to_string_lossy(),
+                "metadata_json": "{}"
+            }),
+            json!({"id": "txt", "kind": "text", "text_content": "still here", "metadata_json": "{}"}),
+        ]);
+        let zip_path = create_backup_zip(&export, source.path()).unwrap();
+
+        let target = TempRoot::new("restore-missing-target");
+        let report = restore_backup_zip(&zip_path, target.path()).unwrap();
+        assert_eq!(report.restored, 1, "{report:?}");
+        assert_eq!(report.skipped, 1, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+
+        let resources_dir = target.path().join("resources");
+        assert_eq!(fs::read_dir(&resources_dir).unwrap().count(), 0);
+        let store = crate::history_write::WriteStore::open(target.path()).unwrap();
+        let exported = store.export_all().unwrap();
+        assert_eq!(exported["items"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["items"][0]["text_content"], json!("still here"));
     }
 }
