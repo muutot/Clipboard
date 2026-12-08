@@ -200,6 +200,52 @@ impl State {
         self.last_action = Some(text);
         Ok(report)
     }
+
+    /// F52 follow-up: compact the preview database into a **new** file with SQLite's
+    /// `VACUUM INTO`. The ADR-06 `ensure_writable` gate refuses the released (read-only) view
+    /// before any file is touched. The target is always `<preview data root>/
+    /// clipboard-compact.sqlite3`, derived from the same `preview_database_path` the core
+    /// validator uses; an existing target is never overwritten (SQLite refuses it), and the
+    /// source database is never modified. No in-place `VACUUM` (it would lock the live database)
+    /// and no FTS rebuild (Rune has no FTS tables) is performed. Success and error text —
+    /// including the output size in bytes — are reported through `last_action`.
+    pub(crate) fn compact_preview_database(&mut self) -> Result<u64, String> {
+        // ADR-06 gate: mirror `repair_preview_database` so the released database can never be
+        // compacted, and report the gate failure through `last_action`.
+        if let Err(error) = self.ensure_writable() {
+            let message = format!("preview compact failed: {error}");
+            self.last_action = Some(message.clone());
+            return Err(message);
+        }
+        // preview_database_path is <root>/storage/database/clipboard.sqlite3; three parents are
+        // the preview data root, matching the core validator's derivation.
+        let path = self.preview_database_path.clone();
+        let target = path
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(std::path::Path::parent)
+            .map(|root| root.join("clipboard-compact.sqlite3"))
+            .ok_or_else(|| {
+                let message = "preview compact failed: preview database path is too shallow";
+                self.last_action = Some(message.to_owned());
+                message.to_owned()
+            })?;
+        let size = match clipboard_core::repair::compact_preview_database(&path, &target) {
+            Ok(size) => size,
+            Err(error) => {
+                let message = format!("preview compact failed: {error}");
+                self.last_action = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let text = format!(
+            "compacted preview database only (released database is read-only under ADR-06); output: {} bytes at {}",
+            size,
+            target.display()
+        );
+        self.last_action = Some(text);
+        Ok(size)
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +319,75 @@ mod tests {
             super::repair_report_summary(&report),
             "preview repair: orphan_tags_removed: 2, duplicate_rows_removed: 1, malformed_metadata_cleared: 3"
         );
+    }
+
+    /// ADR-06 gate: compaction refuses the released (read-only) view before touching any file,
+    /// and the failure is surfaced via `last_action`.
+    #[test]
+    fn compact_preview_database_refuses_the_released_database() {
+        let scratch = test_support::scratch("compact-read-only");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+
+        let error = state
+            .compact_preview_database()
+            .expect_err("must refuse to compact the released view");
+        assert!(
+            error.contains("preview compact failed:"),
+            "gate error is explicit: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("preview compact failed:")),
+            "gate error is reported through last_action: {:?}",
+            state.last_action
+        );
+        // No compact file was created outside the preview data root.
+        assert!(!paths.data_root().join("clipboard-compact.sqlite3").exists());
+        let _ = std::fs::remove_dir_all(paths.data_root());
+    }
+
+    /// In the preview view compaction writes `<preview data root>/clipboard-compact.sqlite3`,
+    /// leaves the source untouched, and reports the output byte size through `last_action`.
+    #[test]
+    fn compact_preview_database_writes_a_new_file_and_reports_size() {
+        let scratch = test_support::scratch("compact-preview");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("capture into preview");
+
+        let source = state.preview_database_path.clone();
+        let source_bytes_before = std::fs::metadata(&source).unwrap().len();
+        let size = state
+            .compact_preview_database()
+            .expect("preview compact succeeds");
+        assert!(size > 0, "compacted file has bytes");
+
+        let target = paths.data_root().join("clipboard-compact.sqlite3");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().len(),
+            size,
+            "reported size matches the actual output file"
+        );
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().len(),
+            source_bytes_before,
+            "source database is never modified"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("compacted preview database only")
+                    && text.contains("bytes")),
+            "size and ADR-06 scope are reported through last_action: {:?}",
+            state.last_action
+        );
+        let _ = std::fs::remove_dir_all(paths.data_root());
     }
 
     /// F27 (USER_GUIDE:121): with the direct-delete switch on in the writable preview store,

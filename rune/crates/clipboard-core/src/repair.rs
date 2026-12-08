@@ -15,6 +15,11 @@
 //! opens the caller-supplied file read-write and runs three conservative SQL cleanups in a single
 //! transaction. It never VACUUMs, never rebuilds an FTS index, and never touches a released
 //! database — the caller must pass a preview path and enforce that with the app's ADR-06 gate.
+//!
+//! [`compact_preview_database`] is a second, preview-only write helper that copies a preview
+//! database into a *new* file with `VACUUM INTO`. It never modifies the source, never rebuilds an
+//! FTS index, and (via strict path validation) refuses to write outside the preview data root or
+//! to overwrite the source database. The caller still enforces the ADR-06 gate.
 
 use std::path::Path;
 
@@ -31,11 +36,16 @@ pub struct IntegrityReport {
     pub messages: Vec<String>,
 }
 
-/// Failures raised while inspecting a database.
+/// Failures raised while inspecting or compacting a database.
 #[derive(Debug)]
 pub enum RepairError {
     /// SQLite could not run the statement (not a database, locked file, I/O error, ...).
     Sqlite(rusqlite::Error),
+    /// The requested compaction target failed the strict path checks (see
+    /// [`compact_preview_database`]). No file was written.
+    InvalidPath(String),
+    /// The compaction output could not be sized after `VACUUM INTO` succeeded.
+    Io(std::io::Error),
 }
 
 impl From<rusqlite::Error> for RepairError {
@@ -44,10 +54,18 @@ impl From<rusqlite::Error> for RepairError {
     }
 }
 
+impl From<std::io::Error> for RepairError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 impl std::fmt::Display for RepairError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sqlite(error) => write!(formatter, "database integrity check failed: {error}"),
+            Self::InvalidPath(reason) => write!(formatter, "invalid compaction target: {reason}"),
+            Self::Io(error) => write!(formatter, "compaction output I/O failed: {error}"),
         }
     }
 }
@@ -56,6 +74,8 @@ impl std::error::Error for RepairError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Sqlite(error) => Some(error),
+            Self::InvalidPath(_) => None,
+            Self::Io(error) => Some(error),
         }
     }
 }
@@ -388,6 +408,82 @@ fn repair_preview_connection(conn: &mut Connection) -> Result<RepairReport, Repa
     Ok(report)
 }
 
+/// Fixed file name of the compacted copy inside the preview data root. Keeping it constant means
+/// a caller can never steer `VACUUM INTO` at an arbitrary file, and the output can never be the
+/// source database (`clipboard.sqlite3`).
+const COMPACT_FILE_NAME: &str = "clipboard-compact.sqlite3";
+
+/// Validates a compaction target against the strict ADR-06 rules. Pure (no file I/O) so the UTs
+/// can drive every rejection branch deterministically.
+///
+/// The preview data root is derived from the source database's well-known relative location
+/// (`<root>/storage/database/clipboard.sqlite3`), so the caller cannot pass a target from a
+/// different root. All rules are deliberately narrow:
+///
+/// 1. the file name must be exactly [`COMPACT_FILE_NAME`];
+/// 2. the target must be a *direct child* of the preview data root;
+/// 3. the target path must not contain a `'` — SQLite has no bound-parameter support for the
+///    `VACUUM INTO` destination, so the path is inlined as a SQL string literal and quotes are
+///    rejected outright rather than escaped;
+/// 4. the target must not be the source database itself.
+fn validate_compact_target(path: &Path, target: &Path) -> Result<(), RepairError> {
+    if target.file_name().and_then(|name| name.to_str()) != Some(COMPACT_FILE_NAME) {
+        return Err(RepairError::InvalidPath(format!(
+            "target file name must be {COMPACT_FILE_NAME}"
+        )));
+    }
+    // The source lives at <root>/storage/database/clipboard.sqlite3; three parents yield <root>.
+    let data_root = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| RepairError::InvalidPath("source path is too shallow".to_owned()))?;
+    if target.parent() != Some(data_root) {
+        return Err(RepairError::InvalidPath(
+            "target must be a direct child of the preview data root".to_owned(),
+        ));
+    }
+    if target.to_string_lossy().contains('\'') {
+        return Err(RepairError::InvalidPath(
+            "target path must not contain a single quote".to_owned(),
+        ));
+    }
+    if target == path {
+        return Err(RepairError::InvalidPath(
+            "target must not be the source database".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Copies the preview database at `path` into a **new** file at `target` with SQLite's
+/// `VACUUM INTO`, returning the output file's size in bytes. `VACUUM INTO` produces a compact,
+/// transactionally consistent copy without rebuilding the source in place (no `VACUUM` lock on
+/// the original) and without any FTS rebuild (Rune has no FTS tables).
+///
+/// # Caller contract (ADR-06)
+///
+/// This function **writes a new file**. The caller must pass a *preview* source path and enforce
+/// that with the app's `ensure_writable` gate; the released database must never reach here. The
+/// output path is validated by [`validate_compact_target`]: it must be `<preview data
+/// root>/clipboard-compact.sqlite3`, contain no `'`, and differ from the source. The source is
+/// opened READ_WRITE (no `CREATE`) but `VACUUM INTO` never modifies it — a missing file is a
+/// SQLite error and is never created. An existing target is *not* overwritten: SQLite's
+/// `VACUUM INTO` refuses an existing destination, so a prior output must be removed by the user
+/// before recompacting. Nothing is ever written under the released data root.
+pub fn compact_preview_database(path: &Path, target: &Path) -> Result<u64, RepairError> {
+    validate_compact_target(path, target)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags)?;
+    connection.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    // `VACUUM INTO` does not accept bound parameters for the destination. The validated path is
+    // guaranteed quote-free, so inlining it as a SQL string literal is safe (backslash is a
+    // literal in SQLite strings, so Windows paths round-trip unchanged).
+    connection.execute_batch(&format!("VACUUM INTO '{}'", target.to_string_lossy()))?;
+    drop(connection);
+    Ok(std::fs::metadata(target)?.len())
+}
+
 /// Outcome of an FTS reindex request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReindexOutcome {
@@ -437,10 +533,11 @@ fn quote_identifier(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DuplicateHashCounts, IntegrityDetail, IntegrityReport, OrphanTagCounts, ReindexOutcome,
-        RepairReport, check_duplicate_hashes, check_integrity, check_integrity_detail,
-        check_integrity_file, check_integrity_file_with_detail, check_malformed_metadata_json,
-        check_orphan_tags, reindex_fts, repair_preview_database, report_from_messages,
+        COMPACT_FILE_NAME, DuplicateHashCounts, IntegrityDetail, IntegrityReport, OrphanTagCounts,
+        ReindexOutcome, RepairReport, check_duplicate_hashes, check_integrity,
+        check_integrity_detail, check_integrity_file, check_integrity_file_with_detail,
+        check_malformed_metadata_json, check_orphan_tags, compact_preview_database, reindex_fts,
+        repair_preview_database, report_from_messages, validate_compact_target,
     };
     use rusqlite::Connection;
 
@@ -879,5 +976,171 @@ mod tests {
         ));
         assert!(!path.exists(), "repair must not materialize a new database");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Builds a preview-shaped scratch layout: `<root>/storage/database/clipboard.sqlite3` is the
+    /// source and `<root>/clipboard-compact.sqlite3` is the only legal compaction target.
+    fn compact_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir = crate::test_support::scratch(tag);
+        let database_dir = dir.join("storage").join("database");
+        std::fs::create_dir_all(&database_dir).unwrap();
+        let source = database_dir.join("clipboard.sqlite3");
+        let target = dir.join(COMPACT_FILE_NAME);
+        (dir, source, target)
+    }
+
+    /// A fragmented preview database compacts into a new, healthy file whose surviving row count
+    /// matches the source; the source file is byte-for-byte untouched.
+    #[test]
+    fn compact_preview_database_produces_a_readable_copy_with_the_same_rows() {
+        let (dir, source, target) = compact_fixture("compact-rows");
+        {
+            let conn = Connection::open(&source).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE clipboard_items (
+                     id TEXT PRIMARY KEY,
+                     body TEXT NOT NULL,
+                     last_used_at_ms INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+            for i in 0..500 {
+                conn.execute(
+                    "INSERT INTO clipboard_items (id, body, last_used_at_ms) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![format!("id-{i}"), "x".repeat(200), i],
+                )
+                .unwrap();
+            }
+            // Free most pages in the source; a plain COPY would be as large as the original.
+            conn.execute_batch("DELETE FROM clipboard_items WHERE last_used_at_ms % 2 = 0;")
+                .unwrap();
+        }
+        let source_size = std::fs::metadata(&source).unwrap().len();
+
+        let target_size = compact_preview_database(&source, &target).expect("compact succeeds");
+        assert!(target_size > 0, "compacted file has bytes");
+        assert!(
+            target_size < source_size,
+            "compacted copy is smaller than the fragmented source: {target_size} < {source_size}"
+        );
+        assert_eq!(
+            std::fs::metadata(&source).unwrap().len(),
+            source_size,
+            "source is never modified"
+        );
+
+        let expected: i64 = {
+            let conn = Connection::open(&source).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM clipboard_items", [], |row| row.get(0))
+                .unwrap()
+        };
+        let actual: i64 = {
+            let conn = Connection::open(&target).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM clipboard_items", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(actual, expected, "row count preserved");
+        assert!(
+            check_integrity_file(&target).unwrap().ok,
+            "compacted copy passes integrity_check"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every path that could steer `VACUUM INTO` outside the preview root, to an arbitrary name,
+    /// or through a SQL-literal quote is refused before any file is opened.
+    #[test]
+    fn compact_preview_database_rejects_illegal_paths() {
+        let (dir, source, _target) = compact_fixture("compact-illegal");
+        {
+            let conn = Connection::open(&source).unwrap();
+            conn.execute_batch("CREATE TABLE items (id TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+
+        // Wrong file name: an arbitrary file under the root is not a legal target.
+        let wrong_name = dir.join("arbitrary.sqlite3");
+        assert!(matches!(
+            compact_preview_database(&source, &wrong_name),
+            Err(super::RepairError::InvalidPath(_))
+        ));
+
+        // Wrong parent: not a direct child of the preview data root.
+        let wrong_parent = dir.join("nested").join(COMPACT_FILE_NAME);
+        assert!(matches!(
+            compact_preview_database(&source, &wrong_parent),
+            Err(super::RepairError::InvalidPath(_))
+        ));
+
+        // A single quote anywhere in the data root (source and target both carry it) is refused,
+        // because the target is inlined as a SQL string literal.
+        let quoted = dir.join("root'quote");
+        std::fs::create_dir_all(quoted.join("storage").join("database")).unwrap();
+        let quoted_source = quoted
+            .join("storage")
+            .join("database")
+            .join("clipboard.sqlite3");
+        std::fs::copy(&source, &quoted_source).unwrap();
+        assert!(matches!(
+            compact_preview_database(&quoted_source, &quoted.join(COMPACT_FILE_NAME)),
+            Err(super::RepairError::InvalidPath(_))
+        ));
+
+        // No rejected attempt created a file.
+        assert!(!dir.join(COMPACT_FILE_NAME).exists());
+        assert!(!wrong_name.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An existing output is never overwritten: SQLite's `VACUUM INTO` refuses an existing
+    /// destination, so a previous compact file is left byte-for-byte intact.
+    #[test]
+    fn compact_preview_database_never_overwrites_an_existing_target() {
+        let (dir, source, target) = compact_fixture("compact-no-overwrite");
+        {
+            let conn = Connection::open(&source).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id TEXT PRIMARY KEY); INSERT INTO items VALUES ('a');",
+            )
+            .unwrap();
+        }
+        std::fs::write(&target, b"sentinel").unwrap();
+        assert!(matches!(
+            compact_preview_database(&source, &target),
+            Err(super::RepairError::Sqlite(_))
+        ));
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"sentinel",
+            "existing target is untouched"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A missing source is a SQLite error; neither the source nor the target is materialized.
+    #[test]
+    fn compact_preview_database_never_creates_a_missing_source() {
+        let (dir, source, target) = compact_fixture("compact-missing");
+        assert!(!source.exists());
+        assert!(matches!(
+            compact_preview_database(&source, &target),
+            Err(super::RepairError::Sqlite(_))
+        ));
+        assert!(!source.exists() && !target.exists(), "nothing materialized");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The pure validator pins the exact legal target and root derivation without touching disk.
+    #[test]
+    fn validate_compact_target_accepts_only_the_fixed_child_of_the_source_root() {
+        let source = std::path::Path::new("/data-root/storage/database/clipboard.sqlite3");
+        let legal = std::path::Path::new("/data-root/clipboard-compact.sqlite3");
+        assert!(validate_compact_target(source, legal).is_ok());
+        assert!(
+            validate_compact_target(
+                source,
+                std::path::Path::new("/other-root/clipboard-compact.sqlite3")
+            )
+            .is_err()
+        );
     }
 }

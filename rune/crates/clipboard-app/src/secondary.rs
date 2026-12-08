@@ -51,6 +51,8 @@ const EXTRA_CARDS: &[(&str, CardFactory)] = &[
     ("storage_tools", cards::export_info_card),
     ("storage_tools", cards::import_info_card),
     ("storage_tools", cards::backup_info_card),
+    ("storage_tools", cards::data_directory_info_card),
+    ("storage_tools", cards::api_settings_card),
     ("capture", info::ignored_apps_card),
     ("tags_rules", info::auto_tag_rules_info_card),
 ];

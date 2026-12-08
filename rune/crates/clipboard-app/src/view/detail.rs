@@ -12,7 +12,7 @@
 use std::cell::Cell;
 
 use rune::tok::type_;
-use rune::{Cx, El, GridTrack, Tx, col, el, row, text};
+use rune::{Curve, Cx, Easing, El, GridTrack, Transition, Tx, col, el, row, text};
 
 use crate::State;
 use crate::palette::Palette;
@@ -35,6 +35,67 @@ thread_local! {
 
 /// Env flag that forces split mode for headless verification, independent of the persisted mode.
 pub(super) const DETAIL_SPLIT_ENV: &str = "CLIPBOARD_RUNE_DETAIL_SPLIT";
+
+/// Tauri's `.detail-panel` plays `animation: slide-in 220ms ease-out` from
+/// `translateX(100%)` to `translateX(0)` (`DetailPanel.svelte:803,819-826`). Rune pins 10feeb1
+/// expresses the same as `Transition::offset(x, y)` plus a timed `Curve::tween` on the presence
+/// track (`el/motion.rs:247-271`; `rune-motion/transition.rs:239`).
+const DETAIL_SLIDE_ENTER_SECONDS: f32 = 0.22;
+/// Matching exit: the released panel has no exit keyframes, so a slightly shorter slide-out keeps
+/// dismissing the detail responsive. Purely additive; the entrance is the parity-critical part.
+const DETAIL_SLIDE_EXIT_SECONDS: f32 = 0.16;
+/// Rune's headless verifier (`--tree` / `--snap`) sets this env flag. Presence animation is
+/// suppressed there so the first frame lands at its final geometry and tree/snapshot assertions
+/// stay byte-stable.
+pub(super) const DETAIL_HEADLESS_ENV: &str = "CLIPBOARD_RUNE_HEADLESS";
+
+/// Pure, testable description of the overlay's slide-in parameters. Rune's `Transition` keeps its
+/// curves private, so the values are asserted here rather than through the rendered element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetailSlide {
+    offset_x: f32,
+    offset_y: f32,
+    enter_seconds: f32,
+    exit_seconds: f32,
+}
+
+/// Resolve the slide-in parameters for a right-anchored panel of `panel_w` points.
+///
+/// `None` disables the presence animation — used in headless frames, where the first frame must
+/// keep its final geometry so existing headless tree assertions never see a translated panel.
+/// `Some` mirrors CSS `translateX(100%) -> 0` (one panel width on X, no Y shift) with the
+/// released `220ms ease-out` entrance and a shorter matching exit.
+fn detail_slide(panel_w: f32, headless: bool) -> Option<DetailSlide> {
+    if headless {
+        return None;
+    }
+    Some(DetailSlide {
+        offset_x: if panel_w.is_finite() { panel_w } else { 0.0 },
+        offset_y: 0.0,
+        enter_seconds: DETAIL_SLIDE_ENTER_SECONDS,
+        exit_seconds: DETAIL_SLIDE_EXIT_SECONDS,
+    })
+}
+
+/// Attach the resolved slide-in to an element via pinned Rune's presence API
+/// (`El::transition` + `El::transition_motion`, `el/motion.rs:247-274`). Kept as a helper so the
+/// parameters come only from the pure `detail_slide` above.
+fn with_detail_slide(panel: El, slide: Option<DetailSlide>) -> El {
+    match slide {
+        Some(s) => panel
+            .transition(Transition::offset(s.offset_x, s.offset_y))
+            .transition_motion(
+                Curve::tween(s.enter_seconds, Easing::EASE_OUT),
+                Curve::tween(s.exit_seconds, Easing::EASE_OUT),
+            ),
+        None => panel,
+    }
+}
+
+/// Whether this process is a headless verification frame (env flag present).
+fn headless_frame() -> bool {
+    std::env::var_os(DETAIL_HEADLESS_ENV).is_some()
+}
 
 /// Whether the session-only headless override is armed (`false` by default).
 pub(super) fn detail_split_enabled() -> bool {
@@ -143,6 +204,9 @@ pub(super) fn detail_split_pane(state: &State, palette: Palette, cx: &mut Cx<Sta
 pub(super) fn detail_overlay(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
     let (window_w, _) = cx.window_size();
     let panel_w = window_w * 0.75;
+    // Parity with the released `slide-in` animation. Headless frames disable it so the first-frame
+    // geometry stays final and existing tree/snapshot assertions remain byte-stable.
+    let slide = detail_slide(panel_w, headless_frame());
     el().key("m1-detail-overlay")
         .absolute(0.0, 0.0)
         .w_full()
@@ -152,7 +216,7 @@ pub(super) fn detail_overlay(state: &State, palette: Palette, cx: &mut Cx<State>
         .fill(palette.bg_app.alpha(0.35))
         .modal(true, |state: &mut State| state.close_detail())
         .hit()
-        .child(
+        .child(with_detail_slide(
             col()
                 .key("m1-detail-overlay-panel")
                 // Right-anchored, full height, 75% of the window width.
@@ -166,7 +230,8 @@ pub(super) fn detail_overlay(state: &State, palette: Palette, cx: &mut Cx<State>
                 .shadow(0.0, 32.0, palette.bg_app.alpha(0.5))
                 .on_escape(|state: &mut State, _tx: &mut Tx| state.close_detail())
                 .child(detail_pane(state, palette, cx)),
-        )
+            slide,
+        ))
 }
 
 fn detail_pane(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
@@ -250,7 +315,8 @@ fn rule(palette: Palette) -> El {
 #[cfg(test)]
 mod tests {
     use super::{
-        SPLIT_DETAIL_MAX, SPLIT_DETAIL_MIN, detail_split_enabled, set_detail_split, split_active,
+        DETAIL_SLIDE_ENTER_SECONDS, DETAIL_SLIDE_EXIT_SECONDS, DetailSlide, SPLIT_DETAIL_MAX,
+        SPLIT_DETAIL_MIN, detail_slide, detail_split_enabled, set_detail_split, split_active,
         split_active_for, split_available, split_detail_width, split_requested, split_tracks,
     };
     use crate::State;
@@ -371,5 +437,38 @@ mod tests {
         assert!(split_requested("overlay", true, false));
         assert!(split_requested("overlay", false, true));
         assert!(split_requested("anything", false, true));
+    }
+
+    #[test]
+    fn detail_slide_mirrors_released_220ms_ease_out_from_right() {
+        // The overlay panel is 75% of the window; `translateX(100%)` starts one panel width to
+        // the right (positive X, no Y shift), matching DetailPanel.svelte:803,819-826.
+        let panel_w = 730.0_f32 * 0.75;
+        let slide = detail_slide(panel_w, false).expect("live frames animate");
+        assert_eq!(
+            slide,
+            DetailSlide {
+                offset_x: panel_w,
+                offset_y: 0.0,
+                enter_seconds: DETAIL_SLIDE_ENTER_SECONDS,
+                exit_seconds: DETAIL_SLIDE_EXIT_SECONDS,
+            }
+        );
+        assert_eq!(DETAIL_SLIDE_ENTER_SECONDS, 0.22, "released 220ms");
+        const {
+            assert!(DETAIL_SLIDE_EXIT_SECONDS > 0.0 && DETAIL_SLIDE_EXIT_SECONDS < 0.22);
+        }
+    }
+
+    #[test]
+    fn detail_slide_disabled_in_headless_and_on_non_finite_width() {
+        // Headless tree/snapshot gates pin first-frame geometry, so presence motion must be off.
+        assert_eq!(detail_slide(547.5, true), None);
+        // A non-finite window width must not feed NaN/Infinity into the transition offset.
+        let slide = detail_slide(f32::NAN, false).expect("still animates");
+        assert_eq!(slide.offset_x, 0.0);
+        assert_eq!(slide.offset_y, 0.0);
+        let slide = detail_slide(f32::INFINITY, false).expect("still animates");
+        assert_eq!(slide.offset_x, 0.0);
     }
 }

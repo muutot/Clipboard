@@ -3,10 +3,10 @@
 // module boundary and cross-module visibility changed.
 
 use rune::tok::type_;
-use rune::{El, FileDialogOptions, Tx, col, el, row, text, text_input};
+use rune::{El, col, el, row, text, text_input};
 
 use super::cards::{small_button, small_button_tx};
-use super::info::{setting_card_with, statistics_info_card, update_info_card};
+use super::info::{info_card_parts, setting_card_with, statistics_info_card, update_info_card};
 use super::source::source_mapping_info_card;
 use super::tags::tags_manage_card;
 use crate::State;
@@ -67,6 +67,58 @@ pub(super) fn hidden_placeholder(field_id: &str) -> Option<El> {
         }
         _ => None,
     }
+}
+
+/// F53 honest preview: these two inventory `path` fields are inert in Rune — the preview data root
+/// is chosen once at startup by `Paths::for_current_executable()` (which reads the
+/// `CLIPBOARD_RUNE_DATA_DIR` environment variable), and no code reads the inventory value. Keeping
+/// the editable folder picker would be a fake control (the value would persist but never take
+/// effect), so the fields are routed to a read-only display plus the explanation card instead.
+/// Kept as a pure predicate so the routing is directly unit-testable.
+pub(super) fn is_inert_path_field(field_id: &str) -> bool {
+    matches!(
+        field_id,
+        "storage.data-directory" | "storage.resource-directories"
+    )
+}
+
+/// F53 honest preview: the short status badge shown on the read-only path row. It says plainly
+/// that the value is not live in the preview and names the environment variable that actually
+/// controls the data root, so a "Not set" value can never be mistaken for a working selector.
+pub(super) fn inert_path_badge() -> &'static str {
+    "not live in preview; set CLIPBOARD_RUNE_DATA_DIR and restart"
+}
+
+/// F53: read-only display for the two inert inventory `path` fields. The stored value is shown as
+/// information ("Saved value", never "Applied"), and the full "not live" badge wraps so it is
+/// readable at the 520 px settings-pane width. The longer env/restart/migration explanation lives
+/// in `cards::data_directory_info_card` (registered by the settings shell).
+pub(super) fn inert_path_field_row(
+    field: &clipboard_core::settings_inventory::FieldDef,
+    value: &serde_json::Value,
+    palette: Palette,
+) -> El {
+    let current = value.as_str().unwrap_or("");
+    let display = if current.is_empty() {
+        "Not set"
+    } else {
+        current
+    };
+    setting_card_with(
+        &format!("field-{}", field.id),
+        info_card_parts(&field.label, inert_path_badge(), palette)
+            .key(format!("field-{}-inert-body", field.id))
+            .gap(4.0)
+            .child(
+                text(format!("Saved value: {display}"))
+                    .key(format!("field-{}-inert-value", field.id))
+                    .font(type_::LABEL)
+                    .color(palette.text_muted)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        palette,
+    )
 }
 
 /// Read-only `info`/`custom` rows are rendered as an explicit label/badge pair instead of an editor.
@@ -403,8 +455,11 @@ pub(super) fn field_editor(
                 )
         }
         "path" => {
+            // Defensive: the only two inventory `path` fields are routed to the read-only card by
+            // `field_row` before reaching here. If a future field does reach this branch, show it
+            // as read-only text rather than opening a folder dialog whose value would never be
+            // applied (F53: no code reads these inventory values).
             let current = value.as_str().unwrap_or("").to_owned();
-            let schema = schema.clone();
             let display = if current.is_empty() {
                 // No exact released locale string; kept as an English literal.
                 "Not set".to_owned()
@@ -413,7 +468,6 @@ pub(super) fn field_editor(
             };
             row()
                 .key(format!("{id}-path"))
-                .role("button")
                 .label(format!("{label}: {display}"))
                 .grow(1.0)
                 .min_w(0.0)
@@ -422,28 +476,8 @@ pub(super) fn field_editor(
                 .gap(8.0)
                 .center()
                 .radius(5.0)
-                // Tauri path rows (`.dir-input-row input`, settings-shared.css:709-721)
-                // are bordered over transparent `--input-bg`, not solid tiles.
                 .fill(rune::Color::TRANSPARENT)
                 .border(1.0, palette.border_color)
-                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
-                    let options = FileDialogOptions {
-                        title: "Select a folder".into(),
-                        ..Default::default()
-                    };
-                    let schema = schema.clone();
-                    tx.open_folder(options, move |state: &mut State, result, _| match result {
-                        Ok(Some(path)) => commit_value(
-                            state,
-                            &schema,
-                            serde_json::Value::String(path.to_string_lossy().into_owned()),
-                        ),
-                        Ok(None) => {}
-                        Err(error) => {
-                            state.settings.theme_status = Some(format!("dialog failed: {error}"))
-                        }
-                    });
-                })
                 .child(
                     text(display)
                         .font(type_::LABEL)
@@ -453,10 +487,9 @@ pub(super) fn field_editor(
                         .truncate(),
                 )
                 .child(
-                    // No exact released locale string; kept as an English literal.
-                    text("Browse…")
+                    text(inert_path_badge())
                         .font(type_::LABEL)
-                        .color(palette.accent)
+                        .color(palette.text_faint)
                         .min_w(0.0),
                 )
         }
@@ -585,6 +618,14 @@ pub(super) fn field_row(
     if field.id == "about.update" {
         return update_info_card(state, field, palette);
     }
+    // F53: the two `path` fields are inert in the preview (no code reads their inventory value).
+    // Render them as read-only information with an explicit "not live" badge instead of the
+    // editable folder picker, which would persist a value that never changes the data root.
+    if is_inert_path_field(&field.id) {
+        let default = field.default.clone().unwrap_or(serde_json::json!(null));
+        let value = state.settings.values.get(&field.id, &default);
+        return inert_path_field_row(field, &value, palette);
+    }
     if !field.is_editable() {
         return info_field_row(field, palette);
     }
@@ -633,6 +674,67 @@ mod tests {
         let fallback = Palette::dark().accent;
         assert_eq!(parse_color_or("not-a-colour", fallback), fallback);
         assert_ne!(parse_color_or("#ff0000", fallback), fallback);
+    }
+
+    /// F53: only the two known inert inventory path fields take the honest read-only route;
+    /// similarly named fields (and the released-style path id) must not be hidden by accident.
+    #[test]
+    fn only_the_two_inert_path_fields_take_the_readonly_route() {
+        assert!(is_inert_path_field("storage.data-directory"));
+        assert!(is_inert_path_field("storage.resource-directories"));
+        for other in [
+            "storage.directory-tree",
+            "storage.config-file",
+            "storage.data-directory-other",
+            "general.data-directory",
+            "",
+        ] {
+            assert!(
+                !is_inert_path_field(other),
+                "unrelated field must keep its normal editor: {other}"
+            );
+        }
+    }
+
+    /// F53: the badge has to name the real mechanism (env var + restart) so the read-only row
+    /// cannot be mistaken for a working directory selector.
+    #[test]
+    fn inert_path_badge_names_the_env_and_restart() {
+        let badge = inert_path_badge();
+        assert!(badge.contains("not live in preview"), "{badge}");
+        assert!(badge.contains("CLIPBOARD_RUNE_DATA_DIR"), "{badge}");
+        assert!(badge.contains("restart"), "{badge}");
+    }
+
+    /// F53: the inert field renders through the read-only card with a stable key, and never through
+    /// the folder-picker editor branch. Routed through `field_row` so the routing itself is tested.
+    #[test]
+    fn inert_path_field_renders_readonly_without_a_browse_button() {
+        use clipboard_core::settings_inventory::FieldDef;
+
+        let field = FieldDef {
+            id: "storage.data-directory".into(),
+            label: "Data Directory".into(),
+            description: String::new(),
+            control: "path".into(),
+            options: Vec::new(),
+            default: None,
+            keywords: Vec::new(),
+            min: None,
+            max: None,
+            step: None,
+        };
+        let scratch = crate::test_support::scratch("inert-path-readonly");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        let el = field_row(&state, &field, Palette::dark());
+        assert_eq!(el.key_ref(), Some("field-storage.data-directory"));
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// F16: the inventory `general.detail-display-mode` field must render through the real select

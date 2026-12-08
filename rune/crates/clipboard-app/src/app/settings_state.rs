@@ -44,6 +44,72 @@ pub(crate) static THEME_PRESET_SLOTS: [(&str, &str); 3] = [
     ("Preset 3", "Save → Preset 3"),
 ];
 
+/// F64 UI: preview-owned settings-store keys for the loopback API's bearer token and fixed port.
+/// These mirror `api.rs::TOKEN_KEY` / `api.rs::PORT_KEY` byte-for-byte (`api.rs:64-65`); that module
+/// is owned by a different worker, so the literals are repeated here rather than widening its
+/// private constants. Both are unknown to the 163-field inventory, which keeps unknown keys on
+/// `load()` (`settings_inventory.rs:127-146`), so saving from the settings window round-trips into
+/// `api::read_api_config` on the next launch. ADR-06: only this preview store is ever written.
+pub(crate) const API_TOKEN_KEY: &str = "api.token";
+pub(crate) const API_PORT_KEY: &str = "api.port";
+
+/// Draft ids for the API card's single shared `SettingsState::text_draft`. Two ids let one editor
+/// serve both the secret and the port without ever sharing typed text (the same per-field lesson
+/// as `detail_draft` / `title_draft`).
+pub(crate) const API_TOKEN_DRAFT_ID: &str = "api-settings.token";
+pub(crate) const API_PORT_DRAFT_ID: &str = "api-settings.port";
+
+/// Parse the API port draft. `0`, an empty string and `dynamic` all mean the OS-assigned
+/// ephemeral bind (the historical behaviour); `1..=65535` is a fixed loopback port. Anything else
+/// — negative, oversized, fractional or junk — is rejected so the raw draft can never reach the
+/// settings store. Kept pure for a focused UT.
+pub(crate) fn parse_api_port(raw: &str) -> Result<u16, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("dynamic") || trimmed == "0" {
+        return Ok(0);
+    }
+    let value = trimmed.parse::<u32>().map_err(|_| ())?;
+    if (1..=u16::MAX as u32).contains(&value) {
+        Ok(value as u16)
+    } else {
+        Err(())
+    }
+}
+
+/// Display form of a persisted port, and the inverse of [`parse_api_port`]: `0` is shown as
+/// `dynamic`, every other value as its decimal number.
+pub(crate) fn api_port_display(port: u16) -> String {
+    if port == 0 {
+        "dynamic".to_owned()
+    } else {
+        port.to_string()
+    }
+}
+
+/// Report string for an invalid port draft. Kept pure (no `State`) so the exact user-facing
+/// feedback is covered by a UT; the raw draft is quoted verbatim so the user sees what failed.
+pub(crate) fn api_port_invalid_message(raw: &str) -> String {
+    format!("API port invalid ({raw:?}); use 1..=65535, 0 or dynamic")
+}
+
+/// Honest rendered status line for the API card. The token value is never included — only
+/// whether the preview store carries one — because `CLIPBOARD_RUNE_API_TOKEN` may still override
+/// it at serve time and the card must not imply it knows the effective secret. Kept pure for a
+/// focused UT.
+pub(crate) fn api_settings_status_line(token_configured: bool, port: u16) -> String {
+    let token = if token_configured {
+        "configured (value hidden)"
+    } else {
+        "not set in store"
+    };
+    let port = if port == 0 {
+        "dynamic (OS-assigned)".to_owned()
+    } else {
+        port.to_string()
+    };
+    format!("token: {token}, port: {port}")
+}
+
 fn theme_preset_key(name: &str) -> String {
     format!("{THEME_PRESET_PREFIX}{name}")
 }
@@ -176,9 +242,8 @@ impl State {
     /// the released config). The in-memory field updates optimistically; a save failure is
     /// reported through `last_action` without reverting it, matching the other settings controls.
     ///
-    /// Currently called from tests and reserved for the settings-window select control; the
-    /// `general.detail-display-mode` inventory field still has no UI binding in the preview.
-    #[allow(dead_code)]
+    /// Called by the settings-window `general.detail-display-mode` select (see
+    /// `secondary/fields.rs::advance_select`) and by tests.
     pub(crate) fn set_detail_display_mode(&mut self, mode: &str) {
         let normalized = if mode == SPLIT_DETAIL_DISPLAY_MODE {
             SPLIT_DETAIL_DISPLAY_MODE
@@ -193,6 +258,128 @@ impl State {
         if let Err(error) = self.settings.save() {
             self.last_action = Some(format!("detail display mode save failed: {error}"));
         }
+    }
+
+    /// F64 UI: persist the loopback API bearer token into the preview-owned settings store under
+    /// `api.rs::TOKEN_KEY` (ADR-06: never the released `conf/api.token`). A blank token removes the
+    /// key entirely, which `api.rs::api_token_from_value` reads as no token (only `/health` is
+    /// exposed). A non-blank token is stored byte-for-byte — deliberately **not** trimmed — so a
+    /// spaced secret still matches what `bearer_token` extracts from the header, exactly as
+    /// `api.rs::api_token_from_value` decodes it. The outcome is reported through `last_action`;
+    /// an in-memory save failure does not fabricate success.
+    ///
+    /// The API server starts before the GUI (`app/setup.rs::run_pre_gui_exits`), so a change here
+    /// takes effect only after a restart — the status string says so honestly.
+    pub(crate) fn set_api_token(&mut self, token: &str) {
+        if token.trim().is_empty() {
+            self.settings.values.values.remove(API_TOKEN_KEY);
+        } else {
+            self.settings
+                .values
+                .set(API_TOKEN_KEY, serde_json::Value::String(token.to_owned()));
+        }
+        match self.settings.save() {
+            Ok(()) => {
+                self.last_action = Some("API token saved; restart required".to_owned());
+            }
+            Err(error) => {
+                self.last_action = Some(format!("API token save failed: {error}"));
+            }
+        }
+    }
+
+    /// F64 UI: persist the loopback API fixed port under `api.rs::PORT_KEY` (ADR-06: never the
+    /// released `conf/api.port`). `port == 0` removes the key, which `api.rs::api_port_from_value`
+    /// reads as the OS-assigned ephemeral bind; any `1..=65535` value is stored as a JSON number.
+    /// Validation from the raw draft happens in [`parse_api_port`] before this method is called;
+    /// `u16` already bounds the accepted range here. The outcome is reported through
+    /// `last_action`, and the status string states that a restart is required.
+    pub(crate) fn set_api_port(&mut self, port: u16) {
+        if port == 0 {
+            self.settings.values.values.remove(API_PORT_KEY);
+        } else {
+            self.settings
+                .values
+                .set(API_PORT_KEY, serde_json::json!(port));
+        }
+        match self.settings.save() {
+            Ok(()) => {
+                self.last_action = Some("API port saved; restart required".to_owned());
+            }
+            Err(error) => {
+                self.last_action = Some(format!("API port save failed: {error}"));
+            }
+        }
+    }
+
+    /// F64 UI: whether the preview store currently carries a non-blank API token. Uses the same
+    /// blank rule as `api.rs::api_token_from_value`, so the card never claims a token is effective
+    /// when only whitespace is stored. This is a *store* view only: `CLIPBOARD_RUNE_API_TOKEN` may
+    /// still override it at serve time, which the card's description states explicitly.
+    pub(crate) fn api_token_configured(&self) -> bool {
+        self.settings
+            .values
+            .get(API_TOKEN_KEY, &serde_json::Value::Null)
+            .as_str()
+            .is_some_and(|token| !token.trim().is_empty())
+    }
+
+    /// F64 UI: the currently persisted fixed port, normalized through the same `0 = dynamic` rule
+    /// as `api.rs::api_port_from_value`, so a hand-edited store cannot show a bogus value.
+    pub(crate) fn api_port(&self) -> u16 {
+        crate::api::api_port_from_value(self.settings.values.values.get(API_PORT_KEY))
+    }
+
+    /// F64 UI: start (or re-enter) a draft for the token field, seeded from the store. The editor
+    /// is marked secure on every call so Rune renders bullets (no undo/copy/IME/A11Y leak) and
+    /// pushes the secure flag into the state-owned `TextEdit`; re-entering the same id preserves
+    /// in-progress typing, exactly like the other settings text fields.
+    pub(crate) fn begin_api_token_edit(&mut self, current: &str) {
+        self.settings
+            .text_draft
+            .begin(API_TOKEN_DRAFT_ID, current, true);
+        self.settings.text_draft.editor_mut().set_secure(true);
+    }
+
+    /// F64 UI: start (or re-enter) a draft for the port field. Explicitly clears the secure flag
+    /// so the port is never rendered as bullets after switching away from the token draft (the
+    /// card shares one `text_draft` across both fields, keyed by draft id).
+    pub(crate) fn begin_api_port_edit(&mut self, current: &str) {
+        self.settings
+            .text_draft
+            .begin(API_PORT_DRAFT_ID, current, true);
+        self.settings.text_draft.editor_mut().set_secure(false);
+    }
+
+    /// F64 UI: whether the shared draft editor is currently bound to the token field. The card
+    /// uses this to render the reveal toggle only for the secret, never for the port draft.
+    pub(crate) fn api_token_draft_active(&self) -> bool {
+        self.settings.text_draft.active_id() == Some(API_TOKEN_DRAFT_ID)
+    }
+
+    /// F64 UI: whether the shared draft editor is currently bound to the port field.
+    pub(crate) fn api_port_draft_active(&self) -> bool {
+        self.settings.text_draft.active_id() == Some(API_PORT_DRAFT_ID)
+    }
+
+    /// F64 UI: abandon the active API draft. Used by the card's Cancel buttons so a typed-but-not-
+    /// saved secret never lingers in the shared editor.
+    pub(crate) fn cancel_api_draft(&mut self) {
+        self.settings.cancel_text_edit();
+    }
+
+    /// F64 UI: whether the token draft is showing plaintext. Rune's `text_input` reads this from
+    /// the bound `TextEdit` on the next render, so flipping it here changes the mask without any
+    /// element-level override state.
+    pub(crate) fn api_token_revealed(&self) -> bool {
+        self.settings.text_draft.editor.is_revealed()
+    }
+
+    /// F64 UI: toggle the token draft's reveal flag. Other secure protections (no undo/copy/cut,
+    /// no IME, redacted `Debug`, zeroized buffers) stay in force while revealed.
+    pub(crate) fn toggle_api_token_reveal(&mut self) {
+        let next = !self.api_token_revealed();
+        self.settings.text_draft.editor.set_revealed(next);
     }
 }
 
@@ -415,9 +602,10 @@ impl SettingsState {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY, ONBOARDING_COMPLETED_KEY,
-        ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY,
-        THEME_PRESET_SLOTS, theme_preset_key,
+        API_PORT_KEY, API_TOKEN_KEY, DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY,
+        ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE,
+        THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display, api_port_invalid_message,
+        api_settings_status_line, parse_api_port, theme_preset_key,
     };
     use crate::{State, ThemePack};
     use clipboard_core::{Paths, PreviewConfig};
@@ -1023,6 +1211,178 @@ mod tests {
             state.settings.list_theme_presets(),
             vec!["Preset 2".to_owned()],
             "rejected saves leave the library unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F64 UI: the port draft parser accepts the dynamic spellings and the full `1..=65535`
+    /// range, and rejects everything else before it can reach the settings store.
+    #[test]
+    fn api_port_draft_parses_dynamic_and_full_range_only() {
+        // Dynamic spellings all map to 0 (OS-assigned), matching api.rs::api_port_from_value.
+        for raw in ["", "   ", "dynamic", "DYNAMIC", "  Dynamic  ", "0", " 0 "] {
+            assert_eq!(parse_api_port(raw), Ok(0), "dynamic draft {raw:?}");
+        }
+        assert_eq!(parse_api_port("1"), Ok(1));
+        assert_eq!(parse_api_port("8080"), Ok(8080));
+        assert_eq!(parse_api_port("65535"), Ok(u16::MAX));
+        for raw in [
+            "65536",
+            "70000",
+            "999999999999999999999",
+            "-1",
+            "1.5",
+            "12abc",
+            "abc",
+            "0x50",
+        ] {
+            assert_eq!(parse_api_port(raw), Err(()), "invalid draft {raw:?}");
+        }
+        // The display form is the exact inverse of the accepted values.
+        assert_eq!(api_port_display(0), "dynamic");
+        assert_eq!(api_port_display(8080), "8080");
+        assert_eq!(parse_api_port(&api_port_display(65535)), Ok(65535));
+    }
+
+    /// F64 UI: the status line reflects only the *store* view of the token (never its value) and
+    /// the normalized port, so it cannot leak a secret or imply the env override is known.
+    #[test]
+    fn api_settings_status_line_never_leaks_the_token_value() {
+        assert_eq!(
+            api_settings_status_line(true, 8080),
+            "token: configured (value hidden), port: 8080"
+        );
+        assert_eq!(
+            api_settings_status_line(false, 0),
+            "token: not set in store, port: dynamic (OS-assigned)"
+        );
+        // No branch includes a token string — the function takes only a bool.
+        assert!(!api_settings_status_line(true, 1).contains("secret"));
+        assert_eq!(
+            api_port_invalid_message("70000"),
+            "API port invalid (\"70000\"); use 1..=65535, 0 or dynamic"
+        );
+    }
+
+    /// F64 UI: the token setter writes the dedicated camelCase key byte-for-byte under the
+    /// preview root, and a blank draft removes the key entirely. The released config is never
+    /// touched (ADR-06), and the outcome is reported through `last_action`.
+    #[test]
+    fn set_api_token_persists_under_preview_root_and_blank_clears() {
+        let scratch = crate::test_support::scratch("api-token-state");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = clipboard_core::Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+
+        let released_conf = paths.existing_config_file();
+        std::fs::create_dir_all(released_conf.parent().unwrap()).expect("create released conf dir");
+        let released_bytes = br#"{ "general": { "theme": "dark" } }"#;
+        std::fs::write(&released_conf, released_bytes).expect("write released conf");
+
+        // A spaced secret is stored byte-for-byte, not trimmed (bearer_token decodes it the same).
+        state.set_api_token("  spaced-secret  ");
+        assert!(state.api_token_configured());
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(API_TOKEN_KEY, &serde_json::Value::Null),
+            serde_json::json!("  spaced-secret  ")
+        );
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("API token saved; restart required")
+        );
+        let settings_path = paths.data_root().join("conf").join("settings.json");
+        assert!(settings_path.is_file(), "atomic save under preview root");
+        assert!(!settings_path.with_extension("json.tmp").exists());
+        assert_eq!(
+            std::fs::read(&released_conf).expect("read released conf"),
+            released_bytes,
+            "ADR-06: the released config was not written"
+        );
+
+        // Blank clears the key and reports the same restart-required outcome.
+        state.set_api_token("   ");
+        assert!(!state.api_token_configured());
+        assert!(
+            !state.settings.values.values.contains_key(API_TOKEN_KEY),
+            "blank removes the dedicated key"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F64 UI: the port setter persists `1..=65535` as a JSON number, removes the key on `0`
+    /// (dynamic), round-trips through a fresh State reload, and never touches the released config.
+    #[test]
+    fn set_api_port_persists_valid_and_dynamic_clears_across_reload() {
+        let scratch = crate::test_support::scratch("api-port-state");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = clipboard_core::Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+
+        let released_conf = paths.existing_config_file();
+        std::fs::create_dir_all(released_conf.parent().unwrap()).expect("create released conf dir");
+        let released_bytes = br#"{ "general": { "theme": "dark" } }"#;
+        std::fs::write(&released_conf, released_bytes).expect("write released conf");
+
+        state.set_api_port(8080);
+        assert_eq!(state.api_port(), 8080);
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(API_PORT_KEY, &serde_json::json!(0)),
+            serde_json::json!(8080)
+        );
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("API port saved; restart required")
+        );
+
+        // Simulate a restart: a fresh State re-reading the validated preview store.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(reloaded.api_port(), 8080, "fixed port survives a restart");
+
+        // Dynamic removes the key; a reload sees 0 (OS-assigned).
+        reloaded.set_api_port(0);
+        assert_eq!(reloaded.api_port(), 0);
+        assert!(
+            !reloaded.settings.values.values.contains_key(API_PORT_KEY),
+            "dynamic removes the dedicated port key"
+        );
+        let mut again = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        again.settings.load();
+        assert_eq!(again.api_port(), 0, "dynamic survives a restart");
+        assert_eq!(
+            std::fs::read(&released_conf).expect("read released conf"),
+            released_bytes,
+            "ADR-06: the released config was not written"
         );
         let _ = std::fs::remove_dir_all(&scratch);
     }

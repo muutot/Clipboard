@@ -3,11 +3,15 @@
 // module boundary and cross-module visibility changed.
 
 use rune::tok::type_;
-use rune::{El, Tx, row, text};
+use rune::{El, Tx, col, edit_access, row, text, text_input};
 use std::path::PathBuf;
 
 use super::info::{info_card_parts, setting_card_with};
 use crate::State;
+use crate::app::settings_state::{
+    API_TOKEN_KEY, api_port_display, api_port_invalid_message, api_settings_status_line,
+    parse_api_port,
+};
 use crate::palette::Palette;
 
 /// F61 stage A: file name of the local metadata-only snapshot inside the preview data root.
@@ -23,6 +27,16 @@ fn preview_import_path() -> PathBuf {
     clipboard_core::Paths::for_current_executable()
         .data_root()
         .join(IMPORT_FILE)
+}
+
+/// F61 GUI: fixed path of the Rune-native ZIP archive inside the preview data root — the exact
+/// artifact `--cli backup-create-zip` writes and the file the State ZIP wrappers read/restore.
+/// Resolved through the same `Paths` as the CLI/snapshot preview so the displayed path is the one
+/// actually used. Rune has no file dialog, so there is deliberately no browse button.
+fn preview_backup_zip_path() -> PathBuf {
+    clipboard_core::Paths::for_current_executable()
+        .data_root()
+        .join(clipboard_core::backup::BACKUP_ZIP_NAME)
 }
 
 /// Honest, read-only preview line for the backup card. The snapshot carries no resource bytes,
@@ -219,7 +233,10 @@ pub(super) fn direct_delete_card(state: &State, palette: Palette) -> El {
 /// F52 write side adds a **repair** button: it calls `State::repair_preview_database`, which passes
 /// the ADR-06 `ensure_writable` gate and runs the core's conservative preview-only SQL cleanup
 /// (orphan tags, fully-identical duplicate rows, malformed `metadata_json`) in one transaction.
-/// Neither button VACUUMs, rebuilds an FTS index or writes the released database. Feedback reuses
+/// A **compact** button calls `State::compact_preview_database`, which uses `VACUUM INTO` to write a
+/// new `<preview data root>/clipboard-compact.sqlite3` copy without modifying the live database.
+/// None of the buttons rebuilds an FTS index or writes the released database; the compact button
+/// never does an in-place `VACUUM` (which would lock the live database). Feedback reuses
 /// `State::last_action`, the shared status surface also used by the main window.
 pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
     setting_card_with(
@@ -229,7 +246,9 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
             "The check button is read-only (no VACUUM, no index rebuild). The repair button writes \\
              only the preview database under ADR-06: it deletes orphan tag associations, collapses \\
              fully-identical duplicate-hash rows and clears invalid metadata_json — never the \\
-             released database. Neither button rebuilds an FTS index.",
+             released database. The compact button makes a new <preview data \\
+             root>/clipboard-compact.sqlite3 copy with VACUUM INTO (in-place VACUUM is never used). \\
+             None of the buttons rebuilds an FTS index.",
             palette,
         )
         .key("integrity-check-body")
@@ -252,6 +271,17 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
                 // Errors and the report counts are reported through `last_action` by
                 // `repair_preview_database` itself.
                 let _ = state.repair_preview_database();
+            },
+            false,
+        ))
+        .child(small_button(
+            "integrity-compact",
+            "Compact preview database",
+            palette,
+            |state: &mut crate::State| {
+                // Errors and the output byte size are reported through `last_action` by
+                // `compact_preview_database` itself.
+                let _ = state.compact_preview_database();
             },
             false,
         ))
@@ -359,22 +389,31 @@ pub(super) fn import_info_card(state: &State, palette: Palette) -> El {
     )
 }
 
-/// F61 stage A: read-only preview of a local metadata-only snapshot. If `rune-backup-v1.json`
-/// exists under the preview data root and passes metadata validation, its `backup_kind` and
-/// `item_count` are shown; otherwise the card says "No local metadata snapshot". There is no
-/// restore button: the snapshot holds no image/file resource bytes, is not the released app's
-/// `.clipbackup`, and the CLI `backup-inspect` only validates metadata — it cannot recover
-/// resource bytes. The description text states those limits verbatim rather than implying a
-/// usable backup.
-pub(super) fn backup_info_card(_state: &State, palette: Palette) -> El {
+/// F61: backup card. The top preview line is the stage-A metadata-only snapshot (no resource
+/// bytes, not the released app's `.clipbackup`, never a restore promise). Below it, two explicit
+/// buttons drive the Rune-native byte archive at the fixed path `<preview data root>/backup-v1.zip`:
+/// `backup-zip-preview` is a read-only manifest parse (`State::backup_zip_preview`, no ADR-06 write
+/// because nothing is written), and `backup-zip-restore` passes the `ensure_writable` ADR-06 gate
+/// and restores text/link rows into the preview store only (`State::backup_zip_restore`).
+/// Rune has no file dialog, so the path is fixed and created by `--cli backup-create-zip`; there is
+/// no browse button and no interoperability with the released `.clipbackup`. Counts/errors come
+/// back through `State::last_action`, the shared status surface. All text uses `min_w(0.0).wrap()`
+/// and the shared `small_button`, so 520/720 never overflow.
+pub(super) fn backup_info_card(state: &State, palette: Palette) -> El {
     let line = backup_snapshot_preview_line(local_backup_snapshot_summary());
+    let zip_path = preview_backup_zip_path();
     setting_card_with(
         "backup-info",
         info_card_parts(
-            "Backup (metadata-only preview, not restorable)",
-            "A local rune-backup-v1.json snapshot is shown only when its metadata validates. \\
-             It carries no image/file resource bytes, is not the released app's .clipbackup, \\
-             and inspect only validates metadata — it cannot restore or recover resource bytes.",
+            "Backup (metadata-only preview; ZIP preview/restore)",
+            "The top line is a local rune-backup-v1.json metadata snapshot: it carries no \\
+             image/file resource bytes, is not the released app's .clipbackup, and cannot restore. \\
+             The two buttons below act on a separate Rune-native ZIP at the fixed path shown. \\
+             Rune has no file dialog, so there is no browse button: the ZIP is created by --cli \\
+             backup-create-zip at <preview data root>/backup-v1.zip. Preview is read-only; \\
+             restore writes only the preview database after the ADR-06 switch (ADR-06 released \\
+             root refused). Restore is non-atomic and text/link-only; it cannot recover a \\
+             released .clipbackup.",
             palette,
         )
         .key("backup-info-body")
@@ -382,6 +421,107 @@ pub(super) fn backup_info_card(_state: &State, palette: Palette) -> El {
         .child(
             text(line)
                 .key("backup-info-preview")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text(format!("ZIP path (created by --cli backup-create-zip): {}", zip_path.display()))
+                .key("backup-info-zip-path")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(small_button(
+            "backup-zip-preview",
+            "Preview ZIP (read-only)",
+            palette,
+            |state: &mut crate::State| {
+                // Counts and every error are reported through `last_action` by
+                // `backup_zip_preview` itself (same shared status surface as other cards).
+                let _ = state.backup_zip_preview();
+            },
+            false,
+        ))
+        .child(small_button(
+            "backup-zip-restore",
+            "Restore ZIP into preview",
+            palette,
+            |state: &mut crate::State| {
+                // The ADR-06 gate, counts and errors are all reported through `last_action`
+                // by `backup_zip_restore` itself.
+                let _ = state.backup_zip_restore();
+            },
+            false,
+        ))
+        .child(
+            text(state.last_action.as_deref().unwrap_or(""))
+                .key("backup-info-status")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        ),
+        palette,
+    )
+}
+
+/// F53 honest preview: the environment variable that actually selects the preview data root.
+/// `Paths::for_current_executable()` reads it once at startup; no inventory value is consulted.
+pub(super) const DATA_DIR_ENV: &str = "CLIPBOARD_RUNE_DATA_DIR";
+
+/// F53: read-only explanation for the two inert storage `path` fields. Pure string so the honest
+/// limitations (env-controlled, restart required, dedicated empty dir, ADR-06 released-root ban)
+/// can be asserted directly in a UT instead of depending on a rendered label.
+pub(super) fn data_directory_explanation() -> String {
+    format!(
+        "The Data Directory and Independent Resource Directories fields in Storage Paths are NOT \
+         live in this preview: no code reads their saved values. The preview data root is fixed at \
+         startup by the {DATA_DIR_ENV} environment variable. Choose a dedicated empty directory, \
+         set that variable for new processes (Windows: setx {DATA_DIR_ENV} \
+         \"D:\\clipboard-rune-data\"), then restart the app. Never point it at the released app's \
+         install or data directory (ADR-06); the app will not set the environment variable for you."
+    )
+}
+
+/// F53: migration guidance kept as a separate pure string. It must stay explicit that migration is
+/// manual, lossy and text/link-only — otherwise the card would become a new fake promise.
+pub(super) fn data_directory_migration_note() -> &'static str {
+    "Data migration is manual and lossy: export from the old root with --cli export <path> (or \
+     --cli backup-create-zip), switch CLIPBOARD_RUNE_DATA_DIR and restart, then import with --cli \
+     import <path> [--format json|csv] or --cli backup-restore <zip>. Import writes only text/link \
+     rows: image/file, HTML/RTF, original ids and timestamps are NOT preserved, and failed rows \
+     are not rolled back. Keep the intermediate file outside both data roots (the GUI import only \
+     reads <new data root>/import.json). Back up before switching."
+}
+
+/// F53: read-only explanation card for the inert storage path fields. It shows the effective data
+/// root from `State` so the user can verify the env actually took effect, then gives the env +
+/// restart + manual export/import steps with the lossy-migration caveat. It performs no migration
+/// itself and writes no settings; the shell must register it under `storage_tools` (see handoff).
+pub(super) fn data_directory_info_card(state: &State, palette: Palette) -> El {
+    setting_card_with(
+        "data-directory-info",
+        info_card_parts(
+            "Data directory (preview: env-controlled)",
+            &data_directory_explanation(),
+            palette,
+        )
+        .key("data-directory-info-body")
+        .gap(6.0)
+        .child(
+            text(format!("Current effective data root: {}", state.data_root))
+                .key("data-directory-info-current")
+                .font(type_::LABEL)
+                .color(palette.text_primary)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text(data_directory_migration_note())
+                .key("data-directory-info-migration")
                 .font(type_::LABEL)
                 .color(palette.text_muted)
                 .min_w(0.0)
@@ -429,9 +569,509 @@ pub(super) fn replay_onboarding_card(state: &State, palette: Palette) -> El {
     )
 }
 
+/// F64 UI: settings entry for the loopback API's two persisted connection settings (`api.token`,
+/// `api.port`). Rune has no dedicated password widget, but `TextEdit::secure` + `El::secure()` is
+/// a real masked password field (no undo/copy/cut/IME/accessibility leak, redacted Debug), so the
+/// token is **not** shown in plain text; the Show/Hide toggle uses Rune's `revealed` flag, which
+/// keeps every other secure protection while showing the characters. Both values are written to
+/// the dedicated preview settings-store keys via `State::set_api_token` / `set_api_port` (ADR-06:
+/// never the released `conf/api.token` / `conf/api.port`). Honest boundaries are stated verbatim:
+/// env `CLIPBOARD_RUNE_API_TOKEN` still wins; the API starts before the GUI so a restart is
+/// required; and there is no UI toggle to enable the API endpoint itself.
+///
+/// Layout stays inside 520/720 px: the two editors are single-line, full-width and shrinkable
+/// (`min_w(0.0)`), and Save/Cancel sit on their own right-aligned rows below each input.
+pub(super) fn api_settings_card(state: &State, palette: Palette) -> El {
+    let configured = state.api_token_configured();
+    let port = state.api_port();
+    let token_editing = state.api_token_draft_active();
+    let port_editing = state.api_port_draft_active();
+
+    // Token draft: a masked single-line input bound to the shared settings editor. `.secure()`
+    // makes Rune draw bullets and pushes the secure flag into the bound TextEdit; the reveal
+    // toggle flips only the display, not the store value.
+    let token_editor = if token_editing {
+        let revealed = state.api_token_revealed();
+        col()
+            .key("api-settings-token-edit")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text_input(&state.settings.text_draft.editor, type_::BODY)
+                    .key("api-settings-token-input")
+                    .label("API bearer token")
+                    .placeholder("Bearer token (blank = no token)", palette.text_faint)
+                    .single_line()
+                    .secure()
+                    .revealed(revealed)
+                    .w_full()
+                    .min_w(0.0)
+                    .h(28.0)
+                    .on_edit(edit_access(|state: &mut State| {
+                        state.settings.text_draft.editor_mut()
+                    })),
+            )
+            .child(
+                row()
+                    .key("api-settings-token-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .justify_end()
+                    .child(
+                        small_button(
+                            "api-settings-token-reveal",
+                            if revealed { "Hide" } else { "Show" },
+                            palette,
+                            |state: &mut State| state.toggle_api_token_reveal(),
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+                    .child(
+                        small_button(
+                            "api-settings-token-save",
+                            "Save token",
+                            palette,
+                            |state: &mut State| {
+                                let typed = state.settings.text_draft.editor.text.clone();
+                                state.set_api_token(&typed);
+                                state.cancel_api_draft();
+                            },
+                            true,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+                    .child(
+                        small_button(
+                            "api-settings-token-cancel",
+                            "Cancel",
+                            palette,
+                            |state: &mut State| state.cancel_api_draft(),
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    ),
+            )
+    } else {
+        row()
+            .key("api-settings-token-row")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(if configured {
+                    "Configured (value hidden)"
+                } else {
+                    "Not set in store"
+                })
+                .key("api-settings-token-value")
+                .font(type_::LABEL)
+                .color(palette.text_primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+            )
+            .child(
+                small_button(
+                    "api-settings-token-edit",
+                    "Edit token",
+                    palette,
+                    move |state: &mut State| {
+                        let current = state
+                            .settings
+                            .values
+                            .get(API_TOKEN_KEY, &serde_json::Value::Null)
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        state.begin_api_token_edit(&current);
+                    },
+                    false,
+                )
+                .h(26.0)
+                .px(8.0),
+            )
+    };
+
+    // Port draft: a plain single-line input with an explicit Dynamic button (0 = OS-assigned),
+    // Save validates through parse_api_port before State::set_api_port; invalid drafts are
+    // reported through last_action and never written.
+    let port_editor = if port_editing {
+        col()
+            .key("api-settings-port-edit")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text_input(&state.settings.text_draft.editor, type_::BODY)
+                    .key("api-settings-port-input")
+                    .label("Fixed loopback port")
+                    .placeholder("1..=65535", palette.text_faint)
+                    .single_line()
+                    .w_full()
+                    .min_w(0.0)
+                    .h(28.0)
+                    .on_edit(edit_access(|state: &mut State| {
+                        state.settings.text_draft.editor_mut()
+                    })),
+            )
+            .child(
+                row()
+                    .key("api-settings-port-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .justify_end()
+                    .child(
+                        small_button(
+                            "api-settings-port-dynamic",
+                            "Dynamic",
+                            palette,
+                            |state: &mut State| {
+                                // Write 0 directly: it removes the dedicated key regardless of
+                                // whatever draft is currently typed.
+                                state.set_api_port(0);
+                                state.cancel_api_draft();
+                            },
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+                    .child(
+                        small_button(
+                            "api-settings-port-save",
+                            "Save port",
+                            palette,
+                            |state: &mut State| {
+                                let typed = state.settings.text_draft.editor.text.clone();
+                                match parse_api_port(&typed) {
+                                    Ok(value) => {
+                                        state.set_api_port(value);
+                                        state.cancel_api_draft();
+                                    }
+                                    Err(()) => {
+                                        state.last_action = Some(api_port_invalid_message(&typed));
+                                    }
+                                }
+                            },
+                            true,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    )
+                    .child(
+                        small_button(
+                            "api-settings-port-cancel",
+                            "Cancel",
+                            palette,
+                            |state: &mut State| state.cancel_api_draft(),
+                            false,
+                        )
+                        .h(26.0)
+                        .px(8.0),
+                    ),
+            )
+    } else {
+        row()
+            .key("api-settings-port-row")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(format!("Port: {}", api_port_display(port)))
+                    .key("api-settings-port-value")
+                    .font(type_::LABEL)
+                    .color(palette.text_primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                small_button(
+                    "api-settings-port-edit",
+                    "Edit port",
+                    palette,
+                    move |state: &mut State| {
+                        let current = api_port_display(state.api_port());
+                        state.begin_api_port_edit(&current);
+                    },
+                    false,
+                )
+                .h(26.0)
+                .px(8.0),
+            )
+    };
+
+    setting_card_with(
+        "api-settings",
+        info_card_parts(
+            "Loopback API (settings)",
+            "Bearer token and fixed port for the opt-in loopback API, saved to the preview-only \\
+             settings store (never the released conf/api.token or conf/api.port). The API starts \\
+             before the GUI, so a restart is required for changes to take effect. \\
+             CLIPBOARD_RUNE_API_TOKEN still overrides the stored token. There is no UI switch to \\
+             enable the API endpoint itself.",
+            palette,
+        )
+        .key("api-settings-body")
+        .gap(6.0)
+        .child(
+            row()
+                .key("api-settings-token-field")
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("Bearer token")
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .min_w(0.0),
+                )
+                .child(token_editor.w(0.0).grow(1.0).min_w(0.0)),
+        )
+        .child(
+            row()
+                .key("api-settings-port-field")
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("Fixed port")
+                        .font(type_::LABEL)
+                        .color(palette.text_primary)
+                        .min_w(0.0),
+                )
+                .child(port_editor.w(0.0).grow(1.0).min_w(0.0)),
+        )
+        .child(
+            text(api_settings_status_line(configured, port))
+                .key("api-settings-status")
+                .font(type_::LABEL)
+                .color(palette.text_muted)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text(state.last_action.as_deref().unwrap_or(""))
+                .key("api-settings-action")
+                .font(type_::LABEL)
+                .color(palette.text_faint)
+                .min_w(0.0)
+                .wrap(),
+        ),
+        palette,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    /// F53: headless root that frames the real `data_directory_info_card` at a given width so the
+    /// card's stable keys and on-window bounds are proven at both 520 and 720 px (same pattern as
+    /// the OCR tab mount test in `view::ui_detail::tabs`).
+    fn data_directory_card_root(state: &State, cx: &mut Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        data_directory_info_card(state, palette)
+    }
+
+    fn assert_data_directory_card_at_width(width: f32) {
+        let state = crate::State::placeholder_init();
+        let mut runtime = Runtime::new(
+            state,
+            data_directory_card_root,
+            (width, 700.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "data-directory-info",
+            "data-directory-info-current",
+            "data-directory-info-migration",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "card key {key} mounts once at {width}px");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "card key {key} overflows the {width}px window: {:?}",
+                found[0].rect
+            );
+        }
+    }
+
+    /// F53: the explanation and migration note must stay honest — env name, restart, manual/lossy
+    /// text-link-only migration and the ADR-06 released-root warning are all load-bearing.
+    #[test]
+    fn data_directory_card_text_states_env_restart_and_lossy_migration() {
+        let explanation = data_directory_explanation();
+        assert!(explanation.contains("CLIPBOARD_RUNE_DATA_DIR"));
+        assert!(explanation.contains("restart"));
+        assert!(explanation.contains("NOT live"));
+        assert!(
+            explanation.contains("ADR-06"),
+            "must warn against released root"
+        );
+        let migration = data_directory_migration_note();
+        // Rust's `\` string continuation preserves interior whitespace, so compare on a
+        // whitespace-collapsed copy to assert the user-visible command text is intact.
+        let collapsed: String = migration.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(collapsed.contains("--cli export"), "{collapsed}");
+        assert!(collapsed.contains("--cli import"), "{collapsed}");
+        assert!(collapsed.contains("--cli backup-create-zip"), "{collapsed}");
+        assert!(collapsed.contains("--cli backup-restore"), "{collapsed}");
+        assert!(
+            migration.contains("manual and lossy"),
+            "must not promise a full migration"
+        );
+        assert!(
+            migration.contains("text/link"),
+            "must scope the write to text/link"
+        );
+        assert!(
+            migration.contains("import.json"),
+            "GUI import fixed path caveat"
+        );
+    }
+
+    /// F52 follow-up: the compact button mounts once with a stable key and the whole integrity
+    /// card (three stacked action buttons + status) stays inside the 520 px and 720 px detail
+    /// panes. Keys `integrity-check-button` / `integrity-repair` are unchanged (zero regression).
+    fn integrity_card_root(state: &State, cx: &mut Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        integrity_check_card(state, palette)
+    }
+
+    fn assert_integrity_card_at_width(width: f32) {
+        let state = crate::State::placeholder_init();
+        let mut runtime = Runtime::new(
+            state,
+            integrity_card_root,
+            (width, 700.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "integrity-check",
+            "integrity-check-button",
+            "integrity-repair",
+            "integrity-compact",
+            "integrity-check-status",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "card key {key} mounts once at {width}px");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "card key {key} overflows the {width}px window: {:?}",
+                found[0].rect
+            );
+        }
+    }
+
+    /// F64 UI: headless root that frames the real `api_settings_card` at a given width so its
+    /// stable keys and on-window bounds are proven at both 520 and 720 px (same pattern as the
+    /// other card mount tests).
+    fn api_settings_card_root(state: &State, cx: &mut Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        api_settings_card(state, palette)
+    }
+
+    fn assert_api_settings_card_at_width(width: f32) {
+        let state = crate::State::placeholder_init();
+        let mut runtime = Runtime::new(
+            state,
+            api_settings_card_root,
+            (width, 700.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "api-settings",
+            "api-settings-token-field",
+            "api-settings-port-field",
+            "api-settings-status",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "card key {key} mounts once at {width}px");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "card key {key} overflows the {width}px window: {:?}",
+                found[0].rect
+            );
+        }
+    }
+
+    #[test]
+    fn api_settings_card_mounts_and_fits_520_and_720() {
+        assert_api_settings_card_at_width(520.0);
+        assert_api_settings_card_at_width(720.0);
+    }
+
+    /// F64 UI: the masked-input keys and the honest notes must be present: the token editor is
+    /// never a plain-text field, and the "API starts before GUI / restart required", env-first and
+    /// no-endpoint-switch limits are load-bearing.
+    #[test]
+    fn api_settings_card_states_masking_and_honest_limits() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/secondary/cards.rs"),
+        )
+        .expect("read cards.rs source");
+        let card = source
+            .split("pub(super) fn api_settings_card")
+            .nth(1)
+            .expect("api_settings_card exists")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("card body ends before tests");
+        for needle in [
+            ".secure()",
+            "restart is required",
+            "overrides the stored token",
+            "no UI switch",
+        ] {
+            assert!(card.contains(needle), "card must state/preserve {needle:?}");
+        }
+    }
+
+    #[test]
+    fn integrity_card_mounts_compact_button_and_fits_520_and_720() {
+        assert_integrity_card_at_width(520.0);
+        assert_integrity_card_at_width(720.0);
+    }
+
+    #[test]
+    fn data_directory_card_mounts_and_fits_520_and_720() {
+        assert_data_directory_card_at_width(520.0);
+        assert_data_directory_card_at_width(720.0);
+    }
 
     #[test]
     fn backup_preview_reports_kind_and_count() {
@@ -460,5 +1100,77 @@ mod tests {
             path.parent(),
             Some(clipboard_core::Paths::for_current_executable().data_root()),
         );
+    }
+
+    /// F61: the ZIP path shown on the backup card is the same fixed `<preview data root>/
+    /// backup-v1.zip` the State ZIP wrappers read/restore and `--cli backup-create-zip` writes.
+    #[test]
+    fn backup_zip_fixed_path_is_the_preview_roots_artifact() {
+        let path = preview_backup_zip_path();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(clipboard_core::backup::BACKUP_ZIP_NAME)
+        );
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("backup-v1.zip")
+        );
+        let root = path.parent().expect("fixed path has a parent root");
+        assert!(!root.as_os_str().is_empty(), "fixed path is rooted");
+        // Stronger, fully deterministic contract: whatever root the shared resolver picks, the
+        // card's displayed path is byte-identical to the pure State-side helper the buttons use.
+        // Avoid re-resolving `Paths::for_current_executable()` here: its writability probe races
+        // under parallel tests, so a second resolution can legitimately pick a different root.
+        assert_eq!(crate::app::history::backup_zip_path(root), path);
+    }
+
+    /// F61: headless root that frames the real `backup_info_card` at a given width so both action
+    /// buttons, the fixed-path note and the status line are proven mounted and on-window at 520 and
+    /// 720 px (same pattern as the F53 card mount test above).
+    fn backup_card_root(state: &State, cx: &mut Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        backup_info_card(state, palette)
+    }
+
+    fn assert_backup_card_at_width(width: f32) {
+        let state = crate::State::placeholder_init();
+        let mut runtime =
+            Runtime::new(state, backup_card_root, (width, 700.0), Env::new(true, 1.0));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "backup-info",
+            "backup-info-preview",
+            "backup-info-zip-path",
+            "backup-zip-preview",
+            "backup-zip-restore",
+            "backup-info-status",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "card key {key} mounts once at {width}px");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "card key {key} overflows the {width}px window: {:?}",
+                found[0].rect
+            );
+        }
+        for button in ["backup-zip-preview", "backup-zip-restore"] {
+            let element = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(button))
+                .unwrap_or_else(|| panic!("{button} missing at {width}px"));
+            assert_eq!(element.role, "button", "{button} must be a real button");
+        }
+    }
+
+    #[test]
+    fn backup_card_mounts_both_zip_buttons_and_fits_520_and_720() {
+        assert_backup_card_at_width(520.0);
+        assert_backup_card_at_width(720.0);
     }
 }

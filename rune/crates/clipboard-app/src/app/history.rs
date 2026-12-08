@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use clipboard_core::backup::{
+    BackupPreview, RestoreReport, preview_backup_zip, restore_backup_zip,
+};
 use clipboard_core::history::{HistoryReader, HistoryRow};
 use clipboard_core::history_write::{ImportReport, WriteStore};
 use clipboard_core::ignored_apps::default_password_manager_apps;
@@ -30,6 +33,32 @@ fn format_import_report(report: &ImportReport) -> String {
     format!(
         "imported {}, skipped {}, failed {}",
         report.imported, report.skipped, report.failed
+    )
+}
+
+/// F61 GUI: the fixed path of the Rune-native ZIP archive inside the preview data root — the exact
+/// artifact `--cli backup-create-zip` writes ([`clipboard_core::backup::BACKUP_ZIP_NAME`]). Rune has
+/// no file dialog, so there is no browse button; this pure resolver is shared by the State wrappers
+/// and the settings card so the displayed path is exactly the file that is read/written.
+pub(crate) fn backup_zip_path(data_root: &Path) -> PathBuf {
+    data_root.join(clipboard_core::backup::BACKUP_ZIP_NAME)
+}
+
+/// Pure status line for a read-only ZIP preview, mirroring the CLI `backup-preview` count line.
+/// Kept out of I/O so the GUI status text can be unit-tested without an archive.
+pub(crate) fn format_backup_preview_counts(preview: &BackupPreview) -> String {
+    format!(
+        "backup_kind: {}, item_count: {}, resource_count: {}",
+        preview.backup_kind, preview.item_count, preview.resource_count
+    )
+}
+
+/// Pure status line for a ZIP restore, byte-for-byte the CLI's `format_restore_report` in
+/// `cli.rs`. Kept here so the State status text can be unit-tested without a database.
+pub(crate) fn format_restore_report(report: &RestoreReport) -> String {
+    format!(
+        "restored {}, skipped {}, failed {}",
+        report.restored, report.skipped, report.failed
     )
 }
 
@@ -553,11 +582,64 @@ impl State {
             }
         }
     }
+
+    /// F61 GUI entry: read-only manifest preview of the fixed-path Rune ZIP archive. This is a
+    /// **pure read**: [`preview_backup_zip`] opens the archive read-only, reads only `manifest.json`
+    /// and never touches a data root, a database, or the released library (ADR-06). No
+    /// `ensure_writable` gate is required because nothing is written; a missing/corrupt/unsafe
+    /// archive fails closed with the core error reported through `last_action`.
+    ///
+    /// Success reports `backup_kind/item_count/resource_count` through `last_action`, matching the
+    /// CLI `backup-preview` count line. `refresh()` is intentionally **not** called: nothing in the
+    /// list can change from a read-only manifest parse.
+    pub(crate) fn backup_zip_preview(&mut self) -> Result<BackupPreview, String> {
+        let path = backup_zip_path(Path::new(&self.data_root));
+        let result = preview_backup_zip(&path).map_err(|error| error.to_string());
+        match &result {
+            Ok(preview) => self.last_action = Some(format_backup_preview_counts(preview)),
+            Err(error) => self.report(Err(error.clone())),
+        }
+        result
+    }
+
+    /// F61 GUI entry: restore the fixed-path Rune ZIP archive into the **preview** store only.
+    /// `ensure_writable` is the ADR-06 hard gate and runs before any archive read or file write, so
+    /// the released read-only database is never opened for writing; the gate failure never even
+    /// reads the archive. The destination is the already-open preview `store`'s own data root,
+    /// derived from the same `data_root` that opened it — never the released library.
+    ///
+    /// Success reports `restored/skipped/failed` through `last_action` (the CLI-aligned count
+    /// line); every error (gate, missing/corrupt archive, core write failure) uses the same surface.
+    /// `refresh()` runs on **every** path because the core restore is non-atomic and row-by-row: a
+    /// batch that partially failed still has rows that must appear in the list.
+    pub(crate) fn backup_zip_restore(&mut self) -> Result<RestoreReport, String> {
+        let result = self.backup_zip_restore_inner();
+        match &result {
+            Ok(report) => self.last_action = Some(format_restore_report(report)),
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result
+    }
+
+    /// I/O + core dispatch half of [`Self::backup_zip_restore`]. Split out so the caller can
+    /// `refresh()` and update `last_action` after the immutable `&WriteStore` borrow has ended;
+    /// this method itself never mutates `State`. The ADR-06 gate runs first, before the archive is
+    /// even read; the archive and destination both live under the preview data root.
+    fn backup_zip_restore_inner(&self) -> Result<RestoreReport, String> {
+        let _store = self.ensure_writable()?;
+        let data_root = Path::new(&self.data_root);
+        let path = backup_zip_path(data_root);
+        restore_backup_zip(&path, data_root).map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_sort_relevance_from, format_import_report, order_rows_for_refresh};
+    use super::{
+        backup_zip_path, effective_sort_relevance_from, format_backup_preview_counts,
+        format_import_report, format_restore_report, order_rows_for_refresh,
+    };
     use crate::cli::ImportFormat;
     use crate::{
         DEFAULT_HEIGHT, DEFAULT_WIDTH, HistoryFilterKind, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
@@ -1501,5 +1583,191 @@ mod tests {
             vec!["older", "recent"],
             "switch on: relevance order changes"
         );
+    }
+
+    // ---- F61 GUI backup ZIP wrappers ----
+
+    /// The GUI path is derived from the same preview data root the CLI uses, with the same fixed
+    /// artifact name; no browse result or fabricated path is involved.
+    #[test]
+    fn backup_zip_path_is_the_fixed_artifact_under_the_preview_root() {
+        let root = test_support::scratch("backup-zip-path");
+        let path = backup_zip_path(&root);
+        assert_eq!(path, root.join("backup-v1.zip"));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(clipboard_core::backup::BACKUP_ZIP_NAME)
+        );
+        assert_eq!(path.parent(), Some(root.as_path()));
+    }
+
+    /// Pure count lines mirror the CLI exactly and never promise more than the report carries.
+    #[test]
+    fn backup_zip_count_lines_match_the_cli_shape() {
+        use clipboard_core::backup::{BackupEntrySummary, BackupPreview, RestoreReport};
+        let preview = BackupPreview {
+            backup_kind: "bytes-v1".to_owned(),
+            item_count: 3,
+            resource_count: 2,
+            entries: vec![BackupEntrySummary {
+                name: "records.jsonl".to_owned(),
+                bytes: 10,
+                sha256: String::new(),
+            }],
+        };
+        assert_eq!(
+            format_backup_preview_counts(&preview),
+            "backup_kind: bytes-v1, item_count: 3, resource_count: 2"
+        );
+        assert_eq!(
+            format_restore_report(&RestoreReport {
+                restored: 2,
+                skipped: 1,
+                failed: 0,
+            }),
+            "restored 2, skipped 1, failed 0"
+        );
+        assert_eq!(
+            format_restore_report(&RestoreReport::default()),
+            "restored 0, skipped 0, failed 0"
+        );
+    }
+
+    /// A preview missing the fixed archive fails closed with an actionable error that is reported
+    /// through `last_action` (no panic, no fabricated preview, no list refresh claim).
+    #[test]
+    fn backup_zip_preview_reports_a_missing_archive_gracefully() {
+        let scratch = test_support::scratch("backup-zip-preview-missing");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(!backup_zip_path(&scratch).exists());
+
+        let error = state.backup_zip_preview().expect_err("missing zip fails");
+        assert!(!error.is_empty(), "error carries a diagnostic");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "failure is reported through last_action: {:?}",
+            state.last_action
+        );
+    }
+
+    /// ADR-06 gate: in the released read-only view the restore wrapper refuses before any archive
+    /// read or store write. The fixed archive deliberately does not exist — if the gate ran after
+    /// opening it the error would name the file, not the missing preview switch.
+    #[test]
+    fn backup_zip_restore_refuses_the_released_read_only_database() {
+        let scratch = test_support::scratch("backup-zip-restore-gate");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(!state.use_preview, "default view is the released database");
+
+        let error = state
+            .backup_zip_restore()
+            .expect_err("ADR-06 gate refuses restore");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "the gate failure is reported through last_action: {:?}",
+            state.last_action
+        );
+        assert!(
+            !backup_zip_path(&scratch).exists(),
+            "the gate runs before any archive I/O"
+        );
+    }
+
+    /// F61 GUI full chain: seed a preview store, create the fixed archive through core, preview it
+    /// read-only, then restore into a fresh preview root through the State wrapper. The report
+    /// counts and refreshed list prove the GUI entry actually reaches the core restore path; a
+    /// second restore is dedup-safe.
+    #[test]
+    fn backup_zip_preview_and_restore_round_trip_through_state() {
+        use clipboard_core::backup::create_backup_zip;
+
+        let scratch = test_support::scratch("backup-zip-state-round-trip");
+        let source = scratch.join("source");
+        let target = scratch.join("target");
+        let source_paths = Paths::resolve(None, Some(source.clone()));
+
+        // Seed the source preview store with two writeable rows and archive it to the same fixed
+        // path the GUI reads.
+        let seed = WriteStore::open(&source).expect("open source store");
+        seed.capture("alpha body", "test", false)
+            .expect("capture alpha");
+        seed.capture("beta body", "test", true)
+            .expect("capture beta");
+        let export = seed.export_all().expect("export source");
+        create_backup_zip(&export, &source).expect("create fixed archive");
+        assert!(backup_zip_path(&source).is_file());
+
+        // Preview through State: read-only, reports the manifest counts, no write to the target.
+        let mut preview_state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            source.clone(),
+            &source_paths,
+        );
+        let preview = preview_state.backup_zip_preview().expect("preview zip");
+        assert_eq!(preview.backup_kind, "bytes-v1");
+        assert_eq!(preview.item_count, 2);
+        assert_eq!(
+            preview_state.last_action.as_deref(),
+            Some("backup_kind: bytes-v1, item_count: 2, resource_count: 0")
+        );
+        assert!(!target.exists(), "preview created no data root");
+
+        // Restore into a fresh preview root through the State wrapper. The wrapper always reads
+        // `<data_root>/backup-v1.zip`, so place the archive at the target root's fixed path — the
+        // same contract a user gets after `--cli backup-create-zip` in that root. The target store
+        // itself starts empty, proving the rows come from the archive, not a pre-seeded database.
+        let target_paths = Paths::resolve(None, Some(target.clone()));
+        std::fs::create_dir_all(&target).expect("create target root");
+        std::fs::copy(backup_zip_path(&source), backup_zip_path(&target))
+            .expect("copy fixed archive into target root");
+        let mut restore_state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            target.clone(),
+            &target_paths,
+        );
+        restore_state.use_preview = true;
+        let report = restore_state.backup_zip_restore().expect("restore zip");
+        assert_eq!(report.restored, 2, "both text/link rows restored");
+        assert_eq!(report.failed, 0);
+        assert_eq!(
+            restore_state.rows.len(),
+            2,
+            "the list refreshes after restore"
+        );
+        assert_eq!(
+            restore_state.last_action.as_deref(),
+            Some("restored 2, skipped 0, failed 0")
+        );
+        // Re-restoring is dedup-safe: the same rows are skipped, none fail.
+        let again = restore_state
+            .backup_zip_restore()
+            .expect("idempotent restore");
+        assert_eq!(again.restored, 0);
+        assert_eq!(again.skipped, 2);
+        assert_eq!(restore_state.rows.len(), 2);
     }
 }
