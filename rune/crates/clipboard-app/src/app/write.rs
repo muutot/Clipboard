@@ -78,6 +78,20 @@ const MAX_TEXT_BYTES_KEY: &str = "general.max-text-capture-size";
 const PAUSE_KEY: &str = "recording.pause";
 const SENSITIVE_PATTERNS_KEY: &str = "capture.sensitive-patterns";
 
+/// Reads one optional rich clipboard format via Rune's public direct API. A missing format, a
+/// worker timeout, or invalid UTF-8 all degrade to `None` without affecting the plain-text capture.
+fn read_rich_payload(mime: &str) -> Option<String> {
+    decode_rich_payload(rune::clipboard::clipboard_read_format(mime))
+}
+
+/// Pure tail of [`read_rich_payload`], kept separate so the graceful-degradation rules can be
+/// unit-tested without touching the real OS clipboard.
+fn decode_rich_payload(bytes: Option<Vec<u8>>) -> Option<String> {
+    let bytes = bytes?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 impl State {
     /// Switches between the released read-only view (M1) and the preview's own writable store
     /// (M2). ADR-06 forbids writing the released database, so writes are only possible here.
@@ -213,11 +227,15 @@ impl State {
     ///
     /// The order is unchanged from the original demo body: ignored-app source check → `capture_gate`
     /// decision → ADR-06 writable gate → `store.capture` → auto-tag → `refresh`/retention. Every
-    /// rejection writes nothing and reports only through `last_action`.
-    pub(crate) fn capture_text_with_source(
+    /// rejection writes nothing and reports only through `last_action`. Rich payloads are supported
+    /// by the inner method; this text-only wrapper deliberately keeps the original `capture`
+    /// behavior (it never clears an existing `html_content`/`rtf_content`).
+    fn capture_with_source_inner(
         &mut self,
         source: &str,
         text: &str,
+        html: Option<&str>,
+        rtf: Option<&str>,
     ) -> Result<(), String> {
         if is_ignored(source, &self.ignored_apps) {
             self.last_action = Some(format!("ignored source: {source}"));
@@ -239,9 +257,16 @@ impl State {
                 return Err(error);
             }
         };
-        let outcome = store
-            .capture(text, source, false)
-            .map_err(|error| error.to_string())?;
+        // Text-only callers keep `capture` (which never touches the rich columns); a rich caller
+        // writes all three payloads. Both share the identical gate/auto-tag/refresh path below.
+        let outcome = match (html, rtf) {
+            (None, None) => store
+                .capture(text, source, false)
+                .map_err(|error| error.to_string())?,
+            _ => store
+                .capture_rich(text, html, rtf, source, false)
+                .map_err(|error| error.to_string())?,
+        };
         let mut status = format!(
             "{} {}",
             if outcome.inserted {
@@ -268,10 +293,36 @@ impl State {
         Ok(())
     }
 
-    /// F01/F36 (Windows, manual trigger): read the **real** OS clipboard's plain text through
-    /// Rune's public native clipboard API and store it through the same gated `auto_tag`/ADR-06
-    /// path as the demo capture. No Win32 FFI here: `clipboard_read_format` runs on Rune's shared
-    /// clipboard worker (which on Windows wraps `arboard`/`CF_UNICODETEXT`) and returns UTF-8.
+    /// Text-only capture: delegates to [`Self::capture_with_source_inner`] with no rich payload,
+    /// preserving the original `store.capture` path (untouched rich columns on dedup).
+    pub(crate) fn capture_text_with_source(
+        &mut self,
+        source: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        self.capture_with_source_inner(source, text, None, None)
+    }
+
+    /// Rich capture: same gate/auto-tag/ADR-06 path as [`Self::capture_text_with_source`], but stores
+    /// raw HTML/RTF payloads in the three columns via `WriteStore::capture_rich`. Callers must pass
+    /// already-decoded UTF-8 strings; a missing format is simply `None`.
+    pub(crate) fn capture_rich_text_with_source(
+        &mut self,
+        source: &str,
+        text: &str,
+        html: Option<&str>,
+        rtf: Option<&str>,
+    ) -> Result<(), String> {
+        self.capture_with_source_inner(source, text, html, rtf)
+    }
+
+    /// F01/F36 (Windows, manual trigger): read the **real** OS clipboard's plain text **and** raw
+    /// rich payloads through Rune's public native clipboard API and store them through the same
+    /// gated `auto_tag`/ADR-06 path as the demo capture. No Win32 FFI here:
+    /// `clipboard_read_format` runs on Rune's shared clipboard worker and returns UTF-8;
+    /// Windows maps `text/html` to CF_HTML (unpacked to a fragment) and `text/rtf` to the registered
+    /// `Rich Text Format` payload (raw bytes). RTF is read by the direct format API on purpose:
+    /// `Tx::read_clipboard`'s `content.rtf()` is always `None` on Windows.
     ///
     /// This is the synchronous "direct" API Rune documents for non-UI-thread callers; it waits on
     /// the worker (5 s timeout), so the intended trigger is a deliberate user action (toolbar /
@@ -279,14 +330,24 @@ impl State {
     /// from the main thread and pass the delivered text to `capture_text_with_source`.
     ///
     /// An empty read, invalid UTF-8, and empty text are non-error `last_action` statuses: clipboard
-    /// content from another app is untrusted input and an empty clipboard is not a failure. A
-    /// privacy rejection is already reported by `capture_text_with_source` through `last_action`.
+    /// content from another app is untrusted input and an empty clipboard is not a failure. The
+    /// two rich formats degrade gracefully: a missing format, non-UTF-8 bytes, or an empty payload
+    /// is simply stored as `None` without rejecting an otherwise valid plain-text capture. A
+    /// privacy rejection is reported by the shared gate through `last_action`.
+    ///
+    /// PRIVACY BLIND SPOT (deliberate, not broadened here): `capture_gate::evaluate` inspects only
+    /// the plain text. HTML/RTF payloads can carry content invisible to that decision. This path
+    /// keeps the release's text-only policy on purpose — widening the judgment to rich bodies
+    /// would change capture semantics and risk false positives. Store raw payloads; never render
+    /// them (ADR §8.4 whitelist renderer is not implemented).
     ///
     /// Reserved for the UI trigger reported to the main thread (toolbar button / hotkey); no
     /// production caller is wired in this change, which is why `dead_code` is allowed here.
     #[allow(dead_code)]
     pub(crate) fn capture_from_clipboard(&mut self) -> Result<(), String> {
         const PLAIN_TEXT_MIME: &str = "text/plain;charset=utf-8";
+        const HTML_MIME: &str = "text/html";
+        const RTF_MIME: &str = "text/rtf";
         let bytes = match rune::clipboard::clipboard_read_format(PLAIN_TEXT_MIME) {
             Some(bytes) => bytes,
             None => {
@@ -305,7 +366,11 @@ impl State {
             self.last_action = Some("clipboard capture: clipboard text is empty".into());
             return Ok(());
         }
-        self.capture_text_with_source("clipboard", &text)
+        // Rich formats are best-effort. A non-UTF-8 or empty payload degrades to `None` rather than
+        // discarding a valid plain-text capture; each direct read is independent of the others.
+        let html = read_rich_payload(HTML_MIME);
+        let rtf = read_rich_payload(RTF_MIME);
+        self.capture_rich_text_with_source("clipboard", &text, html.as_deref(), rtf.as_deref())
     }
 
     pub(crate) fn toggle_favorite_selected(&mut self) -> Result<(), String> {

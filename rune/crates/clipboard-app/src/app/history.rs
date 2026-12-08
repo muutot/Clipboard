@@ -19,8 +19,8 @@ use rune::TextEdit;
 use crate::cli::ImportFormat;
 use crate::{
     DraftEdit, HistoryFilterKind, MediaState, PAGE_SIZE, SEARCH_DEBOUNCE, SEARCH_HISTORY_LIMIT,
-    SettingsState, State, effective_tz_offset_minutes, filter_rows_by_tag, strings,
-    tokens::ThemePack,
+    SettingsState, State, effective_language, effective_tz_offset_minutes, filter_rows_by_tag,
+    strings, tokens::ThemePack,
 };
 
 /// Pure status line for an import, byte-for-byte the CLI's `format_import_report`
@@ -99,9 +99,11 @@ impl State {
         } else {
             inventory.search_entries()
         };
-        // F56: capture the persisted language before `config` moves into `Self`; `strings::get`
-        // treats `system`/unknown tags as English until OS-locale detection is wired in a later pass.
-        let language = config.general.language.clone();
+        // F56: resolve `system` to a concrete `zh-CN`/`en` tag at construction time: the OS UI
+        // language (GetUserDefaultUILanguage via clipboard-core) plus LANG/LC_* env overrides.
+        // Explicit tags are normalized to zh-CN/en (invalid → en); `strings::get` keeps its pure
+        // English fallback for unknown keys, so every view reads the resolved tag via `State::t`.
+        let language = effective_language(&config.general.language);
         let mut state = Self {
             config,
             config_source,
@@ -611,6 +613,8 @@ mod tests {
             resource_path: String::new(),
             has_html: false,
             has_rtf: false,
+            html_body: None,
+            rtf_body: None,
             metadata_json: Some(r#"{"files":[{"originalPath":"C:/Users/me/My Folder/"}]}"#.into()),
             size_bytes: 0,
         });

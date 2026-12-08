@@ -64,7 +64,10 @@
 ///
 /// - `zh`, `zh-CN` (any case/separator variant such as `zh_CN`) resolve to Chinese.
 /// - Every other tag — including `system` (the released default), `en`, empty or unknown values —
-///   resolves to English. This mirrors the released app's English fallback.
+///   resolves to English. This mirrors the released app's English fallback. `system` is resolved to
+///   a concrete `zh-CN`/`en` tag *before* it reaches here, at `State::new` via
+///   `crate::effective_language` (OS UI-language hint + env locale); keeping `get` pure makes its
+///   unit tests deterministic on any host.
 /// - An unknown `key` returns the key itself, so a missing entry is loud at the call site instead
 ///   of silently painting an empty label.
 ///

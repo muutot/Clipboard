@@ -144,6 +144,72 @@ fn effective_tz_offset_minutes() -> i64 {
     })
 }
 
+/// F56 follow-up: env keys that a user or CI can set to declare a locale. Windows native apps
+/// normally set none of these (the UI language comes from `GetUserDefaultUILanguage`, not from
+/// `LANG`), so on a stock Chinese Windows this probe legitimately finds nothing; see the FFI
+/// follow-up in the handoff report. Kept first so an explicit locale always wins over the default.
+const LANGUAGE_ENV_KEYS: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
+
+/// F56 follow-up: resolves the effective interface language from the configured value.
+///
+/// - An explicit tag is resolved by primary subtag: any `zh`/`zh-*` variant → `"zh-CN"`,
+///   `en`/`en-*` → `"en"`. The value is normalized (not passed through) so an unknown/invalid tag
+///   from a hand-edited config falls back to English, matching the three-option inventory select
+///   (`settings-inventory.json:394` = `system`/`zh-CN`/`en`).
+/// - `system` resolves to `"zh-CN"` when an env locale or the injected `detected` hint is Chinese,
+///   otherwise to `"en"`. Both `raw_env` and `detected` are parameters (not OS calls) so UTs are
+///   pure and the crate's `#![forbid(unsafe_code)]` stays intact. Production passes the OS hint
+///   from `clipboard_core::platform::ui_language_hint` and reads `LANG`/`LC_*` for CI overrides.
+/// - Comparison is ASCII case-insensitive on the primary subtag, so `LANG=zh_CN.UTF-8`,
+///   `LC_ALL=ZH-hans` and `LANG=EN_us` all resolve as expected. The first non-empty env key wins;
+///   when none is set the OS hint decides, and when that is also absent the result is English.
+fn effective_language_from(
+    configured: &str,
+    detected: Option<&str>,
+    raw_env: Option<&str>,
+) -> String {
+    let primary = |tag: &str| {
+        tag.split(['-', '_'])
+            .next()
+            .unwrap_or(tag)
+            .to_ascii_lowercase()
+    };
+    let configured = configured.trim();
+    if !configured.eq_ignore_ascii_case("system") {
+        return if primary(configured) == "zh" {
+            "zh-CN".to_owned()
+        } else {
+            // `en`, unknown and invalid values all fall back to English.
+            "en".to_owned()
+        };
+    }
+    if let Some(raw) = raw_env.filter(|raw| !raw.trim().is_empty()) {
+        return if primary(raw) == "zh" {
+            "zh-CN".to_owned()
+        } else {
+            "en".to_owned()
+        };
+    }
+    if detected.is_some_and(|hint| primary(hint) == "zh") {
+        "zh-CN".to_owned()
+    } else {
+        "en".to_owned()
+    }
+}
+
+/// Production entry point: first declared env locale, then the OS UI-language hint from
+/// `clipboard-core`'s safe wrapper (`GetUserDefaultUILanguage` on Windows), then English.
+fn effective_language(configured: &str) -> String {
+    let env = LANGUAGE_ENV_KEYS
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|raw| !raw.trim().is_empty()));
+    effective_language_from(
+        configured,
+        clipboard_core::platform::ui_language_hint(),
+        env.as_deref(),
+    )
+}
+
 /// F24: applies the active tag-chip filter to freshly queried rows. Exact, case-sensitive match
 /// mirrors the released `item_tags` `=` semantics; `None` keeps every row. Pure over its inputs so
 /// the filtering rule is unit-testable without a database or window.
@@ -224,8 +290,9 @@ struct State {
     config_source: String,
     data_root: String,
     /// F56: interface language tag from `config.general.language` (`system`, `zh-CN`, `en`, ...).
-    /// `strings::get` normalizes this to a dictionary language; `system` and unknown tags fall
-    /// back to English until a later pass wires OS-locale detection.
+    /// Stored as the *effective* tag at construction time: `system` is resolved once from the OS
+    /// locale hint / environment (see `effective_language_from`), so `strings::get` never has to
+    /// fall back to English for the released default. Explicit tags are preserved verbatim.
     language: String,
     // M1 main path.
     search: TextEdit,
@@ -406,4 +473,83 @@ impl HistoryFilterKind {
 
 fn main() {
     app::setup::run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_language_from;
+
+    /// Explicit configured tags are normalized to the dictionary tags; unknown/blank values from
+    /// a hand-edited config fall back to English regardless of the OS hint or env locale.
+    #[test]
+    fn effective_language_normalizes_explicit_configured_tags() {
+        for (configured, expected) in [
+            ("zh-CN", "zh-CN"),
+            ("zh", "zh-CN"),
+            ("ZH_hans", "zh-CN"),
+            ("en", "en"),
+            ("en-US", "en"),
+            ("fr", "en"),
+            ("", "en"),
+            ("nonsense/../../x", "en"),
+        ] {
+            // Even a Chinese OS hint + Chinese env must not override an explicit setting.
+            assert_eq!(
+                effective_language_from(configured, Some("zh"), Some("zh_CN.UTF-8")),
+                expected,
+                "configured={configured}"
+            );
+        }
+    }
+
+    /// `system` follows the OS hint when no env locale is set; an explicit env locale wins over
+    /// the OS hint; no hint at all falls back to English.
+    #[test]
+    fn effective_language_resolves_system_from_hint_and_env() {
+        assert_eq!(effective_language_from("system", Some("zh"), None), "zh-CN");
+        assert_eq!(
+            effective_language_from("system", Some("zh-CN"), None),
+            "zh-CN"
+        );
+        assert_eq!(effective_language_from("system", Some("en"), None), "en");
+        assert_eq!(effective_language_from("system", None, None), "en");
+        // Env overrides the OS hint and accepts separator/case variants.
+        assert_eq!(
+            effective_language_from("system", Some("en"), Some("zh_CN.UTF-8")),
+            "zh-CN"
+        );
+        assert_eq!(
+            effective_language_from("system", Some("zh"), Some("EN_us")),
+            "en"
+        );
+        assert_eq!(
+            effective_language_from("system", Some("zh"), Some("fr_FR")),
+            "en"
+        );
+        // Blank env is treated as absent and falls through to the OS hint.
+        assert_eq!(
+            effective_language_from("system", Some("zh"), Some("   ")),
+            "zh-CN"
+        );
+        // Whitespace/case around `system` itself still resolves.
+        assert_eq!(
+            effective_language_from(" SYSTEM ", Some("zh"), None),
+            "zh-CN"
+        );
+    }
+
+    /// The result always matches one of the two dictionary languages, so `State::language` can
+    /// never leave the 56-key i18n table's covered set.
+    #[test]
+    fn effective_language_system_returns_a_dictionary_language() {
+        for detected in [None, Some("zh"), Some("en"), Some("fr")] {
+            for env in [None, Some("zh-CN"), Some("en_US"), Some("fr_FR")] {
+                let resolved = effective_language_from("system", detected, env);
+                assert!(
+                    matches!(resolved.as_str(), "zh-CN" | "en"),
+                    "resolved={resolved}, detected={detected:?}, env={env:?}"
+                );
+            }
+        }
+    }
 }

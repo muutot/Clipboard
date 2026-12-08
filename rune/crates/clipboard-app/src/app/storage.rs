@@ -1,6 +1,6 @@
-//! Storage limits, direct-delete switch and read-only integrity checks.
+//! Storage limits, direct-delete switch, read-only integrity checks and preview-only repair.
 
-use clipboard_core::repair::{IntegrityDetail, check_integrity_file_with_detail};
+use clipboard_core::repair::{IntegrityDetail, RepairReport, check_integrity_file_with_detail};
 
 use crate::{DEFAULT_MAX_ITEM_COUNT, DEFAULT_RETENTION_DAYS, DIRECT_DELETE_KEY, State};
 
@@ -15,6 +15,17 @@ fn integrity_detail_summary(detail: &IntegrityDetail) -> String {
         detail.duplicate_hashes.distinct_hashes,
         detail.duplicate_hashes.rows,
         detail.malformed_metadata_json
+    )
+}
+
+/// Stable, human-readable summary of one preview repair pass. Pure so the app can pin the exact
+/// keys shown in the card without a damaged-database fixture; the SQL is covered by core UTs.
+fn repair_report_summary(report: &RepairReport) -> String {
+    format!(
+        "preview repair: orphan_tags_removed: {}, duplicate_rows_removed: {}, malformed_metadata_cleared: {}",
+        report.orphan_tags_removed,
+        report.duplicate_rows_removed,
+        report.malformed_metadata_cleared
     )
 }
 
@@ -157,6 +168,38 @@ impl State {
         self.last_action = Some(text.clone());
         Ok(text)
     }
+
+    /// F52 write side: conservative, preview-only repair of the database the check above inspects.
+    /// Calls [`clipboard_core::repair::repair_preview_database`] on `preview_database_path` only,
+    /// after the ADR-06 `ensure_writable` gate refuses the released (read-only) view. The helper
+    /// deletes orphan `item_tags`, collapses only fully-identical duplicate-hash rows, and clears
+    /// invalid `metadata_json` cells — all in one transaction, with no VACUUM and no FTS rebuild.
+    /// Success and error text are reported through `last_action`, the shared status surface.
+    pub(crate) fn repair_preview_database(&mut self) -> Result<RepairReport, String> {
+        // ADR-06 gate: the released database is never handed to the write helper, regardless of
+        // path. Mirror `apply_retention`: report the gate error through `last_action` before
+        // returning, so the settings card always shows why the repair did not run.
+        if let Err(error) = self.ensure_writable() {
+            let message = format!("preview repair failed: {error}");
+            self.last_action = Some(message.clone());
+            return Err(message);
+        }
+        let path = self.preview_database_path.clone();
+        let report = match clipboard_core::repair::repair_preview_database(&path) {
+            Ok(report) => report,
+            Err(error) => {
+                let message = format!("preview repair failed: {error}");
+                self.last_action = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let text = format!(
+            "repaired preview database only; released database is read-only under ADR-06\n{}",
+            repair_report_summary(&report)
+        );
+        self.last_action = Some(text);
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +209,71 @@ mod tests {
     use clipboard_core::repair::{DuplicateHashCounts, IntegrityDetail, OrphanTagCounts};
     use clipboard_core::{Paths, PreviewConfig};
     use rune::{Key, KeyEvent};
+
+    /// ADR-06 gate: the write-side repair refuses the released (read-only) view before the core
+    /// helper is ever called. No preview file is touched and the error is surfaced via last_action.
+    #[test]
+    fn repair_preview_database_refuses_the_released_database() {
+        let scratch = test_support::scratch("repair-read-only");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(!state.use_preview, "default view is the released database");
+
+        let error = state
+            .repair_preview_database()
+            .expect_err("must refuse to write the released view");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("preview repair failed:")),
+            "gate error is reported through last_action: {:?}",
+            state.last_action
+        );
+    }
+
+    /// F52 write side: in the preview view a healthy database reports zero removals and the stable
+    /// keys are surfaced through last_action.
+    #[test]
+    fn repair_preview_database_reports_zero_on_a_healthy_preview_database() {
+        let scratch = test_support::scratch("repair-preview-healthy");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.capture_test().expect("capture into preview");
+
+        let report = state
+            .repair_preview_database()
+            .expect("preview repair succeeds");
+        assert_eq!(report.orphan_tags_removed, 0);
+        assert_eq!(report.duplicate_rows_removed, 0);
+        assert_eq!(report.malformed_metadata_cleared, 0);
+        assert!(
+            state.last_action.as_deref().is_some_and(|text| text
+                .contains("preview repair: orphan_tags_removed: 0")
+                && text.contains("malformed_metadata_cleared: 0")),
+            "report keys are surfaced through last_action: {:?}",
+            state.last_action
+        );
+    }
+
+    /// The report formatter pins exact keys independent of any database fixture.
+    #[test]
+    fn repair_report_summary_uses_stable_keys() {
+        let report = clipboard_core::repair::RepairReport {
+            orphan_tags_removed: 2,
+            duplicate_rows_removed: 1,
+            malformed_metadata_cleared: 3,
+        };
+        assert_eq!(
+            super::repair_report_summary(&report),
+            "preview repair: orphan_tags_removed: 2, duplicate_rows_removed: 1, malformed_metadata_cleared: 3"
+        );
+    }
 
     /// F27 (USER_GUIDE:121): with the direct-delete switch on in the writable preview store,
     /// Delete hard-deletes (skips the recycle bin) for both the single-row and the batch path.

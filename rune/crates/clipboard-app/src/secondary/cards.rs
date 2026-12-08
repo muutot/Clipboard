@@ -214,20 +214,22 @@ pub(super) fn direct_delete_card(state: &State, palette: Palette) -> El {
     )
 }
 
-/// F52 Storage Maintenance action card. This is a **read-only check**, not a repair: it opens the
-/// preview database with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and runs
-/// `PRAGMA integrity_check`. It never writes, VACUUMs, quarantines, or rebuilds anything — the
-/// write-side repair belongs to the released app's platform layer, not to this preview build.
-/// Feedback reuses `State::last_action`, the shared status surface also used by the main window.
+/// F52 Storage Maintenance action card. The **check** button is read-only: it opens the preview
+/// database with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and runs `PRAGMA integrity_check`.
+/// F52 write side adds a **repair** button: it calls `State::repair_preview_database`, which passes
+/// the ADR-06 `ensure_writable` gate and runs the core's conservative preview-only SQL cleanup
+/// (orphan tags, fully-identical duplicate rows, malformed `metadata_json`) in one transaction.
+/// Neither button VACUUMs, rebuilds an FTS index or writes the released database. Feedback reuses
+/// `State::last_action`, the shared status surface also used by the main window.
 pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
     setting_card_with(
         "integrity-check",
         info_card_parts(
             "Check preview database integrity",
-            "Read-only check of the preview database only — no repair, no VACUUM, no \\
-             index rebuild. The released database is read-only under ADR-06; write-side \\
-             repair belongs to the released app's platform layer and is not available \\
-             here.",
+            "The check button is read-only (no VACUUM, no index rebuild). The repair button writes \\
+             only the preview database under ADR-06: it deletes orphan tag associations, collapses \\
+             fully-identical duplicate-hash rows and clears invalid metadata_json — never the \\
+             released database. Neither button rebuilds an FTS index.",
             palette,
         )
         .key("integrity-check-body")
@@ -239,6 +241,17 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
             |state: &mut crate::State| {
                 // Errors and ok/problem text are both reported through `last_action`.
                 let _ = state.run_integrity_check();
+            },
+            false,
+        ))
+        .child(small_button(
+            "integrity-repair",
+            "Repair preview database",
+            palette,
+            |state: &mut crate::State| {
+                // Errors and the report counts are reported through `last_action` by
+                // `repair_preview_database` itself.
+                let _ = state.repair_preview_database();
             },
             false,
         ))

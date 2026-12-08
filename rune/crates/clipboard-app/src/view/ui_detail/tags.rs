@@ -80,6 +80,8 @@ mod tests {
             resource_path: String::new(),
             has_html: false,
             has_rtf: false,
+            html_body: None,
+            rtf_body: None,
             metadata_json: metadata.map(str::to_owned),
             size_bytes: 4,
         }
