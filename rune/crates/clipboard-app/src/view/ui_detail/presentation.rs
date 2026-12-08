@@ -9,7 +9,8 @@ use clipboard_core::content::{
 };
 use clipboard_core::history::HistoryDetail;
 use rune::tok::type_;
-use rune::{El, Span, Tx, col, el, row, text};
+use rune::{El, Span, Tx, col, edit_access, el, row, text};
+use rune_kit::{CodeEditor, Kit};
 
 use super::files::file_list;
 use super::find::match_ranges;
@@ -93,7 +94,7 @@ pub(super) fn presentation(
     let query = &state.detail_find.text;
     match kind {
         ContentType::Markdown => markdown_el(&detail.text, dark).key("m5-markdown"),
-        ContentType::Code => code_view(detail, dark, palette),
+        ContentType::Code => code_view(state, detail, dark, palette),
         ContentType::Html => col()
             .key("m5-html-plain")
             .w_full()
@@ -155,6 +156,10 @@ pub(super) fn presentation(
 pub(super) const CODE_THEME_KEY: &str = "m5-code-theme";
 pub(super) const CODE_LANGUAGE_KEY: &str = "m5-code-language";
 pub(super) const CODE_WRAP_KEY: &str = "m5-code-wrap";
+/// F17 code-edit entry in the code preview control row, pinned by a unit test.
+pub(super) const CODE_EDIT_KEY: &str = "m5-code-edit";
+/// F17 in-place code editor (pinned `rune-kit::CodeEditor` bound to `detail_draft`).
+pub(super) const CODE_EDITOR_KEY: &str = "m5-code-editor";
 
 /// Effective highlight language: a manual override wins; `Auto` keeps the conservative
 /// `language_hint` guess. Pure apart from reading the view-local index, so the UI label and the
@@ -193,22 +198,38 @@ fn code_control(
         .on_press_tx_any(action)
 }
 
-/// F17 code preview: a control row (theme / language / wrap) above the highlighted body.
+/// Pure gate for the `m5-code-edit` entry: mounted only while not editing, on the writable
+/// preview store, with a loaded detail. Kept pure (no Rune runtime) so all four conditions are
+/// directly unit-testable; the ADR-06 read-only database never offers an edit it cannot save.
+fn code_edit_visible(state: &State) -> bool {
+    state.detail_draft.active_id().is_none() && state.use_preview && state.detail.is_some()
+}
+
+/// F17 code preview + in-place editing.
+///
+/// Read-only controls (theme / language / wrap) sit above the highlighted body; the code body is
+/// plain `rich(code, spans)` so no editor is mounted while previewing. While `detail_draft` is
+/// active the body is replaced by a pinned `rune-kit::CodeEditor` bound to that same draft.
+/// `m5-code-edit` mounts only on the writable preview store with a loaded detail; it and the
+/// Save/Cancel actions call the F28 methods (`begin_detail_edit`/`save_detail_edit`/
+/// `cancel_detail_edit`), so Ctrl+S (`input.rs:669-691`) saves the code draft automatically.
 ///
 /// - `m5-code-theme` cycles three real rune-kit `SyntaxTheme` palettes (`CodeTheme`).
 /// - `m5-code-language` cycles `CODE_LANGUAGES`, overriding the `language_hint` guess.
 /// - `m5-code-wrap` toggles soft wrap; off puts `nowrap` rich text in a `scroll_x` viewport so
-///   long lines scroll sideways instead of being clipped.
+///   long lines scroll sideways instead of being clipped. The edit-mode `CodeEditor` follows the
+///   same wrap flag.
 ///
 /// Every press is a normal (non-`live_only`) commit, so Rune rebuilds the view with the new state
 /// on the next frame — the same mechanism `tabs.rs::detail_tab_bar` uses.
-fn code_view(detail: &HistoryDetail, dark: bool, palette: Palette) -> El {
+fn code_view(state: &State, detail: &HistoryDetail, dark: bool, palette: Palette) -> El {
     sync_code_controls(detail);
     let theme = code_theme();
     let language_index = code_language_index();
     let wrap = code_wrap();
 
-    let controls = row()
+    let editing = state.detail_draft.active_id().is_some();
+    let mut controls = row()
         .key("m5-code-controls")
         .w_full()
         .min_w(0.0)
@@ -240,21 +261,43 @@ fn code_view(detail: &HistoryDetail, dark: bool, palette: Palette) -> El {
             },
         ));
 
+    // F17 code-edit entry: same gate and callback as `editors.rs::detail_editor` (F28). Mounted
+    // only while not editing, on the writable preview store, with a loaded detail — the released
+    // (read-only) database never offers an edit it cannot save (ADR-06).
+    if code_edit_visible(state) {
+        controls = controls.child(action_button(
+            CODE_EDIT_KEY,
+            state.t("card.edit"),
+            palette,
+            |state: &mut State, _tx| {
+                if let Err(error) = state.begin_detail_edit() {
+                    state.last_action = Some(format!("edit failed: {error}"));
+                }
+            },
+        ));
+    }
+
     let language = code_effective_language(&detail.text, language_index);
-    let body = code_el_themed(&detail.text, language, dark, theme).key("m5-code");
-    let preview = if wrap {
-        col()
-            .key("m5-code-body")
-            .w_full()
-            .min_w(0.0)
-            .child(body.wrap())
+    // While editing, the code body becomes the CodeEditor bound to `detail_draft`. Outside editing
+    // it is the byte-for-byte unchanged plain `rich` code preview.
+    let body = if editing {
+        code_editor_el(state, palette, language, dark, theme, wrap)
     } else {
-        col()
-            .key("m5-code-body")
-            .w_full()
-            .min_w(0.0)
-            .scroll_x()
-            .child(body.nowrap())
+        let rich = code_el_themed(&detail.text, language, dark, theme).key("m5-code");
+        if wrap {
+            col()
+                .key("m5-code-body")
+                .w_full()
+                .min_w(0.0)
+                .child(rich.wrap())
+        } else {
+            col()
+                .key("m5-code-body")
+                .w_full()
+                .min_w(0.0)
+                .scroll_x()
+                .child(rich.nowrap())
+        }
     };
 
     col()
@@ -263,7 +306,60 @@ fn code_view(detail: &HistoryDetail, dark: bool, palette: Palette) -> El {
         .min_w(0.0)
         .gap(6.0)
         .child(controls)
-        .child(preview)
+        .child(body)
+}
+
+/// The edit-mode body: a pinned `rune-kit::CodeEditor` bound to the State-owned `detail_draft`
+/// (`on_edit` + `edit_access`), plus the F28 Save/Cancel actions. Reuses the same language,
+/// `SyntaxTheme` and wrap flag as the preview so the editor never disagrees with the control row.
+/// Zero new State fields: `detail_draft` already carries the full body text and target id.
+fn code_editor_el(
+    state: &State,
+    palette: Palette,
+    language: Option<&str>,
+    dark: bool,
+    theme: CodeTheme,
+    wrap: bool,
+) -> El {
+    let kit = Kit::neutral(dark);
+    let mut editor = CodeEditor::new(&state.detail_draft.editor)
+        .label("Edit code")
+        .height(160.0)
+        .wrap(wrap)
+        .on_edit(edit_access(|state: &mut State| {
+            state.detail_draft.editor_mut()
+        }));
+    if let Some(language) = language {
+        editor = editor.language(language);
+    }
+    col()
+        .key(CODE_EDITOR_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(editor.syntax_theme(theme.syntax_theme(dark)).build(&kit))
+        .child(
+            row()
+                .key("m5-code-editor-actions")
+                .w_full()
+                .gap(6.0)
+                .child(action_button(
+                    "m5-code-editor-save",
+                    state.t("edit.save"),
+                    palette,
+                    |state: &mut State, _tx| {
+                        if let Err(error) = state.save_detail_edit() {
+                            state.last_action = Some(format!("edit failed: {error}"));
+                        }
+                    },
+                ))
+                .child(action_button(
+                    "m5-code-editor-cancel",
+                    state.t("confirm.cancel"),
+                    palette,
+                    |state: &mut State, _tx| state.cancel_detail_edit(),
+                )),
+        )
 }
 
 /// Plain detail text. With a non-empty find query, `rune::Span` decorations paint every
@@ -681,16 +777,23 @@ mod tests {
         assert_eq!(CODE_THEME_KEY, "m5-code-theme");
         assert_eq!(CODE_LANGUAGE_KEY, "m5-code-language");
         assert_eq!(CODE_WRAP_KEY, "m5-code-wrap");
+        assert_eq!(CODE_EDIT_KEY, "m5-code-edit");
+        assert_eq!(CODE_EDITOR_KEY, "m5-code-editor");
         for other in [
             "m5-code",
             "m5-code-controls",
             "m5-code-body",
             "m5-code-preview",
+            "m5-code-editor-actions",
+            "m5-code-editor-save",
+            "m5-code-editor-cancel",
             "m5-markdown",
         ] {
             assert_ne!(CODE_THEME_KEY, other);
             assert_ne!(CODE_LANGUAGE_KEY, other);
             assert_ne!(CODE_WRAP_KEY, other);
+            assert_ne!(CODE_EDIT_KEY, other);
+            assert_ne!(CODE_EDITOR_KEY, other);
         }
     }
 
@@ -768,7 +871,7 @@ mod tests {
         fn root(state: &State, cx: &mut Cx<State>) -> El {
             let palette = state.palette(cx.system_dark());
             let detail = state.detail.as_ref().expect("fixture detail");
-            code_view(detail, cx.system_dark(), palette)
+            code_view(state, detail, cx.system_dark(), palette)
         }
 
         let source = "fn main() { let x = 1; }";
@@ -819,5 +922,98 @@ mod tests {
     fn code_preview_controls_mount_and_fit_520_and_720() {
         assert_code_view_at_width(520.0);
         assert_code_view_at_width(720.0);
+    }
+
+    // ---- F17 code editing ------------------------------------------------------------------
+
+    #[test]
+    fn code_edit_entry_gate_covers_all_four_conditions() {
+        let mut state = crate::State::placeholder_init();
+        // No detail, or the read-only released database: no entry.
+        assert!(!code_edit_visible(&state), "no detail → hidden");
+        state.detail = Some(code_detail("fn main() {}", "edit", 0));
+        assert!(
+            !code_edit_visible(&state),
+            "released DB is read-only → hidden"
+        );
+        state.use_preview = true;
+        assert!(code_edit_visible(&state), "writable + detail → shown");
+        // While a draft is active the entry is replaced by the editor + Save/Cancel.
+        state.detail_draft.begin("id", "fn main() {}", false);
+        assert!(!code_edit_visible(&state), "editing → entry hidden");
+    }
+
+    /// Frame `code_view` headlessly in edit mode (an active `detail_draft`) at 520 pt and 720 pt.
+    /// Prove the real `CodeEditor` tree mounts once under `m5-code-editor`, the Save/Cancel actions
+    /// mount as buttons, no `m5-code-edit` entry leaks into edit mode, and every control stays
+    /// within the window. Both wrap values are exercised because the editor follows the same flag.
+    fn assert_code_edit_view_at_width(width: f32) {
+        use rune::{Cx, Env, Runtime};
+
+        fn root(state: &State, cx: &mut Cx<State>) -> El {
+            let palette = state.palette(cx.system_dark());
+            let detail = state.detail.as_ref().expect("fixture detail");
+            code_view(state, detail, cx.system_dark(), palette)
+        }
+
+        let source = "fn main() {\n    let x = 1;\n}";
+        let detail = code_detail(source, "edit-fixture", 0);
+        for wrap in [true, false] {
+            CODE_WRAP.set(wrap);
+            let mut state = crate::State::placeholder_init();
+            state.detail = Some(detail.clone());
+            state.use_preview = true;
+            // Begin through the real F28 path so the draft carries the full body text.
+            state.detail_draft.begin("edit-id", source, false);
+            let mut runtime = Runtime::new(state, root, (width, 700.0), Env::new(true, 1.0));
+            for _ in 0..2 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let elements = runtime.elements();
+
+            let editor = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(CODE_EDITOR_KEY))
+                .collect::<Vec<_>>();
+            assert_eq!(editor.len(), 1, "m5-code-editor mounts once at {width}pt");
+            // Pinned rune-kit CodeEditor exposes real inner nodes (gutter + code pane).
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("code-pane")),
+                "rune-kit CodeEditor tree (code-pane) must mount in edit mode"
+            );
+            for key in ["m5-code-editor-save", "m5-code-editor-cancel"] {
+                let found = elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .collect::<Vec<_>>();
+                assert_eq!(found.len(), 1, "{key} mounts once at {width}pt");
+                assert_eq!(found[0].role, "button");
+                assert!(
+                    found[0].rect[0] >= 0.0 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found[0].rect
+                );
+            }
+            assert!(
+                !elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(CODE_EDIT_KEY)),
+                "m5-code-edit entry must not leak into edit mode at {width}pt"
+            );
+            assert!(
+                editor[0].rect[0] >= 0.0 && editor[0].rect[0] + editor[0].rect[2] <= width + 0.5,
+                "m5-code-editor overflows the {width}pt window: {:?}",
+                editor[0].rect
+            );
+        }
+        CODE_WRAP.set(true);
+    }
+
+    #[test]
+    fn code_editor_mounts_and_fits_520_and_720() {
+        assert_code_edit_view_at_width(520.0);
+        assert_code_edit_view_at_width(720.0);
     }
 }
