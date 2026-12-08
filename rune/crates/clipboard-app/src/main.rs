@@ -446,6 +446,10 @@ pub struct MediaState {
     pub image_cache: Option<ImageCache>,
     pub image_waker: Option<Waker>,
     pub preview_image: Option<Image>,
+    /// F18 Step ④: a high-resolution image handle held only while the fullscreen overlay is
+    /// open. The cache keeps only `Weak` references, so dropping this handle releases the decoded
+    /// mip pixels; `preview_image` (320pt) keeps serving detail and the fullscreen gate.
+    pub fullscreen_image: Option<Image>,
     pub image_status: Option<String>,
     pub files: Vec<clipboard_core::file_entries::FileEntry>,
 }

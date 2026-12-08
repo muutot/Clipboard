@@ -412,6 +412,10 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> 
         Key::Escape => {
             if state.image_fullscreen && state.media.preview_image.is_some() {
                 state.image_fullscreen = false;
+                // F18 Step ④: this window-level bypass writes the flag directly instead of
+                // calling `close_image_fullscreen`, so it must explicitly drop the hi-res handle
+                // or the decoded mip pixels stay resident until the next selection change.
+                state.clear_fullscreen_image();
             } else if state.detail_open {
                 state.close_detail();
             } else if !state.selected_ids.is_empty() {
@@ -781,6 +785,29 @@ mod tests {
 
         // Layer 4 would call tx.close_window(); just assert the key is still claimed.
         assert!(on_key(&mut state, &escape(), &mut tx));
+    }
+
+    /// F18 Step ④: the window-level Escape bypass writes `image_fullscreen = false` directly
+    /// instead of going through `close_image_fullscreen`, so it must explicitly drop the hi-res
+    /// handle. Without the clear, the decoded mip pixels would stay resident until the next
+    /// selection change.
+    #[test]
+    fn escape_fullscreen_bypass_drops_hires_handle() {
+        let mut state = State::placeholder_init();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        state.media.preview_image = Some(cache.rgba(1, 1, vec![255u8; 4]));
+        state.media.fullscreen_image = Some(cache.rgba(2, 2, vec![255u8; 16]));
+        state.image_fullscreen = true;
+        let mut tx = rune::Tx::default();
+
+        assert!(on_key(&mut state, &KeyEvent::from(Key::Escape), &mut tx));
+        assert!(!state.image_fullscreen, "bypass clears the flag");
+        assert!(
+            state.media.fullscreen_image.is_none(),
+            "bypass must drop the hi-res handle (otherwise resident)"
+        );
+        // The thumbnail that services the gate/detail stays intact.
+        assert!(state.media.preview_image.is_some());
     }
 
     /// Builds a KeyEvent the way Rune's input layer does: `Command(c)` carries the Ctrl/Cmd

@@ -216,6 +216,17 @@ fn image_pan_drag(state: &mut State, drag: &mut rune::Drag, _tx: &mut Tx) {
     }
 }
 
+/// F18 Step ④: pick the handle the fullscreen overlay draws. A ready hi-res handle wins; a
+/// pending (worker not finished) or absent hi-res handle falls back to the 320pt thumbnail so the
+/// overlay never shows an empty frame during the big decode. Pure so the priority/ready gate is
+/// unit-testable with 1×1 stubs without a real file or env var.
+fn pick_fullscreen_image<'a>(
+    hires: Option<&'a rune::Image>,
+    preview: Option<&'a rune::Image>,
+) -> Option<&'a rune::Image> {
+    hires.filter(|image| image.is_ready()).or(preview)
+}
+
 /// Callback for the fullscreen Close button: idempotent, mirrors `close_detail`'s flag-only
 /// semantics so the overlay's `on_escape`, the modal dismissal and the window-level Escape
 /// guard can all call the same state transition without ordering hazards. Step ② resets zoom to
@@ -226,6 +237,10 @@ fn close_image_fullscreen(state: &mut State) {
     state.image_fullscreen = false;
     state.image_zoom = 1.0;
     state.image_pan = (0.0, 0.0);
+    // F18 Step ④: every close routed through here must drop the hi-res handle. The cache holds
+    // only Weak references, so this releases the decoded mip pixels; the overlay's on_escape,
+    // modal dismissal and the Close button all land here.
+    state.clear_fullscreen_image();
 }
 
 fn image_fullscreen_close_click(state: &mut State, _: &mut Tx) {
@@ -261,6 +276,17 @@ fn image_zoom_reset_click(state: &mut State, _: &mut Tx) {
 /// guard resets zoom and pan on each fresh open.
 fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
     let (window_w, window_h) = cx.window_size();
+    // F18 Step ④: capture the owned inputs for the hi-res decode outside the `on_mount` closure
+    // (which must be `'static` and cannot borrow `cx`). Window size is in points; `env().scale`
+    // is device pixels per point; both feed `fullscreen_size_pt` to lock a 1920 px budget.
+    let scale = cx.env().scale;
+    let headless = std::env::var_os(IMAGE_FULLSCREEN_HEADLESS_ENV).is_some();
+    let replay = std::env::var_os(IMAGE_FULLSCREEN_REPLAY_ENV).is_some();
+    let hires_path = state
+        .detail
+        .as_ref()
+        .map(|detail| detail.resource_path.clone())
+        .unwrap_or_default();
     // Reserve margins so the pinned panel stays on-window at both the 520pt fixture and 730pt
     // released widths. `min` keeps the 520 case sane; `max` avoids a zero-size panel.
     let panel_w = (window_w - 48.0).max(120.0);
@@ -278,9 +304,14 @@ fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>)
         // (0, 0) pan. `on_mount` fires once per mount (not on rebuild/resize) and runs before
         // draw, so a zoom/pan change from a button, wheel or drag never gets clobbered — only an
         // unmount→remount cycle does.
-        .on_mount(|state: &mut State, _tx: &mut Tx| {
+        // F18 Step ④: this is also the single load trigger — `on_mount` has the captured window
+        // size (points) + env scale and fires exactly once per fresh open, so no preload is paid
+        // on selection. Headless frames skip the real file decode unless replay is explicitly set.
+        .on_mount(move |state: &mut State, _tx: &mut Tx| {
             state.image_zoom = 1.0;
             state.image_pan = (0.0, 0.0);
+            let short_side = window_w.min(window_h);
+            state.load_fullscreen_image(&hires_path, short_side, scale, headless, replay);
         })
         .hit()
         .child(
@@ -305,46 +336,54 @@ fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>)
                         .font(rune::tok::type_::TITLE)
                         .color(palette.text_primary),
                 )
-                .child(match &state.media.preview_image {
-                    // Reuse the handle; Fit letterboxes the whole thumbnail without cropping.
-                    // The unscaled viewport clips the magnified image so it never paints over the
-                    // title/controls; the wheel handler zooms one 0.25 step per scroll event and
-                    // returns true to consume it (no scroll view sits behind this overlay).
-                    Some(image) => el()
-                        .key("m1-image-fullscreen-viewport")
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .clip_soft(0.0)
-                        .on_wheel(|state: &mut State, event: rune::WheelEvent, _tx: &mut Tx| {
-                            state.image_zoom = wheel_image_zoom(state.image_zoom, event.dy);
-                            true
-                        })
-                        .child({
-                            let pan = state.image_pan;
-                            el().key("m1-image-fullscreen-image")
-                                .w_full()
-                                .h_full()
-                                .radius(6.0)
-                                .role("img")
-                                .label("Fullscreen image preview")
-                                .fill(palette.card_bg)
-                                .scale(zoom)
-                                .origin(0.5, 0.5)
-                                // Step ③: pan in window points. `El::offset` shifts the drawn
-                                // image (and hit rect) without moving siblings; the unscaled
-                                // viewport above still clips it. See `image_pan_drag` for math.
-                                .offset(pan.0, pan.1)
-                                .hit()
-                                .cursor(rune::Cursor::Grab)
-                                .on_drag(image_pan_drag)
-                                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
-                        }),
-                    None => text("no image loaded")
-                        .key("m1-image-fullscreen-empty")
-                        .color(palette.text_muted)
-                        .wrap(),
-                })
+                // F18 Step ④: prefer the hi-res handle once its worker finished decoding;
+                // until then keep the 320pt thumbnail so the overlay never shows an empty frame.
+                // Both handles coexist in cache because their keys include `max_px`.
+                .child(
+                    match pick_fullscreen_image(
+                        state.media.fullscreen_image.as_ref(),
+                        state.media.preview_image.as_ref(),
+                    ) {
+                        // Reuse the handle; Fit letterboxes the whole image without cropping.
+                        // The unscaled viewport clips the magnified image so it never paints over the
+                        // title/controls; the wheel handler zooms one 0.25 step per scroll event and
+                        // returns true to consume it (no scroll view sits behind this overlay).
+                        Some(image) => el()
+                            .key("m1-image-fullscreen-viewport")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .clip_soft(0.0)
+                            .on_wheel(|state: &mut State, event: rune::WheelEvent, _tx: &mut Tx| {
+                                state.image_zoom = wheel_image_zoom(state.image_zoom, event.dy);
+                                true
+                            })
+                            .child({
+                                let pan = state.image_pan;
+                                el().key("m1-image-fullscreen-image")
+                                    .w_full()
+                                    .h_full()
+                                    .radius(6.0)
+                                    .role("img")
+                                    .label("Fullscreen image preview")
+                                    .fill(palette.card_bg)
+                                    .scale(zoom)
+                                    .origin(0.5, 0.5)
+                                    // Step ③: pan in window points. `El::offset` shifts the drawn
+                                    // image (and hit rect) without moving siblings; the unscaled
+                                    // viewport above still clips it. See `image_pan_drag` for math.
+                                    .offset(pan.0, pan.1)
+                                    .hit()
+                                    .cursor(rune::Cursor::Grab)
+                                    .on_drag(image_pan_drag)
+                                    .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                            }),
+                        None => text("no image loaded")
+                            .key("m1-image-fullscreen-empty")
+                            .color(palette.text_muted)
+                            .wrap(),
+                    },
+                )
                 .child(
                     row()
                         .key("m1-image-fullscreen-controls")
@@ -639,8 +678,9 @@ mod tests {
     use super::{
         IMAGE_PAN_LIMIT, ONBOARDING_STEPS, ROW_HEIGHT_BASE, clamp_image_pan,
         clamp_image_pan_component, clamp_image_zoom, close_image_fullscreen, image_fullscreen_gate,
-        image_zoom_reset_click, onboarding_gate, pan_from_drag, row_line_height, short_data_root,
-        sized, stepped_image_zoom, virtual_row_height, wheel_image_zoom,
+        image_zoom_reset_click, onboarding_gate, pan_from_drag, pick_fullscreen_image,
+        row_line_height, short_data_root, sized, stepped_image_zoom, virtual_row_height,
+        wheel_image_zoom,
     };
     use crate::app::settings_state::ONBOARDING_STEP_COUNT;
     use crate::tokens::NumberTokens;
@@ -921,9 +961,16 @@ mod tests {
 
         state.image_zoom = 2.0;
         state.image_pan = (200.0, 200.0);
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        state.media.fullscreen_image = Some(cache.rgba(1, 1, vec![255u8; 4]));
+        state.image_fullscreen = true;
         close_image_fullscreen(&mut state);
         assert_eq!(state.image_pan, (0.0, 0.0), "close clears pan");
         assert!(!state.image_fullscreen, "close clears the flag");
+        assert!(
+            state.media.fullscreen_image.is_none(),
+            "F18 Step ④: close drops the hi-res handle"
+        );
     }
 
     /// F18 Step ③: exercise the real `image_pan_drag` handler through Rune's own pointer dispatch
@@ -1094,6 +1141,102 @@ mod tests {
     fn image_zoom_controls_mount_at_520_and_730() {
         assert_zoom_controls_mount_at_width(520.0);
         assert_zoom_controls_mount_at_width(crate::DEFAULT_WIDTH);
+    }
+
+    /// F18 Step ④: the overlay must draw a ready hi-res handle, fall back to the thumbnail while
+    /// the big decode is pending or absent, and show nothing only when both are absent. The 1×1
+    /// `rgba` stubs are inline-ready; a `file_scaled` on a missing path is a pending handle.
+    #[test]
+    fn fullscreen_draw_prefers_ready_hires_and_falls_back_to_thumbnail() {
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let thumb = cache.rgba(1, 1, vec![255u8; 4]);
+        let hires = cache.rgba(2, 2, vec![255u8; 16]);
+        assert!(hires.is_ready() && thumb.is_ready());
+
+        // Ready hi-res wins over the thumbnail.
+        assert_eq!(
+            pick_fullscreen_image(Some(&hires), Some(&thumb)).map(|image| image.id()),
+            Some(hires.id())
+        );
+        // No hi-res handle: thumbnail used.
+        assert_eq!(
+            pick_fullscreen_image(None, Some(&thumb)).map(|image| image.id()),
+            Some(thumb.id())
+        );
+        // No thumbnail: hi-res still used.
+        assert_eq!(
+            pick_fullscreen_image(Some(&hires), None).map(|image| image.id()),
+            Some(hires.id())
+        );
+        // Neither: empty state.
+        assert!(pick_fullscreen_image(None, None).is_none());
+
+        // A pending hi-res handle (missing file, worker never wakes) must NOT mask a ready
+        // thumbnail — otherwise the overlay would flash empty during the big decode.
+        let pending = cache.file_scaled(
+            std::path::Path::new("C:/definitely/not/a/real/image.png"),
+            1920.0,
+            1.0,
+        );
+        assert!(!pending.is_ready(), "missing file stays pending headlessly");
+        assert_eq!(
+            pick_fullscreen_image(Some(&pending), Some(&thumb)).map(|image| image.id()),
+            Some(thumb.id()),
+            "pending hi-res must fall back to the ready thumbnail"
+        );
+    }
+
+    /// F18 Step ④: frame the actual overlay headlessly so `on_mount` runs the load path, and
+    /// assert its keys stay unique at both 520pt and 730pt — proving the new load wiring does not
+    /// destabilise the headless tree. `placeholder_init()` has no detail, so `hires_path` is empty
+    /// and `load_fullscreen_image` returns before touching Rune's decoder regardless of the env
+    /// gate; the headless gate itself is covered by the media.rs unit tests.
+    fn assert_hires_overlay_tree_stable_at_width(width: f32) {
+        use crate::DEFAULT_HEIGHT;
+
+        fn overlay_view(state: &crate::State, cx: &mut rune::Cx<crate::State>) -> rune::El {
+            let palette = state.palette(cx.system_dark());
+            super::image_fullscreen_overlay(state, palette, cx)
+        }
+
+        let mut state = crate::State::placeholder_init();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        state.media.preview_image = Some(cache.rgba(1, 1, vec![255u8; 4]));
+        let mut runtime = Runtime::new(
+            state,
+            overlay_view,
+            (width, DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "m1-image-fullscreen-image",
+            "m1-image-fullscreen-viewport",
+            "m1-image-fullscreen-controls",
+        ] {
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .count(),
+                1,
+                "hi-res overlay key {key} must stay unique at {width}pt"
+            );
+        }
+        // `placeholder_init()` has no detail -> empty hires_path -> no hi-res decode.
+        assert!(
+            runtime.state.media.fullscreen_image.is_none(),
+            "headless on_mount must not load a real hi-res decode at {width}pt"
+        );
+    }
+
+    #[test]
+    fn hires_overlay_tree_stable_at_520_and_730() {
+        assert_hires_overlay_tree_stable_at_width(520.0);
+        assert_hires_overlay_tree_stable_at_width(crate::DEFAULT_WIDTH);
     }
 
     /// F18 Step ①: the pinned panel width mirrors `onboarding_overlay`'s clamp and must stay

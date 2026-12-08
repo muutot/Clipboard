@@ -200,6 +200,7 @@ impl State {
                 image_cache: None,
                 image_waker: None,
                 preview_image: None,
+                fullscreen_image: None,
                 image_status: None,
                 files: Vec::new(),
             },

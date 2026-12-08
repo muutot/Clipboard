@@ -13,6 +13,26 @@ type OcrSlot = Arc<Mutex<Option<OcrResult>>>;
 /// Everything the worker needs, owned so it can outlive the borrow on `State`.
 type OcrJob = (String, Waker, OcrSlot);
 
+/// F18 Step ④: target longest-side points for the fullscreen high-resolution decode.
+///
+/// Rune's `file_scaled` computes `max_px = ceil(size_pt * scale)` (pinned `cache.rs:347` /
+/// `decode.rs:180-190`), so passing a raw `1920` would become 2880/3840 physical pixels at
+/// 150%/200% DPI and multiply memory. Dividing the 1920-pixel budget by `scale` locks the
+/// physical resolution at 1920 px regardless of DPI. `min` also avoids decoding past a window
+/// whose short side is already smaller than the budget.
+fn fullscreen_size_pt(short_side_pt: f32, scale: f32) -> f32 {
+    if !short_side_pt.is_finite() || short_side_pt <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return 1920.0; // fallback: scale=1 gives the 1920 px budget
+    }
+    short_side_pt.min(1920.0 / scale).max(1.0)
+}
+
+/// F18 Step ④: headless frames must not decode a real file; an explicit replay switch opts in.
+/// Mirrors `view::image_fullscreen_gate`'s `replay || !headless` shape.
+fn should_load_hires(headless: bool, replay: bool) -> bool {
+    replay || !headless
+}
+
 impl State {
     /// Called once with the event-loop waker. Keep it until an image row is actually selected;
     /// building `ImageCache` here would spawn its worker even for a text-only session.
@@ -22,6 +42,10 @@ impl State {
 
     pub(crate) fn load_image_preview(&mut self, path: &str, scale: f32) {
         self.media.preview_image = None;
+        // F18 Step ④: any new preview load means the previous selection's hi-res handle is stale.
+        // This covers image→image selection switches, which do not pass through
+        // `clear_image_preview`; without it the old decode would stay resident after a switch.
+        self.media.fullscreen_image = None;
         if path.is_empty() {
             self.media.image_status = Some("image has no resource path".into());
             return;
@@ -67,11 +91,56 @@ impl State {
     /// path that does not go through `refresh_image_preview` (filter change, delete, DB toggle).
     pub(crate) fn clear_image_preview(&mut self) {
         self.media.preview_image = None;
+        // F18 Step ④: the hi-res handle belongs to the current selection/fullscreen session.
+        // Filter/delete/DB-toggle paths that clear media must drop it too, or it becomes resident.
+        self.media.fullscreen_image = None;
         self.media.image_status = None;
         self.media.image_cache = None;
         // F37: an OCR result belongs to one selection. Clearing the media preview on a selection
         // change must also discard a stale result (the OCR tab reads the shared slot verbatim).
         self.clear_ocr();
+    }
+
+    /// F18 Step ④: load the high-resolution fullscreen handle on demand (only when the overlay
+    /// mounts). `short_side_pt` is the window's short side in points and `scale` the device
+    /// pixels per point; `fullscreen_size_pt` converts them into a DPI-independent 1920 px budget.
+    /// Headless frames do not decode unless `replay` is set. The old handle is dropped first so a
+    /// stale decode cannot survive a re-open or a selection change.
+    pub(crate) fn load_fullscreen_image(
+        &mut self,
+        path: &str,
+        short_side_pt: f32,
+        scale: f32,
+        headless: bool,
+        replay: bool,
+    ) {
+        // Drop the previous handle before deciding whether to load: this isolates a re-open from
+        // a stale decode and frees the pixels even when the new path is empty or headless.
+        self.media.fullscreen_image = None;
+        if path.is_empty() || !should_load_hires(headless, replay) {
+            return;
+        }
+        if self.media.image_cache.is_none() {
+            let Some(waker) = self.media.image_waker.clone() else {
+                return;
+            };
+            self.media.image_cache = Some(ImageCache::new(waker));
+        }
+        let Some(cache) = &self.media.image_cache else {
+            return;
+        };
+        let size_pt = fullscreen_size_pt(short_side_pt, scale);
+        // Ordinary ≤8192 px sources need no `file_scaled_with_limits`; the key already includes
+        // `max_px`, so this coexists with the 320pt preview handle as an independent entry.
+        let image = cache.file_scaled(std::path::Path::new(path), size_pt, scale);
+        self.media.fullscreen_image = Some(image);
+    }
+
+    /// F18 Step ④: drop the high-resolution handle on every fullscreen close path. `ImageCache`
+    /// holds only `Weak` references, so the decoded mip pixels are released with the last handle;
+    /// the worker pool itself is process-global and outlives this call (existing behaviour).
+    pub(crate) fn clear_fullscreen_image(&mut self) {
+        self.media.fullscreen_image = None;
     }
 
     /// Clears the F37 OCR result slot and busy flag for the current selection. Called on every
@@ -168,7 +237,9 @@ mod tests {
 
     use clipboard_core::ocr::{OcrResult, OcrStatus};
 
-    use super::{ocr_failed_result, publish_ocr_result_with};
+    use super::{
+        fullscreen_size_pt, ocr_failed_result, publish_ocr_result_with, should_load_hires,
+    };
     use crate::State;
 
     /// A `Waker` is an `Arc<dyn Fn() + Send + Sync>`; a counting closure lets the publish test
@@ -229,5 +300,120 @@ mod tests {
         let result = result.as_ref().expect("slot must be written");
         assert_eq!(result.status, OcrStatus::Failed);
         assert_eq!(result.error_message.as_deref(), Some("stub error"));
+    }
+
+    /// F18 Step ④: `fullscreen_size_pt` locks the physical pixel budget at 1920 regardless of
+    /// DPI. Passing 1920 pt at 150%/200% would decode 2880/3840 px (18/32 MiB mip0); dividing by
+    /// `scale` keeps the budget at 1920 px. `min` avoids a huge decode for a small window, and the
+    /// `.max(1)` floor plus finite guards prevent a zero/NaN `max_px` from reaching Rune.
+    #[test]
+    fn fullscreen_size_pt_locks_1920_px_budget_across_dpi() {
+        // A short side smaller than the budget wins (no upscaling past the window).
+        assert_eq!(fullscreen_size_pt(800.0, 1.0), 800.0);
+        // DPI 100%: a 2400pt short side is capped to 1920 pt -> 1920 px.
+        assert_eq!(fullscreen_size_pt(2400.0, 1.0), 1920.0);
+        // DPI 150%: size_pt must drop to 1280 so ceil(1280 * 1.5) = 1920 px.
+        assert_eq!(fullscreen_size_pt(2400.0, 1.5), 1280.0);
+        assert_eq!((fullscreen_size_pt(2400.0, 1.5) * 1.5).ceil(), 1920.0);
+        // DPI 200%: size_pt = 960 -> 1920 px.
+        assert_eq!(fullscreen_size_pt(2400.0, 2.0), 960.0);
+        assert_eq!((fullscreen_size_pt(2400.0, 2.0) * 2.0).ceil(), 1920.0);
+        // A short side below the DPI-scaled budget still wins at high DPI (no upscale).
+        assert_eq!(fullscreen_size_pt(500.0, 2.0), 500.0);
+        // Floor at 1 pt for extreme scale; non-finite/non-positive inputs fall back to 1920 pt.
+        assert_eq!(fullscreen_size_pt(0.5, 5000.0), 1.0);
+        for (side, scale) in [
+            (f32::NAN, 1.0),
+            (-1.0, 1.0),
+            (0.0, 1.0),
+            (2400.0, f32::NAN),
+            (2400.0, 0.0),
+            (2400.0, -1.0),
+        ] {
+            assert_eq!(fullscreen_size_pt(side, scale), 1920.0);
+        }
+    }
+
+    /// F18 Step ④: the four headless × replay combinations mirror the overlay gate — only a
+    /// headless run without replay skips the real decode.
+    #[test]
+    fn should_load_hires_matches_headless_replay_truth_table() {
+        assert!(should_load_hires(false, false), "windowed: load");
+        assert!(should_load_hires(false, true), "windowed + replay: load");
+        assert!(!should_load_hires(true, false), "headless: skip decode");
+        assert!(should_load_hires(true, true), "headless replay: load");
+    }
+
+    /// F18 Step ④: `load_fullscreen_image` must not call Rune's `file_scaled` in headless mode —
+    /// a 1×1 stub cache proves the handle stays empty without decoding any path.
+    #[test]
+    fn load_fullscreen_image_respects_headless_gate_and_empty_path() {
+        let mut state = State::placeholder_init();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        state.media.preview_image = Some(cache.rgba(1, 1, vec![255u8; 4]));
+
+        // Headless without replay: even a non-empty path leaves the hi-res handle empty.
+        state.load_fullscreen_image("C:/some/real/image.png", 1080.0, 1.0, true, false);
+        assert!(state.media.fullscreen_image.is_none());
+
+        // Empty path is a no-op regardless of the gate.
+        state.load_fullscreen_image("", 1080.0, 1.0, false, false);
+        assert!(state.media.fullscreen_image.is_none());
+
+        // Replay with a stubbed waker: `load_image_preview` seeding a 1×1 rgba is how the tests
+        // stay decode-free; the load path itself is gated above, and clear stays idempotent.
+        state.clear_fullscreen_image();
+        assert!(state.media.fullscreen_image.is_none());
+        state.clear_fullscreen_image();
+        assert!(
+            state.media.fullscreen_image.is_none(),
+            "clear is idempotent"
+        );
+    }
+
+    /// F18 Step ④: an image→image selection switch goes through `load_image_preview` and must
+    /// drop the previous hi-res handle, or the stale decode stays resident.
+    #[test]
+    fn load_image_preview_drops_stale_fullscreen_handle() {
+        let mut state = State::placeholder_init();
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let stub = cache.rgba(1, 1, vec![255u8; 4]);
+        state.media.fullscreen_image = Some(stub);
+        assert!(state.media.fullscreen_image.is_some());
+        state.load_image_preview("", 1.0);
+        assert!(
+            state.media.fullscreen_image.is_none(),
+            "image→image switch must drop the old hi-res handle"
+        );
+        // Non-image selection clears media (and hi-res) via `clear_image_preview`.
+        state.media.fullscreen_image = Some(cache.rgba(1, 1, vec![0u8; 4]));
+        state.clear_image_preview();
+        assert!(state.media.fullscreen_image.is_none());
+    }
+
+    /// F18 Step ④: the 320pt thumbnail and the hi-res handle must get distinct cache keys
+    /// (Rune key includes `max_px = ceil(size_pt * scale)`, pinned `cache.rs:353-365`) so both can
+    /// coexist without one evicting/aliasing the other. We assert via `Image::id` on two
+    /// `file_scaled` calls with the same path but different `size_pt`; the files may be missing
+    /// (pending), but the ids still differ by construction.
+    #[test]
+    fn thumbnail_and_hires_file_scaled_keys_are_distinct() {
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let path = "C:/definitely/not/a/real/image.png";
+        let thumb = cache.file_scaled(std::path::Path::new(path), 320.0, 1.0);
+        let hires = cache.file_scaled(std::path::Path::new(path), 960.0, 2.0);
+        // 320*1 = 320 px vs 960*2 = 1920 px -> different max_px -> different key/id.
+        assert_ne!(
+            thumb.id(),
+            hires.id(),
+            "distinct max_px must produce distinct cache keys so both handles coexist"
+        );
+    }
+
+    /// F18 Step ④: constructor starts with no hi-res handle (no preload).
+    #[test]
+    fn placeholder_init_has_no_fullscreen_image() {
+        let state = State::placeholder_init();
+        assert!(state.media.fullscreen_image.is_none());
     }
 }
