@@ -30,7 +30,16 @@ thread_local! {
     /// label, the status line and the export call are its honest reflection. Rune drives the main
     /// and settings windows on one UI thread, so a single cell is consistent.
     static EXPORT_FAVORITES_ONLY: Cell<bool> = const { Cell::new(false) };
-    static EXPORT_THIS_WEEK: Cell<bool> = const { Cell::new(false) };
+
+    /// Debt (F59 follow-up): session-only export kind selector, mirroring the CLI's `--kind
+    /// text|link|image|file`. Resets to `All` on restart and is never persisted. Rune has no
+    /// dropdown/select widget, so a cycle button (`m2-export-kind`) is the honest control.
+    static EXPORT_KIND: Cell<ExportKind> = const { Cell::new(ExportKind::All) };
+
+    /// Debt (F59 follow-up): session-only relative date preset, mirroring the CLI's `--from/--to`
+    /// with real, injectable UTC half-open bounds. Rune has no date picker, so only fixed relative
+    /// presets are offered (never a fake date input); full ISO dates stay CLI-only.
+    static EXPORT_RANGE: Cell<ExportRange> = const { Cell::new(ExportRange::Any) };
 }
 
 /// F01/F36 (Windows, manual trigger): stable headless key for the real-clipboard capture entry.
@@ -64,23 +73,147 @@ fn export_output_file_name(format: ExportFormat) -> String {
     format!("export.{}", format.extension())
 }
 
-/// F59 GUI filter presets, mirroring the CLI's `--favorite` / `--from` / `--to` tuple. Kept as a
-/// small copyable struct so the toggle logic, the status caption and the writer dispatch all read
-/// one value; no date picker is faked (preset ranges only, full ISO dates stay CLI-only).
+/// CLI `--kind` filter values, mirrored as a cycle selector (Rune has no dropdown widget).
+/// `All` maps to `None` (no kind clause); the four concrete values are the exact storage kinds
+/// the CLI/core accept (`text|link|image|file`). Cycle order is stable and byte-pinned by a UT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportKind {
+    All,
+    Text,
+    Link,
+    Image,
+    File,
+}
+
+impl ExportKind {
+    const ALL: [Self; 5] = [Self::All, Self::Text, Self::Link, Self::Image, Self::File];
+
+    fn next(self) -> Self {
+        Self::ALL
+            .iter()
+            .position(|kind| *kind == self)
+            .map(|index| Self::ALL[(index + 1) % Self::ALL.len()])
+            .unwrap_or(Self::All)
+    }
+
+    /// Short label for the cycle button and the status caption.
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Text => "text",
+            Self::Link => "link",
+            Self::Image => "image",
+            Self::File => "file",
+        }
+    }
+
+    /// Exact `--kind` token the CLI/core expect, or `None` for the unfiltered path.
+    fn cli_token(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Text => Some("text"),
+            Self::Link => Some("link"),
+            Self::Image => Some("image"),
+            Self::File => Some("file"),
+        }
+    }
+}
+
+/// Relative date presets that mirror the CLI's `--from/--to` with *real* UTC half-open bounds.
+/// Rune has no date picker, so only fixed relative windows are offered — no fake date input and
+/// no arbitrary ISO range (those stay CLI-only). Cycle order is stable and byte-pinned by a UT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportRange {
+    Any,
+    Today,
+    Last7Days,
+    Last30Days,
+    Week,
+}
+
+impl ExportRange {
+    /// The cycle deliberately skips [`Self::Week`]: that preset is owned by the pre-existing
+    /// `m2-export-week` toggle, so two buttons never claim "This week" at once.
+    const CYCLE: [Self; 4] = [Self::Any, Self::Today, Self::Last7Days, Self::Last30Days];
+
+    fn next(self) -> Self {
+        // Pressing the range cycle while the dedicated week toggle is on clears it, so the two
+        // controls stay consistent instead of fighting over one cell.
+        if self == Self::Week {
+            return Self::Today;
+        }
+        Self::CYCLE
+            .iter()
+            .position(|range| *range == self)
+            .map(|index| Self::CYCLE[(index + 1) % Self::CYCLE.len()])
+            .unwrap_or(Self::Any)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any date",
+            Self::Today => "Today",
+            Self::Last7Days => "Last 7 days",
+            Self::Last30Days => "Last 30 days",
+            Self::Week => "This week",
+        }
+    }
+
+    /// Resolve the half-open `[from, to)` UTC-ms window for this preset. `now_ms` is injected so
+    /// the boundary arithmetic is pure and unit-testable.
+    ///
+    /// - `Any` → `(None, None)`, reproducing the CLI's unfiltered tuple.
+    /// - `Week` → midnight UTC of the most recent Monday to the next Monday (ISO week).
+    /// - `Today` / `LastNDays` → `[start_of_today - (n-1) days, start_of_today + 1 day)`, i.e.
+    ///   whole UTC calendar days including today, so "Today" is exactly one day and "Last 7
+    ///   days" covers today plus the six preceding days.
+    fn date_bounds(self, now_ms: u128) -> (Option<i64>, Option<i64>) {
+        let day_ms: i64 = 24 * 60 * 60 * 1000;
+        let start_of_today_ms = (now_ms / (day_ms as u128)) as i64 * day_ms;
+        let midnight = |offset_days: i64| start_of_today_ms + offset_days * day_ms;
+        match self {
+            Self::Any => (None, None),
+            Self::Today => (Some(midnight(0)), Some(midnight(1))),
+            Self::Last7Days => (Some(midnight(-6)), Some(midnight(1))),
+            Self::Last30Days => (Some(midnight(-29)), Some(midnight(1))),
+            Self::Week => {
+                let today = DateTime::from_timestamp((now_ms / 1000) as i64, 0)
+                    .unwrap_or_default()
+                    .date_naive();
+                let days_since_monday = today.weekday().num_days_from_monday() as i64;
+                let monday = today - ChronoDuration::days(days_since_monday);
+                let next_monday = monday + ChronoDuration::days(7);
+                let to_ms = |date: NaiveDate| {
+                    date.and_hms_opt(0, 0, 0)
+                        .map(|dt| dt.and_utc().timestamp_millis())
+                        .unwrap_or(0)
+                };
+                (Some(to_ms(monday)), Some(to_ms(next_monday)))
+            }
+        }
+    }
+}
+
+/// F59 GUI filter presets, mirroring the CLI's `--favorite` / `--kind` / `--from` / `--to` tuple.
+/// Kept as a small copyable struct so the toggle/cycle logic, the status caption and the writer
+/// dispatch all read one value; no date picker is faked (relative presets only, full ISO dates
+/// stay CLI-only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExportFilterPreset {
     favorite_only: bool,
-    this_week: bool,
+    kind: ExportKind,
+    range: ExportRange,
 }
 
 impl ExportFilterPreset {
     /// The reset state: no filters, reproducing the exact unfiltered `run_export` path.
     const NONE: Self = Self {
         favorite_only: false,
-        this_week: false,
+        kind: ExportKind::All,
+        range: ExportRange::Any,
     };
 
-    /// Pure toggle: pressing the same preset again clears it (independent axes).
+    /// Pure toggle: pressing the same preset again clears it (favorites is an independent axis).
     fn toggle_favorites(self) -> Self {
         Self {
             favorite_only: !self.favorite_only,
@@ -88,80 +221,116 @@ impl ExportFilterPreset {
         }
     }
 
+    /// Legacy "This week" toggle: on sets the Week preset, off clears back to `Any`. Kept so the
+    /// pre-existing `m2-export-week` button keeps its exact press-to-toggle semantics.
     fn toggle_this_week(self) -> Self {
         Self {
-            this_week: !self.this_week,
+            range: if self.range == ExportRange::Week {
+                ExportRange::Any
+            } else {
+                ExportRange::Week
+            },
             ..self
         }
     }
 
+    fn with_kind(self, kind: ExportKind) -> Self {
+        Self { kind, ..self }
+    }
+
+    fn cycle_kind(self) -> Self {
+        self.with_kind(self.kind.next())
+    }
+
+    fn with_range(self, range: ExportRange) -> Self {
+        Self { range, ..self }
+    }
+
+    fn cycle_range(self) -> Self {
+        self.with_range(self.range.next())
+    }
+
+    /// Whether any CLI-backed filter is active (any of the four axes differs from its reset).
     fn active(self) -> bool {
-        self.favorite_only || self.this_week
+        self.favorite_only || self.kind != ExportKind::All || self.range != ExportRange::Any
     }
 
-    /// Stable, short caption key fragment for the status line (never the raw flag names).
-    fn caption_key(self) -> &'static str {
-        match (self.favorite_only, self.this_week) {
-            (false, false) => "export.filter.all",
-            (true, false) => "export.filter.favorite",
-            (false, true) => "export.filter.week",
-            (true, true) => "export.filter.favorite_week",
-        }
+    fn this_week(self) -> bool {
+        self.range == ExportRange::Week
     }
 
-    /// Resolve the `[from, to)` UTC-ms bounds for "This week": midnight UTC of the most recent
-    /// Monday (ISO week, inclusive) to midnight UTC of the next Monday (exclusive). `now_ms` is
-    /// injected so the boundary arithmetic is pure and unit-testable.
-    fn date_bounds(self, now_ms: u128) -> (Option<i64>, Option<i64>) {
-        if !self.this_week {
-            return (None, None);
-        }
-        let today = DateTime::from_timestamp((now_ms / 1000) as i64, 0)
-            .unwrap_or_default()
-            .date_naive();
-        let days_since_monday = today.weekday().num_days_from_monday() as i64;
-        let monday = today - ChronoDuration::days(days_since_monday);
-        let next_monday = monday + ChronoDuration::days(7);
-        let to_ms = |date: NaiveDate| {
-            date.and_hms_opt(0, 0, 0)
-                .map(|dt| dt.and_utc().timestamp_millis())
-                .unwrap_or(0)
+    /// Stable, unique caption key fragment for the status line (never the raw flag names).
+    /// Encodes favorite/kind/range axes into one stable key so the status line can never disagree
+    /// with the writer dispatch.
+    fn caption_key(self) -> String {
+        let fav = if self.favorite_only { "fav" } else { "all" };
+        let kind = match self.kind {
+            ExportKind::All => "all",
+            ExportKind::Text => "text",
+            ExportKind::Link => "link",
+            ExportKind::Image => "image",
+            ExportKind::File => "file",
         };
-        (Some(to_ms(monday)), Some(to_ms(next_monday)))
+        let range = match self.range {
+            ExportRange::Any => "any",
+            ExportRange::Today => "today",
+            ExportRange::Last7Days => "7d",
+            ExportRange::Last30Days => "30d",
+            ExportRange::Week => "week",
+        };
+        format!("export.filter.{fav}.{kind}.{range}")
+    }
+
+    /// Resolve the `[from, to)` UTC-ms bounds from the active range preset. `now_ms` is injected so
+    /// the boundary arithmetic is pure and unit-testable.
+    fn date_bounds(self, now_ms: u128) -> (Option<i64>, Option<i64>) {
+        self.range.date_bounds(now_ms)
     }
 }
 
 fn export_filter_preset() -> ExportFilterPreset {
-    EXPORT_FAVORITES_ONLY.with(|f| {
-        EXPORT_THIS_WEEK.with(|w| {
-            if !f.get() && !w.get() {
-                // Single canonical reset value; keeps the no-filter path byte-identical to the
-                // original `run_export` dispatch and gives `NONE` a production use.
-                ExportFilterPreset::NONE
-            } else {
-                ExportFilterPreset {
-                    favorite_only: f.get(),
-                    this_week: w.get(),
-                }
-            }
-        })
-    })
+    let favorite_only = EXPORT_FAVORITES_ONLY.with(Cell::get);
+    let kind = EXPORT_KIND.with(Cell::get);
+    let range = EXPORT_RANGE.with(Cell::get);
+    if !favorite_only && kind == ExportKind::All && range == ExportRange::Any {
+        // Single canonical reset value; keeps the no-filter path byte-identical to the original
+        // `run_export` dispatch and gives `NONE` a production use.
+        ExportFilterPreset::NONE
+    } else {
+        ExportFilterPreset {
+            favorite_only,
+            kind,
+            range,
+        }
+    }
 }
 
 fn set_export_filter_preset(preset: ExportFilterPreset) {
     EXPORT_FAVORITES_ONLY.with(|f| f.set(preset.favorite_only));
-    EXPORT_THIS_WEEK.with(|w| w.set(preset.this_week));
+    EXPORT_KIND.with(|k| k.set(preset.kind));
+    EXPORT_RANGE.with(|r| r.set(preset.range));
 }
 
-/// Stable human-readable caption for the active preset. Keyed off the pure `caption_key()` so the
-/// wording lives in one place and the status line can never disagree with the writer dispatch.
-fn export_filter_caption(preset: ExportFilterPreset) -> &'static str {
-    match preset.caption_key() {
-        "export.filter.favorite" => "Favorites only",
-        "export.filter.week" => "This week",
-        "export.filter.favorite_week" => "Favorites only · This week",
-        _ => "All items",
+/// Stable human-readable caption for the active preset, composed from the same fields that drive
+/// the writer dispatch so the status line can never disagree with what gets exported. Every axis
+/// that differs from its reset contributes one labelled segment.
+fn export_filter_caption(preset: ExportFilterPreset) -> String {
+    // Derive the reset branch from the same stable key the uniqueness UT pins, so the key stays
+    // load-bearing in production (not just test code) and the caption cannot drift from it.
+    if preset.caption_key() == ExportFilterPreset::NONE.caption_key() {
+        return "All items".to_owned();
     }
+    let mut parts: Vec<&str> = Vec::new();
+    if preset.favorite_only {
+        parts.push("Favorites only");
+    }
+    if preset.kind != ExportKind::All {
+        parts.push(preset.kind.label());
+    }
+    if preset.range != ExportRange::Any {
+        parts.push(preset.range.label());
+    }
+    parts.join(" · ")
 }
 
 /// Whether the write-action bar is mounted. Released `BulkBar.svelte:29` mounts only when
@@ -267,11 +436,15 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
         // writers the CLI uses. `m2-export-favorites` / `m2-export-week` are session-only filter
         // presets; the selected format, filter and path are reported through `last_action` and the
         // status bar's stable `m1-status-export` line.
-        // F59 GUI export filter presets. Both are independent, session-only toggles of the exact
-        // flags the CLI exposes (`--favorite`, `--from`/`--to`), so the Export button never claims
-        // to filter when it does not. `secondary_button` is elastic (min_w(0)/shrink/truncate),
-        // keeping both new controls on-window at 520/730; keys are new and stable (`m2-export-*`),
-        // no existing key is renamed. Full ISO date ranges and `--kind` remain CLI-only.
+        // F59 GUI export filter presets. All are independent, session-only selectors of the exact
+        // flags the CLI exposes (`--favorite`, `--kind`, `--from`/`--to`), so the Export button
+        // never claims to filter when it does not. `secondary_button` is elastic
+        // (min_w(0)/shrink/truncate), keeping every control on-window at 520/730; keys are new and
+        // stable (`m2-export-kind`, `m2-export-range`), no existing key is renamed.
+        // Rune has no date picker or dropdown: `m2-export-kind` cycles All/text/link/image/file and
+        // `m2-export-range` cycles real relative UTC windows (Any/Today/Last 7/Last 30 days); the
+        // dedicated `m2-export-week` toggle keeps its original Press-on/Press-off semantics. Full
+        // ISO date ranges remain CLI-only and are never faked as a date input.
         .child(secondary_button(
             "m2-export-favorites",
             if export_filter_preset().favorite_only {
@@ -289,7 +462,7 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
         ))
         .child(secondary_button(
             "m2-export-week",
-            if export_filter_preset().this_week {
+            if export_filter_preset().this_week() {
                 "This week: on"
             } else {
                 "This week"
@@ -297,6 +470,28 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
             palette,
             |state, _| {
                 let preset = export_filter_preset().toggle_this_week();
+                set_export_filter_preset(preset);
+                state.last_action =
+                    Some(format!("Export filter: {}", export_filter_caption(preset)));
+            },
+        ))
+        .child(secondary_button(
+            "m2-export-kind",
+            &format!("Kind: {}", export_filter_preset().kind.label()),
+            palette,
+            |state, _| {
+                let preset = export_filter_preset().cycle_kind();
+                set_export_filter_preset(preset);
+                state.last_action =
+                    Some(format!("Export filter: {}", export_filter_caption(preset)));
+            },
+        ))
+        .child(secondary_button(
+            "m2-export-range",
+            &format!("Range: {}", export_filter_preset().range.label()),
+            palette,
+            |state, _| {
+                let preset = export_filter_preset().cycle_range();
                 set_export_filter_preset(preset);
                 state.last_action =
                     Some(format!("Export filter: {}", export_filter_caption(preset)));
@@ -325,16 +520,18 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                 let out_path = root.join(export_output_file_name(format));
                 let preset = export_filter_preset();
                 let (from_ms, to_ms) = preset.date_bounds(now_ms());
+                let kind_token = preset.kind.cli_token();
                 // Only the exact no-filter JSON path keeps `run_export`'s `<stem>.stats.json`
                 // sidecar byte-for-byte; any active preset (or non-JSON format) uses the shared
-                // filtered writers with the same tuple the CLI passes.
+                // filtered writers with the same `(favorite, kind, from, to)` tuple the CLI passes.
+                // All three writers accept `kind` (JSON/CSV/TXT), so every selector is honoured.
                 let result = match format {
                     ExportFormat::Json if !preset.active() => crate::run_export(&root, &out_path),
                     ExportFormat::Json => crate::cli::run_export_json_filtered(
                         &root,
                         &out_path,
                         preset.favorite_only,
-                        None,
+                        kind_token,
                         from_ms,
                         to_ms,
                     ),
@@ -342,7 +539,7 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                         &root,
                         &out_path,
                         preset.favorite_only,
-                        None,
+                        kind_token,
                         from_ms,
                         to_ms,
                     ),
@@ -350,7 +547,7 @@ pub(super) fn action_bar(state: &State, palette: Palette) -> El {
                         &root,
                         &out_path,
                         preset.favorite_only,
-                        None,
+                        kind_token,
                         from_ms,
                         to_ms,
                     ),
@@ -508,9 +705,9 @@ pub(super) fn theme_is_dark(theme: &str, system_dark: bool) -> bool {
 mod tests {
     use super::{
         CAPTURE_CLIPBOARD_KEY, CAPTURE_IMAGE_KEY, EXPORT_FAVORITES_ONLY, EXPORT_FORMAT,
-        EXPORT_THIS_WEEK, ExportFilterPreset, cycle_export_format, export_filter_caption,
-        export_filter_preset, export_format, export_output_file_name, set_export_filter_preset,
-        theme_is_dark, theme_label,
+        EXPORT_KIND, EXPORT_RANGE, ExportFilterPreset, ExportKind, ExportRange,
+        cycle_export_format, export_filter_caption, export_filter_preset, export_format,
+        export_output_file_name, set_export_filter_preset, theme_is_dark, theme_label,
     };
     use crate::cli::ExportFormat;
     use rune::{Env, Runtime};
@@ -537,18 +734,18 @@ mod tests {
     }
 
     /// F59 GUI filter presets are independent, self-clearing toggles. Pin the pure transition
-    /// table so the two buttons can never diverge from the flags handed to the export writers.
+    /// table so the buttons can never diverge from the flags handed to the export writers.
     #[test]
     fn export_filter_preset_toggles_independently_and_self_clears() {
         let none = ExportFilterPreset::NONE;
         assert!(!none.active());
         let favorites = none.toggle_favorites();
         assert!(favorites.favorite_only);
-        assert!(!favorites.this_week);
+        assert!(!favorites.this_week());
         // Pressing the same preset again clears it.
         assert_eq!(favorites.toggle_favorites(), none);
         let week = none.toggle_this_week();
-        assert!(week.this_week);
+        assert!(week.this_week());
         assert!(!week.favorite_only);
         assert_eq!(week.toggle_this_week(), none);
         // The two axes combine and clear independently.
@@ -560,37 +757,108 @@ mod tests {
         assert_eq!(both.toggle_favorites().toggle_this_week(), none);
     }
 
-    /// Caption keys are byte-stable and map one-to-one to honest, non-empty labels; wording is
-    /// derived from `caption_key()` so the status line and the writer dispatch cannot drift.
+    /// Caption keys are byte-stable and unique across every favorite/kind/range combination, so
+    /// the status line can never collide with the writer dispatch. Also pins representative
+    /// honest captions (including the reset "All items").
     #[test]
     fn export_filter_caption_keys_are_stable_and_unique() {
-        let cases = [
-            (ExportFilterPreset::NONE, "export.filter.all", "All items"),
-            (
-                ExportFilterPreset::NONE.toggle_favorites(),
-                "export.filter.favorite",
-                "Favorites only",
-            ),
-            (
-                ExportFilterPreset::NONE.toggle_this_week(),
-                "export.filter.week",
-                "This week",
-            ),
-            (
-                ExportFilterPreset::NONE
-                    .toggle_favorites()
-                    .toggle_this_week(),
-                "export.filter.favorite_week",
-                "Favorites only · This week",
-            ),
-        ];
+        assert_eq!(
+            ExportFilterPreset::NONE.caption_key(),
+            "export.filter.all.all.any"
+        );
+        assert_eq!(export_filter_caption(ExportFilterPreset::NONE), "All items");
+        assert_eq!(
+            export_filter_caption(ExportFilterPreset::NONE.toggle_favorites()),
+            "Favorites only"
+        );
+        assert_eq!(
+            export_filter_caption(ExportFilterPreset::NONE.toggle_this_week()),
+            "This week"
+        );
         let mut keys = std::collections::HashSet::new();
-        for (preset, key, caption) in cases {
-            assert_eq!(preset.caption_key(), key);
-            assert_eq!(export_filter_caption(preset), caption);
-            assert!(!caption.is_empty());
-            assert!(keys.insert(key), "duplicate caption key {key}");
+        let all_ranges = ExportRange::CYCLE
+            .iter()
+            .copied()
+            .chain(std::iter::once(ExportRange::Week));
+        for fav in [false, true] {
+            for kind in ExportKind::ALL {
+                for range in all_ranges.clone() {
+                    let preset = ExportFilterPreset {
+                        favorite_only: fav,
+                        kind,
+                        range,
+                    };
+                    let key = preset.caption_key();
+                    assert!(key.starts_with("export.filter."), "bad key {key}");
+                    assert!(keys.insert(key.clone()), "duplicate caption key {key}");
+                    assert!(!export_filter_caption(preset).is_empty());
+                }
+            }
         }
+        assert_eq!(keys.len(), 2 * 5 * 5);
+    }
+
+    /// Kind cycle is a pure 5-state transition ending back at All; each concrete kind maps to the
+    /// exact CLI `--kind` token, and All maps to `None` (no kind clause).
+    #[test]
+    fn export_kind_cycles_all_text_link_image_file_and_maps_cli_tokens() {
+        assert_eq!(
+            ExportKind::ALL,
+            [
+                ExportKind::All,
+                ExportKind::Text,
+                ExportKind::Link,
+                ExportKind::Image,
+                ExportKind::File,
+            ]
+        );
+        let mut kind = ExportKind::All;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(kind);
+            kind = kind.next();
+        }
+        assert_eq!(seen, ExportKind::ALL);
+        assert_eq!(kind, ExportKind::All, "cycle wraps back to All");
+        assert_eq!(ExportKind::All.cli_token(), None);
+        assert_eq!(ExportKind::Text.cli_token(), Some("text"));
+        assert_eq!(ExportKind::Link.cli_token(), Some("link"));
+        assert_eq!(ExportKind::Image.cli_token(), Some("image"));
+        assert_eq!(ExportKind::File.cli_token(), Some("file"));
+        // Pinned labels for the cycle button / status caption.
+        assert_eq!(
+            ExportKind::ALL.map(|k| k.label()),
+            ["All", "text", "link", "image", "file"]
+        );
+    }
+
+    /// Range cycle skips Week (owned by the dedicated toggle) and cycles Any → Today → 7d → 30d
+    /// → Any; pressing it while the week toggle is on clears to Today so the two controls stay
+    /// consistent.
+    #[test]
+    fn export_range_cycles_relative_presets_and_skips_week() {
+        assert_eq!(
+            ExportRange::CYCLE,
+            [
+                ExportRange::Any,
+                ExportRange::Today,
+                ExportRange::Last7Days,
+                ExportRange::Last30Days,
+            ]
+        );
+        let mut range = ExportRange::Any;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(range);
+            range = range.next();
+        }
+        assert_eq!(seen, ExportRange::CYCLE);
+        assert_eq!(range, ExportRange::Any, "cycle wraps back to Any");
+        assert_eq!(ExportRange::Week.next(), ExportRange::Today);
+        assert_eq!(
+            ExportRange::CYCLE.map(|r| r.label()),
+            ["Any date", "Today", "Last 7 days", "Last 30 days"]
+        );
     }
 
     /// "This week" is a half-open UTC `[Monday 00:00, next Monday 00:00)` interval, independent of
@@ -615,25 +883,68 @@ mod tests {
         assert_eq!(to2.unwrap() - next_monday, 7 * 24 * 60 * 60 * 1000);
     }
 
+    /// Relative presets are real half-open UTC windows of whole calendar days. `now_ms` is
+    /// injected so boundaries are pure and testable. The `to` bound is always tomorrow 00:00 UTC
+    /// (exclusive); `Today` spans one day, `Last 7/30 days` span 7/30 days ending today. `Any`
+    /// keeps the unfiltered `(None, None)` tuple.
+    #[test]
+    fn export_relative_date_presets_are_half_open_utc_days() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        // Wed 2026-12-09 12:34:56 UTC: today 00:00 = 2026-12-09T00:00:00Z.
+        const WEDNESDAY_MS: u128 = 1_765_280_096_000;
+        let today_start = (WEDNESDAY_MS / DAY as u128) as i64 * DAY;
+
+        assert_eq!(ExportRange::Any.date_bounds(WEDNESDAY_MS), (None, None));
+
+        let (from, to) = ExportRange::Today.date_bounds(WEDNESDAY_MS);
+        assert_eq!((from, to), (Some(today_start), Some(today_start + DAY)));
+
+        let (from, to) = ExportRange::Last7Days.date_bounds(WEDNESDAY_MS);
+        assert_eq!(
+            (from, to),
+            (Some(today_start - 6 * DAY), Some(today_start + DAY))
+        );
+        assert_eq!(to.unwrap() - from.unwrap(), 7 * DAY);
+
+        let (from, to) = ExportRange::Last30Days.date_bounds(WEDNESDAY_MS);
+        assert_eq!(
+            (from, to),
+            (Some(today_start - 29 * DAY), Some(today_start + DAY))
+        );
+        assert_eq!(to.unwrap() - from.unwrap(), 30 * DAY);
+
+        // Every bound is an exact day boundary and the interval is non-empty and half-open.
+        for range in [
+            ExportRange::Today,
+            ExportRange::Last7Days,
+            ExportRange::Last30Days,
+        ] {
+            let (from, to) = range.date_bounds(WEDNESDAY_MS);
+            let (from, to) = (from.unwrap(), to.unwrap());
+            assert!(from < to);
+            assert_eq!(from.rem_euclid(DAY), 0);
+            assert_eq!(to.rem_euclid(DAY), 0);
+        }
+    }
+
     /// The view-local cells are real, resettable state. Pin the starting values first so the
-    /// assertion is order-independent, then prove the toggle round-trips through both cells.
+    /// assertion is order-independent, then prove every axis round-trips through the cells.
     #[test]
     fn export_filter_preset_cell_round_trips() {
         set_export_filter_preset(ExportFilterPreset::NONE);
         assert_eq!(export_filter_preset(), ExportFilterPreset::NONE);
-        set_export_filter_preset(
-            ExportFilterPreset::NONE
-                .toggle_favorites()
-                .toggle_this_week(),
-        );
-        assert_eq!(
-            export_filter_preset(),
-            ExportFilterPreset::NONE
-                .toggle_favorites()
-                .toggle_this_week()
-        );
+        let both = ExportFilterPreset::NONE
+            .toggle_favorites()
+            .toggle_this_week()
+            .with_kind(ExportKind::Image)
+            .with_range(ExportRange::Last7Days);
+        set_export_filter_preset(both);
+        assert_eq!(export_filter_preset(), both);
+        // Reset all three cells so this test is order-independent.
+        set_export_filter_preset(ExportFilterPreset::NONE);
         EXPORT_FAVORITES_ONLY.with(|c| c.set(false));
-        EXPORT_THIS_WEEK.with(|c| c.set(false));
+        EXPORT_KIND.with(|c| c.set(ExportKind::All));
+        EXPORT_RANGE.with(|c| c.set(ExportRange::Any));
     }
 
     #[test]
@@ -865,6 +1176,10 @@ mod tests {
     /// detail/fixture breakpoint and 720pt, proving both new toggles mount exactly once, stay a
     /// button, keep their caption, stay on-window, and that no pre-existing action-bar key is lost.
     fn assert_action_bar_export_keys_at_width(width: f32) {
+        // Pin every view-local selector first so captions are deterministic regardless of test
+        // execution order (other tests cycle format/kind/range cells).
+        EXPORT_FORMAT.with(|c| c.set(ExportFormat::Json));
+        set_export_filter_preset(ExportFilterPreset::NONE);
         let mut state = crate::State::placeholder_init();
         // A single checked id mounts the bulk action bar (no detail needed).
         state.toggle_selected_id("fixture-row");
@@ -882,6 +1197,8 @@ mod tests {
         for (key, caption) in [
             ("m2-export-favorites", "Favorites only"),
             ("m2-export-week", "This week"),
+            ("m2-export-kind", "Kind: All"),
+            ("m2-export-range", "Range: Any date"),
             ("m2-export-format", "Format: JSON"),
         ] {
             let found = elements

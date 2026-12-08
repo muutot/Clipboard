@@ -318,6 +318,12 @@ struct State {
     /// overlay's `+ / - / Reset` buttons and the wheel handler. Session-only, reset to 1.0 when
     /// the overlay closes. Kept in State (not a `Live`) so headless frames need no live plumbing.
     image_zoom: f32,
+    /// F18 Step ③: fullscreen image pan offset in window points, applied via `El::offset` on the
+    /// zoomed image. Session-only like `image_zoom`; reset to (0, 0) on close and on each fresh
+    /// mount. During a drag the handler writes `base + (drag.dx, drag.dy)`, where `base` is the pan
+    /// captured on `Phase::Down` in `Drag::data_xy` — `dx/dy` are cumulative from the press, so
+    /// the base must never be re-added per frame.
+    image_pan: (f32, f32),
     /// F16: detail display mode, hydrated from the dedicated preview settings-store key
     /// `general.detailDisplayMode` (Tauri parity: `general.detailDisplayMode`, options
     /// `overlay`/`split`, default `overlay`). `"split"` enables the two-column list+detail grid

@@ -157,15 +157,75 @@ fn wheel_image_zoom(current: f32, dy: f32) -> f32 {
     }
 }
 
+/// F18 Step ③: absolute pan limit in window points. A generous fixed cap keeps a stray or
+/// synthetic huge drag from parking the image infinitely far off-screen; it is deliberately
+/// independent of zoom so the pure clamp needs no viewport plumbing and cannot drift across
+/// resize. A non-finite component collapses to 0.0 so a NaN can never poison `El::offset`.
+const IMAGE_PAN_LIMIT: f32 = 2_000.0;
+
+fn clamp_image_pan_component(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-IMAGE_PAN_LIMIT, IMAGE_PAN_LIMIT)
+    } else {
+        0.0
+    }
+}
+
+/// F18 Step ③: clamp both axes through one path used by every pan mutation (drag, cancel,
+/// reset). Pure so the bounds are unit-testable without a Rune runtime.
+fn clamp_image_pan(pan: (f32, f32)) -> (f32, f32) {
+    (
+        clamp_image_pan_component(pan.0),
+        clamp_image_pan_component(pan.1),
+    )
+}
+
+/// F18 Step ③: derive the new pan from the pan captured at `Phase::Down` plus the gesture's
+/// cumulative travel. `Drag::dx/dy` are *total travel since the press* (pinned Rune
+/// `el/handlers.rs:303-304`, computed as `x - press_at` at `runtime/input/pointer/cursor.rs:120`
+/// and `press.rs:371`), so adding them to a re-read `state.image_pan` on every Move would
+/// re-apply the earlier travel each frame and fling the image away. The caller must pass the
+/// `base` snapshotted into `Drag::data_xy` on Down, which is constant for the whole gesture.
+fn pan_from_drag(base: (f32, f32), dx: f32, dy: f32) -> (f32, f32) {
+    clamp_image_pan((base.0 + dx, base.1 + dy))
+}
+
+/// F18 Step ③: fullscreen image drag handler. Down snapshots the current pan into the gesture's
+/// scratch; Move recomputes `base + cumulative travel` (never `current + delta`); Up commits the
+/// final travel, or restores the base when the gesture was cancelled (Escape / focus loss).
+fn image_pan_drag(state: &mut State, drag: &mut rune::Drag, _tx: &mut Tx) {
+    // `Drag::data_xy()` is `[f32; 2]`; the State field is a tuple, so convert at this boundary.
+    let xy_to_pair = |xy: [f32; 2]| (xy[0], xy[1]);
+    match drag.phase {
+        rune::Phase::Down => {
+            let (px, py) = state.image_pan;
+            drag.set_data_xy([px, py]);
+        }
+        rune::Phase::Move => {
+            let base = xy_to_pair(drag.data_xy());
+            state.image_pan = pan_from_drag(base, drag.dx, drag.dy);
+        }
+        rune::Phase::Up => {
+            let base = xy_to_pair(drag.data_xy());
+            state.image_pan = if drag.cancelled() {
+                clamp_image_pan(base)
+            } else {
+                pan_from_drag(base, drag.dx, drag.dy)
+            };
+        }
+    }
+}
+
 /// Callback for the fullscreen Close button: idempotent, mirrors `close_detail`'s flag-only
 /// semantics so the overlay's `on_escape`, the modal dismissal and the window-level Escape
-/// guard can all call the same state transition without ordering hazards. Step ② also resets the
-/// zoom to 1.0 so a later open never inherits the previous session's magnification (the window
-/// Escape fallback in `app/input.rs` is out of this step's scope, so the overlay's `on_mount`
-/// resets zoom as a second guard).
+/// guard can all call the same state transition without ordering hazards. Step ② resets zoom to
+/// 1.0 and Step ③ resets pan to (0, 0) so a later open never inherits the previous session's
+/// view (the window Escape fallback in `app/input.rs` is out of this step's scope, so the overlay's
+/// `on_mount` resets both as a second guard).
 fn close_image_fullscreen(state: &mut State) {
     state.image_fullscreen = false;
     state.image_zoom = 1.0;
+    state.image_pan = (0.0, 0.0);
 }
 
 fn image_fullscreen_close_click(state: &mut State, _: &mut Tx) {
@@ -181,7 +241,10 @@ fn image_zoom_out_click(state: &mut State, _: &mut Tx) {
 }
 
 fn image_zoom_reset_click(state: &mut State, _: &mut Tx) {
+    // Step ③: the single "Reset" control resets the whole view (zoom + pan), matching the
+    // on_mount/close state so a fresh open never inherits a previous pan.
     state.image_zoom = 1.0;
+    state.image_pan = (0.0, 0.0);
 }
 
 /// F18 Step ① skeleton + Step ② zoom: a window-filling modal overlay that reuses the current
@@ -192,8 +255,10 @@ fn image_zoom_reset_click(state: &mut State, _: &mut Tx) {
 /// keeps the image and controls inside the window at 520/730 without overflow. Step ② adds `+ / − /
 /// Reset` buttons and a wheel handler that change `State.image_zoom`; the image is drawn at
 /// `.scale(zoom)` inside an unscaled `.clip_soft(0.0)` viewport so magnified pixels never paint
-/// over the controls. Pan/drag is Step ③; the 320pt thumbnail magnified is necessarily soft — a
-/// high-resolution image is Step ④. An `on_mount` guard resets zoom to 1.0 on each fresh open.
+/// over the controls. Step ③ adds drag-to-pan (`on_drag` + `.offset`) on the image node with the
+/// pan snapshotted at press time; the single Reset control clears both zoom and pan. The 320pt
+/// thumbnail magnified is necessarily soft — a high-resolution image is Step ④. An `on_mount`
+/// guard resets zoom and pan on each fresh open.
 fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>) -> El {
     let (window_w, window_h) = cx.window_size();
     // Reserve margins so the pinned panel stays on-window at both the 520pt fixture and 730pt
@@ -209,10 +274,14 @@ fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>)
         .fill(palette.modal_scrim)
         .modal(true, close_image_fullscreen)
         .on_escape(|state: &mut State, _tx: &mut Tx| close_image_fullscreen(state))
-        // Step ② guard: a fresh mount means a fresh open, so always start at 1.0. `on_mount` fires
-        // once per mount (not on rebuild/resize) and runs before draw, so a zoom change from a
-        // button/wheel never gets clobbered — only an unmount→remount cycle does.
-        .on_mount(|state: &mut State, _tx: &mut Tx| state.image_zoom = 1.0)
+        // Step ②/③ guard: a fresh mount means a fresh open, so always start at 1.0 zoom and
+        // (0, 0) pan. `on_mount` fires once per mount (not on rebuild/resize) and runs before
+        // draw, so a zoom/pan change from a button, wheel or drag never gets clobbered — only an
+        // unmount→remount cycle does.
+        .on_mount(|state: &mut State, _tx: &mut Tx| {
+            state.image_zoom = 1.0;
+            state.image_pan = (0.0, 0.0);
+        })
         .hit()
         .child(
             col()
@@ -251,7 +320,8 @@ fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>)
                             state.image_zoom = wheel_image_zoom(state.image_zoom, event.dy);
                             true
                         })
-                        .child(
+                        .child({
+                            let pan = state.image_pan;
                             el().key("m1-image-fullscreen-image")
                                 .w_full()
                                 .h_full()
@@ -261,8 +331,15 @@ fn image_fullscreen_overlay(state: &State, palette: Palette, cx: &mut Cx<State>)
                                 .fill(palette.card_bg)
                                 .scale(zoom)
                                 .origin(0.5, 0.5)
-                                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
-                        ),
+                                // Step ③: pan in window points. `El::offset` shifts the drawn
+                                // image (and hit rect) without moving siblings; the unscaled
+                                // viewport above still clips it. See `image_pan_drag` for math.
+                                .offset(pan.0, pan.1)
+                                .hit()
+                                .cursor(rune::Cursor::Grab)
+                                .on_drag(image_pan_drag)
+                                .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
+                        }),
                     None => text("no image loaded")
                         .key("m1-image-fullscreen-empty")
                         .color(palette.text_muted)
@@ -560,9 +637,10 @@ fn short_data_root(data_root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ONBOARDING_STEPS, ROW_HEIGHT_BASE, clamp_image_zoom, image_fullscreen_gate,
-        onboarding_gate, row_line_height, short_data_root, sized, stepped_image_zoom,
-        virtual_row_height, wheel_image_zoom,
+        IMAGE_PAN_LIMIT, ONBOARDING_STEPS, ROW_HEIGHT_BASE, clamp_image_pan,
+        clamp_image_pan_component, clamp_image_zoom, close_image_fullscreen, image_fullscreen_gate,
+        image_zoom_reset_click, onboarding_gate, pan_from_drag, row_line_height, short_data_root,
+        sized, stepped_image_zoom, virtual_row_height, wheel_image_zoom,
     };
     use crate::app::settings_state::ONBOARDING_STEP_COUNT;
     use crate::tokens::NumberTokens;
@@ -768,6 +846,124 @@ mod tests {
         assert_eq!(wheel_image_zoom(4.0, -3.0), 4.0, "wheel saturates at max");
     }
 
+    /// F18 Step ③: the pan clamp bounds each axis to `±IMAGE_PAN_LIMIT` and collapses a non-finite
+    /// component to 0.0, so no drag can park the image infinitely far off-screen or poison the
+    /// transform with NaN.
+    #[test]
+    fn image_pan_clamp_bounds_and_finite_fallback() {
+        assert_eq!(IMAGE_PAN_LIMIT, 2_000.0);
+        assert_eq!(clamp_image_pan_component(0.0), 0.0);
+        assert_eq!(clamp_image_pan_component(150.0), 150.0);
+        assert_eq!(clamp_image_pan_component(-150.0), -150.0);
+        assert_eq!(clamp_image_pan_component(IMAGE_PAN_LIMIT), IMAGE_PAN_LIMIT);
+        assert_eq!(
+            clamp_image_pan_component(9_999.0),
+            IMAGE_PAN_LIMIT,
+            "max axis"
+        );
+        assert_eq!(
+            clamp_image_pan_component(-9_999.0),
+            -IMAGE_PAN_LIMIT,
+            "min axis"
+        );
+        assert_eq!(clamp_image_pan_component(f32::NAN), 0.0, "NaN fallback");
+        assert_eq!(
+            clamp_image_pan_component(f32::INFINITY),
+            0.0,
+            "inf fallback"
+        );
+        assert_eq!(
+            clamp_image_pan((9_999.0, f32::NEG_INFINITY)),
+            (IMAGE_PAN_LIMIT, 0.0),
+            "both axes clamp independently"
+        );
+    }
+
+    /// F18 Step ③: `Drag::dx/dy` are cumulative travel since the press (pinned Rune
+    /// `el/handlers.rs:303-304`, `runtime/input/pointer/cursor.rs:120`). The new pan must be
+    /// `base + cumulative`, NOT `previous pan + delta` — the latter re-applies earlier travel on
+    /// every Move and flings the image. Two successive Move events with growing travel prove the
+    /// semantics: the result is base + final travel, never the sum of per-frame deltas.
+    #[test]
+    fn pan_from_drag_uses_cumulative_travel_not_per_frame_delta() {
+        let base = (40.0, -25.0);
+        // Two Move events at increasing travel: (30, 10) then (100, 50). Because dx/dy are
+        // cumulative from the press, both results derive from the SAME base — the second is
+        // base + 100/50, not move1 + (100-30)/50. A per-frame accumulator would give
+        // (140 + 70, 25 + 40) = (210, 65), which is exactly what we rule out below.
+        let move1 = pan_from_drag(base, 30.0, 10.0);
+        assert_eq!(move1, (70.0, -15.0), "first move is base + travel");
+        let move2 = pan_from_drag(base, 100.0, 50.0);
+        assert_eq!(move2, (140.0, 25.0), "second move reuses the SAME base");
+        assert_ne!(
+            move2,
+            (move1.0 + 100.0, move1.1 + 50.0),
+            "base is never replaced by a previous frame's pan"
+        );
+        // Saturation survives a huge travel through the same clamp.
+        assert_eq!(
+            pan_from_drag(base, 9_999.0, -9_999.0),
+            (IMAGE_PAN_LIMIT, -IMAGE_PAN_LIMIT)
+        );
+    }
+
+    /// F18 Step ③: the single Reset control clears the whole view (zoom + pan), and closing the
+    /// overlay clears pan too, so a later open never inherits the previous pan.
+    #[test]
+    fn image_pan_resets_on_reset_and_close() {
+        let mut state = crate::State::placeholder_init();
+        state.image_zoom = 3.0;
+        state.image_pan = (120.0, -80.0);
+        let mut tx = rune::Tx::default();
+        image_zoom_reset_click(&mut state, &mut tx);
+        assert_eq!(state.image_zoom, 1.0, "reset clears zoom");
+        assert_eq!(state.image_pan, (0.0, 0.0), "reset clears pan");
+
+        state.image_zoom = 2.0;
+        state.image_pan = (200.0, 200.0);
+        close_image_fullscreen(&mut state);
+        assert_eq!(state.image_pan, (0.0, 0.0), "close clears pan");
+        assert!(!state.image_fullscreen, "close clears the flag");
+    }
+
+    /// F18 Step ③: exercise the real `image_pan_drag` handler through Rune's own pointer dispatch
+    /// (Down, Move, Move, Up). This proves the whole chain end-to-end: `data_xy` captures the
+    /// starting pan on Down, each Move writes `base + cumulative travel` into `state.image_pan`
+    /// (read + write of the real field — no dead code), and Up commits the final travel. If the
+    /// handler had accumulated per-frame deltas, the final pan would be the sum of both travels
+    /// instead of base + final travel.
+    #[test]
+    fn image_pan_drag_handler_receives_cumulative_travel() {
+        use rune::{Cx, El, Env, Runtime, el};
+
+        fn drag_view(_state: &crate::State, _cx: &mut Cx<crate::State>) -> El {
+            el().key("pan-drag-target")
+                .size(200.0, 200.0)
+                .hit()
+                .on_drag(super::image_pan_drag)
+        }
+
+        let mut state = crate::State::placeholder_init();
+        state.image_pan = (10.0, -5.0); // non-zero base proves data_xy is captured, not assumed 0
+        let mut runtime = Runtime::new(state, drag_view, (300.0, 300.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.pointer_move(50.0, 50.0);
+        runtime.pointer_down(50.0, 50.0);
+        runtime.frame(0.0); // Down: base = (10, -5)
+        runtime.pointer_move(80.0, 60.0); // cumulative travel (30, 10)
+        runtime.frame(0.0);
+        runtime.pointer_move(110.0, 75.0); // cumulative travel (60, 25)
+        runtime.frame(0.0);
+        runtime.pointer_up(110.0, 75.0);
+        runtime.frame(0.0); // Up: commit base + (60, 25)
+
+        assert_eq!(
+            runtime.state.image_pan,
+            (70.0, 20.0),
+            "final pan is base + total travel, not base + sum of per-frame deltas"
+        );
+    }
+
     /// F18 Step ①: frame the real view headlessly at both the 520pt fixture and 730pt released
     /// widths. The fullscreen entry button is only mounted for an actual image selection, so seed
     /// a decoded 1×1 thumbnail handle (never re-decode a file). Assert the default-hidden stable
@@ -885,8 +1081,13 @@ mod tests {
             1,
             "image must mount exactly once at {width}pt"
         );
-        // The overlay's on_mount guard resets zoom on a fresh mount.
+        // The overlay's on_mount guard resets zoom and pan on a fresh mount.
         assert_eq!(runtime.state.image_zoom, 1.0, "fresh mount starts at 1.0");
+        assert_eq!(
+            runtime.state.image_pan,
+            (0.0, 0.0),
+            "fresh mount starts at (0,0)"
+        );
     }
 
     #[test]

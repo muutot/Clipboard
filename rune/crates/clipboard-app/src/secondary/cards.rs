@@ -297,35 +297,40 @@ pub(super) fn integrity_check_card(state: &State, palette: Palette) -> El {
     )
 }
 
-/// F59 export capability card (read-only). The GUI now has two honest entries in the main-window
-/// action bar: `m2-export-format` cycles JSON → CSV → TEXT (session-only, resets to JSON on
-/// restart) and `m2-export` writes the selected format to `<preview data root>/export.<suffix>`
+/// F59 export capability card (read-only). The GUI has honest entries in the main-window action
+/// bar: `m2-export-format` cycles JSON → CSV → TEXT (session-only, resets to JSON on restart),
+/// `m2-export-kind` cycles All/text/link/image/file, `m2-export-range` cycles real relative UTC
+/// windows (Any/Today/Last 7/Last 30 days), plus the `m2-export-favorites` / `m2-export-week`
+/// toggles; `m2-export` writes the selected combination to `<preview data root>/export.<suffix>`
 /// through the same core-backed writers the CLI uses (ADR-06, preview store only). The current
-/// format and exact output path are shown on the main-window status bar (`m1-status-export`).
-/// Rune has no save-file dialog, so the path stays fixed; filters and date bounds remain CLI only
-/// and are documented rather than faked as buttons. This card cannot read the view-local format
-/// cell (`view::chrome` is private and `view.rs` is outside this task's scope), so it states the
-/// mechanism and points to the status bar instead of mirroring a value it cannot see.
+/// format, filters and exact output path are shown on the main-window status bar
+/// (`m1-status-export`). Rune has no save-file dialog, so the path stays fixed. This card cannot
+/// read the view-local filter cells (`view::chrome` is private and `view.rs` is outside this task's
+/// scope), so it states the mechanism and points to the status bar instead of mirroring values it
+/// cannot see.
 pub(super) fn export_info_card(state: &State, palette: Palette) -> El {
     setting_card_with(
         "export-info",
         info_card_parts(
             &format!("{} (formats & filters)", state.t("storage.exportLabel")),
-            "GUI (main window): m2-export-format cycles JSON → CSV → TEXT, then m2-export writes \
-             the selected format to <preview data root>/export.<suffix> via the same core-backed \
-             writers as --cli export (ADR-06, preview store only). The current format and the exact \
-             output path are shown in the main-window status bar. Rune has no file picker, so the \
-             path is fixed. Formats: JSON (default, plus a <stem>.stats.json sidecar), CSV, plain \
-             text (TXT). Filters: favorites-only (--favorite), type/kind (--kind text|link|image|file) \
-             and date range (--from/--to, UTC epoch ms or YYYY-MM-DD, half-open [from,to)) are CLI \
-             only; there is no GUI date picker. CLI: --cli export [--format json|csv|text] \
-             [--favorite] [--kind <kind>] [--from <ms|date>] [--to <ms|date>] <path>.",
+            "GUI (main window): m2-export-format cycles JSON → CSV → TEXT, m2-export-kind cycles \
+             All/text/link/image/file, m2-export-range cycles real relative UTC windows \
+             (Any/Today/Last 7/Last 30 days, half-open [from,to)), plus m2-export-favorites and \
+             m2-export-week toggles; m2-export then writes the selected combination to <preview \
+             data root>/export.<suffix> via the same core-backed writers as --cli export (ADR-06, \
+             preview store only). All filters are session-only and reset on restart; the live \
+             values and exact output path are shown in the main-window status bar. Rune has no \
+             file picker, so the path is fixed. Formats: JSON (default, plus a <stem>.stats.json \
+             sidecar), CSV, plain text (TXT). Full/arbitrary date ranges (--from/--to with UTC \
+             epoch ms or YYYY-MM-DD) are CLI only: there is no GUI date picker and no fake date \
+             input. CLI: --cli export [--format json|csv|text] [--favorite] [--kind <kind>] \
+             [--from <ms|date>] [--to <ms|date>] <path>.",
             palette,
         )
         .key("export-info-body")
         .gap(4.0)
         .child(
-            text("GUI format is session-only (resets to JSON on restart); read the live format and path from the main-window status bar.")
+            text("GUI format and filters are session-only (reset on restart); read the live values and path from the main-window status bar.")
                 .key("export-info-gui-note")
                 .font(type_::LABEL)
                 .color(palette.text_faint)
