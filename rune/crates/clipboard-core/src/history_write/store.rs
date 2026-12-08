@@ -27,6 +27,16 @@ fn image_bytes_hash(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// File-group identity: SHA-256 of the group's representative path, lowercase hex, namespaced
+/// with `files_`. Deliberately a third namespace beside `content_hash` (UTF-8 text, bare hex)
+/// and image bytes (`img_<sha256>`), so the same input can never collide with either of them
+/// through `UNIQUE(kind, content_hash)`. The representative path is the capture's first storage
+/// path (the release likewise records `resource_path = first.storage_path`); recapturing the
+/// same group therefore dedups onto one row regardless of incidental metadata differences.
+fn file_group_hash(first_storage_path: &str) -> String {
+    format!("files_{}", content_hash(first_storage_path))
+}
+
 /// Derives the preview data root from this store's own SQLite file path.
 ///
 /// ADR-06: the image directory is always `<data_root>/storage/images`, where `data_root` is the
@@ -426,6 +436,117 @@ impl WriteStore {
                     now,
                     now,
                     metadata,
+                ],
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+
+        debug_assert!(previous.is_none_or(|(created, _)| created <= now));
+        Ok(WriteOutcome { id, inserted })
+    }
+
+    /// Stores a captured file set as a `file` row and returns the surviving row id.
+    ///
+    /// This is the file counterpart of [`Self::capture_image`], but flattened: the caller has
+    /// already done the uri-list parsing, the safe copy into the preview root and the
+    /// `files[]` JSON serialization (see `dsh/rune-media-payload-ingest.md` §6.1 step 5). This
+    /// method only receives strings — it never opens, copies, or validates a path — so ADR-06
+    /// is upheld by construction (no path can be redirected here) and no filesystem work is
+    /// done in the write path. `metadata_json` is stored verbatim, so the reader
+    /// (`crate::file_entries::parse_file_entries`, camelCase `files[]`) stays unchanged.
+    ///
+    /// Identity is the **path group**: `content_hash = "files_<sha256(first_storage_path)>"`,
+    /// a third namespace deliberately separate from the text hash of [`Self::capture`] and the
+    /// `img_` byte hash of [`Self::capture_image`]. Dedup rides `UNIQUE(kind, content_hash)`;
+    /// on conflict the metadata, resource path and size are **overwritten** (like
+    /// `capture_rich`/`capture_image`) while a custom title is preserved.
+    ///
+    /// `#[allow(dead_code)]`: app wiring is pending — this task delivers the write API only;
+    /// the manual trigger that reads `text/uri-list`, copies bytes and calls this method is a
+    /// separate task in `clipboard-app/src/app/write.rs`.
+    #[allow(dead_code)] // app wiring pending: core write API only this round
+    pub fn capture_files(
+        &self,
+        files_json: &str,
+        first_storage_path: &str,
+        size_bytes: i64,
+        source_app: &str,
+    ) -> Result<WriteOutcome, WriteError> {
+        if files_json.trim().is_empty() {
+            return Err(WriteError::Invalid("empty files metadata".into()));
+        }
+        if first_storage_path.trim().is_empty() {
+            return Err(WriteError::Invalid("empty first storage path".into()));
+        }
+        if size_bytes < 0 {
+            return Err(WriteError::Invalid("negative file size".into()));
+        }
+
+        let content_hash = file_group_hash(first_storage_path);
+        let id = format!("file-{content_hash}");
+        // The title mirrors the released file capture (the first file's name); the full
+        // human-facing list is rendered from metadata_json.files[] by the detail pane.
+        let title = first_storage_path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("files")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let now = now_ms();
+
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let previous: Option<(i64, i64)> = transaction
+            .query_row(
+                "SELECT created_at_ms, COALESCE(last_used_at_ms, created_at_ms)
+                  FROM clipboard_items WHERE kind = 'file' AND content_hash = ?1",
+                params![content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let inserted = previous.is_none();
+
+        transaction
+            .execute(
+                "INSERT INTO clipboard_items
+                    (id, kind, title, resource_path, content_hash, source_app, size_bytes,
+                     created_at_ms, last_used_at_ms, is_favorite, deleted, metadata_json)
+                 VALUES (?1, 'file', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9)
+                 ON CONFLICT(kind, content_hash) DO UPDATE SET
+                    title = CASE
+                        WHEN json_valid(clipboard_items.metadata_json)
+                             AND json_extract(clipboard_items.metadata_json, '$.customTitle') = 1
+                        THEN clipboard_items.title ELSE excluded.title END,
+                    resource_path = excluded.resource_path,
+                    source_app = excluded.source_app,
+                    size_bytes = excluded.size_bytes,
+                    metadata_json = excluded.metadata_json,
+                    created_at_ms = clipboard_items.created_at_ms,
+                    last_used_at_ms = MAX(
+                        COALESCE(clipboard_items.last_used_at_ms, excluded.created_at_ms),
+                        excluded.created_at_ms
+                    ),
+                    is_favorite = MAX(clipboard_items.is_favorite, excluded.is_favorite),
+                    deleted = 0,
+                    deleted_at_ms = NULL",
+                params![
+                    id,
+                    title,
+                    first_storage_path,
+                    content_hash,
+                    source_app,
+                    size_bytes,
+                    now,
+                    now,
+                    files_json,
                 ],
             )
             .map_err(|error| WriteError::Query(error.to_string()))?;
@@ -952,6 +1073,204 @@ mod tests {
         let oversized = vec![0u8; MAX_IMAGE_BYTES + 1];
         assert!(matches!(
             store.capture_image(&oversized, "clipboard"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert_eq!(store.list_live().expect("live").len(), 0);
+    }
+
+    #[test]
+    fn capture_files_writes_metadata_resource_path_kind_and_size() {
+        let (_root, store) = store("capture-files");
+        let first = "C:/preview/storage/resources/a1b2.doc";
+        let files_json = json!({
+            "schemaVersion": 1,
+            "sizeBytes": 2400,
+            "resourcePath": first,
+            "files": [{
+                "name": "report.doc",
+                "extension": "doc",
+                "mimeType": "application/msword",
+                "sizeBytes": 2400,
+                "storagePath": first,
+                "originalPath": "C:/Users/me/report.doc",
+                "contentHash": "abc123",
+                "copied": true
+            }]
+        })
+        .to_string();
+
+        let outcome = store
+            .capture_files(&files_json, first, 2400, "explorer")
+            .expect("file capture");
+        assert!(outcome.inserted);
+        let expected_hash = file_group_hash(first);
+        assert_eq!(outcome.id, format!("file-{expected_hash}"));
+        assert!(expected_hash.starts_with("files_"));
+
+        let (kind, resource, hash, size, source, metadata): (
+            String,
+            Option<String>,
+            String,
+            i64,
+            Option<String>,
+            String,
+        ) = store
+            .conn()
+            .query_row(
+                "SELECT kind, resource_path, content_hash, size_bytes, source_app, metadata_json
+                   FROM clipboard_items WHERE id = ?1",
+                [&outcome.id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("read file row");
+        assert_eq!(kind, "file");
+        assert_eq!(resource.as_deref(), Some(first));
+        assert_eq!(hash, expected_hash);
+        assert_eq!(size, 2400);
+        assert_eq!(source.as_deref(), Some("explorer"));
+        assert_eq!(metadata, files_json, "metadata_json is stored verbatim");
+
+        // The read side parses the JSON unchanged (camelCase files[]).
+        let entries = crate::file_entries::parse_file_entries(Some(&metadata));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "report.doc");
+        assert_eq!(entries[0].storage_path, first);
+        assert_eq!(entries[0].size_bytes, 2400);
+        assert!(entries[0].copied);
+    }
+
+    #[test]
+    fn capture_files_dedups_on_path_group_overwrites_metadata_and_keeps_custom_title() {
+        let (_root, store) = store("capture-files-dedup");
+        let first = "C:/preview/storage/resources/shared.txt";
+        let old = json!({"files": [{"name": "old.txt", "storagePath": first, "sizeBytes": 1}]})
+            .to_string();
+        let first_outcome = store
+            .capture_files(&old, first, 1, "explorer")
+            .expect("first capture");
+        assert!(first_outcome.inserted);
+        store
+            .rename_title(&first_outcome.id, "Mine")
+            .expect("custom title");
+
+        let new = json!({
+            "files": [{
+                "name": "new.txt", "storagePath": first, "sizeBytes": 2, "copied": true
+            }]
+        })
+        .to_string();
+        let second = store
+            .capture_files(&new, first, 2, "explorer")
+            .expect("second capture");
+        assert!(!second.inserted, "same first path must dedup into one row");
+        assert_eq!(second.id, first_outcome.id);
+        assert_eq!(store.list_live().expect("live").len(), 1);
+        let (title, size, metadata): (String, i64, String) = store
+            .conn()
+            .query_row(
+                "SELECT title, size_bytes, metadata_json FROM clipboard_items WHERE id = ?1",
+                [&first_outcome.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read deduped row");
+        assert_eq!(title, "Mine", "custom title preserved");
+        assert_eq!(size, 2, "size overwritten");
+        assert_eq!(metadata, new, "metadata overwritten");
+
+        // A different first path is a different group and gets its own row.
+        let other = "C:/preview/storage/resources/other.txt";
+        let third = store
+            .capture_files(&new, other, 3, "explorer")
+            .expect("different group");
+        assert!(third.inserted);
+        assert_eq!(store.list_live().expect("live").len(), 2);
+    }
+
+    #[test]
+    fn capture_files_hash_is_namespaced_apart_from_text_and_image_hashes() {
+        let (_root, store) = store("capture-files-hash");
+        let path = "C:/preview/storage/resources/same-input";
+        let text_hash = content_hash(path);
+        let group_hash = file_group_hash(path);
+        assert_ne!(group_hash, text_hash, "file hash must not equal text hash");
+        assert_ne!(
+            group_hash,
+            format!("img_{text_hash}"),
+            "file hash must not equal image hash"
+        );
+        assert_eq!(group_hash, format!("files_{text_hash}"));
+
+        // Drive all three through the store: distinct id and hash namespaces mean no
+        // UNIQUE(kind, content_hash) cross-talk even for the very same input string.
+        let text = store.capture(path, "test", false).expect("text");
+        let image = store.capture_image(path.as_bytes(), "test").expect("image");
+        let files_json = json!({"files": []}).to_string();
+        let files = store
+            .capture_files(&files_json, path, 0, "test")
+            .expect("files");
+        assert_ne!(text.id, files.id);
+        assert_ne!(image.id, files.id);
+        assert_eq!(store.list_live().expect("live").len(), 3);
+    }
+
+    #[test]
+    fn capture_files_stores_path_verbatim_without_any_filesystem_or_adr06_work() {
+        let (_root, store) = store("capture-files-adr06");
+        // ADR-06 is irrelevant here by construction: this API only receives strings, never
+        // derives, opens, copies or validates a path. Even a released-app-looking path is
+        // stored verbatim and never acted upon — path derivation and the ensure_writable gate
+        // belong to the app-layer caller (`dsh/rune-media-payload-ingest.md` §6.1 step 5/6).
+        let released_path = "C:/__rune_capture_files_never_written__/released.doc";
+        let files_json =
+            json!({"files": [{"name": "released.doc", "storagePath": released_path}]}).to_string();
+        let outcome = store
+            .capture_files(&files_json, released_path, 0, "test")
+            .expect("capture");
+        let resource: String = store
+            .conn()
+            .query_row(
+                "SELECT resource_path FROM clipboard_items WHERE id = ?1",
+                [&outcome.id],
+                |row| row.get(0),
+            )
+            .expect("read resource path");
+        assert_eq!(resource, released_path, "path is stored verbatim");
+        assert!(
+            !std::path::Path::new(released_path).exists(),
+            "the write API never touches the filesystem"
+        );
+    }
+
+    #[test]
+    fn capture_files_rejects_invalid_input() {
+        let (_root, store) = store("capture-files-invalid");
+        assert!(matches!(
+            store.capture_files("", "p", 0, "test"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.capture_files("   ", "p", 0, "test"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.capture_files("{}", "", 0, "test"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.capture_files("{}", "  ", 0, "test"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.capture_files("{}", "p", -1, "test"),
             Err(WriteError::Invalid(_))
         ));
         assert_eq!(store.list_live().expect("live").len(), 0);
