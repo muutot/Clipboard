@@ -10,7 +10,7 @@ use rune::{El, Tx, col, el, row, text};
 
 use super::editors::{detail_editor, title_editor, title_row};
 use super::find::detail_find_row;
-use super::meta::{format_relative_time, format_size};
+use super::meta::{format_relative_time, format_size, resource_path_row};
 use crate::State;
 use crate::palette::Palette;
 use crate::view::search::display_source;
@@ -188,6 +188,10 @@ pub(super) fn detail_details_tab(
                         .color(palette.text_faint),
                 ),
         )
+        // F21: resource path is its own shrinkable/wrapping row so a long absolute path cannot
+        // push the 520 pt pane past the window edge. It is omitted entirely when the row has no
+        // stored path (see `resource_path_row`), so no empty/fake entry is ever mounted.
+        .child(resource_path_row(state, detail, palette))
 }
 
 /// F37 OCR result → one of the four honest render states. Pure so the mapping is unit-testable
@@ -482,5 +486,84 @@ mod tests {
             DetailTab::Preview,
             "new entry resets"
         );
+    }
+
+    /// Headless root for the Details tab alone. Exercises the real `detail_details_tab` builder so
+    /// the new resource-path row is proven to mount alongside the unchanged meta keys.
+    fn details_tab_root(state: &State, cx: &mut Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        let detail = state.detail.as_ref().expect("fixture detail");
+        let kind = crate::view::ui_detail::presentation::classify(state.content_signals(), detail);
+        detail_details_tab(state, detail, kind, palette)
+    }
+
+    /// F21: the Details tab must mount the new path row/copy button exactly once when a path is
+    /// present, keep every pre-existing meta key unique (zero regression), and stay inside the
+    /// window at both 520 pt and 720 pt. Uses a long path to stress the truncate/shrink layout.
+    fn assert_details_tab_meta_at_width(width: f32) {
+        let long = format!("B:/fixture/{}", "a".repeat(80));
+        let mut state = State::placeholder_init();
+        let mut detail = detail_with_metadata(None);
+        detail.kind = "file".into();
+        detail.resource_path = long;
+        state.detail = Some(detail);
+        let mut runtime =
+            Runtime::new(state, details_tab_root, (width, 700.0), Env::new(true, 1.0));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+
+        // New F21 keys mount once.
+        for key in ["m5-meta-resource-path", "m5-meta-copy-path"] {
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .count(),
+                1,
+                "{key} must mount exactly once at {width}pt"
+            );
+        }
+        // Pre-existing meta keys remain unique (source, kind, size, relative time, meta row).
+        for key in [
+            "m1-detail-meta-row",
+            "m1-detail-kind",
+            "m1-detail-source-app",
+            "m1-detail-size",
+            "m1-detail-relative-time",
+            "m5-detail-tab-content-details",
+        ] {
+            assert_eq!(
+                elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .count(),
+                1,
+                "existing key {key} must stay unique at {width}pt"
+            );
+        }
+        // Every meta element stays within the window (no horizontal overflow at either width).
+        for key in [
+            "m1-detail-meta-row",
+            "m5-meta-resource-path",
+            "m5-meta-copy-path",
+        ] {
+            let element = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} missing at {width}pt"));
+            assert!(
+                element.rect[0] >= -0.5 && element.rect[0] + element.rect[2] <= width + 0.5,
+                "{key} overflows the {width}pt window: {:?}",
+                element.rect
+            );
+        }
+    }
+
+    #[test]
+    fn details_tab_meta_mounts_path_row_and_fits_520_and_720() {
+        assert_details_tab_meta_at_width(520.0);
+        assert_details_tab_meta_at_width(720.0);
     }
 }
