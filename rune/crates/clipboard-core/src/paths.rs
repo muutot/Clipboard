@@ -17,6 +17,8 @@
 //! executable directory rather than the directory itself, so the two builds cannot collide.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The released app's identifier; also its data directory name on every platform.
 pub const RELEASE_IDENTIFIER: &str = "com.clipboard.desktop";
@@ -34,18 +36,36 @@ pub struct Paths {
     existing_data_root: PathBuf,
 }
 
+/// The process-wide resolution result. `for_current_executable()` resolves once and every caller
+/// gets a clone, so `data_root` cannot flip between two calls within one process (ADR-06 path
+/// guard and preview root resolution must agree). A clone keeps the owned-value signature every
+/// caller already relies on; changing it to `&'static Paths` would force call-site edits.
+static RESOLVED: OnceLock<Paths> = OnceLock::new();
+
 impl Paths {
-    /// Resolves both roots from this process's own executable.
+    /// Resolves both roots from this process's own executable, exactly once per process.
+    ///
+    /// The resolution result is cached: the executable directory and `CLIPBOARD_RUNE_DATA_DIR`
+    /// are process-launch inputs, so a later change to the environment must not move a path that
+    /// other code already resolved. Tests that need a different root use [`Paths::resolve`] with
+    /// explicit inputs — that entry point stays uncached.
     pub fn for_current_executable() -> Self {
-        let executable_directory = std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf));
-        let override_dir = std::env::var_os(DATA_DIR_OVERRIDE).filter(|value| !value.is_empty());
-        Self::resolve(executable_directory, override_dir.map(PathBuf::from))
+        RESOLVED
+            .get_or_init(|| {
+                let executable_directory = std::env::current_exe()
+                    .ok()
+                    .and_then(|path| path.parent().map(Path::to_path_buf));
+                let override_dir =
+                    std::env::var_os(DATA_DIR_OVERRIDE).filter(|value| !value.is_empty());
+                Self::resolve(executable_directory, override_dir.map(PathBuf::from))
+            })
+            .clone()
     }
 
     /// Resolves both roots from explicit inputs, so the resolution order is testable without
-    /// spawning a process or mutating the environment.
+    /// spawning a process or mutating the environment. Deliberately uncached: this is the seam for
+    /// tests and explicit injection, while [`Paths::for_current_executable`] is the process-wide
+    /// cached entry point.
     ///
     /// `executable_directory` is `current_exe().parent()`; `data_root_override` is the
     /// [`DATA_DIR_OVERRIDE`] value when set.
@@ -104,14 +124,20 @@ impl Paths {
     }
 }
 
+/// Monotonic suffix for write probes. Combined with the pid, this makes every probe filename
+/// unique even across concurrent calls in the same process, so two threads can never race on the
+/// same `create_new` target and mistake an `AlreadyExists` for an unwritable directory.
+static WRITE_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 /// Whether `directory` can be created and written to. A failed probe is not an error: the caller
 /// falls back to the platform data directory.
 fn directory_is_writable(directory: &Path) -> bool {
     if std::fs::create_dir_all(directory).is_err() {
         return false;
     }
+    let suffix = WRITE_PROBE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let probe = directory.join(format!(
-        ".clipboard-rune-write-probe-{}",
+        ".clipboard-rune-write-probe-{}-{suffix}",
         std::process::id()
     ));
     match std::fs::OpenOptions::new()
@@ -226,6 +252,86 @@ mod tests {
             directory,
             "the override must not move the read-only source root"
         );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The process-wide resolver must return byte-identical roots however many callers race it.
+    /// Regression guard for the write-probe self-collision: before the `OnceLock` cache, a losing
+    /// `create_new` flipped a caller to AppData inside one process, so two calls disagreed.
+    #[test]
+    fn for_current_executable_is_constant_across_concurrent_callers() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Paths::for_current_executable()
+                })
+            })
+            .collect();
+        let results: Vec<Paths> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("resolver thread did not panic"))
+            .collect();
+
+        let first = results.first().expect("16 results");
+        for (index, paths) in results.iter().enumerate() {
+            assert_eq!(
+                paths.data_root(),
+                first.data_root(),
+                "caller {index} got a different preview root"
+            );
+            assert_eq!(
+                paths.existing_data_root(),
+                first.existing_data_root(),
+                "caller {index} got a different released-data root"
+            );
+        }
+    }
+
+    /// Even bypassing the cache via `resolve`, concurrent writability probes of one directory
+    /// must not self-collide: unique probe names make every caller see the same portable root.
+    /// Before the unique-suffix fix one `create_new` lost with `AlreadyExists` and fell back to
+    /// the platform data directory, flipping `existing_data_root` mid-process.
+    #[test]
+    fn concurrent_resolve_of_one_writable_directory_never_flips_roots() {
+        let directory = temp_dir("concurrent-probe");
+        std::fs::create_dir_all(&directory).expect("create temp dir");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let directory = directory.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        Paths::resolve(Some(directory), None)
+                    })
+                })
+                .collect();
+
+            let results: Vec<Paths> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("resolve thread did not panic"))
+                .collect();
+
+            let expected = directory.join(PREVIEW_IDENTIFIER);
+            for (index, paths) in results.iter().enumerate() {
+                assert_eq!(
+                    paths.data_root(),
+                    expected.as_path(),
+                    "caller {index} did not pick the portable preview root"
+                );
+                assert_eq!(
+                    paths.existing_data_root(),
+                    directory.as_path(),
+                    "caller {index} flipped away from the writable executable directory"
+                );
+            }
+        });
+
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
