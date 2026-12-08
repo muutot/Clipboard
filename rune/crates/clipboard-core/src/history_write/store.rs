@@ -1,15 +1,103 @@
 //! Core `WriteStore` write path: open, capture, lifecycle and save-as-new.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use super::{
     DATABASE_RELATIVE_PATH, SCHEMA, WriteError, content_hash, is_unique_violation,
     merge_custom_title, now_ms, unique_suffix,
 };
 use crate::history_write::WriteStore;
+
+/// Hard ceiling for one captured PNG payload (Rune's `clipboard_read_format` service caps a
+/// single format at 32 MiB; `capture_image` enforces the same bound defensively so a caller can
+/// never push an unbounded payload onto disk).
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// SHA-256 of raw bytes, lowercase hex. Deliberately separate from `content_hash` (which hashes
+/// UTF-8 text): image identity is byte-based and namespaced with `img_` below so the two can
+/// never be confused even across a future caller mistake.
+fn image_bytes_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Derives the preview data root from this store's own SQLite file path.
+///
+/// ADR-06: the image directory is always `<data_root>/storage/images`, where `data_root` is the
+/// same preview root that owns the database. The API accepts no caller-supplied path, so a caller
+/// cannot redirect bytes into the released app's directory or anywhere else. The DB path itself
+/// is `<data_root>/storage/database/clipboard.sqlite3` ([`DATABASE_RELATIVE_PATH`]); walk back
+/// exactly those three components and verify each one, failing closed on anything unexpected
+/// (in-memory DB, renamed file, relocated store).
+fn data_root_from_db_path(db_path: &str) -> Result<PathBuf, WriteError> {
+    let db = Path::new(db_path);
+    let expected = Path::new(DATABASE_RELATIVE_PATH);
+    if db.file_name() != expected.file_name() {
+        return Err(WriteError::Invalid("unexpected database filename".into()));
+    }
+    let database_dir = db.parent();
+    let storage_dir = database_dir.and_then(Path::parent);
+    let root = storage_dir.and_then(Path::parent);
+    match (
+        database_dir.and_then(Path::file_name),
+        storage_dir.and_then(Path::file_name),
+        root,
+    ) {
+        (Some(database), Some(storage), Some(root))
+            if database == "database" && storage == "storage" =>
+        {
+            Ok(root.to_path_buf())
+        }
+        _ => Err(WriteError::Invalid(
+            "database is not under a preview storage root".into(),
+        )),
+    }
+}
+
+/// Atomically writes `bytes` to `<dir>/<hash>.png` using a temp file + rename (the same pattern as
+/// `config.rs::save_atomic` and the release's `FileStore::save_bytes_atomically`). Content is
+/// addressed by hash: an existing target is left byte-for-byte untouched (a recapture of the same
+/// image is idempotent; a different image has a different hash and a different name). A stale temp
+/// from a previous crash is removed before writing; the temp is created fresh so two concurrent
+/// writers cannot append to one another.
+fn write_image_atomically(dir: &Path, hash_hex: &str, bytes: &[u8]) -> Result<PathBuf, WriteError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| WriteError::Open(dir.display().to_string(), error.to_string()))?;
+    let target = dir.join(format!("{hash_hex}.png"));
+    if target.exists() {
+        // Content-addressed: a present target already holds these exact bytes. Never overwrite.
+        return Ok(target);
+    }
+    let temp = dir.join(format!("{hash_hex}.png.tmp"));
+    if temp.exists() {
+        std::fs::remove_file(&temp)
+            .map_err(|error| WriteError::Open(temp.display().to_string(), error.to_string()))?;
+    }
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| WriteError::Open(temp.display().to_string(), error.to_string()))?;
+        file.write_all(bytes)
+            .map_err(|error| WriteError::Open(temp.display().to_string(), error.to_string()))?;
+        file.sync_all()
+            .map_err(|error| WriteError::Open(temp.display().to_string(), error.to_string()))?;
+    }
+    std::fs::rename(&temp, &target).map_err(|error| {
+        // Do not leave a half-written temp behind on a failed rename.
+        let _ = std::fs::remove_file(&temp);
+        WriteError::Open(target.display().to_string(), error.to_string())
+    })?;
+    Ok(target)
+}
 
 /// One row's lifecycle summary, returned by write operations so the UI can refresh by id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +293,139 @@ impl WriteStore {
                     text.len() as i64,
                     now,
                     now
+                ],
+            )
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        transaction
+            .commit()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+
+        debug_assert!(previous.is_none_or(|(created, _)| created <= now));
+        Ok(WriteOutcome { id, inserted })
+    }
+
+    /// Stores a captured PNG payload as an `image` row and returns the surviving row id.
+    ///
+    /// This is the image counterpart of [`Self::capture_rich`]: the bytes are written to the
+    /// filesystem (never a BLOB column — the schema has none) and the row records the path in
+    /// `resource_path`/`preview_path` plus a small metadata JSON. Identity is the **bytes**:
+    /// `content_hash = "img_<sha256>"`, deliberately namespaced so it can never collide with the
+    /// text-based hash of [`Self::capture`]/[`Self::capture_rich`]. Dedup still rides
+    /// `UNIQUE(kind, content_hash)`, so recapturing the same image reuses one row.
+    ///
+    /// ADR-06: the destination directory is derived from this store's own database location
+    /// (`<data_root>/storage/images`) — the caller passes only bytes, never a path, so the released
+    /// data root can never be targeted. Bytes land on disk **before** the INSERT: a failed write
+    /// creates no dangling row; a failed INSERT leaves only an unreferenced, content-addressed
+    /// file (harmless, and reused on the next capture of the same image).
+    ///
+    /// `resource_path`/`preview_path` store the **absolute** path because the read side
+    /// (`ImageCache::file_scaled(Path::new(path))`) opens it directly; a relative path would
+    /// resolve against the process CWD and break preview. `metadata_json.relativePath` carries the
+    /// data-root-relative form for portability/export.
+    pub fn capture_image(
+        &self,
+        png_bytes: &[u8],
+        source_app: &str,
+    ) -> Result<WriteOutcome, WriteError> {
+        if png_bytes.is_empty() {
+            return Err(WriteError::Invalid("empty image payload".into()));
+        }
+        if png_bytes.len() > MAX_IMAGE_BYTES {
+            return Err(WriteError::Invalid(format!(
+                "image payload too large ({} bytes)",
+                png_bytes.len()
+            )));
+        }
+
+        // Resolve the preview root from the DB path while the connection guard is held, then
+        // release it before any filesystem work (no need to hold a transaction across I/O).
+        let hash_hex = image_bytes_hash(png_bytes);
+        let content_hash = format!("img_{hash_hex}");
+        let id = format!("image-{content_hash}");
+        let (images_dir, absolute_path, relative_path) = {
+            let connection = self.conn();
+            let db_path = connection
+                .path()
+                .ok_or_else(|| WriteError::Invalid("database has no file path".into()))?;
+            let root = data_root_from_db_path(db_path)?;
+            let relative = Path::new("storage")
+                .join("images")
+                .join(format!("{hash_hex}.png"));
+            let absolute = root.join(&relative);
+            (root.join("storage").join("images"), absolute, relative)
+        };
+        let stored = write_image_atomically(&images_dir, &hash_hex, png_bytes)?;
+        debug_assert_eq!(stored, absolute_path);
+        let path_string = absolute_path.to_string_lossy().into_owned();
+        let relative_string = relative_path.to_string_lossy().into_owned();
+        let size_bytes = png_bytes.len() as i64;
+        let metadata = serde_json::json!({
+            "schemaVersion": 1,
+            "mimeType": "image/png",
+            "extension": "png",
+            "sizeBytes": size_bytes,
+            "resourcePath": path_string,
+            "previewPath": path_string,
+            "storagePath": path_string,
+            "relativePath": relative_string,
+            "contentHash": content_hash,
+        })
+        .to_string();
+        let title = format!("image {hash_hex}");
+        let now = now_ms();
+
+        let mut connection = self.conn();
+        let transaction = connection
+            .transaction()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let previous: Option<(i64, i64)> = transaction
+            .query_row(
+                "SELECT created_at_ms, COALESCE(last_used_at_ms, created_at_ms)
+                  FROM clipboard_items WHERE kind = 'image' AND content_hash = ?1",
+                params![content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| WriteError::Query(error.to_string()))?;
+        let inserted = previous.is_none();
+
+        transaction
+            .execute(
+                "INSERT INTO clipboard_items
+                    (id, kind, title, resource_path, preview_path, content_hash, source_app,
+                     size_bytes, created_at_ms, last_used_at_ms, is_favorite, deleted,
+                     metadata_json)
+                 VALUES (?1, 'image', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10)
+                 ON CONFLICT(kind, content_hash) DO UPDATE SET
+                    title = CASE
+                        WHEN json_valid(clipboard_items.metadata_json)
+                             AND json_extract(clipboard_items.metadata_json, '$.customTitle') = 1
+                        THEN clipboard_items.title ELSE excluded.title END,
+                    resource_path = excluded.resource_path,
+                    preview_path = excluded.preview_path,
+                    source_app = excluded.source_app,
+                    size_bytes = excluded.size_bytes,
+                    metadata_json = excluded.metadata_json,
+                    created_at_ms = clipboard_items.created_at_ms,
+                    last_used_at_ms = MAX(
+                        COALESCE(clipboard_items.last_used_at_ms, excluded.created_at_ms),
+                        excluded.created_at_ms
+                    ),
+                    is_favorite = MAX(clipboard_items.is_favorite, excluded.is_favorite),
+                    deleted = 0,
+                    deleted_at_ms = NULL",
+                params![
+                    id,
+                    title,
+                    path_string,
+                    path_string,
+                    content_hash,
+                    source_app,
+                    size_bytes,
+                    now,
+                    now,
+                    metadata,
                 ],
             )
             .map_err(|error| WriteError::Query(error.to_string()))?;
@@ -594,6 +815,162 @@ mod tests {
             html.is_none() && rtf.is_none(),
             "recapture with None clears"
         );
+    }
+
+    #[test]
+    fn capture_image_writes_bytes_and_records_paths() {
+        let (root, store) = store("capture-image");
+        let bytes = b"\x89PNG\r\n\x1a\nfake-but-opaque-png-bytes";
+        let outcome = store
+            .capture_image(bytes, "clipboard")
+            .expect("image capture");
+        assert!(outcome.inserted);
+        let hash_hex = image_bytes_hash(bytes);
+        let expected_hash = format!("img_{hash_hex}");
+        assert_eq!(outcome.id, format!("image-{expected_hash}"));
+        assert_ne!(
+            expected_hash,
+            content_hash(&String::from_utf8_lossy(bytes)),
+            "image hash is byte-based, not the text hash"
+        );
+
+        // Row points at a real file under the preview root's storage/images.
+        let (kind, resource, preview, hash, size, metadata): (
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            String,
+        ) = store
+            .conn()
+            .query_row(
+                "SELECT kind, resource_path, preview_path, content_hash, size_bytes, metadata_json
+                   FROM clipboard_items WHERE id = ?1",
+                [&outcome.id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("read image row");
+        assert_eq!(kind, "image");
+        assert_eq!(hash, expected_hash);
+        assert_eq!(size, bytes.len() as i64);
+        let expected_file = root
+            .join("storage")
+            .join("images")
+            .join(format!("{hash_hex}.png"));
+        assert_eq!(
+            Path::new(&resource),
+            expected_file.as_path(),
+            "resource_path is the derived absolute path"
+        );
+        assert_eq!(preview.as_deref(), Some(resource.as_str()));
+        assert_eq!(
+            std::fs::read(&expected_file).expect("read stored bytes"),
+            bytes,
+            "the PNG bytes landed on disk"
+        );
+
+        let metadata: serde_json::Value =
+            serde_json::from_str(&metadata).expect("metadata is JSON");
+        assert_eq!(metadata["mimeType"], json!("image/png"));
+        assert_eq!(metadata["contentHash"], json!(expected_hash));
+        let expected_relative = Path::new("storage")
+            .join("images")
+            .join(format!("{hash_hex}.png"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(metadata["relativePath"], json!(expected_relative));
+        assert_eq!(metadata["sizeBytes"], json!(bytes.len()));
+    }
+
+    #[test]
+    fn capture_image_dedups_on_bytes_and_does_not_overwrite_existing_file() {
+        let (root, store) = store("capture-image-dedup");
+        let bytes = b"\x89PNG\r\n\x1a\nshared-payload";
+        let first = store
+            .capture_image(bytes, "clipboard")
+            .expect("first image capture");
+        assert!(first.inserted);
+        let hash_hex = image_bytes_hash(bytes);
+        let file = root
+            .join("storage")
+            .join("images")
+            .join(format!("{hash_hex}.png"));
+        let written = std::fs::read(&file).expect("first bytes");
+
+        let second = store
+            .capture_image(bytes, "clipboard")
+            .expect("second image capture");
+        assert!(!second.inserted, "identical bytes must dedup");
+        assert_eq!(second.id, first.id);
+        assert_eq!(store.list_live().expect("live").len(), 1);
+        assert_eq!(
+            std::fs::read(&file).expect("bytes after recapture"),
+            written,
+            "recapture leaves the content-addressed file untouched"
+        );
+
+        // A stale temp from a crashed prior write is removed when that target is actually written;
+        // seed one for a *different* payload, then capture it so the write path cleans the temp.
+        let other_bytes = b"a different image payload";
+        let other_hash = image_bytes_hash(other_bytes);
+        let temp = root
+            .join("storage")
+            .join("images")
+            .join(format!("{other_hash}.png.tmp"));
+        std::fs::write(&temp, b"stale").expect("seed stale temp");
+        store
+            .capture_image(other_bytes, "clipboard")
+            .expect("different image");
+        assert!(!temp.exists(), "stale temp removed on the next image write");
+        assert_eq!(store.list_live().expect("live").len(), 2);
+        assert!(
+            root.join("storage")
+                .join("images")
+                .join(format!("{other_hash}.png"))
+                .exists(),
+            "different payload gets its own content-addressed file"
+        );
+    }
+
+    #[test]
+    fn capture_image_rejects_empty_and_oversized_payloads() {
+        let (_root, store) = store("capture-image-limits");
+        assert!(matches!(
+            store.capture_image(b"", "clipboard"),
+            Err(WriteError::Invalid(_))
+        ));
+        let oversized = vec![0u8; MAX_IMAGE_BYTES + 1];
+        assert!(matches!(
+            store.capture_image(&oversized, "clipboard"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert_eq!(store.list_live().expect("live").len(), 0);
+    }
+
+    #[test]
+    fn data_root_is_derived_from_the_database_path_only() {
+        let (root, store) = store("capture-image-root");
+        let db_path = store.conn().path().expect("db path").to_owned();
+        assert_eq!(
+            data_root_from_db_path(&db_path).expect("derived root"),
+            root,
+            "root is walked back from the store's own DB file"
+        );
+        // Anything not matching `<root>/storage/database/clipboard.sqlite3` is refused, so a
+        // caller cannot redirect image bytes outside the preview root.
+        assert!(data_root_from_db_path("clipboard.sqlite3").is_err());
+        assert!(data_root_from_db_path("C:/other/place/clipboard.sqlite3").is_err());
+        assert!(data_root_from_db_path("").is_err());
     }
 
     #[test]
