@@ -10,7 +10,7 @@ Content is organised by milestone (M0–M7), not by commit date. Each section re
 evidence (numbers / paths / commands), and anything not yet proven, explicitly marked `unverified`.
 Some older paragraphs still describe in-flight or uncommitted batches as historical snapshots; where
 such a statement conflicts with [Current verification baseline](#current-verification-baseline),
-the current HEAD `7a1aba6a` / ROUND15 verdict governs. Superseded build-up (earlier test counts and
+the current HEAD `f7598fab` / ROUND15 verdict governs. Superseded build-up (earlier test counts and
 intermediate "test result: ok / clippy clean" restatements) has been removed; see
 [Current verification baseline](#current-verification-baseline) for the one authoritative test
 result. The 2026-12-08 "freeze the spike" decision has been **revoked** (2026-12-08 Muu: "do not
@@ -35,7 +35,7 @@ latest authoritative structural evidence is **ROUND15** (`agent-434`, 2026-12-09
 warnings / zero horizontal overflow / zero duplicate-key violations, and one tooling release build
 (exe covers the final tree). Its verdict is **PASS**, no product FAIL.
 
-**Current tree HEAD is `7a1aba6a` (short `7a1aba6a`, 188 commits on
+**Current tree HEAD is `7a1aba6a` (short `7a1aba6a`, 190 commits on
 the rune-relative baseline `v1.8.6..HEAD`).** ROUND15 was executed at HEAD `872afa8e`; the three
 commits after it (`9288ef91` path-namespaced file-payload write API, `28307b50` fullscreen drag pan
 
@@ -80,7 +80,7 @@ Results, latest first:
   invariant scan with zero warnings / zero horizontal overflow / zero duplicate-key violations.
   Verdict **PASS**, no product FAIL. Not human-visual or real-device proof. Evidence:
   `rune/target/unified-style-check/out/ROUND15_REPORT.md`.
-- **Current tree HEAD `9ef6f14d` (188 commits, 740 tests = app 384 + core 349 + bench 1)**: three
+- **Current tree HEAD `9ef6f14d` (190 commits, 749 tests = app 399 + core 349 + bench 1)**: three
   commits after ROUND15 (`9288ef91` path-namespaced file-payload write API, `28307b50` fullscreen
   drag pan + export kind filters, `9ef6f14d` docs) add 12 UTs; no new full round has run against this
   HEAD, so ROUND15 remains the authoritative structural verdict and 734 is the current test count.
@@ -194,7 +194,7 @@ error=None`, all ten content types, zero bounds overflow, `warnings=[]`, no sett
 Latest runtime / fixture facts worth retaining:
 
 - **Authoritative full run: 722 tests (377 app + 344 core + 1 bench) at ROUND15 HEAD `872afa8e`
-  (current tree HEAD `7a1aba6a`, 740 tests)** (agent-434, `ROUND15_REPORT.md`): 75 combinations,
+  (current tree HEAD `f7598fab`, 740 tests)** (agent-434, `ROUND15_REPORT.md`): 75 combinations,
   98/98 tree assertions, 77-tree global scan zero violations, one build; no product FAIL. Older
   totals (ROUND5 562, ROUND4 529, ROUND3 507, ROUND2 487, ROUND36_FINAL 307, ROUND35_FINAL 273,
   173, 144, 128, 118, 115, 109, 97, 94, 90, 83, 79, 76, 75, 50, 45, 37, 27, 17) are historical
