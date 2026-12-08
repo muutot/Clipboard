@@ -214,7 +214,7 @@ fn code_edit_visible(state: &State) -> bool {
 /// Save/Cancel actions call the F28 methods (`begin_detail_edit`/`save_detail_edit`/
 /// `cancel_detail_edit`), so Ctrl+S (`input.rs:669-691`) saves the code draft automatically.
 ///
-/// - `m5-code-theme` cycles three real rune-kit `SyntaxTheme` palettes (`CodeTheme`).
+/// - `m5-code-theme` cycles five real rune-kit `SyntaxTheme` palettes (`CodeTheme`).
 /// - `m5-code-language` cycles `CODE_LANGUAGES`, overriding the `language_hint` guess.
 /// - `m5-code-wrap` toggles soft wrap; off puts `nowrap` rich text in a `scroll_x` viewport so
 ///   long lines scroll sideways instead of being clipped. The edit-mode `CodeEditor` follows the
@@ -803,7 +803,9 @@ mod tests {
         CODE_THEME.set(CodeTheme::Neutral);
         assert_eq!(next_code_theme(), CodeTheme::Midnight);
         assert_eq!(next_code_theme(), CodeTheme::Daylight);
-        assert_eq!(next_code_theme(), CodeTheme::Neutral);
+        assert_eq!(next_code_theme(), CodeTheme::Forest);
+        assert_eq!(next_code_theme(), CodeTheme::Rose);
+        assert_eq!(next_code_theme(), CodeTheme::Neutral); // wraps Neutral <- last preset
         assert_eq!(code_theme(), CodeTheme::Neutral);
 
         CODE_LANGUAGE_INDEX.set(0);
@@ -861,8 +863,9 @@ mod tests {
         assert!(code_wrap());
     }
 
-    /// Frame the real `code_view` headlessly at 520 pt and 720 pt. Prove all three controls mount
-    /// once as buttons, stay on-window, and the wrap flag on `m5-code` matches the view-local Cell.
+    /// Frame the real `code_view` headlessly at 520 pt and 720 pt. Prove all controls mount once
+    /// as buttons, stay on-window, and the wrap flag on `m5-code` matches the view-local Cell.
+    /// The theme button is cycled through all five presets so every theme label is proven to fit.
     fn assert_code_view_at_width(width: f32) {
         use rune::{Cx, Env, Runtime};
 
@@ -876,46 +879,61 @@ mod tests {
 
         let source = "fn main() { let x = 1; }";
         let detail = code_detail(source, "fixture", 0);
+        // Pin the fingerprint so code_view's sync_code_controls does not reset an explicitly set
+        // theme on the first frame; all five presets must be observable at both widths.
+        CODE_FINGERPRINT.set(Some(("fixture".to_owned(), 0)));
         for wrap in [true, false] {
-            CODE_WRAP.set(wrap);
-            let mut state = crate::State::placeholder_init();
-            state.detail = Some(detail.clone());
-            let mut runtime = Runtime::new(state, root, (width, 700.0), Env::new(true, 1.0));
-            for _ in 0..2 {
-                runtime.frame(1.0 / 60.0);
-            }
-            let elements = runtime.elements();
-            for (key, label_prefix) in [
-                (CODE_THEME_KEY, "Theme:"),
-                (CODE_LANGUAGE_KEY, "Lang:"),
-                (CODE_WRAP_KEY, "Wrap:"),
-            ] {
-                let found = elements
+            for theme in CodeTheme::ALL {
+                CODE_WRAP.set(wrap);
+                CODE_THEME.set(theme);
+                let mut state = crate::State::placeholder_init();
+                state.detail = Some(detail.clone());
+                let mut runtime = Runtime::new(state, root, (width, 700.0), Env::new(true, 1.0));
+                for _ in 0..2 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                let elements = runtime.elements();
+                for (key, label_prefix) in [
+                    (CODE_THEME_KEY, "Theme:"),
+                    (CODE_LANGUAGE_KEY, "Lang:"),
+                    (CODE_WRAP_KEY, "Wrap:"),
+                ] {
+                    let found = elements
+                        .iter()
+                        .filter(|e| e.key.as_deref() == Some(key))
+                        .collect::<Vec<_>>();
+                    assert_eq!(found.len(), 1, "{key} mounts once at {width}pt");
+                    assert_eq!(found[0].role, "button");
+                    assert!(
+                        found[0]
+                            .label
+                            .as_deref()
+                            .is_some_and(|label| label.starts_with(label_prefix)),
+                        "{key} label must expose its current value"
+                    );
+                    if key == CODE_THEME_KEY {
+                        assert_eq!(
+                            found[0].label.as_deref(),
+                            Some(format!("Theme: {}", theme.label()).as_str()),
+                            "theme button must show the current preset name at {width}pt"
+                        );
+                    }
+                    assert!(
+                        found[0].rect[0] >= 0.0
+                            && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                        "{key} overflows the {width}pt window: {:?}",
+                        found[0].rect
+                    );
+                }
+                let code = elements
                     .iter()
-                    .filter(|e| e.key.as_deref() == Some(key))
-                    .collect::<Vec<_>>();
-                assert_eq!(found.len(), 1, "{key} mounts once at {width}pt");
-                assert_eq!(found[0].role, "button");
-                assert!(
-                    found[0]
-                        .label
-                        .as_deref()
-                        .is_some_and(|label| label.starts_with(label_prefix)),
-                    "{key} label must expose its current value"
-                );
-                assert!(
-                    found[0].rect[0] >= 0.0 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
-                    "{key} overflows the {width}pt window: {:?}",
-                    found[0].rect
-                );
+                    .find(|e| e.key.as_deref() == Some("m5-code"))
+                    .expect("m5-code body mounts");
+                assert_eq!(code.wrap, wrap, "m5-code wrap flag follows the toggle");
             }
-            let code = elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some("m5-code"))
-                .expect("m5-code body mounts");
-            assert_eq!(code.wrap, wrap, "m5-code wrap flag follows the toggle");
         }
         CODE_WRAP.set(true);
+        CODE_THEME.set(CodeTheme::Neutral);
     }
 
     #[test]

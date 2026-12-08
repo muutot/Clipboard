@@ -23,7 +23,7 @@ pub fn markdown_el(source: &str, dark: bool) -> El {
 /// (`SyntaxTheme::neutral` + `with`). The pinned `rune-kit` has no named multi-theme registry of
 /// its own; the released app's five editor themes live in a separate `rune-theme-opencode` crate
 /// that this workspace does not depend on (and `Cargo.toml` is out of this task's scope). So this
-/// is three honest palettes — neutral, a dark tint and a light tint — not a fake theme button.
+/// is five honest palettes — neutral plus four tinted variants — not a fake theme button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodeTheme {
     /// Follows the app's light/dark base (byte-identical colours to the pre-F17 code preview).
@@ -33,17 +33,29 @@ pub enum CodeTheme {
     Midnight,
     /// Light surface with deeper, saturated "daylight" token colours.
     Daylight,
+    /// Dark surface with forest-green / teal token colours.
+    Forest,
+    /// Dark surface with warm rose / magenta token colours.
+    Rose,
 }
 
 impl CodeTheme {
     /// Stable cycle order used by the `m5-code-theme` button.
-    pub const ALL: [CodeTheme; 3] = [CodeTheme::Neutral, CodeTheme::Midnight, CodeTheme::Daylight];
+    pub const ALL: [CodeTheme; 5] = [
+        CodeTheme::Neutral,
+        CodeTheme::Midnight,
+        CodeTheme::Daylight,
+        CodeTheme::Forest,
+        CodeTheme::Rose,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             CodeTheme::Neutral => "Neutral",
             CodeTheme::Midnight => "Midnight",
             CodeTheme::Daylight => "Daylight",
+            CodeTheme::Forest => "Forest",
+            CodeTheme::Rose => "Rose",
         }
     }
 
@@ -57,6 +69,8 @@ impl CodeTheme {
             CodeTheme::Neutral => 0,
             CodeTheme::Midnight => 1,
             CodeTheme::Daylight => 2,
+            CodeTheme::Forest => 3,
+            CodeTheme::Rose => 4,
         }
     }
 
@@ -77,6 +91,22 @@ impl CodeTheme {
                 .with(Syntax::Number, oklch(0.38, 0.15, 55.0))
                 .with(Syntax::Type, oklch(0.42, 0.13, 230.0))
                 .with(Syntax::Function, oklch(0.44, 0.14, 265.0)),
+            // Forest: dark surface, green/teal/amber ink. Hue 145 (string) overlaps Midnight's
+            // green, but L/chroma and the other four hues make the whole palette clearly distinct.
+            CodeTheme::Forest => SyntaxTheme::neutral(true)
+                .with(Syntax::Keyword, oklch(0.80, 0.15, 105.0))
+                .with(Syntax::String, oklch(0.84, 0.13, 160.0))
+                .with(Syntax::Number, oklch(0.86, 0.14, 85.0))
+                .with(Syntax::Type, oklch(0.78, 0.12, 185.0))
+                .with(Syntax::Function, oklch(0.82, 0.13, 135.0)),
+            // Rose: dark surface, warm rose/magenta/orange ink — intentionally far from both the
+            // Midnight violet/blue and the Forest green/teal palettes.
+            CodeTheme::Rose => SyntaxTheme::neutral(true)
+                .with(Syntax::Keyword, oklch(0.79, 0.16, 350.0))
+                .with(Syntax::String, oklch(0.82, 0.15, 20.0))
+                .with(Syntax::Number, oklch(0.84, 0.14, 55.0))
+                .with(Syntax::Type, oklch(0.80, 0.14, 325.0))
+                .with(Syntax::Function, oklch(0.78, 0.15, 5.0)),
         }
     }
 }
@@ -85,7 +115,7 @@ impl CodeTheme {
 /// conservative `language_hint` guess; every other id is verified against the pinned
 /// `rune-highlights` alias table (`crates/rune-highlights/src/langs.rs:5-42`), so the button never
 /// offers a language the highlighter cannot colour.
-pub const CODE_LANGUAGES: [(&str, &str); 14] = [
+pub const CODE_LANGUAGES: [(&str, &str); 19] = [
     ("Auto", ""),
     ("Rust", "rust"),
     ("Python", "python"),
@@ -100,6 +130,11 @@ pub const CODE_LANGUAGES: [(&str, &str); 14] = [
     ("JSON", "json"),
     ("YAML", "yaml"),
     ("Shell", "bash"),
+    ("Ruby", "ruby"),
+    ("PHP", "php"),
+    ("Kotlin", "kotlin"),
+    ("Swift", "swift"),
+    ("TOML", "toml"),
 ];
 
 /// Highlight id for one `CODE_LANGUAGES` index, or `None` when out of range. An empty id means
@@ -186,23 +221,37 @@ mod tests {
     }
 
     #[test]
-    fn code_theme_cycles_stably_and_all_three_are_distinct() {
+    fn code_theme_cycles_stably_and_all_five_are_distinct() {
         assert_eq!(CodeTheme::default(), CodeTheme::Neutral);
-        assert_eq!(CodeTheme::ALL.len(), 3);
+        assert_eq!(CodeTheme::ALL.len(), 5);
         for (index, theme) in CodeTheme::ALL.iter().enumerate() {
             assert_eq!(theme.index(), index);
-            assert_eq!(theme.next(), CodeTheme::ALL[(index + 1) % 3]);
+            assert_eq!(theme.next(), CodeTheme::ALL[(index + 1) % 5]);
             assert!(!theme.label().is_empty());
         }
-        // Real colour difference: each preset maps a token kind to a distinct Color via the
-        // public rune-kit builder, so the theme button changes actual highlight ink.
-        let neutral = CodeTheme::Neutral.syntax_theme(true);
-        let midnight = CodeTheme::Midnight.syntax_theme(true);
-        let daylight = CodeTheme::Daylight.syntax_theme(false);
-        let keyword = Syntax::Keyword;
-        assert_ne!(neutral.color(keyword), midnight.color(keyword));
-        assert_ne!(midnight.color(keyword), daylight.color(keyword));
-        assert_ne!(neutral.color(keyword), daylight.color(keyword));
+        // Real colour difference: every preset is a distinct concrete SyntaxTheme through the
+        // public rune-kit builder, so the theme button changes actual highlight ink. SyntaxTheme
+        // derives PartialEq, so compare the whole palette pairwise (not just one token kind).
+        let palettes: Vec<_> = CodeTheme::ALL
+            .iter()
+            .map(|theme| theme.syntax_theme(true))
+            .collect();
+        for i in 0..palettes.len() {
+            for j in (i + 1)..palettes.len() {
+                assert_ne!(
+                    palettes[i],
+                    palettes[j],
+                    "themes {:?} and {:?} must be distinct palettes",
+                    CodeTheme::ALL[i],
+                    CodeTheme::ALL[j]
+                );
+                // Also pin the Keyword ink itself apart, the token the old test compared.
+                assert_ne!(
+                    palettes[i].color(Syntax::Keyword),
+                    palettes[j].color(Syntax::Keyword)
+                );
+            }
+        }
     }
 
     #[test]
@@ -228,6 +277,10 @@ mod tests {
 
     #[test]
     fn manual_language_ids_are_known_to_the_highlighter() {
+        assert!(
+            CODE_LANGUAGES.len() >= 17,
+            "manual language list must offer at least 17 choices"
+        );
         for (label, id) in CODE_LANGUAGES {
             if id.is_empty() {
                 assert_eq!(label, "Auto");
