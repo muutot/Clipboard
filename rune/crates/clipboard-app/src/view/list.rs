@@ -233,6 +233,9 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
     // `ROW_HEIGHT_BASE` / `virtual_row_height` stay untouched — O(visible rows), 10k/16ms budget
     // untouched, and the visible slot pitch now changes with the setting.
     let card_gap = state.card_gap();
+    // F69 (card-padding): the internal top/bottom padding is consumed inside `history_row` via
+    // `state.card_padding_top()/bottom()`; no per-list value is needed here, and the row height
+    // estimate below stays independent of both gap and padding.
     // F50: the released `HistoryList.svelte` paints its `.section-heading` (the "History" label
     // and its trailing count) with `font-size: var(--font-size-small)`. Drive both from the same
     // `NumberTokens::font_size_small` token the appearance "小文字" slider writes, instead of
@@ -386,8 +389,17 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         // growth stack instead; `ROW_HEIGHT_BASE` / `virtual_row_height` stay untouched.
         .h(row_h - 6.0)
         .px(8.0)
-        .pt(6.0)
-        .pb(4.0)
+        // F69 (card-padding): the released card paints `padding: var(--cpt) 8px var(--cpb) 8px`
+        // (`ClipboardCard.svelte:811`), so the top/bottom whitespace is *internal* to the card box
+        // and the three fixed line boxes start below the top inset. Drive both from the persisted
+        // inventory fields (`layout.card-padding-top/bottom`, default 3pt each) the settings
+        // window writes. The 3pt default keeps the released look byte-for-byte (zero regression);
+        // the card box stays at `row_h - 6` and `ROW_HEIGHT_BASE` / `virtual_row_height` are
+        // untouched — a large padding only shrinks the content area inside the same box (the
+        // released app does the same via `box-sizing: border-box`), so the 10k/16ms budget is
+        // unchanged. Content clipping at extreme values is the released behaviour we mirror.
+        .pt(state.card_padding_top())
+        .pb(state.card_padding_bottom())
         .gap(2.0)
         // F69 (圆角): the released Tauri `ClipboardCard` paints `--cbr: 7px`; the Rune row card
         // used a hardcoded 7.0 corner. Drive both the visible corner and its matching clip from
@@ -1446,6 +1458,244 @@ mod tests {
                     found.rect
                 );
             }
+        }
+    }
+
+    /// Headless frame of one card under the two padding settings, for the F69 padding A/Bs below.
+    struct PaddingFrame {
+        inset_top: f32,
+        inset_bottom: f32,
+        card_rect: [f32; 4],
+        title_rect: [f32; 4],
+        padding_top: f32,
+        padding_bottom: f32,
+        card_gap: f32,
+        elements: Vec<rune::ElementInfo>,
+    }
+
+    /// F69 (card-padding): frame the real main window headlessly, persist both `layout.card-padding-*`
+    /// fields through the same validated settings store the settings window writes, then reload into
+    /// a **fresh** `State` before rendering — the settings-window → main-window process boundary the
+    /// other F69 A/Bs cross. One row is enough: the card's own `inset` exposes padding + border, and
+    /// its title line exposes the content-area start y, so a persisted padding change must move the
+    /// text inside an unchanged card box. `None` means "no key written" (inventory default path).
+    fn row_padding_after_settings(
+        top: Option<f64>,
+        bottom: Option<f64>,
+        width: f32,
+    ) -> PaddingFrame {
+        let scratch = crate::test_support::scratch("card-padding-setting");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the two sliders write the editable inventory fields.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            if let Some(top) = top {
+                writer.settings.values.set(
+                    crate::app::settings_state::CARD_PADDING_TOP_FIELD,
+                    serde_json::json!(top),
+                );
+            }
+            if let Some(bottom) = bottom {
+                writer.settings.values.set(
+                    crate::app::settings_state::CARD_PADDING_BOTTOM_FIELD,
+                    serde_json::json!(bottom),
+                );
+            }
+            writer
+                .settings
+                .save()
+                .expect("card-padding persists through the settings store");
+        }
+        // Process B (main window): a fresh State loads the persisted values before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        let (padding_top, padding_bottom, card_gap) = (
+            state.card_padding_top(),
+            state.card_padding_bottom(),
+            state.card_gap(),
+        );
+        state.rows = vec![clipboard_core::history::HistoryRow {
+            id: "padding-row".into(),
+            kind: "text".into(),
+            title: "Padding".into(),
+            preview: "inset probe".into(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: Vec::new(),
+        }];
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let find = |key: &str| -> &rune::ElementInfo {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} must mount in the main window"))
+        };
+        let card = find("padding-row");
+        let result = PaddingFrame {
+            inset_top: card.inset[1],
+            inset_bottom: card.inset[3],
+            card_rect: card.rect,
+            title_rect: find("m1-row-title-line-padding-row").rect,
+            padding_top,
+            padding_bottom,
+            card_gap,
+            elements,
+        };
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    }
+
+    #[test]
+    fn card_padding_settings_drive_card_inset_a_b() {
+        // A/B across the settings → main process boundary: +6pt top moves the card's top inset
+        // (padding + 1pt border) and the title line down by 6pt; +4pt bottom moves the bottom inset
+        // by 4pt. The card box itself must not change height — padding is internal, not carved out
+        // of the row height (mirrors the released `box-sizing: border-box` + fixed card height).
+        let frame_a = row_padding_after_settings(Some(3.0), Some(3.0), crate::DEFAULT_WIDTH);
+        let frame_b = row_padding_after_settings(Some(9.0), Some(7.0), crate::DEFAULT_WIDTH);
+        assert_eq!(frame_a.padding_top, 3.0);
+        assert_eq!(frame_a.padding_bottom, 3.0);
+        assert_eq!(frame_b.padding_top, 9.0);
+        assert_eq!(frame_b.padding_bottom, 7.0);
+        assert!(
+            (frame_b.inset_top - frame_a.inset_top - 6.0).abs() < 0.5,
+            "top padding delta must move the card's top inset: {} → {}",
+            frame_a.inset_top,
+            frame_b.inset_top
+        );
+        assert!(
+            (frame_b.inset_bottom - frame_a.inset_bottom - 4.0).abs() < 0.5,
+            "bottom padding delta must move the card's bottom inset: {} → {}",
+            frame_a.inset_bottom,
+            frame_b.inset_bottom
+        );
+        assert!(
+            (frame_b.title_rect[1] - frame_a.title_rect[1] - 6.0).abs() < 0.5,
+            "top padding must shift the content start y: {} → {}",
+            frame_a.title_rect[1],
+            frame_b.title_rect[1]
+        );
+        assert!(
+            ((frame_b.card_rect[3] - frame_b.card_rect[1])
+                - (frame_a.card_rect[3] - frame_a.card_rect[1]))
+                .abs()
+                < 0.5,
+            "card box height must stay fixed when internal padding changes"
+        );
+        // card-gap was untouched by the padding writes: the fresh state still reads its default.
+        assert_eq!(
+            frame_a.card_gap, 2.0,
+            "card-gap default survives padding writes"
+        );
+        assert_eq!(
+            frame_b.card_gap, 2.0,
+            "card-gap default survives padding writes"
+        );
+    }
+
+    #[test]
+    fn card_padding_default_is_three_with_no_key_injected() {
+        // No setting written: both inventory-declared defaults (3pt) must be what a fresh install
+        // reads — zero fallback of our own, matching the released `general.cardPaddingTop/Bottom: 3`.
+        let scratch = crate::test_support::scratch("card-padding-default");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert_eq!(state.card_padding_top(), 3.0);
+        assert_eq!(state.card_padding_bottom(), 3.0);
+        assert!(
+            !state
+                .settings
+                .values
+                .values
+                .contains_key(crate::app::settings_state::CARD_PADDING_TOP_FIELD)
+                && !state
+                    .settings
+                    .values
+                    .values
+                    .contains_key(crate::app::settings_state::CARD_PADDING_BOTTOM_FIELD),
+            "no key was injected — the 3pt fallback comes from the inventory declaration"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        // The no-key frame must be inset-identical to an explicit 3/3 write (zero regression).
+        let default_frame = row_padding_after_settings(None, None, crate::DEFAULT_WIDTH);
+        let explicit_frame = row_padding_after_settings(Some(3.0), Some(3.0), crate::DEFAULT_WIDTH);
+        assert_eq!(default_frame.padding_top, 3.0);
+        assert_eq!(default_frame.padding_bottom, 3.0);
+        assert!(
+            (default_frame.inset_top - explicit_frame.inset_top).abs() < 0.5
+                && (default_frame.inset_bottom - explicit_frame.inset_bottom).abs() < 0.5,
+            "default and explicit 3/3 must render the same card inset"
+        );
+    }
+
+    #[test]
+    fn card_padding_max_keeps_existing_row_keys_inside_520_and_730() {
+        // At the inventory max (20pt) every pre-existing per-row key still mounts exactly once and
+        // stays inside the window; the card box does not grow, so neither `ROW_HEIGHT_BASE` nor the
+        // virtual-row estimate can be affected. Extreme padding shrinks the released content area
+        // the same way (fixed height + `box-sizing: border-box` + `overflow: hidden`).
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let frame = row_padding_after_settings(Some(20.0), Some(20.0), width);
+            assert_eq!(frame.padding_top, 20.0);
+            assert_eq!(frame.padding_bottom, 20.0);
+            for key in [
+                "padding-row",
+                "m1-row-title-line-padding-row",
+                "m1-row-preview-padding-row",
+                "m1-row-meta-padding-row",
+                "m1-row-type-padding-row",
+            ] {
+                let found = frame
+                    .elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key))
+                    .collect::<Vec<_>>();
+                assert_eq!(found.len(), 1, "{key} must mount exactly once at {width}pt");
+                let rect = found[0].rect;
+                assert!(
+                    rect[0] >= -0.5 && rect[0] + rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {rect:?}"
+                );
+            }
+            // The card box height is content-independent: comparing the same row at max padding
+            // against the default frame proves padding never grows the box (no row-height drift).
+            let default_frame = row_padding_after_settings(Some(3.0), Some(3.0), width);
+            assert!(
+                ((frame.card_rect[3] - frame.card_rect[1])
+                    - (default_frame.card_rect[3] - default_frame.card_rect[1]))
+                    .abs()
+                    < 0.5,
+                "card box height must not grow with max internal padding"
+            );
         }
     }
 

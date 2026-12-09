@@ -36,6 +36,18 @@ pub(crate) const SHOW_SECONDARY_TEXT_FIELD: &str = "general.show-secondary-text"
 /// snapshot field, no theme-pack token, and no `app::setup` wiring.
 pub(crate) const CARD_GAP_FIELD: &str = "layout.card-gap";
 
+/// F69 (card-padding): the inventory field ids for "Card Padding Top/Bottom"
+/// (`settings-inventory.json:526/538`, `control: "slider"`, declared default `3`, min `0`, max
+/// `20`). Like `card-gap`, these are real editable inventory fields: the settings window writes
+/// them directly under their own ids through `secondary::fields::commit_value`, and
+/// `SettingsInventory::validate_store` keeps them because a slider accepts numbers. Reading them
+/// straight from the settings store needs no State snapshot field, no theme-pack token, and no
+/// `app::setup` wiring. The released app feeds these to `.clip-card`'s CSS padding
+/// (`ClipboardCard.svelte:811` `padding: var(--cpt) 8px var(--cpb) 8px`), i.e. the card's *internal*
+/// top/bottom whitespace.
+pub(crate) const CARD_PADDING_TOP_FIELD: &str = "layout.card-padding-top";
+pub(crate) const CARD_PADDING_BOTTOM_FIELD: &str = "layout.card-padding-bottom";
+
 /// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
 /// Tauri config name rather than the inventory field `general.detail-display-mode`
 /// (`control: "select"`, read-only in the released settings UI): a separate key survives
@@ -278,6 +290,44 @@ impl State {
             .as_f64()
             .unwrap_or(default);
         gap as f32
+    }
+
+    /// F69 (card-padding): the card's internal top padding in points. Reads the editable inventory
+    /// field straight from the validated settings store, falling back to the value the inventory
+    /// declares (3pt, the released `general.cardPaddingTop`) when the key was never written — zero
+    /// hardcoded fallback of our own. A hand-edited non-numeric value was already dropped by
+    /// `validate_store` on load, and a persisted number is already clamped to the inventory 0..=20
+    /// range there; `as_f64` is only a total guard.
+    pub(crate) fn card_padding_top(&self) -> f32 {
+        self.card_padding(CARD_PADDING_TOP_FIELD)
+    }
+
+    /// F69 (card-padding): the card's internal bottom padding in points. Mirrors
+    /// [`Self::card_padding_top`] for `layout.card-padding-bottom`.
+    pub(crate) fn card_padding_bottom(&self) -> f32 {
+        self.card_padding(CARD_PADDING_BOTTOM_FIELD)
+    }
+
+    /// Shared reader for the two card-padding fields. Both share the same declared default (3pt),
+    /// range (0..=20) and store semantics, so one reader keeps them from drifting. The inventory
+    /// declaration is the authoritative fallback; the constant is only a total guard if the
+    /// embedded inventory were ever malformed (it is a build-time artifact).
+    fn card_padding(&self, field: &str) -> f32 {
+        const INVENTORY_DEFAULT: f64 = 3.0;
+        let default = self
+            .settings
+            .inventory
+            .field(field)
+            .and_then(|f| f.default.clone())
+            .and_then(|value| value.as_f64())
+            .unwrap_or(INVENTORY_DEFAULT);
+        let padding = self
+            .settings
+            .values
+            .get(field, &serde_json::json!(default))
+            .as_f64()
+            .unwrap_or(default);
+        padding as f32
     }
 
     /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
@@ -981,6 +1031,62 @@ mod tests {
         state.settings.cancel_text_edit();
         assert!(state.settings.text_draft.active_id().is_none());
         assert!(state.settings.text_draft.editor.text.is_empty());
+    }
+
+    /// F69 (card-padding): a persisted non-numeric value for either padding field is dropped by
+    /// `validate_store` on load and both accessors fall back to the inventory-declared 3pt — never
+    /// to an invented number of our own. Also pins the fixed card-gap default as an untouched
+    /// invariant: writing bad padding values must not perturb the sibling field.
+    #[test]
+    fn card_padding_bad_values_fall_back_to_inventory_default() {
+        use super::{CARD_GAP_FIELD, CARD_PADDING_BOTTOM_FIELD, CARD_PADDING_TOP_FIELD};
+
+        let scratch = crate::test_support::scratch("card-padding-bad-values");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state
+            .settings
+            .values
+            .set(CARD_PADDING_TOP_FIELD, serde_json::json!("not-a-number"));
+        state
+            .settings
+            .values
+            .set(CARD_PADDING_BOTTOM_FIELD, serde_json::Value::Bool(true));
+        state
+            .settings
+            .values
+            .set(CARD_GAP_FIELD, serde_json::json!(7));
+        state.settings.save().expect("persist bad values");
+
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(reloaded.card_padding_top(), 3.0);
+        assert_eq!(reloaded.card_padding_bottom(), 3.0);
+        assert!(
+            !reloaded
+                .settings
+                .values
+                .values
+                .contains_key(CARD_PADDING_TOP_FIELD)
+                && !reloaded
+                    .settings
+                    .values
+                    .values
+                    .contains_key(CARD_PADDING_BOTTOM_FIELD),
+            "validate_store dropped the bad padding keys"
+        );
+        assert_eq!(reloaded.card_gap(), 7.0, "card-gap value is untouched");
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// F58: dismissing onboarding must flip the in-memory gate, persist under the preview root
