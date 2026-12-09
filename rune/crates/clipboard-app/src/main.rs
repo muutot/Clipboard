@@ -83,6 +83,12 @@ const SOURCE_RULES_KEY: &str = "capture.sourceMappingRules";
 /// a separate key survives `SettingsInventory::validate_store`, so the toggle keeps its persisted
 /// value across launches while the 29-section inventory stays read-only about it.
 const DIRECT_DELETE_KEY: &str = "storage.directDelete";
+/// F44: settings-store key for the user-editable ignored-application list. Deliberately NOT the
+/// inventory field `capture.ignored-applications` (`control: "custom"`, read-only in the released
+/// settings UI): a dedicated key survives `SettingsInventory::validate_store` and keeps the user's
+/// additions across launches while the 163-field inventory stays read-only about it. ADR-06 keeps
+/// the write in the preview data root, never the released config.
+pub(crate) const IGNORED_APPS_KEY: &str = "capture.ignoredApps";
 /// F50: settings-store key for numeric theme tokens edited by the appearance font sliders.
 /// Deliberately not an inventory field id: `SettingsInventory::validate_store` would treat it as
 /// an unknown key (kept), but a dedicated key keeps the token map separate from the 163-field
@@ -368,9 +374,16 @@ struct State {
     direct_delete: bool,
     last_action: Option<String>,
     /// F44: ignored-application patterns (seeded from the release's password-manager defaults).
-    /// Only the preview's `run_capture_with_source` gate reads this; there is no OS capture thread
-    /// here, so this never intercepts a real clipboard source.
+    /// The preview's `run_capture_with_source` gate reads this directly (`write.rs:725`), so adding
+    /// a pattern here takes effect on the very next capture; there is no OS capture thread here.
+    /// Persisted under `IGNORED_APPS_KEY` through the preview settings store and rehydrated at startup.
     ignored_apps: Vec<String>,
+    /// F44: State-owned carrier for the "ignored applications" text input in the Capture settings
+    /// card. Rune's `text_input.on_edit` must bind a State-owned `TextEdit` — a view-local
+    /// thread-local would be a fake control that cannot type. The Add button reads this draft,
+    /// trims it, appends it through `add_ignored_app` and clears it on success. Separate from every
+    /// other draft so typing never leaks across fields.
+    pub ignored_app_input: TextEdit,
     // M4: AppHandle is stored so a global shortcut (a plain fn handler) can show/focus the window.
     handle: Option<AppHandle<State>>,
     shortcut_status: Option<String>,

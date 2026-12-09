@@ -1,11 +1,12 @@
 //! Settings-window state: text drafts, load/save, theme JSON validation/export.
 
 use clipboard_core::auto_tag::MatchKind;
+use clipboard_core::ignored_apps::is_ignored;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_search::SearchIndex;
 use rune::TextEdit;
 
-use crate::{SettingsState, State, ThemePack};
+use crate::{IGNORED_APPS_KEY, SettingsState, State, ThemePack};
 
 /// F58: preview-owned settings-store key for persisted onboarding completion. Deliberately not
 /// the inventory field `general.replay-onboarding` (`control: "custom"`, read-only in the released
@@ -259,6 +260,137 @@ impl State {
         if let Err(error) = self.settings.save() {
             self.last_action = Some(format!("detail display mode save failed: {error}"));
         }
+    }
+
+    // ---- F44: user-editable ignored-application patterns -------------------------------------
+    //
+    // The capture gate reads `self.ignored_apps` directly (`write.rs:725`), so every mutation here
+    // takes effect on the very next capture without a refresh. The same list is encoded to
+    // `IGNORED_APPS_KEY` in the preview settings store and rehydrated at startup (see
+    // `load_ignored_apps`). The key is unknown to the 163-field inventory, so
+    // `validate_store` keeps it and it survives `SettingsState::load`.
+
+    /// Decodes an ignored-apps value from the preview settings store. `None` means the key is
+    /// missing or malformed (keep the seeded defaults); `Some(list)` is the author's list, and an
+    /// empty array is a deliberate "ignore nothing" choice that stays empty.
+    fn decode_ignored_apps(value: Option<&serde_json::Value>) -> Option<Vec<String>> {
+        let entries = value?.as_array()?;
+        Some(
+            entries
+                .iter()
+                .filter_map(|entry| entry.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    /// Rebuilds `ignored_apps` from the in-memory settings store. Call after `SettingsState::load`.
+    /// A missing or non-array value keeps the seeded password-manager defaults.
+    ///
+    /// Reserved for the startup wiring in `app::setup` (owned by the main thread) and for tests;
+    /// `State::new` uses the disk-only [`Self::hydrate_ignored_apps_from_disk`] instead so the list
+    /// is active before the full settings load without touching that file.
+    #[allow(dead_code)]
+    pub(crate) fn load_ignored_apps(&mut self) {
+        if let Some(decoded) =
+            Self::decode_ignored_apps(self.settings.values.values.get(IGNORED_APPS_KEY))
+        {
+            self.ignored_apps = decoded;
+        }
+    }
+
+    /// Startup hydration from the settings file on disk, independent of `SettingsState::load`.
+    /// Called from `State::new` so a persisted ignore list is active from the first capture even
+    /// though the full settings load happens later in `app::setup`. A missing/malformed file leaves
+    /// the seeded defaults in place; a non-array value is ignored rather than wiping the list.
+    pub(crate) fn hydrate_ignored_apps_from_disk(&mut self) {
+        let Ok(bytes) = std::fs::read(&self.settings.path) else {
+            return;
+        };
+        let Ok(store) = serde_json::from_slice::<SettingsStore>(&bytes) else {
+            return;
+        };
+        if let Some(decoded) = Self::decode_ignored_apps(store.values.get(IGNORED_APPS_KEY)) {
+            self.ignored_apps = decoded;
+        }
+    }
+
+    /// Replaces the whole ignored-app list, persists it and saves. The value is written to
+    /// `self.ignored_apps` directly — the field the capture gate reads — so the new patterns are
+    /// active immediately. A save failure is surfaced through `last_action` without reverting the
+    /// in-memory list, matching the other settings controls' optimistic behaviour.
+    #[allow(dead_code)]
+    pub(crate) fn set_ignored_apps(&mut self, apps: Vec<String>) {
+        self.ignored_apps = apps;
+        let result = self.persist_ignored_apps();
+        self.report(result);
+    }
+
+    /// Appends one app name after trimming. Rejects blank names and exact duplicates (the list is
+    /// compared case-insensitively after normalization, the same key `is_ignored` uses). Returns
+    /// whether a pattern was actually added; persistence errors are reported via `last_action`.
+    pub(crate) fn add_ignored_app(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        // `is_ignored` applies the capture gate's exact normalization (case-folded, extension and
+        // directory stripped), so a re-add that differs only in case/path is rejected as a dup.
+        if trimmed.is_empty() || is_ignored(trimmed, &self.ignored_apps) {
+            return false;
+        }
+        self.ignored_apps.push(trimmed.to_owned());
+        let result = self.persist_ignored_apps();
+        self.report(result);
+        true
+    }
+
+    /// Removes the app at `index`. Returns `false` (no mutation) when the index is out of range.
+    /// Persistence errors are reported via `last_action`.
+    pub(crate) fn remove_ignored_app(&mut self, index: usize) -> bool {
+        if index >= self.ignored_apps.len() {
+            return false;
+        }
+        self.ignored_apps.remove(index);
+        let result = self.persist_ignored_apps();
+        self.report(result);
+        true
+    }
+
+    /// Removes the first entry matching `name` under the capture gate's exact normalization
+    /// (case-folded, extension and directory stripped). Returns whether an entry was removed.
+    pub(crate) fn remove_ignored_app_by_name(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(index) = self
+            .ignored_apps
+            .iter()
+            .position(|entry| is_ignored(trimmed, std::slice::from_ref(entry)))
+        else {
+            return false;
+        };
+        self.remove_ignored_app(index)
+    }
+
+    /// Serializes the current list into the preview settings store under `IGNORED_APPS_KEY` and
+    /// writes through the atomic temp-file rename in `SettingsState::save`.
+    pub(crate) fn persist_ignored_apps(&mut self) -> Result<(), String> {
+        let entries = self
+            .ignored_apps
+            .iter()
+            .map(|name| serde_json::Value::String(name.clone()))
+            .collect::<Vec<_>>();
+        self.settings
+            .values
+            .set(IGNORED_APPS_KEY, serde_json::Value::Array(entries));
+        self.settings.save()
+    }
+
+    /// Whether the given app is ignored by the current list. Delegates to core's `is_ignored`, the
+    /// exact predicate the capture gate uses, so the settings card and the gate can never disagree.
+    #[allow(dead_code)]
+    pub(crate) fn is_app_ignored(&self, app: &str) -> bool {
+        is_ignored(app, &self.ignored_apps)
     }
 
     /// F64 UI: persist the loopback API bearer token into the preview-owned settings store under
@@ -723,9 +855,9 @@ impl SettingsState {
 mod tests {
     use super::{
         API_PORT_KEY, API_TOKEN_KEY, DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY,
-        ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE,
-        THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display, api_port_invalid_message,
-        api_settings_status_line, parse_api_port, theme_preset_key,
+        IGNORED_APPS_KEY, ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT,
+        SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display,
+        api_port_invalid_message, api_settings_status_line, parse_api_port, theme_preset_key,
     };
     use crate::{State, ThemePack};
     use clipboard_core::auto_tag::MatchKind;
@@ -1677,6 +1809,181 @@ mod tests {
         // Drafts cleared after success.
         assert!(state.auto_tag_pattern_draft.editor.text.is_empty());
         assert!(state.auto_tag_source_draft.active_id().is_none());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F44: the setter writes the same field the capture gate reads (`write.rs:725`) and persists
+    /// under a dedicated key that survives `validate_store`. A fresh state over the same root sees
+    /// the added pattern on the very first capture, without any extra load call.
+    #[test]
+    fn ignored_apps_setter_round_trips_and_persists_across_restart() {
+        use crate::test_support;
+        let scratch = test_support::scratch("ignored-apps-persist");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+
+        let default_count = state.ignored_apps().len();
+        assert_eq!(default_count, 9, "seeded password-manager defaults");
+        assert!(state.is_app_ignored("1Password"));
+        assert!(!state.is_app_ignored("Notepad"));
+
+        // Add through the setter funnel; the in-memory list and the store both change.
+        assert!(state.add_ignored_app("  MyPasswordVault  "));
+        assert_eq!(state.ignored_apps().len(), default_count + 1);
+        assert_eq!(state.ignored_apps().last().unwrap(), "MyPasswordVault");
+        assert!(state.is_app_ignored("MyPasswordVault"));
+        assert!(state.is_app_ignored(r"C:\Tools\MyPasswordVault.exe"));
+        assert!(
+            state.settings.values.values.contains_key(IGNORED_APPS_KEY),
+            "dedicated key written"
+        );
+
+        // Blank and duplicate (case/path-normalized) additions are inert.
+        assert!(!state.add_ignored_app("   "));
+        assert!(!state.add_ignored_app("mypasswordvault.exe"));
+        assert_eq!(state.ignored_apps().len(), default_count + 1);
+
+        // A fresh State hydrates the list from disk at construction — no explicit load needed.
+        let reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        assert_eq!(reloaded.ignored_apps().len(), default_count + 1);
+        assert!(
+            reloaded
+                .ignored_apps()
+                .iter()
+                .any(|app| app == "MyPasswordVault")
+        );
+        assert!(reloaded.is_app_ignored("MyPasswordVault"));
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F44: a whole-list replace (`set_ignored_apps`) and a name-based removal both persist and
+    /// immediately affect the capture gate's predicate.
+    #[test]
+    fn ignored_apps_set_and_remove_round_trip() {
+        use crate::test_support;
+        let scratch = test_support::scratch("ignored-apps-set-remove");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+
+        // Whole-list replace: an explicit "ignore nothing" list is a valid user choice.
+        state.set_ignored_apps(Vec::new());
+        assert!(state.ignored_apps().is_empty());
+        assert!(!state.is_app_ignored("1Password"));
+        assert_eq!(
+            state.settings.values.values.get(IGNORED_APPS_KEY),
+            Some(&serde_json::Value::Array(Vec::new()))
+        );
+
+        state.set_ignored_apps(vec!["OnlyApp".to_owned()]);
+        assert_eq!(state.ignored_apps(), &["OnlyApp".to_owned()]);
+        assert!(state.is_app_ignored("onlyapp.exe"));
+        assert!(!state.is_app_ignored("1Password"));
+
+        assert!(state.remove_ignored_app_by_name(" onlyapp.exe "));
+        assert!(state.ignored_apps().is_empty());
+        assert!(!state.remove_ignored_app(0), "out-of-range index is inert");
+        assert!(!state.remove_ignored_app_by_name("OnlyApp"), "already gone");
+
+        // Non-array stored value is a corrupt hand-edit and must not wipe the seeded defaults.
+        state
+            .settings
+            .values
+            .set(IGNORED_APPS_KEY, serde_json::json!("corrupt"));
+        state.load_ignored_apps();
+        assert!(
+            state.ignored_apps().is_empty(),
+            "non-array value is ignored; list stays as last authored"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F44: startup hydration reads the settings file directly, so a persisted list is active
+    /// before `SettingsState::load` runs in `app::setup`.
+    #[test]
+    fn ignored_apps_hydrate_from_disk_at_startup() {
+        use crate::test_support;
+        let scratch = test_support::scratch("ignored-apps-hydrate");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(state.add_ignored_app("VaultOne"));
+        assert!(state.add_ignored_app("VaultTwo"));
+
+        // `State::new` on the same root hydrates from disk without a settings.load() call.
+        let fresh = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        assert_eq!(fresh.ignored_apps().len(), 11);
+        assert!(fresh.is_app_ignored("VaultOne"));
+        assert!(fresh.is_app_ignored("VaultTwo"));
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F44: adding a pattern through the setter makes the capture gate reject that exact source,
+    /// proving the edit UI is wired to the real filter rather than a decorative list.
+    #[test]
+    fn capture_filter_honours_user_added_ignored_app() {
+        use crate::test_support;
+        let scratch = test_support::scratch("ignored-apps-capture-filter");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+        state.refresh();
+        assert!(state.rows.is_empty(), "preview store starts empty");
+
+        // Before the addition the source is captured.
+        state
+            .run_capture_with_source("VaultApp")
+            .expect("not ignored yet");
+        assert_eq!(state.rows.len(), 1);
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("captured"))
+        );
+
+        // Add the pattern via the same funnel the UI's Add button calls.
+        assert!(state.add_ignored_app("VaultApp"));
+        state
+            .run_capture_with_source("VaultApp")
+            .expect("ignored source is not an error");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("ignored source: VaultApp")
+        );
+        assert_eq!(state.rows.len(), 1, "ignored capture wrote nothing");
+
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

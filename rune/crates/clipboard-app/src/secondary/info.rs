@@ -895,16 +895,70 @@ pub(super) fn autostart_info_card(_state: &State, palette: Palette) -> El {
     setting_card_with("autostart-info", body, palette)
 }
 
-/// F44 ignored-application preview card. Lists the seeded ignore patterns read-only and offers
-/// two demo buttons that run `State::run_capture_with_source`, so the gate can be observed without
-/// editing the list. This is deliberately a *rule-model preview only*: there is no OS capture
-/// thread in Rune, so nothing is intercepted at the platform layer.
+/// F44 ignored-application settings card. The release exposes a manageable ignore list under
+/// Settings → Capture → Ignored Applications; this card now owns the same edit model: the seeded
+/// password-manager defaults are still shown read-only, while a State-owned `text_input` plus Add /
+/// Remove buttons manage user-supplied patterns. Each addition is written straight into
+/// `state.ignored_apps` — the exact list `write.rs:725` reads — and persisted to the preview
+/// settings store, so it gates capture on the very next attempt. The two demo buttons still run
+/// `State::run_capture_with_source` so the gate can be observed without editing the list. This is
+/// a *rule-model preview only*: there is no OS capture thread in Rune, so nothing is intercepted
+/// at the platform layer.
 pub(super) fn ignored_apps_card(state: &State, palette: Palette) -> El {
-    let apps = state.ignored_apps().join(", ");
-    let description = format!("{}: {}", state.t("capture.ignoredApps"), apps);
+    let apps = state.ignored_apps();
+    let description = format!("{}: {}", state.t("capture.ignoredApps"), apps.join(", "));
     // Released label "Ignored Applications" (capture.title) with the preview-only qualifier kept
     // as an English suffix; the El key and card layout are unchanged.
     let title = format!("{} (preview gate)", state.t("capture.title"));
+    // Default management rows keep the seeded list visible; every row is shrinkable and the
+    // action row wraps so the card never exceeds the 520 px / 720 px detail pane.
+    let rows = if apps.is_empty() {
+        col()
+            .key("ignored-apps-list-empty")
+            .w_full()
+            .min_w(0.0)
+            .child(
+                text("No ignored applications — every source is captured.")
+                    .font(type_::LABEL)
+                    .color(palette.text_faint)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+    } else {
+        col()
+            .key("ignored-apps-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .children(apps.iter().enumerate().map(|(index, app)| {
+                row()
+                    .key(format!("ignored-apps-item-{index}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        text(app.clone())
+                            .key(format!("ignored-apps-item-{index}-label"))
+                            .font(type_::LABEL)
+                            .color(palette.text_primary)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(small_button(
+                        format!("ignored-apps-remove-{index}"),
+                        state.t("general.sortRemoveRule"),
+                        palette,
+                        move |state: &mut crate::State| {
+                            if state.remove_ignored_app(index) {
+                                state.last_action = Some("ignored app removed".into());
+                            }
+                        },
+                        false,
+                    ))
+            }))
+    };
     setting_card_with(
         "ignored-apps-preview",
         info_card_parts(&title, &description, palette)
@@ -919,12 +973,87 @@ pub(super) fn ignored_apps_card(state: &State, palette: Palette) -> El {
                 .min_w(0.0)
                 .wrap(),
             )
+            .child(rows)
+            .child(
+                col()
+                    .key("ignored-apps-edit-form")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text("Add an app name or path to ignore its capture.")
+                            .font(type_::LABEL)
+                            .color(palette.text_muted)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(
+                        text_input(&state.ignored_app_input, type_::BODY)
+                            .key("ignored-apps-input")
+                            .role("textbox")
+                            .label("Ignored app name or path")
+                            .placeholder("App name or path", palette.text_faint)
+                            .single_line()
+                            .w_full()
+                            .min_w(0.0)
+                            .h(28.0)
+                            .px(6.0)
+                            .fill(palette.input_bg)
+                            .color(palette.text_primary)
+                            .on_edit(edit_access(|state: &mut crate::State| {
+                                &mut state.ignored_app_input
+                            })),
+                    )
+                    .child(
+                        row()
+                            .key("ignored-apps-edit-actions")
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .child(small_button(
+                                "ignored-apps-add",
+                                "Add",
+                                palette,
+                                |state: &mut crate::State| {
+                                    let raw = state.ignored_app_input.text.clone();
+                                    if state.add_ignored_app(&raw) {
+                                        state.ignored_app_input.clear();
+                                        state.last_action =
+                                            Some(format!("ignored app added: {}", raw.trim()));
+                                    } else {
+                                        state.last_action =
+                                            Some("ignored app name is blank or already listed".into());
+                                    }
+                                },
+                                true,
+                            ))
+                            .child(small_button(
+                                "ignored-apps-remove",
+                                "Remove",
+                                palette,
+                                |state: &mut crate::State| {
+                                    let raw = state.ignored_app_input.text.clone();
+                                    if state.remove_ignored_app_by_name(&raw) {
+                                        state.ignored_app_input.clear();
+                                        state.last_action =
+                                            Some(format!("ignored app removed: {}", raw.trim()));
+                                    } else {
+                                        state.last_action =
+                                            Some("ignored app not found in the list".into());
+                                    }
+                                },
+                                false,
+                            )),
+                    ),
+            )
             .child(
                 row()
                     .key("ignored-apps-demo-buttons")
                     .w_full()
                     .min_w(0.0)
                     .gap(8.0)
+                    .flex_wrap()
                     .child(small_button(
                         "ignored-apps-demo-1password",
                         "1Password",
@@ -1309,5 +1438,124 @@ mod tests {
     fn auto_tag_rules_card_mounts_and_fits_520_and_720() {
         assert_auto_tag_card_at_width(520.0);
         assert_auto_tag_card_at_width(720.0);
+    }
+
+    /// F44 UI: headless root that frames the real `ignored_apps_card` at a given width so its
+    /// stable keys and on-window bounds are proven at both 520 and 720 px (same pattern as the
+    /// other secondary card mount tests).
+    fn ignored_apps_card_root(state: &State, cx: &mut rune::Cx<State>) -> El {
+        let palette = state.palette(cx.system_dark());
+        ignored_apps_card(state, palette)
+    }
+
+    /// F44 tests must not write into the shared default data root: a custom pattern persisted by
+    /// one test would leak into another. Build a State over an isolated scratch root instead.
+    fn ignored_apps_test_state(tag: &str) -> crate::State {
+        use clipboard_core::{Paths, PreviewConfig};
+        let scratch = crate::test_support::scratch(tag);
+        let paths = Paths::resolve(None, Some(scratch));
+        crate::State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        )
+    }
+
+    fn assert_ignored_apps_card_at_width(width: f32) {
+        use rune::{Env, Runtime};
+        let mut state = ignored_apps_test_state("ignored-apps-card-mount");
+        // Seed one custom pattern so its remove row is framed too.
+        state.add_ignored_app("MyPasswordVault");
+        let mut runtime = Runtime::new(
+            state,
+            ignored_apps_card_root,
+            (width, 700.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        for key in [
+            "ignored-apps-preview",
+            "ignored-apps-body",
+            "ignored-apps-list",
+            "ignored-apps-edit-form",
+            "ignored-apps-input",
+            "ignored-apps-edit-actions",
+            "ignored-apps-add",
+            "ignored-apps-remove",
+            // The demo buttons keep their original keys and still mount after the edit UI landed.
+            "ignored-apps-demo-buttons",
+            "ignored-apps-demo-1password",
+            "ignored-apps-demo-notepad",
+            "ignored-apps-demo-status",
+        ] {
+            let found = elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .collect::<Vec<_>>();
+            assert_eq!(found.len(), 1, "card key {key} mounts once at {width}px");
+            assert!(
+                found[0].rect[0] >= -0.5 && found[0].rect[0] + found[0].rect[2] <= width + 0.5,
+                "card key {key} overflows the {width}px window: {:?}",
+                found[0].rect
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_apps_card_mounts_and_fits_520_and_720() {
+        assert_ignored_apps_card_at_width(520.0);
+        assert_ignored_apps_card_at_width(720.0);
+    }
+
+    /// F44: the seeded default list is shown read-only and the demo buttons still run the capture
+    /// gate; adding a pattern does not remove the defaults or break the demo buttons.
+    #[test]
+    fn ignored_apps_card_keeps_defaults_and_demo_buttons_after_editing() {
+        let mut state = ignored_apps_test_state("ignored-apps-card-demo");
+        let default_count = state.ignored_apps().len();
+        assert!(
+            default_count >= 9,
+            "release password-manager defaults seeded"
+        );
+        assert!(state.ignored_apps().iter().any(|app| app == "1Password"));
+
+        state.ignored_app_input = rune::TextEdit::new("MyPasswordVault");
+        let typed = state.ignored_app_input.text.clone();
+        assert!(state.add_ignored_app(typed.trim()));
+        state.ignored_app_input.clear();
+        assert_eq!(state.ignored_apps().len(), default_count + 1);
+        assert!(state.ignored_apps().iter().any(|app| app == "1Password"));
+        assert!(
+            state
+                .ignored_apps()
+                .iter()
+                .any(|app| app == "MyPasswordVault")
+        );
+
+        // The demo buttons' capture semantics are untouched: 1Password is still ignored, Notepad
+        // is still allowed. These are the exact callbacks mounted by `ignored_apps_card`.
+        state.use_preview = true;
+        state.refresh();
+        let before = state.rows.len();
+        state
+            .run_capture_with_source("1Password")
+            .expect("demo ignored source is not an error");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("ignored source: 1Password")
+        );
+        assert_eq!(state.rows.len(), before, "demo ignore writes nothing");
+        state
+            .run_capture_with_source("MyPasswordVault")
+            .expect("newly added custom app is ignored");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some("ignored source: MyPasswordVault")
+        );
+        assert_eq!(state.rows.len(), before, "custom ignore writes nothing");
     }
 }

@@ -170,6 +170,8 @@ impl State {
             direct_delete: false,
             last_action: None,
             ignored_apps: default_password_manager_apps(),
+            // F44: State-owned carrier for the ignored-app text_input (text_input.on_edit).
+            ignored_app_input: TextEdit::new(""),
             handle: None,
             shortcut_status: None,
             settings_window: None,
@@ -222,6 +224,11 @@ impl State {
             update_status: None,
             onboarding_step: Some(0),
         };
+        // F44: hydrate the user-edited ignore list from the preview settings file before the first
+        // capture. This is disk-only and independent of `SettingsState::load` (which `app::setup`
+        // runs later), so a persisted addition is active immediately and a missing file leaves the
+        // seeded password-manager defaults untouched.
+        state.hydrate_ignored_apps_from_disk();
         // F55: try the local `data_root/conf/latest.json` once at startup. Missing file is the
         // normal case; a malformed file is reported through `update_status` and never panics.
         state.load_local_update_manifest();
