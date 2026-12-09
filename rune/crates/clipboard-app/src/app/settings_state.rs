@@ -133,6 +133,16 @@ pub(crate) use placement::{
     float_placement_from_store, remembered_float_placement,
 };
 
+pub(crate) mod display;
+// The three display-mode constants are read through the parent path only by the root
+// `#[cfg(test)]` module; the moved methods use their own local bindings. Gate the
+// re-export to test builds so the non-test target does not trip `unused_imports` under
+// `-D warnings`.
+#[cfg(test)]
+pub(crate) use display::{
+    DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY, SPLIT_DETAIL_DISPLAY_MODE,
+};
+
 /// F69 (round 104): cheap deterministic upper bound on how many preview lines a text of
 /// `text_len` characters can occupy. No allocation, no text shaping — one integer division by a
 /// fixed average-chars-per-line constant, rounded up. Kept pure so the line-count mapping is
@@ -189,17 +199,6 @@ pub(crate) fn row_height_for_lines(lines: usize, base_height: f32, line_height: 
     }
     base_height + (lines - 1) as f32 * line_height
 }
-
-/// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
-/// Tauri config name rather than the inventory field `general.detail-display-mode`
-/// (`control: "select"`, read-only in the released settings UI): a separate key survives
-/// `SettingsInventory::validate_store`, holds the persisted value across launches, and never
-/// touches the released config (ADR-06).
-pub(crate) const DETAIL_DISPLAY_MODE_KEY: &str = "general.detailDisplayMode";
-/// F16: Tauri default for `general.detailDisplayMode` (`settings-inventory.json:519`) — overlay.
-pub(crate) const DEFAULT_DETAIL_DISPLAY_MODE: &str = "overlay";
-/// F16: the split option of `general.detailDisplayMode` (`settings-inventory.json:518`).
-pub(crate) const SPLIT_DETAIL_DISPLAY_MODE: &str = "split";
 
 /// F67: preview-owned settings-store keys for the named theme-preset library. `theme.presetNames`
 /// is the ordered index; each pack is stored as a JSON value under `theme.presets.<name>`. Both are
@@ -501,50 +500,6 @@ impl State {
             .get(FIELD, &default)
             .as_bool()
             .unwrap_or(false)
-    }
-
-    /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
-    /// non-string or unknown value normalizes to the overlay default, so a hand-edited store can
-    /// never put the layout into split mode by accident. Call after `SettingsState::load`.
-    pub(crate) fn load_detail_display_mode(&mut self) {
-        let stored = self
-            .settings
-            .values
-            .get(
-                DETAIL_DISPLAY_MODE_KEY,
-                &serde_json::json!(DEFAULT_DETAIL_DISPLAY_MODE),
-            )
-            .as_str()
-            .unwrap_or(DEFAULT_DETAIL_DISPLAY_MODE)
-            .to_owned();
-        self.detail_display_mode = if stored == SPLIT_DETAIL_DISPLAY_MODE {
-            SPLIT_DETAIL_DISPLAY_MODE.to_owned()
-        } else {
-            DEFAULT_DETAIL_DISPLAY_MODE.to_owned()
-        };
-    }
-
-    /// F16: set and persist the detail display mode. Writes the dedicated camelCase key and saves
-    /// through `SettingsState::save`'s atomic temp-file rename (ADR-06: preview root only, never
-    /// the released config). The in-memory field updates optimistically; a save failure is
-    /// reported through `last_action` without reverting it, matching the other settings controls.
-    ///
-    /// Called by the settings-window `general.detail-display-mode` select (see
-    /// `secondary/fields.rs::advance_select`) and by tests.
-    pub(crate) fn set_detail_display_mode(&mut self, mode: &str) {
-        let normalized = if mode == SPLIT_DETAIL_DISPLAY_MODE {
-            SPLIT_DETAIL_DISPLAY_MODE
-        } else {
-            DEFAULT_DETAIL_DISPLAY_MODE
-        };
-        self.detail_display_mode = normalized.to_owned();
-        self.settings.values.set(
-            DETAIL_DISPLAY_MODE_KEY,
-            serde_json::Value::String(normalized.to_owned()),
-        );
-        if let Err(error) = self.settings.save() {
-            self.last_action = Some(format!("detail display mode save failed: {error}"));
-        }
     }
 
     // ---- F44: user-editable ignored-application patterns -------------------------------------
