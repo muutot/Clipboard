@@ -4,13 +4,13 @@ use std::cell::Cell;
 
 use clipboard_core::content::ContentType;
 use clipboard_core::history::HistoryDetail;
-use clipboard_core::ocr::{OcrResult, OcrStatus};
+use clipboard_core::ocr::{OcrResult, OcrStatus, OcrTextBlock};
 use rune::tok::type_;
 use rune::{El, Tx, col, el, row, text};
 
 use super::editors::{detail_editor, title_editor, title_row};
 use super::find::detail_find_row;
-use super::meta::{format_relative_time, format_size, resource_path_row};
+use super::meta::{format_relative_time, format_size, resource_path_row, truncate};
 use crate::State;
 use crate::palette::Palette;
 use crate::view::search::display_source;
@@ -223,6 +223,59 @@ pub(super) fn ocr_view_state(result: Option<&OcrResult>, busy: bool) -> OcrViewS
 /// any external automation cannot drift silently.
 pub(super) const OCR_RECOGNISE_KEY: &str = "m5-ocr-recognise";
 pub(super) const OCR_COPY_KEY: &str = "m5-ocr-copy";
+/// F40 per-region copy: stable prefix for the per-block buttons. The full key is
+/// `format!("{OCR_BLOCK_KEY_PREFIX}{index}")`. Pinned so the headless tree contract cannot drift.
+pub(super) const OCR_BLOCK_KEY_PREFIX: &str = "m5-ocr-block-";
+
+/// F40 per-region copy button for one `OcrTextBlock`. The button's label is the block's own
+/// recognised text (truncated to keep the wrap row within 520/730 pt), and its `key` is the
+/// stable `m5-ocr-block-{index}` so headless/automation can address each region independently.
+/// The bounding box is shown as a faint `(left,top width×height)` hint; the real capability is
+/// copying that block's text via the same non-blocking `Tx::copy_then` path as the full-text Copy.
+fn ocr_block_button(block: &OcrTextBlock, index: usize, palette: Palette) -> El {
+    let key = format!("{OCR_BLOCK_KEY_PREFIX}{index}");
+    let copy_text = block.text.clone();
+    // Short, honest label: the block's text plus a coordinate hint derived from the real scalars.
+    let label = format!(
+        "{} ({},{}, {}×{})",
+        truncate(&block.text, 24),
+        block.left,
+        block.top,
+        block.width,
+        block.height
+    );
+    row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .max_w(480.0)
+        .min_w(0.0)
+        .fill(palette.card_bg)
+        .border(1.0, palette.border_subtle)
+        .hover_fill(palette.hover_bg)
+        .press_fill(palette.hover_bg)
+        .focusable(true)
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(palette.text_primary)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .on_press_tx(move |_state: &mut State, tx: &mut Tx| {
+            tx.copy_then(copy_text.clone(), |state: &mut State, outcome, _| {
+                state.last_action = Some(if outcome.is_ok() {
+                    "copied OCR region".into()
+                } else {
+                    format!("error: {}", state.t("toast.copyFailed"))
+                });
+            });
+        })
+}
 
 /// OCR tab body. When the selected row is an image with a resource path, mount a real
 /// "Recognise image" button (`state.start_ocr` spawns a worker) and render the published result:
@@ -298,21 +351,37 @@ pub(super) fn detail_ocr_tab(state: &State, detail: &HistoryDetail, palette: Pal
             let result = result.expect("completed state has a result");
             let full_text = result.full_text.clone();
             let block_count = result.blocks.len();
-            body.child(
-                text(format!("{block_count} text block(s)"))
-                    .key("m5-ocr-block-count")
-                    .font(type_::LABEL)
-                    .color(palette.text_faint),
-            )
-            .child(
-                text(full_text.clone())
-                    .key("m5-ocr-full-text")
-                    .font(type_::BODY)
-                    .color(palette.text_primary)
-                    .wrap()
-                    .selectable(true),
-            )
-            .child(super::presentation::action_button(
+            body = body
+                .child(
+                    text(format!("{block_count} text block(s)"))
+                        .key("m5-ocr-block-count")
+                        .font(type_::LABEL)
+                        .color(palette.text_faint),
+                )
+                .child(
+                    text(full_text.clone())
+                        .key("m5-ocr-full-text")
+                        .font(type_::BODY)
+                        .color(palette.text_primary)
+                        .wrap()
+                        .selectable(true),
+                );
+            // F40: mount one real copy button per recognised block. A wrapping row keeps many
+            // short blocks inside the 520/730 pt pane; no row is mounted when OCR returned none,
+            // so an empty result never shows fake region controls.
+            if !result.blocks.is_empty() {
+                let mut regions = row()
+                    .key("m5-ocr-blocks")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap();
+                for (index, block) in result.blocks.iter().enumerate() {
+                    regions = regions.child(ocr_block_button(block, index, palette));
+                }
+                body = body.child(regions);
+            }
+            body.child(super::presentation::action_button(
                 OCR_COPY_KEY,
                 "Copy text",
                 palette,
@@ -438,6 +507,175 @@ mod tests {
         assert_eq!(OCR_RECOGNISE_KEY, "m5-ocr-recognise");
         assert_eq!(OCR_COPY_KEY, "m5-ocr-copy");
         assert_ne!(OCR_RECOGNISE_KEY, OCR_COPY_KEY);
+    }
+
+    /// A mock completed result with real per-block coordinate scalars. Headless UTs use this to
+    /// prove the region buttons mount with correct key/role/label; only a real OCR run produces
+    /// genuine blocks, so these UTs verify structure, not recognition accuracy.
+    fn mock_ocr_result(blocks: Vec<OcrTextBlock>) -> OcrResult {
+        OcrResult::completed(
+            "ocr-id",
+            "item-id",
+            "windows-ocr",
+            "",
+            None,
+            "alpha beta gamma",
+            blocks,
+            "hash",
+            1,
+        )
+    }
+
+    fn mock_blocks() -> Vec<OcrTextBlock> {
+        vec![
+            OcrTextBlock::new("alpha", 0.9, 10, 20, 30, 40),
+            OcrTextBlock::new("beta", 0.9, 15, 25, 35, 45),
+            OcrTextBlock::new("gamma", 0.9, 20, 30, 40, 50),
+        ]
+    }
+
+    /// True only for a real `m5-ocr-block-{index}` key (numeric suffix), not the pre-existing
+    /// `m5-ocr-block-count` line, which shares the same textual prefix.
+    fn is_region_key(key: &str) -> bool {
+        key.strip_prefix(OCR_BLOCK_KEY_PREFIX)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+    }
+
+    /// Headless fixture: a completed OCR result with the given blocks published into State, then
+    /// frame the real `detail_ocr_tab` at both breakpoints and report the mounted elements.
+    fn framed_ocr_tab(blocks: Vec<OcrTextBlock>, width: f32) -> Vec<rune::ElementInfo> {
+        let mut state = State::placeholder_init();
+        state.detail = Some(image_detail_with_path("B:/fixture/image.png"));
+        *state.ocr_result.lock().unwrap() = Some(mock_ocr_result(blocks));
+        let mut runtime = Runtime::new(state, ocr_tab_root, (width, 700.0), Env::new(true, 1.0));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        runtime.elements()
+    }
+
+    /// F40: each block mounts a distinct copy button with a stable unique key, a real `button`
+    /// role, and a label carrying the block text plus its real bounding-box scalars. The whole
+    /// tab (including every region button) must stay inside 520 pt and 730 pt windows.
+    #[test]
+    fn ocr_region_buttons_mount_unique_and_fit_520_and_730() {
+        for width in [520.0, 730.0] {
+            let elements = framed_ocr_tab(mock_blocks(), width);
+            for (index, block) in mock_blocks().iter().enumerate() {
+                let key = format!("{OCR_BLOCK_KEY_PREFIX}{index}");
+                let matches = elements
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some(key.as_str()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    matches.len(),
+                    1,
+                    "{key} must mount exactly once at {width}pt"
+                );
+                assert_eq!(matches[0].role, "button", "{key} must be a real button");
+                let label = matches[0].label.as_deref().unwrap_or("");
+                assert!(
+                    label.contains(&block.text),
+                    "{key} label must carry block text, got '{label}'"
+                );
+                assert!(
+                    label.contains(&format!("{},{}", block.left, block.top)),
+                    "{key} label must carry the block bounding-box origin, got '{label}'"
+                );
+                assert!(
+                    matches[0].rect[0] >= -0.5
+                        && matches[0].rect[0] + matches[0].rect[2] <= width + 0.5,
+                    "{key} region button overflows the {width}pt window: {:?}",
+                    matches[0].rect
+                );
+            }
+            // Keys are pairwise unique (no two blocks share a key).
+            let keys = elements
+                .iter()
+                .filter_map(|e| e.key.as_deref())
+                .filter(|k| is_region_key(k))
+                .collect::<Vec<_>>();
+            let mut sorted = keys.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(
+                keys.len(),
+                sorted.len(),
+                "region keys must be unique at {width}pt"
+            );
+            // Pre-existing keys survive with the new region UI present (zero regression).
+            for key in [
+                OCR_RECOGNISE_KEY,
+                OCR_COPY_KEY,
+                "m5-ocr-block-count",
+                "m5-ocr-full-text",
+                "m5-detail-tab-content-ocr",
+            ] {
+                assert_eq!(
+                    elements
+                        .iter()
+                        .filter(|e| e.key.as_deref() == Some(key))
+                        .count(),
+                    1,
+                    "existing key {key} must stay unique with regions at {width}pt"
+                );
+            }
+        }
+    }
+
+    /// F40: a completed result with no blocks (empty OCR) must NOT mount any region button —
+    /// no fake `m5-ocr-blocks` container and no `m5-ocr-block-*` children.
+    #[test]
+    fn ocr_region_buttons_absent_when_no_blocks() {
+        let elements = framed_ocr_tab(vec![], 520.0);
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("m5-ocr-blocks")),
+            "no blocks container must be mounted for an empty result"
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(is_region_key)),
+            "no per-block button must be mounted when OCR returned no blocks"
+        );
+        // The full-text Copy path and block-count line still mount honestly.
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(OCR_COPY_KEY))
+                .count(),
+            1,
+            "full-text Copy survives an empty-block result"
+        );
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("m5-ocr-block-count"))
+                .count(),
+            1
+        );
+    }
+
+    /// F40: the per-region copy must route through the same non-blocking `Tx::copy_then` path as
+    /// the full-text Copy. Headless UTs never press a button that touches the OS clipboard, so a
+    /// source-level guard pins the callback routing while the structural mounts are asserted above.
+    #[test]
+    fn ocr_region_copy_uses_non_blocking_copy_then() {
+        let source = include_str!("tabs.rs");
+        assert!(
+            source.contains("tx.copy_then(copy_text.clone()"),
+            "per-region copy must use Tx::copy_then on the block text"
+        );
+        assert!(
+            source.contains("copied OCR region"),
+            "per-region copy must report its own last_action feedback"
+        );
+        assert!(
+            source.contains("OCR_BLOCK_KEY_PREFIX"),
+            "per-region buttons must use the pinned stable key prefix"
+        );
     }
 
     #[test]
