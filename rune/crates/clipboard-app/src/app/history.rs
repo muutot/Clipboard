@@ -225,6 +225,10 @@ impl State {
                 // 135 search templates). Embedded at compile time: no runtime file dependency.
                 index: SearchIndex::new(search_entries),
                 inventory,
+                // ADR-06: gate every settings write on the same collapse decision the DB write
+                // path uses (see the `store` initialization above). Under a collapsed root the
+                // settings path resolves under the released dir; `save()` must fail closed.
+                writable_ok: paths.writable_ok(),
                 text_draft: DraftEdit::default(),
             },
             media: MediaState {

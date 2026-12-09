@@ -284,6 +284,10 @@ pub struct SettingsState {
     index: SearchIndex,
     /// Full generated inventory (29 sections / 163 settings) driving the detail pane.
     inventory: SettingsInventory,
+    // ADR-06: single source of truth for whether the preview root is distinct from the released
+    // root. Mirrors `Paths::writable_ok()` at construction time; `save()` fails closed when this
+    // is false so a collapsed-root override can never write settings under the released root.
+    writable_ok: bool,
     /// One reusable editor for text settings; `text_draft` also carries the active field id.
     /// A single editor avoids one `TextEdit` per field while still using Rune's native IME binding.
     text_draft: DraftEdit,

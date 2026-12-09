@@ -794,7 +794,16 @@ impl SettingsState {
     }
 
     /// Persists settings overrides under the preview data root (ADR-06: never the released dir).
+    /// Fails closed before any file I/O when the roots collapse, matching the DB write gate
+    /// (`ensure_writable`): an override pointing at the released root must not leave preview
+    /// settings there. Every caller already reports the `Err`, so no fake-success status is shown.
     pub(crate) fn save(&self) -> Result<(), String> {
+        if !self.writable_ok {
+            return Err(
+                "preview data root collapses into the released data root; refusing settings writes (ADR-06)"
+                    .into(),
+            );
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
@@ -2151,6 +2160,91 @@ mod tests {
             Some("ignored source: VaultApp")
         );
         assert_eq!(state.rows.len(), 1, "ignored capture wrote nothing");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// ADR-06: an explicit override collapsing the preview root onto the released root must make
+    /// every settings write fail closed — before `create_dir_all` or any temp-file write — so no
+    /// `<released root>/conf/settings.json` (or `.json.tmp`) is left behind. Mirrors the round-86
+    /// DB write gate; the fixture uses an isolated scratch root, never the real released dir.
+    #[test]
+    fn collapsed_root_refuses_settings_save_and_creates_no_file() {
+        use crate::test_support;
+        let scratch = test_support::scratch("collapsed-root-settings-save");
+        // Both roots resolve to the same directory: `writable_ok()` is false.
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch.clone()));
+        assert!(
+            !collapsed.writable_ok(),
+            "roots must collapse in this fixture"
+        );
+        let state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &collapsed,
+        );
+        assert!(
+            !state.settings.writable_ok,
+            "SettingsState inherited the collapse decision"
+        );
+        // The settings path would resolve under the released root if the gate were missed.
+        let settings_path = scratch.join("conf").join("settings.json");
+        assert!(
+            !settings_path.exists(),
+            "fixture starts with no settings file"
+        );
+
+        let error = state.settings.save().expect_err("save must fail closed");
+        assert_eq!(
+            error,
+            "preview data root collapses into the released data root; refusing settings writes (ADR-06)",
+            "error string matches the round-86 data-write gate"
+        );
+        assert!(
+            !settings_path.exists() && !settings_path.with_extension("json.tmp").exists(),
+            "no settings file or temp file was created under the collapsed root"
+        );
+        assert!(
+            !scratch.join("conf").exists(),
+            "no conf directory was created either"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// ADR-06 zero regression: a legitimately distinct preview root keeps settings writes working
+    /// exactly as before — the gate only refuses a collapse, it does not change normal persistence.
+    #[test]
+    fn distinct_root_still_saves_settings_without_regression() {
+        use crate::test_support;
+        let scratch = test_support::scratch("distinct-root-settings-save");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        assert!(
+            paths.writable_ok(),
+            "roots must be distinct in this fixture"
+        );
+        let state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        assert!(state.settings.writable_ok, "SettingsState is writable");
+
+        state.settings.save().expect("normal-root save succeeds");
+        let settings_path = data_root.join("conf").join("settings.json");
+        assert!(
+            settings_path.is_file(),
+            "settings file landed under preview root"
+        );
+        assert!(
+            !settings_path.with_extension("json.tmp").exists(),
+            "no temp file left"
+        );
 
         let _ = std::fs::remove_dir_all(&scratch);
     }
