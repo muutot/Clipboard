@@ -13,16 +13,17 @@
 //! path still consumes `palette::Palette`, so these items are exercised by unit tests until the
 //! view switches over. Keep the allow scoped to this module rather than the whole crate.
 //!
-//! Contract-parity note (2026-12-09): of the nine `NumberTokens` fields, three
-//! (`font_size_base`, `font_size_tiny`, `radius_panel`) are defined but not consumed by the Rune
-//! render path. They are kept for contract parity with `src/app.css`: removing them would drop
+//! Contract-parity note (2026-12-09): of the nine `NumberTokens` fields, two
+//! (`font_size_base`, `font_size_tiny`) are defined but not consumed by the Rune render path.
+//! They are kept for contract parity with `src/app.css`: removing them would drop
 //! the documented CSS-variable contract and break theme-pack compatibility. No synthetic render
 //! consumption is added for them. Real bindings cover `font_size_secondary`,
 //! `font_size_card_title`, `font_size_card_preview`, `density`, `font_size_search` (which drives
-//! `view::search::search_input_style`) and `font_size_small` (which drives the "History" section
-//! heading in `view::list::history_list`, matching `HistoryList.svelte:230`). `radius_panel`
-//! remains unconsumed: its candidate surfaces are hardcoded 7pt corners in four separate widgets,
-//! so wiring only one would desynchronise them, and that falls under F69 rather than F50.
+//! `view::search::search_input_style`), `font_size_small` (which drives the "History" section
+//! heading in `view::list::history_list`, matching `HistoryList.svelte:230`) and `radius_panel`
+//! (which drives the history row/card corner in `view::list::history_row`, matching the released
+//! `--cbr: 7px`). The other three hardcoded 7pt corners live in different widgets and stay
+//! untouched to avoid semantic drift; closing those is out of scope for the "card corner" item.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -239,10 +240,10 @@ pub struct NumberTokens {
     pub font_size_small: f32,
     /// Extra padding multiplier applied to cards/rows; 1.0 is the released default.
     pub density: f32,
-    /// Panel corner radius in points. Defined but not consumed by the Rune render path as of
-    /// 2026-12-06; kept for contract parity with `src/app.css`. Default is 7.0 to match the
-    /// already-fixed Tauri `--cbr: 7px` card radius (see dsh/rune-style-gaps.md); the old 8.0
-    /// would introduce a 1px deviation when this field is eventually wired up.
+    /// Panel corner radius in points. Drives the history row/card corner in
+    /// `view::list::history_row` (both the visible corner and its matching clip), so a theme pack
+    /// can restyle the card corner. The 7.0 default matches the already-fixed Tauri `--cbr: 7px`
+    /// card radius (see dsh/rune-style-gaps.md); the old 8.0 would introduce a 1px deviation.
     pub radius_panel: f32,
 }
 
@@ -538,9 +539,45 @@ mod tests {
 
     #[test]
     fn radius_panel_default_matches_tauri_7px_card_radius() {
-        // Locked at 7.0 so the (currently unconsumed) contract field agrees with the already
-        // fixed Tauri `--cbr: 7px` card radius; the old 8.0 caused a 1px deviation.
+        // Locked at 7.0 so the default card corner agrees with the already-fixed Tauri
+        // `--cbr: 7px` radius; the old 8.0 caused a 1px deviation. The field is now consumed by
+        // `view::list::history_row`, so this also pins the zero-regression default.
         assert_eq!(NumberTokens::default().radius_panel, 7.0);
+    }
+
+    #[test]
+    fn number_tokens_applies_radius_panel_and_fail_closes_on_bad_values() {
+        // A theme pack can override the card corner; the same finite/positive gate as every
+        // other number token keeps a malformed value from producing an invalid radius.
+        let mut overrides = BTreeMap::new();
+        overrides.insert("radius-panel".to_owned(), 12.0);
+        let mut applied = NumberTokens::default();
+        applied.apply(&overrides).expect("apply");
+        assert_eq!(applied.radius_panel, 12.0);
+        assert_eq!(applied.density, 1.0, "unrelated token unchanged");
+
+        // Round-trip through the serialised pack, the path a theme import uses.
+        let pack = ThemePack {
+            name: "round".into(),
+            colors: BTreeMap::new(),
+            numbers: overrides,
+        };
+        let json = serde_json::to_string(&pack).expect("serialize");
+        let loaded: ThemePack = serde_json::from_str(&json).expect("deserialize");
+        let mut restored = NumberTokens::default();
+        restored.apply(&loaded.numbers).expect("apply loaded pack");
+        assert_eq!(restored.radius_panel, 12.0);
+
+        // Zero, negative, infinity and NaN are all rejected; the previous value survives.
+        for bad in [0.0, -3.0, f32::INFINITY, f32::NAN] {
+            let mut candidate = BTreeMap::new();
+            candidate.insert("radius-panel".to_owned(), bad);
+            assert!(
+                matches!(applied.apply(&candidate), Err(TokenError::InvalidNumber(_))),
+                "radius-panel={bad} must be rejected"
+            );
+            assert_eq!(applied.radius_panel, 12.0, "bad value must not overwrite");
+        }
     }
 
     #[test]

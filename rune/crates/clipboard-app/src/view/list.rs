@@ -360,7 +360,13 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         .pt(6.0)
         .pb(4.0)
         .gap(2.0)
-        .radius(7.0)
+        // F69 (圆角): the released Tauri `ClipboardCard` paints `--cbr: 7px`; the Rune row card
+        // used a hardcoded 7.0 corner. Drive both the visible corner and its matching clip from
+        // the same `NumberTokens::radius_panel` token the theme pack writes, so a theme can restyle
+        // the card corner. The 7.0 default keeps the released look byte-for-byte (zero regression).
+        // Only the card/row container changes; the tag chip (4pt) and type badge dot (6pt) keep
+        // their own radii — they are not card corners.
+        .radius(tokens.radius_panel)
         // Tauri ClipboardCard: transparent at rest, --hover-bg on hover, selection colour mixed
         // into the selected surface. Never a permanently elevated card.
         .fill(if selected || checked {
@@ -379,7 +385,7 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
             },
         )
         .hover_border(palette.border_color)
-        .clip_rounded(7.0)
+        .clip_rounded(tokens.radius_panel)
         // Ctrl/Cmd+click toggles the row's checkbox highlight and leaves `state.selected` (and
         // therefore the detail overlay) alone, matching the released `selectItem` branch
         // (+page.svelte:1360-1363). A plain click still selects via `select_by_id`. `Tx::mods()`
@@ -855,6 +861,112 @@ mod tests {
                     found.rect
                 );
             }
+        }
+    }
+
+    /// F69 (圆角): frame the real main window headlessly, set `radius-panel` through the same
+    /// `State::set_number_token` path the theme editor uses, then reload into a **fresh** `State`
+    /// before rendering — the settings-window → main-window process boundary the F50 A/B crosses.
+    /// Read the resolved `radius` of the row/card container (`m1-row-<id>`): a token write must
+    /// survive persistence and change a real, user-visible main-window card corner, not just a
+    /// struct field in the writer process.
+    fn card_radius_after_panel_token(value: f32, width: f32) -> (f32, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("panel-token-card");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the theme editor writes the token, persisting the store.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer
+                .set_number_token("radius-panel", value)
+                .expect("radius-panel is a valid number token");
+        }
+        // Process B (main window): a fresh State loads the persisted token before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        state.load_number_tokens();
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("radius-panel"),
+            Some(&value),
+            "radius-panel survived the settings-store round trip into the fresh window"
+        );
+        state.rows = vec![clipboard_core::history::HistoryRow {
+            id: "radius-token-row".into(),
+            kind: "text".into(),
+            title: "Corner token".into(),
+            preview: "radius probe".into(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: Vec::new(),
+        }];
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        // `virtual_rows` rekeys each built row to the id from the `id` closure (`history_row_ref.id`);
+        // the `m1-row-*` key inside `history_row` is replaced when mounted in the virtual list.
+        let radius = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("radius-token-row"))
+            .unwrap_or_else(|| panic!("row card must mount in the main window"))
+            .radius;
+        let _ = std::fs::remove_dir_all(&scratch);
+        (radius, elements)
+    }
+
+    #[test]
+    fn radius_panel_token_drives_card_corner_a_b() {
+        // A/B: 12pt then 7pt — the two snapshots must differ and follow the token verbatim.
+        // The 7pt value is the released default, so restoring it restores the shipped look.
+        let (radius_a, _) = card_radius_after_panel_token(12.0, crate::DEFAULT_WIDTH);
+        let (radius_b, _) = card_radius_after_panel_token(7.0, crate::DEFAULT_WIDTH);
+        assert_eq!(radius_a, 12.0, "token drives the visible card corner");
+        assert_eq!(radius_b, 7.0, "restored token restores the released corner");
+        assert_ne!(radius_a, radius_b, "the two A/B snapshots must differ");
+    }
+
+    #[test]
+    fn radius_panel_default_is_zero_regression_and_stays_inside_520_and_730() {
+        // The shipped default is 7.0 (tokens.rs pin) and the 7.0 A/B case above proves the card
+        // renders exactly the released corner, i.e. zero regression with no theme pack installed.
+        assert_eq!(crate::tokens::NumberTokens::default().radius_panel, 7.0);
+        let (radius_default, _) = card_radius_after_panel_token(7.0, crate::DEFAULT_WIDTH);
+        assert_eq!(
+            radius_default, 7.0,
+            "default corner matches the released 7pt"
+        );
+
+        // An explicit large token keeps the card box inside both breakpoint windows.
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (radius, elements) = card_radius_after_panel_token(12.0, width);
+            assert_eq!(radius, 12.0, "card corner follows the token at {width}pt");
+            let card = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("radius-token-row"))
+                .unwrap_or_else(|| panic!("row card must mount at {width}pt"));
+            assert!(
+                card.rect[0] >= -0.5 && card.rect[0] + card.rect[2] <= width + 0.5,
+                "row card overflows the {width}pt window: {:?}",
+                card.rect
+            );
         }
     }
 
