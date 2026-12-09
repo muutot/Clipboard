@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use clipboard_core::backup::{
-    BackupPreview, RestoreReport, preview_backup_zip, restore_backup_zip,
+    BackupPreview, RestoreReport, create_backup_zip, preview_backup_zip, restore_backup_zip,
 };
 use clipboard_core::history::{HistoryReader, HistoryRow};
 use clipboard_core::history_write::{ImportReport, WriteStore};
@@ -50,6 +50,15 @@ pub(crate) fn format_backup_preview_counts(preview: &BackupPreview) -> String {
     format!(
         "backup_kind: {}, item_count: {}, resource_count: {}",
         preview.backup_kind, preview.item_count, preview.resource_count
+    )
+}
+
+/// Pure status line for a ZIP create, byte-for-byte the CLI's `format_backup_create_zip` in
+/// `cli/commands.rs`. Kept here so the State status text can be unit-tested without file I/O.
+pub(crate) fn format_backup_create(path: &Path, count: u64) -> String {
+    format!(
+        "created backup zip at {} with {count} item(s)",
+        path.display()
     )
 }
 
@@ -644,6 +653,43 @@ impl State {
         }
     }
 
+    /// F61 GUI entry: create the fixed-path Rune-native ZIP archive from the preview store's
+    /// `export_all()` document. `ensure_writable` is the ADR-06 hard gate and runs before any
+    /// database read or file write, so the released read-only database is never exported and the
+    /// gate failure never even opens the archive path. The archive is always written directly to
+    /// `<data_root>/backup-v1.zip` (the same artifact `--cli backup-create-zip` writes), which
+    /// means an existing archive at that fixed path is overwritten.
+    ///
+    /// Success reports the artifact path and item count through `last_action`, mirroring the CLI
+    /// `backup-create-zip` line. Every error (gate, export, core ZIP failure) uses the same surface.
+    /// `refresh()` runs on **every** path to match the other write wrappers: creating a new ZIP
+    /// does not itself change the list, but keeping the same refresh contract avoids a stale-status
+    /// corner case and mirrors the restore wrapper's consistency guarantee.
+    pub(crate) fn backup_zip_create(&mut self) -> Result<PathBuf, String> {
+        let result = self.backup_zip_create_inner();
+        match &result {
+            Ok((path, count)) => {
+                self.last_action = Some(format_backup_create(path, *count));
+            }
+            Err(error) => self.report(Err(error.clone())),
+        }
+        self.refresh();
+        result.map(|(path, _)| path)
+    }
+
+    /// DB + core dispatch half of [`Self::backup_zip_create`]. Split out so the caller can
+    /// `refresh()` and update `last_action` after the immutable `&WriteStore` borrow has ended;
+    /// this method itself never mutates `State`. The ADR-06 gate runs first, before the export or
+    /// any file write; the artifact destination lives under the preview data root.
+    fn backup_zip_create_inner(&self) -> Result<(PathBuf, u64), String> {
+        let store = self.ensure_writable()?;
+        let export = store.export_all().map_err(|error| error.to_string())?;
+        let count = export["items"].as_array().map_or(0, Vec::len) as u64;
+        let data_root = Path::new(&self.data_root);
+        let path = create_backup_zip(&export, data_root).map_err(|error| error.to_string())?;
+        Ok((path, count))
+    }
+
     /// F61 GUI entry: read-only manifest preview of the fixed-path Rune ZIP archive. This is a
     /// **pure read**: [`preview_backup_zip`] opens the archive read-only, reads only `manifest.json`
     /// and never touches a data root, a database, or the released library (ADR-06). No
@@ -698,8 +744,9 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_zip_path, effective_sort_relevance_from, format_backup_preview_counts,
-        format_import_report, format_restore_report, order_rows_for_refresh, search_timing_applies,
+        backup_zip_path, effective_sort_relevance_from, format_backup_create,
+        format_backup_preview_counts, format_import_report, format_restore_report,
+        order_rows_for_refresh, search_timing_applies,
     };
     use crate::cli::ImportFormat;
     use crate::{
@@ -714,7 +761,7 @@ mod tests {
         settings_inventory::SettingsInventory,
     };
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1875,5 +1922,108 @@ mod tests {
         assert_eq!(again.restored, 0);
         assert_eq!(again.skipped, 2);
         assert_eq!(restore_state.rows.len(), 2);
+    }
+
+    /// Pure report formatter: the create line is byte-for-byte the CLI `format_backup_create_zip`
+    /// output (path + item count), with no file I/O involved.
+    #[test]
+    fn format_backup_create_reports_path_and_item_count() {
+        let line = format_backup_create(Path::new("root/backup-v1.zip"), 3);
+        assert_eq!(
+            line,
+            "created backup zip at root/backup-v1.zip with 3 item(s)"
+        );
+        assert_eq!(
+            format_backup_create(Path::new("x/backup-v1.zip"), 0),
+            "created backup zip at x/backup-v1.zip with 0 item(s)"
+        );
+    }
+
+    /// ADR-06 gate: in the released read-only view the create wrapper refuses before any database
+    /// export or file write. The fixed archive deliberately does not exist — if the gate ran after
+    /// opening the store or writing the archive, the error would not name the missing switch.
+    #[test]
+    fn backup_zip_create_refuses_the_released_read_only_database() {
+        let scratch = test_support::scratch("backup-zip-create-gate");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        assert!(!state.use_preview, "default view is the released database");
+
+        let error = state
+            .backup_zip_create()
+            .expect_err("ADR-06 gate refuses create");
+        assert!(
+            error.contains("preview database"),
+            "gate names the missing switch: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "the gate failure is reported through last_action: {:?}",
+            state.last_action
+        );
+        assert!(
+            !backup_zip_path(&scratch).exists(),
+            "the gate runs before any archive write"
+        );
+    }
+
+    /// F61 GUI full chain: in the preview (writable) view, create the fixed archive through the
+    /// State wrapper, then read it back with the read-only preview wrapper. The report counts prove
+    /// the GUI entry reaches `export_all` + `create_backup_zip`, and a second create overwrites the
+    /// same fixed path (the documented "Create overwrites the fixed archive" contract).
+    #[test]
+    fn backup_zip_create_then_preview_round_trip_through_state() {
+        let scratch = test_support::scratch("backup-zip-create-round-trip");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.use_preview = true;
+
+        // Seed the preview store that `State::new` opened with two writeable rows.
+        {
+            let store = state.store.as_ref().expect("preview store is open");
+            store
+                .capture("alpha body", "test", false)
+                .expect("capture alpha");
+            store
+                .capture("beta body", "test", true)
+                .expect("capture beta");
+        }
+
+        let created = state.backup_zip_create().expect("create zip via State");
+        assert_eq!(created, backup_zip_path(&scratch));
+        assert!(created.is_file(), "the fixed archive now exists on disk");
+        assert_eq!(
+            state.last_action.as_deref(),
+            Some(format_backup_create(&created, 2).as_str())
+        );
+
+        let preview = state.backup_zip_preview().expect("preview created zip");
+        assert_eq!(preview.backup_kind, "bytes-v1");
+        assert_eq!(preview.item_count, 2);
+        assert_eq!(preview.resource_count, 0);
+
+        // A second create overwrites the same artifact without failing and keeps the count correct.
+        let again = state.backup_zip_create().expect("recreate zip via State");
+        assert_eq!(again, created);
+        assert_eq!(
+            state
+                .backup_zip_preview()
+                .expect("preview again")
+                .item_count,
+            2
+        );
     }
 }

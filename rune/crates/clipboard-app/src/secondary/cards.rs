@@ -395,30 +395,33 @@ pub(super) fn import_info_card(state: &State, palette: Palette) -> El {
 }
 
 /// F61: backup card. The top preview line is the stage-A metadata-only snapshot (no resource
-/// bytes, not the released app's `.clipbackup`, never a restore promise). Below it, two explicit
+/// bytes, not the released app's `.clipbackup`, never a restore promise). Below it, three explicit
 /// buttons drive the Rune-native byte archive at the fixed path `<preview data root>/backup-v1.zip`:
+/// `backup-zip-create` writes the archive from the preview store's `export_all()` after the ADR-06
+/// gate (`State::backup_zip_create`, overwrites the fixed archive),
 /// `backup-zip-preview` is a read-only manifest parse (`State::backup_zip_preview`, no ADR-06 write
 /// because nothing is written), and `backup-zip-restore` passes the `ensure_writable` ADR-06 gate
 /// and restores text/link rows into the preview store only (`State::backup_zip_restore`).
-/// Rune has no file dialog, so the path is fixed and created by `--cli backup-create-zip`; there is
-/// no browse button and no interoperability with the released `.clipbackup`. Counts/errors come
-/// back through `State::last_action`, the shared status surface. All text uses `min_w(0.0).wrap()`
-/// and the shared `small_button`, so 520/720 never overflow.
+/// Rune has no file dialog, so the path is fixed: the "Create ZIP" button or `--cli
+/// backup-create-zip` both write it; there is no browse button and no interoperability with the
+/// released `.clipbackup`. Counts/errors come back through `State::last_action`, the shared status
+/// surface. All text uses `min_w(0.0).wrap()` and the shared `small_button`, so 520/720 never
+/// overflow.
 pub(super) fn backup_info_card(state: &State, palette: Palette) -> El {
     let line = backup_snapshot_preview_line(local_backup_snapshot_summary());
     let zip_path = preview_backup_zip_path();
     setting_card_with(
         "backup-info",
         info_card_parts(
-            "Backup (metadata-only preview; ZIP preview/restore)",
+            "Backup (metadata-only preview; ZIP create/preview/restore)",
             "The top line is a local rune-backup-v1.json metadata snapshot: it carries no \\
              image/file resource bytes, is not the released app's .clipbackup, and cannot restore. \\
-             The two buttons below act on a separate Rune-native ZIP at the fixed path shown. \\
-             Rune has no file dialog, so there is no browse button: the ZIP is created by --cli \\
-             backup-create-zip at <preview data root>/backup-v1.zip. Preview is read-only; \\
-             restore writes only the preview database after the ADR-06 switch (ADR-06 released \\
-             root refused). Restore is non-atomic and text/link-only; it cannot recover a \\
-             released .clipbackup.",
+             The three buttons below act on a separate Rune-native ZIP at the fixed path shown. \\
+             Rune has no file dialog, so there is no browse button: the ZIP is created by \\
+             --cli backup-create-zip at <preview data root>/backup-v1.zip. Create overwrites the \\
+             fixed archive after the ADR-06 switch (ADR-06 released root refused). Preview is \\
+             read-only; restore writes only the preview database after the ADR-06 switch. Restore \\
+             is non-atomic and text/link-only; it cannot recover a released .clipbackup.",
             palette,
         )
         .key("backup-info-body")
@@ -439,6 +442,17 @@ pub(super) fn backup_info_card(state: &State, palette: Palette) -> El {
                 .min_w(0.0)
                 .wrap(),
         )
+        .child(small_button(
+            "backup-zip-create",
+            "Create ZIP (overwrite)",
+            palette,
+            |state: &mut crate::State| {
+                // The ADR-06 gate, counts and errors are all reported through `last_action`
+                // by `backup_zip_create` itself.
+                let _ = state.backup_zip_create();
+            },
+            false,
+        ))
         .child(small_button(
             "backup-zip-preview",
             "Preview ZIP (read-only)",
@@ -1129,9 +1143,9 @@ mod tests {
         assert_eq!(crate::app::history::backup_zip_path(root), path);
     }
 
-    /// F61: headless root that frames the real `backup_info_card` at a given width so both action
-    /// buttons, the fixed-path note and the status line are proven mounted and on-window at 520 and
-    /// 720 px (same pattern as the F53 card mount test above).
+    /// F61: headless root that frames the real `backup_info_card` at a given width so all three
+    /// action buttons, the fixed-path note and the status line are proven mounted and on-window
+    /// at 520 and 720 px (same pattern as the F53 card mount test above).
     fn backup_card_root(state: &State, cx: &mut Cx<State>) -> El {
         let palette = state.palette(cx.system_dark());
         backup_info_card(state, palette)
@@ -1149,6 +1163,7 @@ mod tests {
             "backup-info",
             "backup-info-preview",
             "backup-info-zip-path",
+            "backup-zip-create",
             "backup-zip-preview",
             "backup-zip-restore",
             "backup-info-status",
@@ -1164,7 +1179,11 @@ mod tests {
                 found[0].rect
             );
         }
-        for button in ["backup-zip-preview", "backup-zip-restore"] {
+        for button in [
+            "backup-zip-create",
+            "backup-zip-preview",
+            "backup-zip-restore",
+        ] {
             let element = elements
                 .iter()
                 .find(|e| e.key.as_deref() == Some(button))
@@ -1174,8 +1193,41 @@ mod tests {
     }
 
     #[test]
-    fn backup_card_mounts_both_zip_buttons_and_fits_520_and_720() {
+    fn backup_card_mounts_three_zip_buttons_and_fits_520_and_720() {
         assert_backup_card_at_width(520.0);
         assert_backup_card_at_width(720.0);
+    }
+
+    /// F61: the honest overwrite caveat must be present in the card body and the existing
+    /// preview/restore keys must mount unchanged (zero regression from agent-406's buttons).
+    #[test]
+    fn backup_card_states_overwrite_and_keeps_existing_zip_keys() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/secondary/cards.rs"),
+        )
+        .expect("read cards.rs source");
+        let card = source
+            .split("pub(super) fn backup_info_card")
+            .nth(1)
+            .expect("backup_info_card exists")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("card body ends before tests");
+        // Rust's `\` string continuation preserves interior whitespace, so compare on a
+        // whitespace-collapsed copy to assert the user-visible overwrites caveat is intact.
+        let collapsed: String = card.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "Create overwrites the",
+            "fixed archive after the ADR-06 switch",
+            "\"backup-zip-create\"",
+            "\"backup-zip-preview\"",
+            "\"backup-zip-restore\"",
+            "state.backup_zip_create()",
+        ] {
+            assert!(
+                card.contains(needle) || collapsed.contains(needle),
+                "card must state/preserve {needle:?}"
+            );
+        }
     }
 }
