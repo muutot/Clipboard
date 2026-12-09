@@ -216,15 +216,21 @@ fn image_pan_drag(state: &mut State, drag: &mut rune::Drag, _tx: &mut Tx) {
     }
 }
 
-/// F18 Step ④: pick the handle the fullscreen overlay draws. A ready hi-res handle wins; a
-/// pending (worker not finished) or absent hi-res handle falls back to the 320pt thumbnail so the
-/// overlay never shows an empty frame during the big decode. Pure so the priority/ready gate is
-/// unit-testable with 1×1 stubs without a real file or env var.
+/// F18 Step ④: pick the handle the fullscreen overlay draws. A **successfully decoded** hi-res
+/// handle wins; an absent, still-pending, or failed hi-res handle falls back to the 320pt thumbnail
+/// so the overlay never shows an empty frame during the big decode.
+///
+/// Rune's `Image::is_ready()` only means "the `OnceLock` was filled" — it returns `true` on a
+/// decode error too (`image.rs:116`). After the worker settles a missing/file-corrupt hi-res
+/// request, `is_ready()` alone would select a handle with no pixels and mask a perfectly good
+/// thumbnail. The extra `error().is_none()` gate keeps failures on the thumbnail path.
 fn pick_fullscreen_image<'a>(
     hires: Option<&'a rune::Image>,
     preview: Option<&'a rune::Image>,
 ) -> Option<&'a rune::Image> {
-    hires.filter(|image| image.is_ready()).or(preview)
+    hires
+        .filter(|image| image.is_ready() && image.error().is_none())
+        .or(preview)
 }
 
 /// Callback for the fullscreen Close button: idempotent, mirrors `close_detail`'s flag-only
@@ -1145,7 +1151,19 @@ mod tests {
 
     /// F18 Step ④: the overlay must draw a ready hi-res handle, fall back to the thumbnail while
     /// the big decode is pending or absent, and show nothing only when both are absent. The 1×1
-    /// `rgba` stubs are inline-ready; a `file_scaled` on a missing path is a pending handle.
+    /// `rgba` stubs are inline-ready; a `file_scaled` on a missing path is a failed (settled)
+    /// handle.
+    ///
+    /// Determinism + the bug this surfaced: `file_scaled` decodes on Rune's *process-global* worker
+    /// pool, not on the calling thread (`decode::decode_later`, shared `DECODING` queue). Asserting
+    /// `is_ready()` immediately after the call races that worker: before the assertion it can finish
+    /// the missing-file read and publish the error into the handle's `OnceLock` (`Image::finish`).
+    /// Because `is_ready()` only checks `decoded.get().is_some()` (true on error too), the old test
+    /// asserted `!is_ready()` but sometimes saw `true` → flaky PASS/FAIL. Settling with `wait()`
+    /// first, then asserting `is_not_found()` and the **fallback**, makes it deterministic and also
+    /// pins the real fix in `pick_fullscreen_image`: a settled failed hi-res handle must not mask
+    /// the good thumbnail. A unique per-run path and a fresh cache keep the request off any shared
+    /// cache key, so no test ordering or external state can influence the result.
     #[test]
     fn fullscreen_draw_prefers_ready_hires_and_falls_back_to_thumbnail() {
         let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
@@ -1171,18 +1189,28 @@ mod tests {
         // Neither: empty state.
         assert!(pick_fullscreen_image(None, None).is_none());
 
-        // A pending hi-res handle (missing file, worker never wakes) must NOT mask a ready
-        // thumbnail — otherwise the overlay would flash empty during the big decode.
-        let pending = cache.file_scaled(
-            std::path::Path::new("C:/definitely/not/a/real/image.png"),
-            1920.0,
-            1.0,
+        // A failed hi-res handle (missing file) must NOT mask a ready thumbnail — otherwise the
+        // overlay would flash empty when the big decode fails. A globally unique path keeps the
+        // request from ever sharing a cache key with another test; `wait()` settles the shared
+        // worker before we inspect the handle so the result no longer races the decoder thread.
+        let missing_path = std::env::temp_dir().join(format!(
+            "clipboard-rune-f18-missing-{}-{}.png",
+            std::process::id(),
+            hires.id()[0],
+        ));
+        let failed = cache.file_scaled(&missing_path, 1920.0, 1.0);
+        assert!(
+            failed.wait().is_err(),
+            "missing file must settle to a decode error"
         );
-        assert!(!pending.is_ready(), "missing file stays pending headlessly");
+        assert!(
+            failed.is_not_found(),
+            "missing file is reported as not found"
+        );
         assert_eq!(
-            pick_fullscreen_image(Some(&pending), Some(&thumb)).map(|image| image.id()),
+            pick_fullscreen_image(Some(&failed), Some(&thumb)).map(|image| image.id()),
             Some(thumb.id()),
-            "pending hi-res must fall back to the ready thumbnail"
+            "failed hi-res must fall back to the ready thumbnail"
         );
     }
 
