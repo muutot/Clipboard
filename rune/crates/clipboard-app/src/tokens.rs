@@ -13,17 +13,19 @@
 //! path still consumes `palette::Palette`, so these items are exercised by unit tests until the
 //! view switches over. Keep the allow scoped to this module rather than the whole crate.
 //!
-//! Contract-parity note (2026-12-09): of the nine `NumberTokens` fields, two
-//! (`font_size_base`, `font_size_tiny`) are defined but not consumed by the Rune render path.
-//! They are kept for contract parity with `src/app.css`: removing them would drop
-//! the documented CSS-variable contract and break theme-pack compatibility. No synthetic render
-//! consumption is added for them. Real bindings cover `font_size_secondary`,
-//! `font_size_card_title`, `font_size_card_preview`, `density`, `font_size_search` (which drives
-//! `view::search::search_input_style`), `font_size_small` (which drives the "History" section
-//! heading in `view::list::history_list`, matching `HistoryList.svelte:230`) and `radius_panel`
-//! (which drives the history row/card corner in `view::list::history_row`, matching the released
-//! `--cbr: 7px`). The other three hardcoded 7pt corners live in different widgets and stay
-//! untouched to avoid semantic drift; closing those is out of scope for the "card corner" item.
+//! Contract-parity note (2026-12-09): all nine `NumberTokens` fields now drive a real rendered
+//! surface. The last two to be wired were `font_size_base` (drives the `HistoryList` empty-state
+//! main line in `view::list::history_list`, matching `HistoryList.svelte:262`) and `font_size_tiny`
+//! (drives the `OnboardingOverlay` eyebrow and step progress in `view::onboarding_overlay`,
+//! matching `OnboardingOverlay.svelte:179/:275`). Both use `sized()` so only `size` follows the
+//! token, preserving the semantic weight/family and line box. The full binding set:
+//! `font_size_secondary` (list meta line), `font_size_card_title`/`font_size_card_preview` (list
+//! row title/preview), `density` (virtual row height), `font_size_search`
+//! (`view::search::search_input_style`), `font_size_small` ("History" heading in
+//! `view::list::history_list`), `radius_panel` (history row/card corner in
+//! `view::list::history_row`, the released `--cbr: 7px`). The three other hardcoded 7pt corners
+//! live in different widgets and stay untouched to avoid semantic drift; closing those is out of
+//! scope for the "card corner" item.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -221,16 +223,17 @@ impl ColorTokens {
 /// introduced by ADR-01. Values are points, not CSS pixels; the view converts with its scale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NumberTokens {
-    /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
-    /// parity with `src/app.css` (`--font-size-base`).
+    /// General UI/body size in points. Drives the `HistoryList` empty-state main line in
+    /// `view::list::history_list`; the 14.0 default matches `src/app.css` `--font-size-base: 14px`,
+    /// so an uncustomised pack renders exactly as before.
     pub font_size_base: f32,
     /// Search-input font size in points. Drives `view::search::search_input_style`; the 20.0
     /// default matches both the released `SearchHeader.svelte` 20px input and the `font.search`
     /// inventory default, so an uncustomised pack renders exactly as before.
     pub font_size_search: f32,
     pub font_size_secondary: f32,
-    /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
-    /// parity with `src/app.css` (`--font-size-tiny`).
+    /// Smallest-note size in points. Drives the `OnboardingOverlay` eyebrow and step progress in
+    /// `view::onboarding_overlay`; the 10.0 default matches `src/app.css` `--font-size-tiny: 10px`.
     pub font_size_tiny: f32,
     pub font_size_card_title: f32,
     pub font_size_card_preview: f32,
@@ -456,6 +459,72 @@ mod tests {
             numbers.apply(&overrides),
             Err(TokenError::InvalidNumber(_))
         ));
+    }
+
+    /// F50 last mile: `font-size-base` now drives a real render surface, so pin the same
+    /// finite/positive gate and pack round trip the other consumed number tokens already have.
+    #[test]
+    fn number_tokens_applies_font_size_base_and_round_trips_through_a_pack() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("font-size-base".to_owned(), 18.0);
+        let mut applied = NumberTokens::default();
+        applied.apply(&overrides).expect("apply");
+        assert_eq!(applied.font_size_base, 18.0);
+        assert_eq!(applied.font_size_tiny, 10.0, "unrelated token unchanged");
+
+        let pack = ThemePack {
+            name: "base".into(),
+            colors: BTreeMap::new(),
+            numbers: overrides,
+        };
+        let json = serde_json::to_string(&pack).expect("serialize");
+        let loaded: ThemePack = serde_json::from_str(&json).expect("deserialize");
+        let mut restored = NumberTokens::default();
+        restored.apply(&loaded.numbers).expect("apply loaded pack");
+        assert_eq!(restored.font_size_base, 18.0);
+
+        for bad in [0.0, -3.0, f32::INFINITY, f32::NAN] {
+            let mut candidate = BTreeMap::new();
+            candidate.insert("font-size-base".to_owned(), bad);
+            assert!(
+                matches!(applied.apply(&candidate), Err(TokenError::InvalidNumber(_))),
+                "font-size-base={bad} must be rejected"
+            );
+            assert_eq!(applied.font_size_base, 18.0, "bad value must not overwrite");
+        }
+    }
+
+    /// F50 last mile: `font-size-tiny` now drives the onboarding eyebrow/progress, so pin the
+    /// same finite/positive gate and pack round trip as `font-size-base`.
+    #[test]
+    fn number_tokens_applies_font_size_tiny_and_round_trips_through_a_pack() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("font-size-tiny".to_owned(), 16.0);
+        let mut applied = NumberTokens::default();
+        applied.apply(&overrides).expect("apply");
+        assert_eq!(applied.font_size_tiny, 16.0);
+        assert_eq!(applied.font_size_base, 14.0, "unrelated token unchanged");
+
+        let pack = ThemePack {
+            name: "tiny".into(),
+            colors: BTreeMap::new(),
+            numbers: overrides,
+        };
+        let json = serde_json::to_string(&pack).expect("serialize");
+        let loaded: ThemePack = serde_json::from_str(&json).expect("deserialize");
+        let mut restored = NumberTokens::default();
+        restored.apply(&loaded.numbers).expect("apply loaded pack");
+        assert_eq!(restored.font_size_tiny, 16.0);
+
+        for bad in [0.0, -3.0, f32::INFINITY, f32::NAN] {
+            let mut candidate = BTreeMap::new();
+            candidate.insert("font-size-tiny".to_owned(), bad);
+            assert!(
+                matches!(applied.apply(&candidate), Err(TokenError::InvalidNumber(_))),
+                "font-size-tiny={bad} must be rejected"
+            );
+            assert_eq!(applied.font_size_tiny, 16.0, "bad value must not overwrite");
+        }
     }
 
     #[test]

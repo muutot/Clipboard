@@ -233,6 +233,17 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
     // the header. These are plain (non-virtual) rows, so this cannot disturb row height.
     let heading_font = sized(type_::SECTION, tokens.font_size_small, 18.0);
     let heading_count_font = sized(type_::LABEL, tokens.font_size_small, 18.0);
+    // F50: the released `HistoryList.svelte` paints `.empty-state strong` (the main line of the
+    // empty list, "No records") with `font-size: var(--font-size-base)` (:262) — the "general
+    // UI/body" default. Drive it from the same `NumberTokens::font_size_base` token the appearance
+    // "正文基准" slider writes, instead of the pinned TITLE constant. `sized()` keeps TITLE's
+    // weight/family and its proportional `line_height` (0.0); the shipped 14pt default lands on
+    // the released CSS value. This is a plain (non-virtual) row, so it cannot disturb row height.
+    let base_font = sized(
+        type_::TITLE,
+        tokens.font_size_base,
+        type_::TITLE.line_height,
+    );
     col()
         .key("m1-list-wrap")
         .grow(1.0)
@@ -282,7 +293,7 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
                 .child(
                     text(state.t("app.noRecords"))
                         .key("m1-empty-title")
-                        .font(type_::TITLE)
+                        .font(base_font)
                         .color(palette.text_primary),
                 )
                 .child(
@@ -966,6 +977,111 @@ mod tests {
                 card.rect[0] >= -0.5 && card.rect[0] + card.rect[2] <= width + 0.5,
                 "row card overflows the {width}pt window: {:?}",
                 card.rect
+            );
+        }
+    }
+
+    /// F50 last mile: frame the real main window headlessly, set `font-size-base` through the same
+    /// `State::set_number_token` path the appearance sliders use, then reload into a **fresh**
+    /// `State` before rendering — the settings-window → main-window process boundary. Read the
+    /// resolved `textStyle.size` of the empty-list main line (`m1-empty-title`, the released
+    /// `.empty-state strong` that paints `--font-size-base`): a token write must survive
+    /// persistence and change a real, user-visible main-window text node.
+    fn empty_title_style_after_base_token(value: f32, width: f32) -> (f32, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("base-token-empty-title");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the slider writes the token, persisting the store.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer
+                .set_number_token("font-size-base", value)
+                .expect("font-size-base is a valid number token");
+        }
+        // Process B (main window): a fresh State loads the persisted token before rendering.
+        // `rows` is left empty on purpose so the empty-state (and its main line) is mounted.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        state.load_number_tokens();
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-base"),
+            Some(&value),
+            "font-size-base survived the settings-store round trip into the fresh window"
+        );
+        // `State::new` loads preview DB fixture rows; clear them so the empty-state (and its main
+        // line) is the surface under test.
+        state.rows.clear();
+        assert!(
+            state.rows.is_empty(),
+            "empty-state fixture must have no rows"
+        );
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let size = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("m1-empty-title"))
+            .unwrap_or_else(|| panic!("m1-empty-title must mount in the main window"))
+            .text_style
+            .as_ref()
+            .unwrap_or_else(|| panic!("m1-empty-title must be a text element"))
+            .size;
+        let _ = std::fs::remove_dir_all(&scratch);
+        (size, elements)
+    }
+
+    #[test]
+    fn base_font_token_drives_empty_title_text_style_a_b() {
+        // A/B: 18pt then 14pt — the two snapshots must differ and follow the token verbatim.
+        // 14pt is the shipped default, so restoring it restores the released look.
+        let (size_a, _) = empty_title_style_after_base_token(18.0, crate::DEFAULT_WIDTH);
+        let (size_b, _) = empty_title_style_after_base_token(14.0, crate::DEFAULT_WIDTH);
+        assert_eq!(
+            size_a, 18.0,
+            "token drives the visible empty-state main line"
+        );
+        assert_eq!(
+            size_b, 14.0,
+            "default token restores the released 14pt line"
+        );
+        assert_ne!(size_a, size_b, "the two A/B snapshots must differ");
+    }
+
+    #[test]
+    fn base_font_empty_title_is_zero_regression_and_stays_inside_520_and_730() {
+        // The shipped default is 14.0 (tokens.rs pin, released `--font-size-base: 14px`), so the
+        // 14pt A/B case above proves zero regression with no theme pack installed.
+        assert_eq!(crate::tokens::NumberTokens::default().font_size_base, 14.0);
+        let (default, _) = empty_title_style_after_base_token(14.0, crate::DEFAULT_WIDTH);
+        assert_eq!(default, 14.0, "default matches the released 14pt body base");
+        // A large token keeps the empty-state title inside both breakpoint windows.
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (size, elements) = empty_title_style_after_base_token(18.0, width);
+            assert_eq!(size, 18.0, "empty title follows the token at {width}pt");
+            let title = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("m1-empty-title"))
+                .unwrap_or_else(|| panic!("m1-empty-title must mount at {width}pt"));
+            assert!(
+                title.rect[0] >= -0.5 && title.rect[0] + title.rect[2] <= width + 0.5,
+                "empty title overflows the {width}pt window: {:?}",
+                title.rect
             );
         }
     }

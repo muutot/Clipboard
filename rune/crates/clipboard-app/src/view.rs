@@ -546,6 +546,19 @@ fn onboarding_overlay(state: &State, palette: Palette, window_w: f32) -> El {
         .min(ONBOARDING_STEP_COUNT - 1);
     let (title, body) = ONBOARDING_STEPS[step];
     let is_last = step + 1 == ONBOARDING_STEP_COUNT;
+    // F50: the released `OnboardingOverlay.svelte` paints its eyebrow ("Getting Started") and
+    // step progress ("1/6") with `font-size: var(--font-size-tiny)` (:179/:275). Drive both from
+    // the same `NumberTokens::font_size_tiny` token the appearance "最小文字" slider writes,
+    // instead of the pinned LABEL constant. `sized()` keeps LABEL's weight/family and its
+    // `line_height` (0.0 = proportional to size), so the shipped 10pt default matches the
+    // released CSS exactly and a larger token still lays out its own line box. These are
+    // non-virtual overlay rows, so this cannot disturb the list's fixed-height virtual rows.
+    let tokens = number_tokens(state);
+    let tiny_font = sized(
+        type_::LABEL,
+        tokens.font_size_tiny,
+        type_::LABEL.line_height,
+    );
     let panel_w = (window_w - 48.0).clamp(240.0, 560.0);
 
     el().key("m1-onboarding-overlay")
@@ -586,7 +599,7 @@ fn onboarding_overlay(state: &State, palette: Palette, window_w: f32) -> El {
                 .child(
                     text("Getting Started")
                         .key("m1-onboarding-eyebrow")
-                        .font(type_::LABEL)
+                        .font(tiny_font)
                         .color(palette.text_muted),
                 )
                 .child(
@@ -598,7 +611,7 @@ fn onboarding_overlay(state: &State, palette: Palette, window_w: f32) -> El {
                 .child(
                     text(format!("{}/{}", step + 1, ONBOARDING_STEP_COUNT))
                         .key("m1-onboarding-progress")
-                        .font(type_::LABEL)
+                        .font(tiny_font)
                         .color(palette.text_muted),
                 )
                 .child(
@@ -1275,6 +1288,120 @@ mod tests {
             let panel_w = (width - 48.0).max(120.0);
             assert!(panel_w > 0.0, "panel width must be positive at {width}pt");
             assert!(48.0 + panel_w <= width + 0.5, "panel overflows {width}pt");
+        }
+    }
+
+    /// F50 last mile: frame the real onboarding overlay headlessly, set `font-size-tiny` through
+    /// the same `State::set_number_token` path the appearance sliders use, then reload into a
+    /// **fresh** `State` before rendering — the settings-window → main-window process boundary.
+    /// The overlay is framed directly (not via the env-gated root) so the assertion is independent
+    /// of the headless/replay switches. Read the resolved `textStyle.size` of the eyebrow and step
+    /// progress — the released `OnboardingOverlay.svelte:179/:275` paint both with
+    /// `--font-size-tiny`.
+    fn tiny_font_sizes_after_token(value: f32, width: f32) -> (f32, f32, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("tiny-token-onboarding");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the slider writes the token, persisting the store.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer
+                .set_number_token("font-size-tiny", value)
+                .expect("font-size-tiny is a valid number token");
+        }
+        // Process B (main window): a fresh State loads the persisted token before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        state.load_number_tokens();
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-tiny"),
+            Some(&value),
+            "font-size-tiny survived the settings-store round trip into the fresh window"
+        );
+        fn overlay_view(state: &crate::State, cx: &mut rune::Cx<crate::State>) -> rune::El {
+            let palette = state.palette(cx.system_dark());
+            super::onboarding_overlay(state, palette, cx.window_size().0)
+        }
+        let mut runtime = Runtime::new(
+            state,
+            overlay_view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let size = |key: &str| -> f32 {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} must mount in the onboarding overlay"))
+                .text_style
+                .as_ref()
+                .unwrap_or_else(|| panic!("{key} must be a text element"))
+                .size
+        };
+        let result = (
+            size("m1-onboarding-eyebrow"),
+            size("m1-onboarding-progress"),
+            elements,
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    }
+
+    #[test]
+    fn tiny_font_token_drives_onboarding_text_style_a_b() {
+        // A/B: 16pt then 10pt — the two snapshots must differ and follow the token verbatim.
+        // 10pt is the shipped default, so restoring it restores the released look.
+        let (eyebrow_a, progress_a, _) = tiny_font_sizes_after_token(16.0, crate::DEFAULT_WIDTH);
+        let (eyebrow_b, progress_b, _) = tiny_font_sizes_after_token(10.0, crate::DEFAULT_WIDTH);
+        assert_eq!(eyebrow_a, 16.0, "token drives the visible eyebrow text");
+        assert_eq!(progress_a, 16.0, "token drives the step progress text too");
+        assert_eq!(
+            eyebrow_b, 10.0,
+            "default token restores the released 10pt text"
+        );
+        assert_eq!(progress_b, 10.0);
+        assert_ne!(eyebrow_a, eyebrow_b, "the two A/B snapshots must differ");
+    }
+
+    #[test]
+    fn tiny_font_onboarding_is_zero_regression_and_stays_inside_520_and_730() {
+        // The shipped default is 10.0 (tokens.rs pin, released `--font-size-tiny: 10px`), so the
+        // 10pt A/B case above proves zero regression with no theme pack installed.
+        assert_eq!(crate::tokens::NumberTokens::default().font_size_tiny, 10.0);
+        let (eyebrow_default, _, _) = tiny_font_sizes_after_token(10.0, crate::DEFAULT_WIDTH);
+        assert_eq!(
+            eyebrow_default, 10.0,
+            "default matches the released 10pt note"
+        );
+        // A large token keeps the overlay text inside both breakpoint windows.
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (eyebrow, progress, elements) = tiny_font_sizes_after_token(16.0, width);
+            assert_eq!(eyebrow, 16.0, "eyebrow follows the token at {width}pt");
+            assert_eq!(progress, 16.0, "progress follows the token at {width}pt");
+            for key in ["m1-onboarding-eyebrow", "m1-onboarding-progress"] {
+                let element = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must mount at {width}pt"));
+                assert!(
+                    element.rect[0] >= -0.5 && element.rect[0] + element.rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    element.rect
+                );
+            }
         }
     }
 }
