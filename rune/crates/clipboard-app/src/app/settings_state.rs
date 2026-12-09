@@ -37,6 +37,19 @@ pub(crate) const SHOW_SECONDARY_TEXT_FIELD: &str = "general.show-secondary-text"
 /// snapshot field, no theme-pack token, and no `app::setup` wiring.
 pub(crate) const CARD_GAP_FIELD: &str = "layout.card-gap";
 
+/// F69 (round 104): the inventory field id for "Secondary Text Lines"
+/// (`settings-inventory.json:244-254`, `control: "slider"`, declared default `3`, min `1`, max
+/// `12`). Like `card-gap`, this is a real editable inventory field: the settings window writes it
+/// directly under its own id through `secondary::fields::commit_value`, and
+/// `SettingsInventory::validate_store` keeps numeric values because a slider accepts numbers.
+/// Reading it straight from the validated store needs no new State snapshot field and no
+/// `app::setup` wiring. Note that `validate_store` only *drops* ill-typed values; it does not write
+/// back the clamped number it computed, so [`State::max_text_lines`] enforces the 1..=12 range
+/// itself (fail-closed to the inventory default). Consumed by its focused UTs this round; the
+/// render-path wiring lands in the next block, so the symbol is marked dead-code for now.
+#[allow(dead_code)]
+pub(crate) const MAX_TEXT_LINES_FIELD: &str = "general.max-text-lines";
+
 /// F69 (card-padding): the inventory field ids for "Card Padding Top/Bottom"
 /// (`settings-inventory.json:526/538`, `control: "slider"`, declared default `3`, min `0`, max
 /// `20`). Like `card-gap`, these are real editable inventory fields: the settings window writes
@@ -232,6 +245,63 @@ pub(crate) fn clamp_float_placement(placement: &WindowPlacement, areas: &[WorkAr
     } else {
         (x, y)
     }
+}
+
+/// F69 (round 104): cheap deterministic upper bound on how many preview lines a text of
+/// `text_len` characters can occupy. No allocation, no text shaping — one integer division by a
+/// fixed average-chars-per-line constant, rounded up. Kept pure so the line-count mapping is
+/// unit-testable without a renderer. The cap at 12 mirrors the inventory range and prevents an
+/// absurd `text_len` from overflowing the count. Used only by [`preview_line_count`] this round.
+#[allow(dead_code)]
+const PREVIEW_CHARS_PER_LINE: usize = 40;
+
+/// F69 (round 104): number of preview lines to reserve for a history row, computed as a pure,
+/// deterministic function of the validated max-lines setting, the secondary-text visibility and
+/// the text length.
+///
+/// - `secondary_visible == false` always yields exactly `1` (the title line), matching the
+///   released `showSecondaryText` gate that hides the preview entirely.
+/// - otherwise `max_lines` is clamped to the inventory range `1..=12`, then capped by the cheap
+///   `text_len` estimate, so a short preview never reserves more lines than it can fill.
+///
+/// No allocation, no I/O and no font metrics: the caller may invoke this once per row in a hot
+/// path and trust that identical inputs always produce identical outputs. Consumed by its focused
+/// UTs this round; render wiring lands in the next block.
+#[allow(dead_code)]
+pub(crate) fn preview_line_count(
+    max_lines: usize,
+    secondary_visible: bool,
+    text_len: usize,
+) -> usize {
+    if !secondary_visible {
+        return 1;
+    }
+    let capped = max_lines.clamp(1, 12);
+    let estimate = text_len.div_ceil(PREVIEW_CHARS_PER_LINE).clamp(1, 12);
+    capped.min(estimate)
+}
+
+/// F69 (round 104): height of a history row for a given number of preview lines. A pure arithmetic
+/// helper: `base_height + (lines - 1) * line_height`, with no RNG, clock, font shaping or shared
+/// state, so repeated calls with the same inputs are bit-for-bit identical (`to_bits`). This is the
+/// stability property Rune's `virtual_row_heights` needs: any drift would invalidate the measured
+/// height and trigger a full rekey every commit.
+///
+/// Invalid inputs fall back to `base_height`: `lines == 0`, `lines > 12` (outside the inventory
+/// range), a negative or non-finite `line_height`, or a non-finite `base_height`. A non-finite
+/// `base_height` is returned as-is — it *is* the fallback value, and the caller's estimate path
+/// handles that case. Consumed by its focused UTs this round; render wiring lands in the next block.
+#[allow(dead_code)]
+pub(crate) fn row_height_for_lines(lines: usize, base_height: f32, line_height: f32) -> f32 {
+    if lines == 0
+        || lines > 12
+        || !line_height.is_finite()
+        || line_height < 0.0
+        || !base_height.is_finite()
+    {
+        return base_height;
+    }
+    base_height + (lines - 1) as f32 * line_height
 }
 
 /// F79: parses a float placement persisted under [`FLOAT_PLACEMENT_KEY`], falling back to `None`
@@ -507,6 +577,44 @@ impl State {
             .as_f64()
             .unwrap_or(default);
         gap as f32
+    }
+
+    /// F69 (round 104): maximum number of secondary-text preview lines, read straight from the
+    /// validated settings store (inventory `general.max-text-lines`, declared default `3`,
+    /// range `1..=12`). Mirrors [`Self::card_gap`]: no new State snapshot field and no
+    /// `app::setup` wiring — `SettingsState::load` already hydrates the store.
+    ///
+    /// `validate_store` drops ill-typed values but *does not write back* the number it clamped, so
+    /// this reader enforces the range itself: an integer (`as_i64`) or a float (`as_f64`) is
+    /// accepted, a non-finite / out-of-range / non-numeric value fails closed to the inventory
+    /// default (3). The result is always a `usize` in `1..=12`. Consumed by its focused UTs this
+    /// round; render wiring lands in the next block.
+    #[allow(dead_code)]
+    pub(crate) fn max_text_lines(&self) -> usize {
+        const INVENTORY_DEFAULT: usize = 3;
+        let default = self
+            .settings
+            .inventory
+            .field(MAX_TEXT_LINES_FIELD)
+            .and_then(|field| field.default.clone())
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite())
+            .map(|value| value as usize)
+            .unwrap_or(INVENTORY_DEFAULT)
+            .clamp(1, 12);
+        let stored = self
+            .settings
+            .values
+            .get(MAX_TEXT_LINES_FIELD, &serde_json::json!(default));
+        let number = stored
+            .as_i64()
+            .map(|value| value as f64)
+            .or_else(|| stored.as_f64())
+            .filter(|value| value.is_finite());
+        match number {
+            Some(value) if (1.0..=12.0).contains(&value) => (value as usize).clamp(1, 12),
+            _ => default,
+        }
     }
 
     /// F69 (card-padding): the card's internal top padding in points. Reads the editable inventory
@@ -1289,10 +1397,11 @@ mod tests {
         API_PORT_KEY, API_TOKEN_KEY, DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY,
         FLOAT_CLICK_LEFT_FIELD, FLOAT_CLICK_MIDDLE_FIELD, FLOAT_CLICK_RIGHT_FIELD,
         FLOAT_PLACEMENT_KEY, FloatClickAction, FloatClickButton, IGNORED_APPS_KEY,
-        ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE,
-        THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display, api_port_invalid_message,
-        api_settings_status_line, clamp_float_placement, decode_float_placement,
-        encode_float_placement, parse_api_port, remembered_float_placement, theme_preset_key,
+        MAX_TEXT_LINES_FIELD, ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT,
+        SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display,
+        api_port_invalid_message, api_settings_status_line, clamp_float_placement,
+        decode_float_placement, encode_float_placement, parse_api_port, preview_line_count,
+        remembered_float_placement, row_height_for_lines, theme_preset_key,
     };
     use crate::{FLOAT_WINDOW_KEY, State, ThemePack};
     use clipboard_core::auto_tag::MatchKind;
@@ -1887,6 +1996,212 @@ mod tests {
         );
         assert_eq!(reloaded.card_gap(), 7.0, "card-gap value is untouched");
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F69 (round 104): a fresh install with no `general.max-text-lines` key falls back to the
+    /// inventory-declared default (3), and no key is injected into the store by the reader.
+    #[test]
+    fn max_text_lines_defaults_to_inventory_three() {
+        let scratch = crate::test_support::scratch("max-text-lines-default");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert!(
+            !state
+                .settings
+                .values
+                .values
+                .contains_key(MAX_TEXT_LINES_FIELD),
+            "no max-text-lines key was injected"
+        );
+        let declared = state
+            .settings
+            .inventory
+            .field(MAX_TEXT_LINES_FIELD)
+            .and_then(|field| field.default.clone())
+            .and_then(|value| value.as_f64())
+            .expect("inventory declares a numeric default");
+        assert_eq!(declared, 3.0, "inventory default is 3");
+        assert_eq!(state.max_text_lines(), 3);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F69 (round 104) A/B cross-process: writing `general.max-text-lines` = 1/5/12 into the
+    /// preview settings file and reloading into a fresh `State` reads the same value back. Both
+    /// integer and float JSON numbers are accepted; the inventory field is real/editable so
+    /// `validate_store` keeps it.
+    #[test]
+    fn max_text_lines_round_trips_across_processes() {
+        let scratch = crate::test_support::scratch("max-text-lines-ab");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        for (value, expected) in [
+            (serde_json::json!(1), 1usize),
+            (serde_json::json!(5), 5usize),
+            (serde_json::json!(12), 12usize),
+            (serde_json::json!(7.0), 7usize), // float number also accepted
+        ] {
+            {
+                let mut writer = State::new(
+                    PreviewConfig::default(),
+                    String::new(),
+                    scratch.clone(),
+                    &paths,
+                );
+                writer
+                    .settings
+                    .values
+                    .set(MAX_TEXT_LINES_FIELD, value.clone());
+                writer.settings.save().expect("persist max-text-lines");
+            }
+            let mut reloaded = State::new(
+                PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            reloaded.settings.load();
+            assert_eq!(
+                reloaded.max_text_lines(),
+                expected,
+                "value {value} survived the settings-store round trip"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F69 (round 104): invalid values fail closed to 3. Out-of-range numbers (0, 13, negatives)
+    /// are kept by `validate_store` (it only drops ill-typed values), so the reader clamps/falls
+    /// back; NaN/infinity/strings/bools are either dropped on load or rejected by `as_f64`.
+    #[test]
+    fn max_text_lines_invalid_values_fall_back_to_three() {
+        let scratch = crate::test_support::scratch("max-text-lines-invalid");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let bad: [serde_json::Value; 7] = [
+            serde_json::json!(0),
+            serde_json::json!(13),
+            serde_json::json!(-1),
+            serde_json::json!(-100),
+            serde_json::Value::Null,
+            serde_json::json!("5"),
+            serde_json::json!(true),
+        ];
+        for value in bad {
+            {
+                let mut writer = State::new(
+                    PreviewConfig::default(),
+                    String::new(),
+                    scratch.clone(),
+                    &paths,
+                );
+                writer
+                    .settings
+                    .values
+                    .set(MAX_TEXT_LINES_FIELD, value.clone());
+                writer.settings.save().expect("persist bad max-text-lines");
+            }
+            let mut reloaded = State::new(
+                PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            reloaded.settings.load();
+            assert_eq!(
+                reloaded.max_text_lines(),
+                3,
+                "bad value {value} must fall back to 3"
+            );
+        }
+        // A non-finite number cannot survive JSON serialization (serde_json rejects NaN/inf),
+        // so it is tested directly on an in-memory store value, bypassing save/load.
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        for nan in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            state
+                .settings
+                .values
+                .set(MAX_TEXT_LINES_FIELD, serde_json::json!(nan));
+            // serde_json::json!(NaN) produces Null; the reader still fails closed.
+            assert_eq!(
+                state.max_text_lines(),
+                3,
+                "non-finite value must fall back to 3"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F69 (round 104): `preview_line_count` is a pure mapping. Secondary hidden → exactly one
+    /// line; otherwise `max_lines` is clamped to 1..=12 and capped by the cheap `text_len`
+    /// estimate. Deterministic and allocation-free by construction.
+    #[test]
+    fn preview_line_count_mapping_is_pure_and_bounded() {
+        // Secondary hidden always yields one, regardless of max_lines or text length.
+        for (max_lines, text_len) in [(0, 0), (1, 100_000), (12, 10), (usize::MAX, usize::MAX)] {
+            assert_eq!(
+                preview_line_count(max_lines, false, text_len),
+                1,
+                "secondary hidden always reserves exactly one line"
+            );
+        }
+        // With a long text, the clamp dominates.
+        assert_eq!(preview_line_count(1, true, 100_000), 1);
+        assert_eq!(preview_line_count(5, true, 100_000), 5);
+        assert_eq!(preview_line_count(12, true, 100_000), 12);
+        assert_eq!(preview_line_count(0, true, 100_000), 1, "clamped up to 1");
+        assert_eq!(
+            preview_line_count(13, true, 100_000),
+            12,
+            "clamped down to 12"
+        );
+        assert_eq!(preview_line_count(usize::MAX, true, 100_000), 12);
+        // With a short text, the `text_len` estimate caps the count.
+        assert_eq!(
+            preview_line_count(12, true, 0),
+            1,
+            "empty text still one line"
+        );
+        assert_eq!(preview_line_count(12, true, 10), 1);
+        assert_eq!(preview_line_count(12, true, 41), 2);
+        assert_eq!(preview_line_count(12, true, 80), 2);
+        assert_eq!(preview_line_count(12, true, 81), 3);
+        // min(clamp(max_lines), estimate): with a 2-line estimate and max_lines=5 → 2.
+        assert_eq!(preview_line_count(5, true, 41), 2);
+        assert_eq!(preview_line_count(1, true, 41), 1);
+    }
+
+    /// F69 (round 104): `row_height_for_lines` is deterministic arithmetic and bit-for-bit stable
+    /// across repeated calls with the same inputs. Invalid inputs fall back to `base_height`.
+    #[test]
+    fn row_height_for_lines_arithmetic_and_bit_stability() {
+        let base = 60.0f32;
+        let line_h = 12.5f32;
+        // 1/3/12 lines: base + (lines-1)*line_h.
+        assert_eq!(row_height_for_lines(1, base, line_h), 60.0);
+        assert_eq!(row_height_for_lines(3, base, line_h), 85.0); // 60 + 2*12.5
+        assert_eq!(row_height_for_lines(12, base, line_h), 197.5); // 60 + 11*12.5
+        // Bit-level stability: same inputs → identical f32 bits, twice in a row and interleaved.
+        let a = row_height_for_lines(7, 58.5, 9.25).to_bits();
+        let b = row_height_for_lines(7, 58.5, 9.25).to_bits();
+        let _ = row_height_for_lines(12, base, line_h);
+        let c = row_height_for_lines(7, 58.5, 9.25).to_bits();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        // Invalid inputs fall back to base_height.
+        for (lines, line_h) in [(0usize, 10.0f32), (13, 10.0), (3, -1.0), (3, f32::NAN)] {
+            assert_eq!(row_height_for_lines(lines, base, line_h), base);
+        }
+        // A non-finite base_height is returned as-is (it is the fallback itself).
+        assert!(row_height_for_lines(3, f32::NAN, 10.0).is_nan());
     }
 
     /// F58: dismissing onboarding must flip the in-memory gate, persist under the preview root
