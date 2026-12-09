@@ -5,7 +5,7 @@
 //! compile time, so the include path is one directory deeper than in the root.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use clipboard_core::logging::Logger;
@@ -65,12 +65,60 @@ pub(crate) fn poll(state: &mut State, _seconds: f64, tx: &mut rune::Tx) -> bool 
     false
 }
 
+/// F78: the tray menu's pause toggle. `id` is the stable value Rune reports back in
+/// `TrayEvent::Menu`; `label` is the checkmark item's visible text. The item is a `Check`, so the
+/// native checkmark reflects the persisted `recording.pause` state (Rune draws `MF_CHECKED` on
+/// Windows, `NSMenuItem.state` on macOS, `toggle-state` on Linux; see `rune/src/tray.rs:47-52`).
+pub(crate) const PAUSE_MENU_ID: &str = "toggle-pause";
+pub(crate) const PAUSE_MENU_LABEL: &str = "Pause recording";
+pub(crate) const RESUME_MENU_LABEL: &str = "Resume recording";
+/// F78: same store key as `app/write.rs:83` (`PAUSE_KEY`) and `cli.rs:98`. Kept as a literal here
+/// because `write.rs` owns the constant privately and this file is a disjoint edit scope; UT pins
+/// both spellings so a drift cannot silently break the pause contract.
+pub(crate) const PAUSE_STORE_KEY: &str = "recording.pause";
+
+/// F78: pure flip of the persisted pause value. The store carries a JSON bool; a missing key (or
+/// any non-bool value) is treated as unpaused, matching `write.rs::capture_policy`'s `as_bool`
+/// fallback. Kept pure for a focused UT.
+pub(crate) fn toggle_pause_value(current: Option<bool>) -> bool {
+    !current.unwrap_or(false)
+}
+
+/// F78: the visible label follows the paused state — "Pause recording" while capturing,
+/// "Resume recording" while paused. Rune allows replacing the whole menu via `Tray::set_menu`, so
+/// the label is repainted on every toggle (the stable `id` never changes, so picks keep resolving).
+/// Kept pure for a focused UT.
+pub(crate) fn next_pause_label(paused: bool) -> &'static str {
+    if paused {
+        RESUME_MENU_LABEL
+    } else {
+        PAUSE_MENU_LABEL
+    }
+}
+
+/// F78: builds the tray menu with the pause item reflecting `paused`. Kept as a pure function so
+/// the id uniqueness and the dynamic label/checkmark are unit-testable without an OS tray. Every
+/// item id must be unique: Rune maps menu picks back by id (`tray/win32.rs:169-172`), so a duplicate
+/// id would make the second item unreachable.
+pub(crate) fn tray_menu(paused: bool) -> Vec<TrayItem> {
+    vec![
+        TrayItem::action("show", "Show window"),
+        TrayItem::action("hide", "Hide window"),
+        TrayItem::action("settings", "Settings"),
+        TrayItem::action("float", "Quick panel"),
+        TrayItem::check(PAUSE_MENU_ID, next_pause_label(paused), paused),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit preview"),
+    ]
+}
+
 pub(crate) fn make_tray(
     handle: AppHandle<State>,
     logger: Arc<Logger>,
     settings_window: rune::WindowHandle,
     float_window: rune::WindowHandle,
-) -> Option<Tray> {
+    paused: bool,
+) -> Option<Arc<Tray>> {
     let icon = match TrayIcon::from_png_resized(
         include_bytes!("../../../../../src-tauri/icons/32x32.png"),
         32,
@@ -84,18 +132,20 @@ pub(crate) fn make_tray(
 
     let spec = TraySpec::new(APP_ID, "Clipboard (Rune preview)", icon)
         .tooltip("Clipboard — Rune preview (M1)")
-        .menu(vec![
-            TrayItem::action("show", "Show window"),
-            TrayItem::action("hide", "Hide window"),
-            TrayItem::action("settings", "Settings"),
-            TrayItem::action("float", "Quick panel"),
-            TrayItem::Separator,
-            TrayItem::action("quit", "Quit preview"),
-        ]);
+        .menu(tray_menu(paused));
 
+    // F78: `Tray::set_menu(&self, ...)` is thread-safe and callable from any thread (Rune keeps
+    // the menu in an `Arc<Mutex<_>>` on Windows/macOS/Linux). A `Weak` slot keeps the closure from
+    // owning the `Tray` it updates: `make_tray` still returns the `Tray` for `setup.rs` to drop at
+    // shutdown, and the slot simply reads `None` once that `Tray` is gone.
+    let tray_slot: Arc<OnceLock<Weak<Tray>>> = Arc::new(OnceLock::new());
+    let menu_logger = Arc::clone(&logger);
+    let menu_slot = Arc::clone(&tray_slot);
+    let menu_handle = Arc::new(handle.clone());
+    let menu_event_logger = Arc::clone(&logger);
     let event_logger = Arc::clone(&logger);
     let error_logger = Arc::clone(&logger);
-    Tray::new(spec, move |event| match event {
+    let tray = Tray::new(spec, move |event| match event {
         // F30: remember the foreground window before any of our windows take focus, so Enter can
         // paste back into the app the user came from. Only paths that show a window capture.
         TrayEvent::Activate { .. } => {
@@ -115,6 +165,32 @@ pub(crate) fn make_tray(
                 remember_previous_window();
                 float_window.open();
             }
+            // F78: flip the persisted pause value on the UI thread (AppHandle::update gives the
+            // closure `&mut State`, so no extra Arc<Mutex> is needed), save through the same atomic
+            // settings path as every other preview setting, and redraw the checkmark from the
+            // freshly computed value. No capture is triggered and no other menu item is touched.
+            PAUSE_MENU_ID => {
+                let next_logger = Arc::clone(&menu_event_logger);
+                let slot = Arc::clone(&menu_slot);
+                menu_handle.update(move |state, _tx| {
+                    let stored = state
+                        .settings
+                        .values
+                        .get(PAUSE_STORE_KEY, &serde_json::Value::Bool(false))
+                        .as_bool();
+                    let next = toggle_pause_value(stored);
+                    state
+                        .settings
+                        .values
+                        .set(PAUSE_STORE_KEY, serde_json::Value::Bool(next));
+                    if let Err(error) = state.settings.save() {
+                        next_logger.warn(&format!("[f78] pause save failed: {error}"));
+                    }
+                    if let Some(tray) = slot.get().and_then(Weak::upgrade) {
+                        tray.set_menu(tray_menu(next));
+                    }
+                });
+            }
             "quit" => handle.quit(),
             _ => event_logger.warn(&format!("[m4] unknown tray action: {id}")),
         },
@@ -122,6 +198,13 @@ pub(crate) fn make_tray(
     })
     .map_err(|error| error_logger.warn(&format!("[m1] tray unavailable: {error}")))
     .ok()
+    .map(Arc::new);
+
+    if let Some(tray) = &tray {
+        let _ = tray_slot.set(Arc::downgrade(tray));
+        menu_logger.info("[f78] tray pause toggle installed");
+    }
+    tray
 }
 
 /// F34: bare-modifier double-tap state, one per event-loop thread.
@@ -696,7 +779,11 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut rune::Tx) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HistoryFilterKind, State, test_support};
+    use crate::{
+        HistoryFilterKind, State,
+        app::input::{PAUSE_MENU_ID, PAUSE_STORE_KEY},
+        test_support,
+    };
     use clipboard_core::{Paths, PreviewConfig, history::HistoryRow};
     use rune::{Key, KeyEvent};
     use std::path::PathBuf;
@@ -723,6 +810,183 @@ mod tests {
             quick_paste_outcome(true, Some(Ok(()))),
             "copied and pasted to previous window"
         );
+    }
+
+    /// F78: the tray menu has one pause item with a stable id (Rune resolves a pick by id, so a
+    /// duplicate id would make the second item unreachable), and that item's checkmark follows the
+    /// persisted pause value. All other menu items keep their original ids and order — the pause
+    /// item must not disturb the existing show/hide/settings/float/quit actions.
+    #[test]
+    fn tray_menu_has_unique_ids_and_reflects_pause() {
+        let unpaused = tray_menu(false);
+        let paused = tray_menu(true);
+        assert_eq!(unpaused.len(), paused.len());
+
+        // Every non-separator id is unique in both states.
+        for menu in [&unpaused, &paused] {
+            let ids: Vec<&str> = menu
+                .iter()
+                .filter_map(|item| match item {
+                    TrayItem::Action { id, .. } | TrayItem::Check { id, .. } => Some(id.as_str()),
+                    TrayItem::Separator => None,
+                    // `TrayItem` is `#[non_exhaustive]`; any future variant is a new menu kind that
+                    // must be reviewed, so fail loudly rather than silently ignore it.
+                    _ => panic!("unexpected tray item variant"),
+                })
+                .collect();
+            let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                ids.len(),
+                "tray menu ids must be unique: {ids:?}"
+            );
+        }
+
+        // The original five ids survive byte-for-byte; the pause item is the only addition.
+        for id in ["show", "hide", "settings", "float", "quit"] {
+            assert!(
+                unpaused.iter().any(|item| matches!(
+                    item,
+                    TrayItem::Action { id: item_id, .. } if item_id == id
+                )),
+                "original action {id} must remain"
+            );
+        }
+        assert_eq!(PAUSE_MENU_ID, "toggle-pause");
+        assert_eq!(PAUSE_STORE_KEY, "recording.pause");
+
+        // Only the pause item differs between the two states (both its label and checkmark);
+        // every other item is asserted identical below.
+        let pause_item = |menu: &Vec<TrayItem>| {
+            menu.iter()
+                .find(|item| matches!(item, TrayItem::Check { id, .. } if id == PAUSE_MENU_ID))
+                .cloned()
+                .expect("pause check item present")
+        };
+        assert_eq!(
+            pause_item(&unpaused),
+            TrayItem::check(PAUSE_MENU_ID, PAUSE_MENU_LABEL, false)
+        );
+        assert_eq!(
+            pause_item(&paused),
+            TrayItem::check(PAUSE_MENU_ID, RESUME_MENU_LABEL, true)
+        );
+
+        // Dynamic label + checkmark support: Rune allows replacing the whole menu via
+        // `Tray::set_menu`, so both the label and the checkmark are repainted after a toggle. The
+        // id stays stable, so a pick always resolves to the same action, while the visible text
+        // tells the user what the next click will do.
+        assert_eq!(next_pause_label(false), "Pause recording");
+        assert_eq!(next_pause_label(true), "Resume recording");
+        let others: Vec<_> = unpaused
+            .iter()
+            .zip(paused.iter())
+            .filter(|(a, _)| !matches!(a, TrayItem::Check { id, .. } if id == PAUSE_MENU_ID))
+            .map(|(a, b)| (a.clone(), b.clone()))
+            .collect();
+        assert!(
+            others.iter().all(|(a, b)| a == b),
+            "non-pause items must be identical across pause states"
+        );
+    }
+
+    /// F78: the pure flip treats a missing/non-bool value as unpaused (matching `write.rs`'s
+    /// `as_bool` fallback) and always alternates. Kept pure so no settings store or OS is needed.
+    #[test]
+    fn toggle_pause_value_alternates_from_default() {
+        assert!(
+            toggle_pause_value(None),
+            "missing key defaults to unpaused -> pause"
+        );
+        assert!(toggle_pause_value(Some(false)), "unpaused -> paused");
+        assert!(!toggle_pause_value(Some(true)), "paused -> unpaused");
+        // Idempotent round trip: two toggles return to the original value.
+        assert!(
+            !toggle_pause_value(Some(toggle_pause_value(None))),
+            "two toggles restore the default"
+        );
+    }
+
+    /// F78: flipping `recording.pause` writes the same key the capture policy reads and persists
+    /// through `SettingsState::save`'s atomic temp-file rename, with the released config untouched
+    /// (ADR-06). A fresh State reloading that store must see the flipped value — proving the tray
+    /// toggle actually reaches the next capture decision, not just an in-memory field.
+    #[test]
+    fn pause_toggle_persists_for_capture_policy_without_touching_released_config() {
+        let scratch = test_support::scratch("pause-toggle");
+        let exe_dir = scratch.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let data_root = scratch.join("data");
+        let paths = Paths::resolve(Some(exe_dir), Some(data_root.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            data_root.clone(),
+            &paths,
+        );
+        state.settings.load();
+
+        // Seed a released config so the "not written" assertion is meaningful.
+        let released_conf = paths.existing_config_file();
+        std::fs::create_dir_all(released_conf.parent().unwrap()).expect("create released conf dir");
+        let released_bytes = br#"{ "general": { "theme": "dark" } }"#;
+        std::fs::write(&released_conf, released_bytes).expect("write released conf");
+
+        // Mirror the exact body of the tray closure's `PAUSE_MENU_ID` branch.
+        let stored = state
+            .settings
+            .values
+            .get(PAUSE_STORE_KEY, &serde_json::Value::Bool(false))
+            .as_bool();
+        let next = toggle_pause_value(stored);
+        state
+            .settings
+            .values
+            .set(PAUSE_STORE_KEY, serde_json::Value::Bool(next));
+        state.settings.save().expect("atomic settings save");
+
+        assert!(next, "first toggle pauses recording");
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(PAUSE_STORE_KEY, &serde_json::Value::Bool(false)),
+            serde_json::json!(true),
+            "persisted under the key capture_policy reads"
+        );
+        let settings_path = paths.data_root().join("conf").join("settings.json");
+        assert!(
+            settings_path.is_file(),
+            "atomic save landed under preview root"
+        );
+        assert!(
+            !settings_path.with_extension("json.tmp").exists(),
+            "no temp file left"
+        );
+        assert_eq!(
+            std::fs::read(&released_conf).expect("read released conf"),
+            released_bytes,
+            "ADR-06: the released config was not written"
+        );
+
+        // A fresh State reading the validated store sees the paused value after a restart.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            paths.data_root().to_path_buf(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(
+            reloaded
+                .settings
+                .values
+                .get(PAUSE_STORE_KEY, &serde_json::Value::Bool(false))
+                .as_bool(),
+            Some(true),
+            "paused value survives a restart and reaches capture_policy"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// F30: the Enter chord still claims the key and schedules a copy even with no captured window

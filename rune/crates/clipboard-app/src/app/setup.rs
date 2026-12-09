@@ -321,6 +321,16 @@ pub fn run() {
         state.history_error
     ));
     let init_handle = handle.clone();
+    // F78: snapshot the persisted pause value before `state` moves into `init`, so the tray's
+    // checkmark starts from the same key the capture policy reads (`write.rs::PAUSE_KEY`). The
+    // tray closure flips and saves it later via `AppHandle::update`, so no extra lock handle is
+    // passed into `make_tray`.
+    let initial_pause = state
+        .settings
+        .values
+        .get("recording.pause", &serde_json::Value::Bool(false))
+        .as_bool()
+        .unwrap_or(false);
     // `State::new` runs before the secondary handles exist (it needs only the data root), so seed
     // the retained handles here, inside `init`, where the state actually enters the app. The
     // originals are cloned because the tray below also needs them.
@@ -361,6 +371,7 @@ pub fn run() {
             Arc::clone(&logger),
             settings_window.clone(),
             float_window.clone(),
+            initial_pause,
         );
         if tray.is_none() {
             logger.warn("[m1] no system tray available; window can still be closed from the view");
