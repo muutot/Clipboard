@@ -474,11 +474,26 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
                         .min_w(0.0)
                 }),
         )
-        .child(row_text(
-            &history_row_ref.preview,
-            preview_font,
-            palette.text_secondary,
-        ))
+        // F69: the released `general.showSecondaryText` toggle gates the card's secondary
+        // `content-preview` line (`ClipboardCard.svelte:710-712` + `card-height.ts:68/82/94`).
+        // When the setting is off, do not mount the preview element at all (a real user-visible
+        // capability, not a fake control). `State::show_secondary_text` reads the persisted
+        // inventory field with the inventory-declared default (true), so a fresh install keeps the
+        // shipped look byte-for-byte. A stable per-id key lets headless frame tests assert the
+        // mount/unmount across the settings-window → main-window process boundary; the release
+        // has no key for this line, so the key is new and never collides with an existing one.
+        .children(if state.show_secondary_text() {
+            vec![
+                row_text(
+                    &history_row_ref.preview,
+                    preview_font,
+                    palette.text_secondary,
+                )
+                .key(format!("m1-row-preview-{}", history_row_ref.id)),
+            ]
+        } else {
+            Vec::new()
+        })
         // Released cards resolve the web source display name through ordered mapping rules
         // (`source-mapping.svelte.ts:39-58`); route the meta line through the same resolver.
         // Rules come from `State`, so any persisted/added rule renames every row's source.
@@ -1082,6 +1097,163 @@ mod tests {
                 title.rect[0] >= -0.5 && title.rect[0] + title.rect[2] <= width + 0.5,
                 "empty title overflows the {width}pt window: {:?}",
                 title.rect
+            );
+        }
+    }
+
+    /// F69: frame the real main window headlessly, persist `general.show-secondary-text` through
+    /// the same validated settings-store field the settings window writes, then reload into a
+    /// **fresh** `State` before rendering — the settings-window → main-window process boundary the
+    /// F50 A/B crosses. Report whether the secondary preview element (`m1-row-preview-<id>`) is
+    /// mounted, so a real toggle write can be proven to change a user-visible main-window line.
+    fn preview_mount_after_toggle(value: bool, width: f32) -> (bool, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("secondary-text-toggle");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the toggle writes the editable inventory field, persisting
+        // the store through the same atomic save every other settings control uses.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer.settings.values.set(
+                crate::app::settings_state::SHOW_SECONDARY_TEXT_FIELD,
+                serde_json::Value::Bool(value),
+            );
+            writer
+                .settings
+                .save()
+                .expect("show-secondary-text persists through the settings store");
+        }
+        // Process B (main window): a fresh State loads the persisted value before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert_eq!(
+            state.settings.values.get(
+                crate::app::settings_state::SHOW_SECONDARY_TEXT_FIELD,
+                &serde_json::Value::Bool(!value),
+            ),
+            serde_json::Value::Bool(value),
+            "show-secondary-text survived the settings-store round trip into the fresh window"
+        );
+        assert_eq!(
+            state.show_secondary_text(),
+            value,
+            "fresh window reads the persisted toggle verbatim"
+        );
+        state.rows = vec![clipboard_core::history::HistoryRow {
+            id: "secondary-text-row".into(),
+            kind: "text".into(),
+            title: "Toggle title".into(),
+            preview: "secondary preview probe".into(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: Vec::new(),
+        }];
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let mounted = elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("m1-row-preview-secondary-text-row"));
+        let _ = std::fs::remove_dir_all(&scratch);
+        (mounted, elements)
+    }
+
+    #[test]
+    fn show_secondary_text_toggle_drives_preview_row_a_b() {
+        // A/B across the settings → main process boundary: on mounts the preview line, off does not.
+        let (on, _) = preview_mount_after_toggle(true, crate::DEFAULT_WIDTH);
+        let (off, _) = preview_mount_after_toggle(false, crate::DEFAULT_WIDTH);
+        assert!(on, "show-secondary-text=true mounts m1-row-preview");
+        assert!(!off, "show-secondary-text=false unmounts m1-row-preview");
+        assert_ne!(on, off, "the two A/B snapshots must differ");
+    }
+
+    #[test]
+    fn show_secondary_text_default_is_zero_regression_and_stays_inside_520_and_730() {
+        // No toggle written at all: the inventory-declared default (true) must mount the preview,
+        // i.e. a fresh install keeps the released look byte-for-byte (zero fallback of our own).
+        let scratch = crate::test_support::scratch("secondary-text-default");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert!(
+            state.show_secondary_text(),
+            "inventory default (true) is honoured with no persisted override"
+        );
+        assert!(
+            !state
+                .settings
+                .values
+                .values
+                .contains_key(crate::app::settings_state::SHOW_SECONDARY_TEXT_FIELD),
+            "no key was injected — the fallback comes from the inventory declaration"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        // Both breakpoints: the preview line (on) and the row/meta keys stay inside the window,
+        // and every pre-existing m1-row-* key is unchanged when the toggle is off.
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (_, elements) = preview_mount_after_toggle(true, width);
+            for key in [
+                "m1-row-preview-secondary-text-row",
+                "m1-row-meta-secondary-text-row",
+                "m1-row-title-line-secondary-text-row",
+            ] {
+                let found = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must mount at {width}pt"));
+                assert!(
+                    found.rect[0] >= -0.5 && found.rect[0] + found.rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found.rect
+                );
+            }
+            let (_, off_elements) = preview_mount_after_toggle(false, width);
+            for key in [
+                "secondary-text-row", // virtual_rows rekeys the row card to the id
+                "m1-row-meta-secondary-text-row",
+                "m1-row-title-line-secondary-text-row",
+                "m1-row-type-secondary-text-row",
+            ] {
+                assert_eq!(
+                    off_elements
+                        .iter()
+                        .filter(|e| e.key.as_deref() == Some(key))
+                        .count(),
+                    1,
+                    "pre-existing key {key} is preserved with the toggle off at {width}pt"
+                );
+            }
+            assert!(
+                !off_elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("m1-row-preview-secondary-text-row")),
+                "preview line is absent with the toggle off at {width}pt"
             );
         }
     }

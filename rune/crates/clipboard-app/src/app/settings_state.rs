@@ -20,6 +20,14 @@ pub(crate) const ONBOARDING_COMPLETED_KEY: &str = "general.onboardingCompleted";
 /// extra/missing step cannot desync the step index from the visible content.
 pub(crate) const ONBOARDING_STEP_COUNT: usize = 6;
 
+/// F69: the inventory field id for "Show Secondary Text" (`settings-inventory.json:232`,
+/// `control: "toggle"`, declared default `true`). Unlike the preview-owned keys below, this is a
+/// real editable inventory field: the settings window writes it directly under its own id through
+/// `secondary::fields::commit_value`, and `SettingsInventory::validate_store` keeps it because a
+/// toggle accepts booleans. Reading it straight from the settings store therefore needs no new
+/// State field and no `app::setup` wiring — the store is hydrated by `SettingsState::load`.
+pub(crate) const SHOW_SECONDARY_TEXT_FIELD: &str = "general.show-secondary-text";
+
 /// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
 /// Tauri config name rather than the inventory field `general.detail-display-mode`
 /// (`control: "select"`, read-only in the released settings UI): a separate key survives
@@ -216,6 +224,27 @@ impl State {
                 self.last_action = Some(format!("onboarding replay save failed: {error}"));
             }
         }
+    }
+
+    /// F69: whether list cards show their secondary (preview) text line. Reads the editable
+    /// inventory field straight from the validated settings store, falling back to the value the
+    /// inventory declares when the key was never written — so a fresh install honours the shipped
+    /// default (`true`) with zero hardcoded fallback of our own, and a hand-edited non-boolean value
+    /// was already dropped by `validate_store` on load. Called on the render path by
+    /// `view::list::history_row`; no State snapshot field is needed because the store is already
+    /// the single source of truth hydrated by `SettingsState::load`.
+    pub(crate) fn show_secondary_text(&self) -> bool {
+        let default = self
+            .settings
+            .inventory
+            .field(SHOW_SECONDARY_TEXT_FIELD)
+            .and_then(|field| field.default.clone())
+            .unwrap_or(serde_json::Value::Bool(true));
+        self.settings
+            .values
+            .get(SHOW_SECONDARY_TEXT_FIELD, &default)
+            .as_bool()
+            .unwrap_or(true)
     }
 
     /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
