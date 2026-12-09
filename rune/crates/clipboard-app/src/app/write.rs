@@ -891,9 +891,25 @@ impl State {
     ///
     /// PRIVACY BLIND SPOT: `capture_gate::evaluate` only inspects text, so no privacy verdict is
     /// applied to image bytes — the release's text-only policy is preserved on purpose.
+    #[cfg(test)]
     fn capture_image_with_reader(
         &mut self,
-        mut reader: impl FnMut(&str) -> Option<Vec<u8>>,
+        reader: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        self.capture_image_with_reader_fallback(reader, || None)
+    }
+
+    /// Same landing path as `capture_image_with_reader`, with one extra fallback reader
+    /// for Windows clipboards that carry only `CF_DIB`/`CF_DIBV5` (PixPin and other screenshot
+    /// tools) and no registered `PNG` format. `format_reader` reads the registered payload; when
+    /// it yields nothing usable, `image_reader` supplies PNG bytes Rune already converted from
+    /// the DIB (`Tx::read_clipboard` → `content.image()` → native.rs:408-409). Both readers are
+    /// injected seams so tests never touch the OS clipboard. The single `store.capture_image`
+    /// call below is the only image write path — no database or filesystem logic is duplicated.
+    fn capture_image_with_reader_fallback(
+        &mut self,
+        mut format_reader: impl FnMut(&str) -> Option<Vec<u8>>,
+        mut image_reader: impl FnMut() -> Option<Vec<u8>>,
     ) -> Result<(), String> {
         // ADR-06: refuse before touching either the clipboard reader or the filesystem.
         let store = match self.ensure_writable() {
@@ -903,12 +919,18 @@ impl State {
                 return Err(error);
             }
         };
-        let bytes = match classify_image_payload(reader(PNG_MIME)) {
+        let primary = format_reader(PNG_MIME);
+        let primary_verdict = classify_image_payload(primary);
+        let bytes = match primary_verdict {
             ImagePayload::Ready(bytes) => bytes,
-            ImagePayload::Absent(status) => {
-                self.last_action = Some(status.to_owned());
-                return Ok(());
-            }
+            ImagePayload::Absent(status) => match classify_image_payload(image_reader()) {
+                ImagePayload::Ready(bytes) => bytes,
+                // Report the primary reason so an absent fallback keeps the original status.
+                ImagePayload::Absent(_) => {
+                    self.last_action = Some(status.to_owned());
+                    return Ok(());
+                }
+            },
         };
         let outcome = store
             .capture_image(&bytes, "clipboard")
@@ -926,12 +948,29 @@ impl State {
         Ok(())
     }
 
-    /// Real Windows clipboard entry point for the PNG payload. `clipboard_read_format` runs on
-    /// Rune's shared worker with a 5 s timeout, so the intended trigger is a deliberate user
-    /// action, not a per-frame poll. Wired to the always-mounted `m2-capture-image` toolbar button
-    /// (same status as `capture_from_clipboard`).
-    pub(crate) fn capture_image_from_clipboard(&mut self) -> Result<(), String> {
-        self.capture_image_with_reader(rune::clipboard::clipboard_read_format)
+    /// Real Windows clipboard entry point for the PNG payload, wired to the always-mounted
+    /// `m2-capture-image` toolbar button. `clipboard_read_format` reads only the registered
+    /// `PNG` format (windows.rs:500-501) and misses DIB-only clipboards, so this entry point
+    /// registers a `Tx::read_clipboard` request: on the next frame Rune supplies a
+    /// `ClipboardContent` whose `image()` is a PNG converted from `CF_DIB`/`CF_DIBV5`
+    /// (native.rs:408-409). The writable gate runs in this handler **before** any clipboard
+    /// read, and again inside the shared landing seam, so a released read-only view never
+    /// reads the clipboard. The capture runs in the read callback, not on a per-frame poll.
+    pub(crate) fn capture_image_from_clipboard(&mut self, tx: &mut rune::Tx) {
+        // ADR-06 first: a released read-only view must not even read the clipboard.
+        if let Err(error) = self.ensure_writable() {
+            self.report(Err(error));
+            return;
+        }
+        tx.read_clipboard(|state: &mut State, content, _| {
+            // Preferred: the registered "PNG" payload (the original fast read path).
+            // Fallback: Rune's DIB → PNG conversion, already done off the event thread.
+            let result = state
+                .capture_image_with_reader_fallback(rune::clipboard::clipboard_read_format, || {
+                    content.image().map(|image| image.png().to_vec())
+                });
+            state.report(result);
+        });
     }
 
     /// F01 (Windows, manual trigger): captures a `text/uri-list` file drop through injected seams.
@@ -2079,6 +2118,99 @@ mod tests {
             !images_dir.exists(),
             "no image directory was created by rejected payloads"
         );
+    }
+
+    /// F36 DIB-only fallback: a screenshot tool (e.g. PixPin) can put CF_DIBV5 on the clipboard
+    /// without a registered "PNG" format. The registered-format reader then yields nothing, but
+    /// Rune's `content.image()` carries PNG bytes already converted from the DIB. The fallback
+    /// must land those bytes through the SAME `capture_image` write path (one row, real file),
+    /// and the whole flow is exercised with injected seams — no real OS clipboard is touched.
+    #[test]
+    fn capture_image_falls_back_to_content_image_when_png_format_absent() {
+        use clipboard_core::history::HistoryReader;
+
+        let scratch = test_support::scratch("image-capture-dib-fallback");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        state.use_preview = true;
+        state.refresh();
+
+        let dib_png = b"\x89PNG\r\n\x1a\nconverted-from-dibv5".to_vec();
+        let result = state.capture_image_with_reader_fallback(
+            |_mime| None,             // no registered "PNG" format (the real bug trigger)
+            || Some(dib_png.clone()), // content.image().png() from Rune's DIB→PNG path
+        );
+        result.expect("fallback image stored");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.starts_with("captured image image-img_")),
+            "status reports the image id: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 1, "one image row listed after fallback");
+        assert_eq!(state.rows[0].kind, "image");
+
+        let detail = HistoryReader::open_file(&state.preview_database_path)
+            .expect("open preview store")
+            .detail(&state.rows[0].id)
+            .expect("read detail")
+            .expect("row exists");
+        assert_eq!(detail.kind, "image");
+        assert_eq!(
+            std::fs::read(&detail.resource_path).expect("stored PNG exists"),
+            dib_png,
+            "converted DIB bytes landed on disk through the shared write path"
+        );
+    }
+
+    /// The fallback keeps the original graceful degradation: when BOTH the registered format
+    /// and `content.image()` are empty/oversized, nothing is written and the primary reason is
+    /// reported. ADR-06 still runs first — neither reader is called in a read-only view.
+    #[test]
+    fn capture_image_fallback_degrades_when_both_readers_absent_and_gates_first() {
+        let scratch = test_support::scratch("image-capture-fallback-degrade");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+
+        // ADR-06 gate first: neither reader runs when the writable gate refuses.
+        let mut format_called = false;
+        let mut image_called = false;
+        let error = state
+            .capture_image_with_reader_fallback(
+                |_mime| {
+                    format_called = true;
+                    None
+                },
+                || {
+                    image_called = true;
+                    None
+                },
+            )
+            .expect_err("read-only view refuses image capture");
+        assert!(
+            error.contains("preview database"),
+            "gate names the switch: {error}"
+        );
+        assert!(!format_called, "format reader not called in read-only view");
+        assert!(!image_called, "image reader not called in read-only view");
+
+        state.use_preview = true;
+        state.refresh();
+        // Both readers absent → primary status, zero writes.
+        state
+            .capture_image_with_reader_fallback(|_mime| None, || None)
+            .expect("degradation is a status, not an error");
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|s| s.contains("no PNG on clipboard")),
+            "primary reason reported: {:?}",
+            state.last_action
+        );
+        assert_eq!(state.rows.len(), 0, "both absent wrote no rows");
     }
 
     /// F27: the single-row hard delete refreshes the list, clears the selection cascade, reports

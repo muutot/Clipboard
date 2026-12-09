@@ -255,21 +255,20 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         // explicit click, mirroring the text capture button immediately above. Also lives in the
         // always-mounted filter toolbar (not the selection-gated action bar), so it is reachable
         // before any row is selected. Calls `State::capture_image_from_clipboard`, which runs the
-        // ADR-06 writable gate *first*, then the injected PNG reader / 32 MiB ceiling, stores via
-        // `WriteStore::capture_image`, and writes every status through `last_action`; `report` is a
-        // no-op on Ok and only covers the rare DB-write Err path the method does not report itself.
-        // Deliberately distinct key `m2-capture-image`; `action_button` gives role="button" plus
-        // min_w(0)/shrink()/truncate() so the extra caption absorbs shrink at the 520pt fixture
-        // breakpoint without pushing Hide/Quit out. Only meaningful with `use_preview = true`
-        // (ADR-06 refuses the released read-only DB). No automatic capture / per-frame poll.
+        // ADR-06 writable gate *first*, then registers a `Tx::read_clipboard` request: on the next
+        // frame the callback reads the registered PNG format and falls back to Rune's DIB→PNG
+        // `content.image()` for DIB-only clipboards, stores through `WriteStore::capture_image`,
+        // and writes every status through `last_action`. `read_clipboard` is a frame-tail latch,
+        // so the capture runs in the read callback, not on a per-frame poll. Deliberately distinct
+        // key `m2-capture-image`; `action_button` gives role="button" plus min_w(0)/shrink()/truncate()
+        // so the extra caption absorbs shrink at the 520pt fixture breakpoint without pushing
+        // Hide/Quit out. Only meaningful with `use_preview = true` (ADR-06 refuses the released
+        // read-only DB and never even reads the clipboard).
         .child(action_button(
             CAPTURE_IMAGE_KEY,
             "Capture image",
             palette,
-            |state, _| {
-                let result = state.capture_image_from_clipboard();
-                state.report(result);
-            },
+            |state, tx| state.capture_image_from_clipboard(tx),
         ))
         // F01 (Windows, manual trigger): read the REAL OS clipboard's `text/uri-list` (CF_HDROP)
         // file payload on an explicit click, mirroring the text/image capture buttons above. Also
