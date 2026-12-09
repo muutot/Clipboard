@@ -48,6 +48,76 @@ pub(crate) const CARD_GAP_FIELD: &str = "layout.card-gap";
 pub(crate) const CARD_PADDING_TOP_FIELD: &str = "layout.card-padding-top";
 pub(crate) const CARD_PADDING_BOTTOM_FIELD: &str = "layout.card-padding-bottom";
 
+/// F79 (float-panel click actions): the three editable inventory `select` fields
+/// (`rune/assets/settings-inventory.json:1663/1675/1687`). Each declares the same six options
+/// (`none`/`copy`/`copyPaste`/`favorite`/`detail`/`delete`) with left defaulting to `copy` and
+/// right/middle to `none`. Like `show_secondary_text`/`card_gap`, they are real editable inventory
+/// fields: the settings window writes them under their own ids through
+/// `secondary::fields::commit_value`, and `SettingsInventory::validate_store` keeps them because a
+/// select accepts one of the declared option strings. Reading them straight from the validated
+/// settings store needs no State snapshot field and no `app::setup` wiring.
+pub(crate) const FLOAT_CLICK_LEFT_FIELD: &str = "keyboard.float-click-left";
+pub(crate) const FLOAT_CLICK_RIGHT_FIELD: &str = "keyboard.float-click-right";
+pub(crate) const FLOAT_CLICK_MIDDLE_FIELD: &str = "keyboard.float-click-middle";
+
+/// F79: which float-panel pointer button a click-action lookup is for. A typed selector keeps a
+/// caller from mistyping a field id and silently reading the wrong default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatClickButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl FloatClickButton {
+    /// The inventory field id this button's action is stored under.
+    pub(crate) fn field(self) -> &'static str {
+        match self {
+            Self::Left => FLOAT_CLICK_LEFT_FIELD,
+            Self::Right => FLOAT_CLICK_RIGHT_FIELD,
+            Self::Middle => FLOAT_CLICK_MIDDLE_FIELD,
+        }
+    }
+
+    /// The inventory-declared default option for this button, used only as a total guard when the
+    /// embedded inventory cannot be read (it is a build-time artifact and should always be valid).
+    fn inventory_default_guard(self) -> &'static str {
+        match self {
+            Self::Left => "copy",
+            Self::Right | Self::Middle => "none",
+        }
+    }
+}
+
+/// F79: the six actions a float-row click can dispatch, mirroring the inventory option strings
+/// byte-for-byte. Kept as an enum (rather than passing the raw string around) so a float-row
+/// handler can never fall through to an unknown action at dispatch time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatClickAction {
+    None,
+    Copy,
+    CopyPaste,
+    Favorite,
+    Detail,
+    Delete,
+}
+
+impl FloatClickAction {
+    /// Parses one inventory option string. `None` for anything unknown; the reader then falls back
+    /// to the inventory-declared default, so a hand-edited store cannot select an unhandled action.
+    fn from_option(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "copy" => Some(Self::Copy),
+            "copyPaste" => Some(Self::CopyPaste),
+            "favorite" => Some(Self::Favorite),
+            "detail" => Some(Self::Detail),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
 /// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
 /// Tauri config name rather than the inventory field `general.detail-display-mode`
 /// (`control: "select"`, read-only in the released settings UI): a separate key survives
@@ -328,6 +398,33 @@ impl State {
             .as_f64()
             .unwrap_or(default);
         padding as f32
+    }
+
+    /// F79: the action configured for one float-panel pointer button. Reads the editable inventory
+    /// select straight from the validated settings store, falling back to the option the inventory
+    /// declares when the key was never written — so a fresh install honours the shipped default
+    /// (left `copy`, right/middle `none`) with zero hardcoded fallback of our own. A hand-edited
+    /// non-string or out-of-option value was already dropped by `validate_store` on load; the
+    /// `from_option` check is a total guard for the in-memory store and the embedded inventory.
+    pub(crate) fn float_click_action(&self, button: FloatClickButton) -> FloatClickAction {
+        let field_id = button.field();
+        let default_text = self
+            .settings
+            .inventory
+            .field(field_id)
+            .and_then(|field| field.default.clone())
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| button.inventory_default_guard().to_owned());
+        let stored = self
+            .settings
+            .values
+            .get(field_id, &serde_json::Value::String(default_text.clone()))
+            .as_str()
+            .unwrap_or(&default_text)
+            .to_owned();
+        FloatClickAction::from_option(&stored)
+            .or_else(|| FloatClickAction::from_option(&default_text))
+            .unwrap_or(FloatClickAction::None)
     }
 
     /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
@@ -976,9 +1073,11 @@ impl SettingsState {
 mod tests {
     use super::{
         API_PORT_KEY, API_TOKEN_KEY, DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY,
-        IGNORED_APPS_KEY, ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT,
-        SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display,
-        api_port_invalid_message, api_settings_status_line, parse_api_port, theme_preset_key,
+        FLOAT_CLICK_LEFT_FIELD, FLOAT_CLICK_MIDDLE_FIELD, FLOAT_CLICK_RIGHT_FIELD,
+        FloatClickAction, FloatClickButton, IGNORED_APPS_KEY, ONBOARDING_COMPLETED_KEY,
+        ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY,
+        THEME_PRESET_SLOTS, api_port_display, api_port_invalid_message, api_settings_status_line,
+        parse_api_port, theme_preset_key,
     };
     use crate::{State, ThemePack};
     use clipboard_core::auto_tag::MatchKind;
@@ -1005,6 +1104,137 @@ mod tests {
                 .collect(),
             ..ThemePack::default()
         }
+    }
+
+    /// F79: a fresh install (no float-click key written at all) resolves each button to the
+    /// inventory-declared default — left `copy`, right/middle `none` — with zero fallback of our
+    /// own. This pins the released zero-regression behaviour before any settings write.
+    #[test]
+    fn float_click_defaults_come_from_inventory_with_no_key_injected() {
+        let scratch = crate::test_support::scratch("float-click-defaults");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        for field in [
+            FLOAT_CLICK_LEFT_FIELD,
+            FLOAT_CLICK_RIGHT_FIELD,
+            FLOAT_CLICK_MIDDLE_FIELD,
+        ] {
+            assert!(
+                !state.settings.values.values.contains_key(field),
+                "no {field} key was injected"
+            );
+            let declared = state
+                .settings
+                .inventory
+                .field(field)
+                .and_then(|f| f.default.clone())
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .expect("inventory declares a default");
+            assert!(
+                state.settings.inventory.field(field).is_some_and(|f| {
+                    f.options == ["none", "copy", "copyPaste", "favorite", "detail", "delete"]
+                }),
+                "{field} declares the six F79 options"
+            );
+            assert!(
+                declared == "copy" && field == FLOAT_CLICK_LEFT_FIELD
+                    || declared == "none"
+                        && (field == FLOAT_CLICK_RIGHT_FIELD || field == FLOAT_CLICK_MIDDLE_FIELD),
+                "{field} default is {declared}"
+            );
+        }
+        assert_eq!(
+            state.float_click_action(FloatClickButton::Left),
+            FloatClickAction::Copy
+        );
+        assert_eq!(
+            state.float_click_action(FloatClickButton::Right),
+            FloatClickAction::None
+        );
+        assert_eq!(
+            state.float_click_action(FloatClickButton::Middle),
+            FloatClickAction::None
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F79: all six options survive a settings-store round trip into a fresh State (the
+    /// settings-window → window process boundary), and an invalid persisted value is dropped by
+    /// `validate_store` so the reader falls back to the inventory default rather than selecting an
+    /// unhandled action.
+    #[test]
+    fn float_click_reader_round_trips_all_options_and_rejects_invalid() {
+        let scratch = crate::test_support::scratch("float-click-reader");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let options = [
+            ("none", FloatClickAction::None),
+            ("copy", FloatClickAction::Copy),
+            ("copyPaste", FloatClickAction::CopyPaste),
+            ("favorite", FloatClickAction::Favorite),
+            ("detail", FloatClickAction::Detail),
+            ("delete", FloatClickAction::Delete),
+        ];
+        for (text, expected) in options {
+            {
+                let mut writer = State::new(
+                    PreviewConfig::default(),
+                    String::new(),
+                    scratch.clone(),
+                    &paths,
+                );
+                writer.settings.values.set(
+                    FLOAT_CLICK_RIGHT_FIELD,
+                    serde_json::Value::String(text.to_owned()),
+                );
+                writer.settings.save().expect("persist float-click option");
+            }
+            let mut reloaded = State::new(
+                PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            reloaded.settings.load();
+            assert_eq!(
+                reloaded.float_click_action(FloatClickButton::Right),
+                expected,
+                "option {text} survived the settings-store round trip"
+            );
+        }
+        // A hand-edited unknown option is dropped on load and falls back to the right-button
+        // inventory default (`none`) rather than dispatching a ghost action.
+        {
+            let mut writer = State::new(
+                PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer.settings.values.set(
+                FLOAT_CLICK_RIGHT_FIELD,
+                serde_json::Value::String("explode".to_owned()),
+            );
+            writer.settings.save().expect("persist bad option");
+        }
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(
+            reloaded.float_click_action(FloatClickButton::Right),
+            FloatClickAction::None,
+            "invalid option falls back to the inventory default"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
