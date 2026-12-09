@@ -329,7 +329,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             from_ms,
             to_ms,
         } => {
-            let data_root = Paths::for_current_executable().data_root().to_path_buf();
+            let data_root = preview_write_root(&Paths::for_current_executable())?;
             // The exact default invocation keeps the headless path (JSON + `<stem>.stats.json`)
             // byte-for-byte. Any format or filter change takes the dedicated writers below.
             // A date bound must also bypass that path or it would be silently ignored.
@@ -655,6 +655,48 @@ mod tests {
         assert_eq!(collapsed.data_root(), collapsed.existing_data_root());
         let error = preview_write_root(&collapsed).expect_err("released root refused");
         assert!(error.contains("ADR-06"), "unexpected gate error: {error}");
+    }
+
+    /// ADR-06: every direct-write CLI command refuses a collapsed root before creating any
+    /// database file, and keeps working on a normal distinct preview root (zero regression).
+    #[test]
+    fn cli_write_commands_fail_closed_on_collapsed_root_and_work_by_default() {
+        use crate::test_support;
+        let scratch = test_support::scratch("cli-write-gate");
+
+        // Collapsed root: import / backup-create / backup-create-zip / backup-restore must all
+        // refuse before opening WriteStore (which would run schema DDL on the released DB).
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch.clone()));
+        assert!(!collapsed.writable_ok());
+        let input = scratch.join("input.json");
+        std::fs::write(&input, b"{\"version\":1,\"items\":[]}").expect("seed import file");
+        let err = run_import_for_paths(&input, ImportFormat::Json, &collapsed)
+            .expect_err("import refused on collapsed root");
+        assert!(err.contains("ADR-06"), "import gate: {err}");
+        let err = run_backup_create_for_paths(&scratch.join("backup.json"), &collapsed)
+            .expect_err("backup-create refused on collapsed root");
+        assert!(err.contains("ADR-06"), "backup-create gate: {err}");
+        let err = run_backup_create_zip_for_paths(&collapsed)
+            .expect_err("backup-create-zip refused on collapsed root");
+        assert!(err.contains("ADR-06"), "backup-create-zip gate: {err}");
+        let err = run_backup_restore_for_paths(&input, &collapsed)
+            .expect_err("backup-restore refused on collapsed root");
+        assert!(err.contains("ADR-06"), "backup-restore gate: {err}");
+        let db = scratch.join("storage/database/clipboard.sqlite3");
+        assert!(
+            !db.exists(),
+            "no writable database was created on the released root"
+        );
+
+        // Distinct default root: the same gates pass and writes proceed normally.
+        let base = test_support::scratch("cli-write-gate-normal");
+        let normal = Paths::resolve(Some(base.clone()), None);
+        assert!(normal.writable_ok());
+        let normal_input = base.join("input.json");
+        std::fs::write(&normal_input, b"{\"version\":1,\"items\":[]}").expect("seed");
+        run_backup_create_for_paths(&base.join("backup.json"), &normal)
+            .expect("backup-create works on the default preview root");
+        run_backup_create_zip_for_paths(&normal).expect("backup-create-zip works by default");
     }
 
     #[test]

@@ -207,6 +207,18 @@ fn write_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
+/// ADR-06 gate shared by every export writer, including the GUI filtered-export action which
+/// passes only a `data_root`. Refuse a collapsed root before `WriteStore::open` (schema DDL).
+fn ensure_export_writable() -> Result<(), String> {
+    if !Paths::for_current_executable().writable_ok() {
+        return Err(
+            "preview data root collapses into the released data root; refusing writes (ADR-06)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// JSON export with filters. Mirrors `run_export` but passes the filter to the store and omits
 /// the `<stem>.stats.json` sidecar (that sidecar belongs to the exact default invocation only).
 ///
@@ -222,6 +234,7 @@ pub(crate) fn run_export_json_filtered(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> Result<(), String> {
+    ensure_export_writable()?;
     let store = filtered_store(data_root)?;
     let export = store
         .export_all_with_date_filter(kind, favorite_only, from_ms, to_ms)
@@ -246,6 +259,7 @@ pub(crate) fn run_export_csv(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> Result<(), String> {
+    ensure_export_writable()?;
     let csv = filtered_store(data_root)?
         .export_csv_with_date_filter(kind, favorite_only, from_ms, to_ms)
         .map_err(|error| error.to_string())?;
@@ -269,6 +283,7 @@ pub(crate) fn run_export_text(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
 ) -> Result<(), String> {
+    ensure_export_writable()?;
     let export = filtered_store(data_root)?
         .export_all_with_date_filter(kind, favorite_only, from_ms, to_ms)
         .map_err(|error| error.to_string())?;
@@ -293,8 +308,18 @@ pub(crate) fn run_export_text(
 /// Reads the input file, dispatches to the core importer and prints the shared report line.
 /// Reading is the only file I/O here; the core import functions accept in-memory data.
 pub(super) fn run_import(path: &std::path::Path, format: ImportFormat) -> Result<(), String> {
+    run_import_for_paths(path, format, &Paths::for_current_executable())
+}
+
+/// ADR-06 gate seam for `import`, parameterised by `Paths` so a UT can prove a collapsed root is
+/// refused before any database file is created.
+pub(super) fn run_import_for_paths(
+    path: &std::path::Path,
+    format: ImportFormat,
+    paths: &Paths,
+) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    let data_root = Paths::for_current_executable().data_root().to_path_buf();
+    let data_root = preview_write_root(paths)?;
     let store = filtered_store(&data_root)?;
     let report = match format {
         ImportFormat::Json => {
@@ -316,7 +341,15 @@ pub(super) fn run_import(path: &std::path::Path, format: ImportFormat) -> Result
 /// F61 stage A: export an `export_all` document into a metadata-only snapshot and write it as
 /// pretty JSON. Deliberately no ZIP, no resource bytes, no restore promise.
 pub(super) fn run_backup_create(path: &std::path::Path) -> Result<(), String> {
-    let data_root = Paths::for_current_executable().data_root().to_path_buf();
+    run_backup_create_for_paths(path, &Paths::for_current_executable())
+}
+
+/// ADR-06 gate seam for `backup-create`, parameterised by `Paths` for collapsed-root UTs.
+pub(super) fn run_backup_create_for_paths(
+    path: &std::path::Path,
+    paths: &Paths,
+) -> Result<(), String> {
+    let data_root = preview_write_root(paths)?;
     let store = filtered_store(&data_root)?;
     let export = store.export_all().map_err(|error| error.to_string())?;
     let snapshot = create_metadata_snapshot(&export);

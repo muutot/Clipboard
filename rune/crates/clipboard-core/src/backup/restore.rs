@@ -503,11 +503,14 @@ fn verify_entry<R: Read>(
 ///    write: a corrupt or tampered archive is rejected with zero writes.
 /// 2. Resource bytes are published to `data_root/resources/<safe entry name>` via a temp file and
 ///    `fs::rename`. Only names admitted by [`parse_manifest`] are ever used, so no entry can escape
-///    the data root. Resources are removed again if a later step fails.
+///    the data root. On a later failure only files **created by this restore** are removed; a
+///    pre-existing file that was overwritten is left in place (its original bytes are not deleted).
 /// 3. Rows are written to `data_root`'s own `WriteStore` through its public `capture` / `add_tag`
-///    API. This is **non-atomic and row-by-row**: each call opens its own transaction and there is
-///    no whole-batch rollback. A failed row is counted in [`RestoreReport::failed`]; rows already
-///    written are not undone, and their published resources are cleaned up.
+///    API, with `set_favorite` / `rename_title` restoring the favorite flag and custom title that
+///    `capture` does not carry. This is **non-atomic and row-by-row**: each call opens its own
+///    transaction and there is no whole-batch rollback. A failed row is counted in
+///    [`RestoreReport::failed`]; rows already written are not undone, and their newly published
+///    resources are cleaned up.
 /// 4. The `data_root` must be a preview root chosen by the caller (ADR-06): this function never
 ///    opens or guesses the released library's database or data directory.
 ///
@@ -554,11 +557,15 @@ pub fn restore_backup_zip(path: &Path, data_root: &Path) -> Result<RestoreReport
                 std::process::id(),
                 NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
             ));
+            // Remember whether this leaf already existed before we touch it. Cleanup on a later
+            // failure must only remove files *created by this restore*: deleting a pre-existing
+            // file would destroy the user's original bytes after we overwrote them.
+            let target_existed = target.exists();
             let copy_result = (|| -> Result<(), BackupError> {
                 let mut source = archive.by_name(&entry.name)?;
                 let mut file = fs::File::create(&temporary)?;
                 std::io::copy(&mut source, &mut file)?;
-                if target.exists() {
+                if target_existed {
                     fs::remove_file(&target)?;
                 }
                 fs::rename(&temporary, &target)?;
@@ -568,7 +575,9 @@ pub fn restore_backup_zip(path: &Path, data_root: &Path) -> Result<RestoreReport
                 let _ = fs::remove_file(&temporary);
                 return Err(error);
             }
-            published.push(target);
+            if !target_existed {
+                published.push(target);
+            }
         }
         Ok(())
     })();
@@ -672,16 +681,38 @@ pub fn restore_backup_zip(path: &Path, data_root: &Path) -> Result<RestoreReport
             .unwrap_or("");
         match store.capture(text, source_app, is_link) {
             Ok(outcome) => {
-                let mut tags_ok = true;
-                if let Some(tags) = record.get("tags").and_then(Value::as_array) {
+                let mut fields_ok = true;
+                // `export.rs` carries `is_favorite` and `title`, but `capture` hardcodes
+                // is_favorite=0 and derives the title from the first 80 body chars. Restore both
+                // through the same public APIs the import/rename paths use, so a backup round-trip
+                // does not silently drop a favorite or a user-defined title.
+                let is_favorite = record
+                    .get("is_favorite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_favorite && store.set_favorite(&outcome.id, true).is_err() {
+                    fields_ok = false;
+                }
+                if let Some(title) = record.get("title").and_then(Value::as_str) {
+                    let auto_title: String = text.trim().chars().take(80).collect();
+                    // Only a title that differs from the auto-derived one is a real custom title;
+                    // calling rename_title on the auto title would mark it as user-defined.
+                    if !title.is_empty()
+                        && title != auto_title
+                        && store.rename_title(&outcome.id, title).is_err()
+                    {
+                        fields_ok = false;
+                    }
+                }
+                if fields_ok && let Some(tags) = record.get("tags").and_then(Value::as_array) {
                     for tag in tags.iter().filter_map(Value::as_str) {
                         if store.add_tag(&outcome.id, tag).is_err() {
-                            tags_ok = false;
+                            fields_ok = false;
                             break;
                         }
                     }
                 }
-                if tags_ok {
+                if fields_ok {
                     report.restored += 1;
                 } else {
                     report.failed += 1;
@@ -696,11 +727,104 @@ pub fn restore_backup_zip(path: &Path, data_root: &Path) -> Result<RestoreReport
     }
 
     if failed {
-        // Non-atomic restore: already written rows stay, but their resources are cleaned up so no
-        // orphan bytes remain. The report tells the caller exactly how many rows failed.
+        // Non-atomic restore: already written rows stay. Only resources newly created by this
+        // restore are removed, so no orphan bytes remain — a pre-existing file that was
+        // overwritten is never deleted (its original bytes must not be destroyed).
         for path in &published {
             let _ = fs::remove_file(path);
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::scratch;
+    use serde_json::json;
+
+    #[test]
+    fn restore_failure_keeps_preexisting_resource_file() {
+        // A row failure (blank tag -> add_tag Invalid) triggers cleanup. A resource file that
+        // already existed in the target before restore may be overwritten, but must never be
+        // deleted by that cleanup: deleting it destroys bytes the user already had.
+        let source = scratch("restore-keep-existing-src");
+        let image = source.join("pic.png");
+        let archived = b"ARCHIVE-BYTES";
+        fs::write(&image, archived).unwrap();
+        let export = json!({
+            "version": 1,
+            "schema_version": 1,
+            "format": "clipboard-rune-preview",
+            "items": [
+                {"id": "keep-existing", "kind": "image",
+                 "resource_path": image.to_string_lossy(), "metadata_json": "{}"},
+                {"id": "failing", "kind": "text", "text_content": "fails on tag",
+                 "source_app": "test", "metadata_json": "{}"}
+            ],
+            "tags": {"failing": [""]}, // blank tag -> add_tag returns Invalid -> row failure
+        });
+        let zip_path = create_backup_zip(&export, &source).unwrap();
+
+        let target = scratch("restore-keep-existing-target");
+        let resources = target.join("resources");
+        fs::create_dir_all(&resources).unwrap();
+        let preexisting = resources.join("keep-existing.png");
+        fs::write(&preexisting, b"USER-ORIGINAL-BYTES").unwrap();
+
+        let report = restore_backup_zip(&zip_path, &target).unwrap();
+        assert_eq!(report.failed, 1, "{report:?}");
+        assert_eq!(report.restored, 0, "{report:?}");
+        assert!(
+            preexisting.exists(),
+            "a pre-existing resource file must survive a failed restore"
+        );
+        // It was overwritten by the archive bytes, but crucially not removed by cleanup.
+        assert_eq!(fs::read(&preexisting).unwrap(), archived.to_vec());
+    }
+
+    #[test]
+    fn restore_preserves_favorite_and_custom_title() {
+        // export.rs writes `is_favorite` and `title` into records.jsonl, but `capture` hardcodes
+        // is_favorite=0 and derives the title from the body. Restore must call the public
+        // set_favorite / rename_title APIs so a backup round-trip is lossless for these fields.
+        let source = scratch("restore-fields-src");
+        let export = json!({
+            "version": 1,
+            "schema_version": 1,
+            "format": "clipboard-rune-preview",
+            "items": [
+                {"id": "fav", "kind": "text", "text_content": "favorite body",
+                 "title": "My Custom Title", "is_favorite": true,
+                 "source_app": "test", "metadata_json": "{}"},
+                {"id": "plain", "kind": "text", "text_content": "plain body",
+                 "source_app": "test", "metadata_json": "{}"}
+            ],
+            "tags": {}
+        });
+        let zip_path = create_backup_zip(&export, &source).unwrap();
+
+        let target = scratch("restore-fields-target");
+        let report = restore_backup_zip(&zip_path, &target).unwrap();
+        assert_eq!(report.restored, 2, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
+
+        let store = crate::history_write::WriteStore::open(&target).unwrap();
+        let exported = store.export_all().unwrap();
+        let items = exported["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let fav = items
+            .iter()
+            .find(|item| item["text_content"] == json!("favorite body"))
+            .expect("favorite row restored");
+        assert_eq!(fav["is_favorite"], json!(true), "favorite flag preserved");
+        assert_eq!(
+            fav["title"],
+            json!("My Custom Title"),
+            "custom title preserved"
+        );
+        // rename_title also marks the title as user-defined so a later capture keeps it.
+        let metadata: Value = serde_json::from_str(fav["metadata_json"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["customTitle"], json!(1));
+    }
 }

@@ -581,6 +581,12 @@ impl State {
     /// Switches between the released read-only view (M1) and the preview's own writable store
     /// (M2). ADR-06 forbids writing the released database, so writes are only possible here.
     pub(crate) fn toggle_preview(&mut self) -> Result<(), String> {
+        if self.preview_root_collapsed() {
+            return Err(
+                "preview data root collapses into the released data root; refusing writes (ADR-06)"
+                    .into(),
+            );
+        }
         if self.store.is_none() {
             return Err("preview store unavailable".into());
         }
@@ -595,9 +601,26 @@ impl State {
         Ok(())
     }
 
+    /// ADR-06: whether an override collapsed the preview root onto the released root. `State::new`
+    /// leaves `store = None` exactly when `paths.writable_ok()` is false, so a missing store plus
+    /// identical preview/released database paths is the observable signal of a collapsed root.
+    /// The read-only view still works (`HistoryReader` opens the released DB read-only); only
+    /// writes are refused.
+    fn preview_root_collapsed(&self) -> bool {
+        self.store.is_none() && self.preview_database_path == self.database_path
+    }
+
+    /// The single ADR-06 write gate. A collapsed root is refused with an explicit reason before any
+    /// store is borrowed, so no caller can mistake a refusal for a successful (fake) refresh.
     pub(crate) fn ensure_writable(&self) -> Result<&WriteStore, String> {
         if !self.use_preview {
             return Err("switch to the preview database before writing".into());
+        }
+        if self.preview_root_collapsed() {
+            return Err(
+                "preview data root collapses into the released data root; refusing writes (ADR-06)"
+                    .into(),
+            );
         }
         self.store
             .as_ref()
@@ -1384,6 +1407,98 @@ mod tests {
                 .is_empty(),
             "no tag was written to the preview store either"
         );
+    }
+
+    /// ADR-06: an explicit override collapsing the preview root onto the released root must fail
+    /// closed for every GUI write. `State::new` sees `paths.writable_ok() == false`, leaves the
+    /// store unopened (no schema DDL on the released DB), and `ensure_writable` refuses even after
+    /// a would-be preview switch — with an explicit reason and no fake success refresh.
+    #[test]
+    fn collapsed_root_refuses_every_gui_write_and_never_opens_the_released_store() {
+        let scratch = test_support::scratch("collapsed-root-gui");
+        // Both roots are the same directory: the released SQLite lives here.
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch.clone()));
+        assert!(
+            !collapsed.writable_ok(),
+            "roots must collapse in this fixture"
+        );
+        let db_path = scratch.join("storage/database/clipboard.sqlite3");
+        std::fs::create_dir_all(db_path.parent().expect("db has parent")).expect("seed db dir");
+        std::fs::write(&db_path, b"released fixture bytes").expect("seed released db");
+        let before = std::fs::read(&db_path).expect("read fixture");
+
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &collapsed,
+        );
+        assert!(
+            state.store.is_none(),
+            "no writable store is opened on a collapsed root"
+        );
+        // A would-be switch to the preview view must itself be refused.
+        assert!(
+            state
+                .toggle_preview()
+                .expect_err("switching on a collapsed root is refused")
+                .contains("collapses into the released data root"),
+            "toggle names the collapse"
+        );
+        state.use_preview = true; // simulate a caller forcing the flag on
+
+        // Every representative write gate refuses with the explicit collapse reason.
+        let error = state
+            .run_capture_with_source("Notepad")
+            .expect_err("capture refused on collapsed root");
+        assert!(
+            error.contains("collapses into the released data root"),
+            "capture names the collapse: {error}"
+        );
+        assert!(
+            state
+                .last_action
+                .as_deref()
+                .is_some_and(|text| text.contains("error:")),
+            "refusal is reported, not a fake success: {:?}",
+            state.last_action
+        );
+        assert!(
+            state
+                .delete_permanently_selected()
+                .expect_err("hard delete refused")
+                .contains("collapses into the released data root"),
+            "hard delete names the collapse"
+        );
+        assert!(
+            state
+                .empty_recycle_bin()
+                .expect_err("empty recycle bin refused")
+                .contains("collapses into the released data root"),
+            "empty bin names the collapse"
+        );
+
+        assert_eq!(
+            std::fs::read(&db_path).expect("read fixture after"),
+            before,
+            "released SQLite is byte-for-byte untouched"
+        );
+    }
+
+    /// Default configuration stays writable: a normal preview root is distinct from the released
+    /// root, so `State::new` opens the store and captures work (zero regression).
+    #[test]
+    fn default_distinct_root_keeps_the_preview_store_writable() {
+        let scratch = test_support::scratch("default-root-writable");
+        let paths = Paths::resolve(Some(scratch.clone()), None);
+        assert!(paths.writable_ok());
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        assert!(state.store.is_some(), "normal preview store is open");
+        state.use_preview = true;
+        state
+            .run_capture_with_source("Notepad")
+            .expect("default preview capture still works");
+        assert_eq!(state.rows.len(), 1, "one row captured on the default root");
     }
 
     #[test]

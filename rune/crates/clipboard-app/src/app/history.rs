@@ -133,7 +133,17 @@ impl State {
                 .join("storage/database/clipboard.sqlite3")
         };
         let preview_database_path = paths.data_root().join("storage/database/clipboard.sqlite3");
-        let store = WriteStore::open(paths.data_root()).ok();
+        // ADR-06: never open the released database read-write. `WriteStore::open` runs SCHEMA DDL,
+        // so an override collapsing `data_root` onto `existing_data_root` would execute DDL on the
+        // released SQLite file and share its WAL. Use the single source of truth `writable_ok` and
+        // leave `store = None` when the roots collapse; every write then fails closed through
+        // `ensure_writable`, while the read-only `HistoryReader` view still works. A legitimate
+        // override pointing at a distinct preview root keeps the normal writable path.
+        let store = if paths.writable_ok() {
+            WriteStore::open(paths.data_root()).ok()
+        } else {
+            None
+        };
         // Parse the embedded inventory once; both the search index and the field schema need it,
         // and serde_json over 79 KB is not free even at startup.
         let inventory = SettingsInventory::from_json(

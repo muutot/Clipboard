@@ -42,6 +42,25 @@ pub(crate) fn run_export(
     data_root: &std::path::Path,
     out_path: &std::path::Path,
 ) -> Result<(), String> {
+    run_export_for_paths(data_root, out_path, &Paths::for_current_executable())
+}
+
+/// ADR-06 gate seam for `run_export`, parameterised by `Paths` so a UT can prove a collapsed root
+/// is refused before any store is opened or file written.
+fn run_export_for_paths(
+    data_root: &std::path::Path,
+    out_path: &std::path::Path,
+    paths: &Paths,
+) -> Result<(), String> {
+    // ADR-06: every caller (GUI Ctrl+S / export button, CLI `export`, headless
+    // `CLIPBOARD_RUNE_EXPORT`) reaches this function. Refuse an override that collapsed the
+    // preview root onto the released root before any `WriteStore::open` (which runs schema DDL).
+    if !paths.writable_ok() {
+        return Err(
+            "preview data root collapses into the released data root; refusing writes (ADR-06)"
+                .to_owned(),
+        );
+    }
     let store = WriteStore::open(data_root).map_err(|error| error.to_string())?;
     let export = store.export_all().map_err(|error| error.to_string())?;
     let stats = store.stats().map_err(|error| error.to_string())?;
@@ -85,7 +104,7 @@ pub(crate) fn run_export(
 /// the pre-GUI equivalent of the UI's `use_preview` condition. `cli.rs` reuses the same predicate
 /// before opening `WriteStore` for `get`/`delete`.
 pub(crate) fn api_write_capable(paths: &Paths) -> bool {
-    paths.data_root() != paths.existing_data_root()
+    paths.writable_ok()
 }
 
 /// Runs the three env/arg early-exit modes that must precede every GUI side effect, in the same
@@ -493,6 +512,22 @@ mod tests {
         let stats: serde_json::Value = serde_json::from_slice(&stats_bytes).expect("stats is JSON");
         assert_eq!(stats["total_items"], 2);
         assert_eq!(stats["deleted_items"], 0);
+    }
+
+    /// ADR-06: a collapsed root refuses headless export before any store open or file write.
+    #[test]
+    fn headless_export_refuses_collapsed_root_without_writing() {
+        let scratch = test_support::scratch("headless-export-collapsed");
+        let collapsed = Paths::resolve(Some(scratch.clone()), Some(scratch.clone()));
+        assert!(!collapsed.writable_ok());
+        let out_path = scratch.join("export.json");
+        let err = run_export_for_paths(collapsed.data_root(), &out_path, &collapsed)
+            .expect_err("collapsed root refused");
+        assert!(
+            err.contains("collapses into the released data root"),
+            "{err}"
+        );
+        assert!(!out_path.exists(), "no export file was written");
     }
 
     /// ADR-06 gate evidence: the write handle is armed for the preview root and withheld the

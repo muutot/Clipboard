@@ -233,14 +233,11 @@ fn parse_csv_records(text: &str) -> Result<(Vec<ImportRecord>, u32), WriteError>
     let app_column = column("source_app");
     let favorite_column = column("is_favorite");
     let hash_column = column("content_hash");
-    let apostrophe = column("clipboard_text_encoding")
-        .map(|index| {
-            rows.iter().skip(1).any(|row| {
-                row.get(index)
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("apostrophe-v1"))
-            })
-        })
-        .unwrap_or(false);
+    let encoding_column = column("clipboard_text_encoding");
+    // This marker is a **per-row** contract: whether one row's leading apostrophe is an
+    // encoding escape depends on that row's own `clipboard_text_encoding` value. Do not hoist a
+    // single `apostrophe-v1` row into a whole-file switch — a plain row whose body genuinely
+    // starts with `'` would lose its first character.
 
     let mut records = Vec::new();
     let mut unimportable = 0_u32;
@@ -260,7 +257,14 @@ fn parse_csv_records(text: &str) -> Result<(Vec<ImportRecord>, u32), WriteError>
             unimportable += 1;
             continue;
         }
-        if apostrophe && let Some(rest) = text.strip_prefix('\'') {
+        // Strip the leading apostrophe only for rows explicitly marked `apostrophe-v1`;
+        // every other row keeps its body verbatim even if it starts with a real `'`.
+        let row_apostrophe = encoding_column.is_some_and(|index| {
+            field(Some(index))
+                .trim()
+                .eq_ignore_ascii_case("apostrophe-v1")
+        });
+        if row_apostrophe && let Some(rest) = text.strip_prefix('\'') {
             text = rest.to_owned();
         }
         let kind = field(kind_column).trim().to_ascii_lowercase();
@@ -465,6 +469,37 @@ mod tests {
             .expect("quoted row");
         assert_eq!(row, ("a,b \"quoted\"".to_owned(), "app".to_owned(), 1));
         assert_eq!(store.list_live().expect("live").len(), 3);
+    }
+
+    #[test]
+    fn import_csv_apostrophe_marker_is_per_row() {
+        // `clipboard_text_encoding=apostrophe-v1` is a per-row contract. A plain row whose body
+        // genuinely starts with `'` must keep it even when another row in the same file is marked
+        // apostrophe-v1 (the old `.any()` hoist silently stripped that leading character).
+        let (_root, store) = store("import-csv-apostrophe-per-row");
+        let csv = "text_content,clipboard_text_encoding\n\
+                   'quoted-data,apostrophe-v1\n\
+                   'real-leading-apostrophe,plain\n";
+        assert_eq!(
+            store.import_csv(csv).expect("csv import"),
+            ImportReport {
+                imported: 2,
+                skipped: 0,
+                failed: 0
+            }
+        );
+        // The marked row has its escape apostrophe stripped.
+        assert!(
+            store
+                .list_live()
+                .expect("live")
+                .contains(&format!("text-{}", content_hash("quoted-data")))
+        );
+        // The plain row keeps the real leading apostrophe verbatim.
+        assert!(store.list_live().expect("live").contains(&format!(
+            "text-{}",
+            content_hash("'real-leading-apostrophe")
+        )));
     }
 
     #[test]

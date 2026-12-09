@@ -108,6 +108,17 @@ impl Paths {
         &self.existing_data_root
     }
 
+    /// ADR-06: whether the preview root is distinct from the released app's root. Writes are
+    /// permitted **only** when this holds. An explicit `CLIPBOARD_RUNE_DATA_DIR` override that
+    /// collapses the two roots must fail closed: opening the released SQLite read-write (and
+    /// running its schema DDL) would share a WAL with the released process and can corrupt its
+    /// history. This is the single source of truth for the collapse decision; the GUI, CLI and
+    /// headless write gates all reuse it. A legitimate override pointing at a *different*
+    /// preview root stays writable.
+    pub fn writable_ok(&self) -> bool {
+        self.data_root != self.existing_data_root
+    }
+
     /// `<data_root>/conf/conf.json` 鈥?the preview's own settings file (unused until M3).
     pub fn config_file(&self) -> PathBuf {
         self.data_root.join("conf").join("conf.json")
@@ -213,6 +224,33 @@ mod tests {
             paths.data_root(),
             paths.existing_data_root(),
             "the preview must never write where the released app writes"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// ADR-06: `writable_ok` is the single source of truth for the root-collapse gate. A normal
+    /// preview root is always distinct from the released root and therefore writable; an explicit
+    /// override that collapses the preview root onto the released root is refused. Pointing the
+    /// override at a third, distinct root stays writable (the override's legitimate purpose).
+    #[test]
+    fn writable_ok_is_true_for_distinct_roots_and_false_for_collapsed_roots() {
+        let directory = temp_dir("writable-ok");
+        let override_dir = temp_dir("writable-ok-override");
+        std::fs::create_dir_all(&directory).expect("create executable dir");
+
+        let normal = Paths::resolve(Some(directory.clone()), None);
+        assert!(normal.writable_ok(), "the default preview root is writable");
+
+        let collapsed = Paths::resolve(Some(directory.clone()), Some(directory.clone()));
+        assert!(
+            !collapsed.writable_ok(),
+            "an override collapsing onto the released root is refused"
+        );
+
+        let distinct_override = Paths::resolve(Some(directory.clone()), Some(override_dir));
+        assert!(
+            distinct_override.writable_ok(),
+            "an override pointing at a different preview root stays writable"
         );
         let _ = std::fs::remove_dir_all(&directory);
     }
