@@ -225,6 +225,14 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
     // together, so scrolling stays O(visible rows) and the 10k/16ms budget is untouched.
     let tokens = number_tokens(state);
     let row_h = virtual_row_height(tokens.density);
+    // F69 (card-gap): the released card paints `margin-bottom: var(--cg)` (`ClipboardCard.svelte:820`),
+    // driven by the `layout.card-gap` slider (inventory default 2pt, range 0..=20). The Rune list
+    // mounted no inter-row gap at all. Read the same persisted inventory field the settings window
+    // writes and mount it as the growth-stack gap between virtual rows. The row card keeps its
+    // released `row_h - 6` content height (the gap is external, not carved out of the card), so
+    // `ROW_HEIGHT_BASE` / `virtual_row_height` stay untouched — O(visible rows), 10k/16ms budget
+    // untouched, and the visible slot pitch now changes with the setting.
+    let card_gap = state.card_gap();
     // F50: the released `HistoryList.svelte` paints its `.section-heading` (the "History" label
     // and its trailing count) with `font-size: var(--font-size-small)`. Drive both from the same
     // `NumberTokens::font_size_small` token the appearance "小文字" slider writes, instead of
@@ -317,6 +325,11 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
                         .key("m1-rows")
                         .w_full()
                         .growth(GrowthSpec::default())
+                        // F69: the gap between adjacent virtual rows is the user's card-gap
+                        // setting (external margin), matching the released `margin-bottom: --cg`.
+                        // Rune's growth-stack gap is measured/honoured because the parent is also
+                        // a scroll viewport, so changing the setting moves real row rects.
+                        .gap(card_gap)
                         .virtual_rows(
                             count,
                             row_h,
@@ -366,6 +379,11 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         ))
         .checked(selected || checked)
         .w_full()
+        // Kept at the released `row_h - 6` content height: `card-gap` is an *external* margin in
+        // the released app (`ClipboardCard.svelte:820` `margin-bottom: var(--cg)`), so the card
+        // box must not shrink when the gap grows — otherwise the three fixed line boxes would
+        // overflow and be clipped by `clip_rounded`. The gap is mounted by the parent `m1-rows`
+        // growth stack instead; `ROW_HEIGHT_BASE` / `virtual_row_height` stay untouched.
         .h(row_h - 6.0)
         .px(8.0)
         .pt(6.0)
@@ -1255,6 +1273,179 @@ mod tests {
                     .any(|e| e.key.as_deref() == Some("m1-row-preview-secondary-text-row")),
                 "preview line is absent with the toggle off at {width}pt"
             );
+        }
+    }
+
+    /// F69 (card-gap): frame the real main window headlessly, persist `layout.card-gap` through the
+    /// same validated settings-store field the settings window writes, then reload into a **fresh**
+    /// `State` before rendering — the settings-window → main-window process boundary the F69
+    /// toggle/token A/Bs cross. Seed two rows so the inter-row gap is observable: with a growth
+    /// stack `.gap(g)` and a fixed `row_h` estimate, the second row's top differs from the first
+    /// by `card_height + g`, so writing `g` must move the second row's rect by exactly `g`.
+    /// Returns (first_top, second_top, card_gap_read, elements).
+    fn row_gap_after_setting(value: f64, width: f32) -> (f32, f32, f32, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("card-gap-setting");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the slider writes the editable inventory field, persisting
+        // the store through the same atomic save every other settings control uses.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer.settings.values.set(
+                crate::app::settings_state::CARD_GAP_FIELD,
+                serde_json::json!(value),
+            );
+            writer
+                .settings
+                .save()
+                .expect("card-gap persists through the settings store");
+        }
+        // Process B (main window): a fresh State loads the persisted value before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert_eq!(
+            state
+                .settings
+                .values
+                .get(
+                    crate::app::settings_state::CARD_GAP_FIELD,
+                    &serde_json::json!(2.0),
+                )
+                .as_f64(),
+            Some(value),
+            "card-gap survived the settings-store round trip into the fresh window"
+        );
+        assert_eq!(
+            state.card_gap(),
+            value as f32,
+            "fresh window reads the persisted gap verbatim"
+        );
+        state.rows = vec![
+            clipboard_core::history::HistoryRow {
+                id: "gap-row-a".into(),
+                kind: "text".into(),
+                title: "Gap A".into(),
+                preview: "first card".into(),
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                size_bytes: 0,
+                tags: Vec::new(),
+            },
+            clipboard_core::history::HistoryRow {
+                id: "gap-row-b".into(),
+                kind: "text".into(),
+                title: "Gap B".into(),
+                preview: "second card".into(),
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                size_bytes: 0,
+                tags: Vec::new(),
+            },
+        ];
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let top = |key: &str| -> f32 {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} must mount in the main window"))
+                .rect[1]
+        };
+        let result = (top("gap-row-a"), top("gap-row-b"), value as f32, elements);
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    }
+
+    #[test]
+    fn card_gap_setting_drives_inter_row_spacing_a_b() {
+        // A/B across the settings → main process boundary: a 6pt larger gap moves the second row
+        // down by exactly 6pt; the first row stays put (it anchors the top of the list).
+        let (a_top_a, a_top_b, gap_a, _) = row_gap_after_setting(2.0, crate::DEFAULT_WIDTH);
+        let (b_top_a, b_top_b, gap_b, _) = row_gap_after_setting(8.0, crate::DEFAULT_WIDTH);
+        assert_eq!(gap_a, 2.0);
+        assert_eq!(gap_b, 8.0);
+        assert!(
+            (b_top_b - a_top_b - 6.0).abs() < 1.5,
+            "second row moves by the gap delta: 2pt→{a_top_b} vs 8pt→{b_top_b}"
+        );
+        assert!(
+            (a_top_a - b_top_a).abs() < 0.5,
+            "first row is the anchor and does not move"
+        );
+        assert!(b_top_b > a_top_b, "a larger gap increases the spacing");
+    }
+
+    #[test]
+    fn card_gap_default_is_two_and_keeps_all_row_keys_inside_520_and_730() {
+        // No setting written: the inventory-declared default (2pt) must be what a fresh install
+        // reads — zero fallback of our own, matching the released `general.cardGap: 2`.
+        let scratch = crate::test_support::scratch("card-gap-default");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert_eq!(
+            state.card_gap(),
+            2.0,
+            "inventory default (2pt) is honoured with no persisted override"
+        );
+        assert!(
+            !state
+                .settings
+                .values
+                .values
+                .contains_key(crate::app::settings_state::CARD_GAP_FIELD),
+            "no key was injected — the fallback comes from the inventory declaration"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        // Both breakpoints, at the max range value (20pt): every pre-existing per-row key still
+        // mounts exactly once and stays inside the window; the `m1-row-<id>` virtual rows, the
+        // title/meta lines and the type badge are untouched by the gap setting.
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (_, _, _, elements) = row_gap_after_setting(20.0, width);
+            for key in [
+                "gap-row-a",
+                "gap-row-b",
+                "m1-row-title-line-gap-row-a",
+                "m1-row-meta-gap-row-a",
+                "m1-row-type-gap-row-a",
+            ] {
+                let found = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must mount at {width}pt"));
+                assert!(
+                    found.rect[0] >= -0.5 && found.rect[0] + found.rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found.rect
+                );
+            }
         }
     }
 

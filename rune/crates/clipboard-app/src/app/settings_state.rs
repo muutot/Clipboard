@@ -28,6 +28,14 @@ pub(crate) const ONBOARDING_STEP_COUNT: usize = 6;
 /// State field and no `app::setup` wiring — the store is hydrated by `SettingsState::load`.
 pub(crate) const SHOW_SECONDARY_TEXT_FIELD: &str = "general.show-secondary-text";
 
+/// F69: the inventory field id for "Card Gap" (`settings-inventory.json:550`, `control: "slider"`,
+/// declared default `2`, min `0`, max `20`). Like `show-secondary-text`, this is a real editable
+/// inventory field: the settings window writes it directly under its own id through
+/// `secondary::fields::commit_value`, and `SettingsInventory::validate_store` keeps it because a
+/// slider accepts numbers. Reading it straight from the settings store therefore needs no State
+/// snapshot field, no theme-pack token, and no `app::setup` wiring.
+pub(crate) const CARD_GAP_FIELD: &str = "layout.card-gap";
+
 /// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
 /// Tauri config name rather than the inventory field `general.detail-display-mode`
 /// (`control: "select"`, read-only in the released settings UI): a separate key survives
@@ -245,6 +253,31 @@ impl State {
             .get(SHOW_SECONDARY_TEXT_FIELD, &default)
             .as_bool()
             .unwrap_or(true)
+    }
+
+    /// F69: the vertical gap in points between adjacent history cards. Reads the editable
+    /// inventory field straight from the validated settings store, falling back to the value the
+    /// inventory declares (2pt) when the key was never written — so a fresh install honours the
+    /// shipped default (the released `general.cardGap: 2`) with zero hardcoded fallback of our own.
+    /// A hand-edited non-numeric value was already dropped by `validate_store` on load, and a
+    /// persisted number is already clamped to the inventory 0..=20 range there; `as_f64` is only a
+    /// total guard. Called on the render path by `view::list::history_list`/`history_row`.
+    pub(crate) fn card_gap(&self) -> f32 {
+        const INVENTORY_DEFAULT: f64 = 2.0;
+        let default = self
+            .settings
+            .inventory
+            .field(CARD_GAP_FIELD)
+            .and_then(|field| field.default.clone())
+            .and_then(|value| value.as_f64())
+            .unwrap_or(INVENTORY_DEFAULT);
+        let gap = self
+            .settings
+            .values
+            .get(CARD_GAP_FIELD, &serde_json::json!(default))
+            .as_f64()
+            .unwrap_or(default);
+        gap as f32
     }
 
     /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
