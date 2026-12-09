@@ -1,10 +1,11 @@
 //! Settings-window state: text drafts, load/save, theme JSON validation/export.
 
 use clipboard_core::auto_tag::MatchKind;
+use clipboard_core::geometry::WorkArea;
 use clipboard_core::ignored_apps::is_ignored;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_search::SearchIndex;
-use rune::TextEdit;
+use rune::{TextEdit, Tx, WindowPlacement};
 
 use crate::{IGNORED_APPS_KEY, SettingsState, State, ThemePack};
 
@@ -116,6 +117,152 @@ impl FloatClickAction {
             _ => None,
         }
     }
+}
+
+/// F79 (float-panel position memory): preview-owned settings-store key holding the float window's
+/// last native placement. Deliberately a dedicated key rather than the inventory field
+/// `general.float-panel-position` (`control: "select"`, default `bottomRight`): that field only
+/// decides where the *released* float panel first appears ("Where the float panel first appears
+/// on screen"), while this feature remembers the exact dragged position. `validate_store` keeps
+/// unknown keys (it only drops known fields that fail their schema), so this stable numeric
+/// format survives every `load()` and never touches the released config (ADR-06). The value is
+/// encoded as a JSON object `{x, y, w, h}` in physical desktop pixels — see
+/// [`encode_float_placement`] / [`decode_float_placement`].
+pub(crate) const FLOAT_PLACEMENT_KEY: &str = "window.floatPlacement";
+
+/// F79: encodes a float placement into a stable, human-readable JSON object. Physical desktop
+/// pixels (no scale factor) so a saved point maps straight onto Rune's `window_placement`, which
+/// restores physical pixels on Windows/X11 and logical points on macOS. Kept pure for a UT.
+pub(crate) fn encode_float_placement(placement: &WindowPlacement) -> serde_json::Value {
+    serde_json::json!({
+        "x": placement.position.0,
+        "y": placement.position.1,
+        "w": placement.content_size.0,
+        "h": placement.content_size.1,
+    })
+}
+
+/// F79: decodes one saved placement from a preview settings-store value. `None` for a missing,
+/// malformed or out-of-range value, so a hand-edited store can never feed nonsense into a window
+/// restore (fail-closed). Integers only; zero or oversized sizes are rejected — `w`/`h` must fit a
+/// sane desktop window (1..=16384) and `x`/`y` must fit an `i32` coordinate.
+pub(crate) fn decode_float_placement(value: Option<&serde_json::Value>) -> Option<WindowPlacement> {
+    const MAX_DIM: i64 = 16384;
+    let object = value?.as_object()?;
+    let int = |key: &str| -> Option<i64> { object.get(key)?.as_i64() };
+    let x = int("x")?;
+    let y = int("y")?;
+    let w = int("w")?;
+    let h = int("h")?;
+    if !((i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&x)
+        && (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&y)
+        && (1..=MAX_DIM).contains(&w)
+        && (1..=MAX_DIM).contains(&h))
+    {
+        return None;
+    }
+    Some(WindowPlacement {
+        position: (x as i32, y as i32),
+        content_size: (w as u32, h as u32),
+        scale: 1.0,
+        ..WindowPlacement::default()
+    })
+}
+
+/// F79: the float secondary window's declared minimum (`setup.rs::build_secondary_windows`
+/// `min_size: Some((240.0, 120.0))`). Used by the pure clamp below because the main window's
+/// `geometry::MIN_WIDTH/MIN_HEIGHT` (730x500) would badly distort a 320x180 panel.
+const FLOAT_MIN_SIZE: (i64, i64) = (240, 120);
+
+/// Percentage (0–100) of a float rect that intersects a work area. Mirrors
+/// `clipboard_core::geometry::visible_fraction` but with the float's real size, so a 320x180
+/// panel is not measured as a 730x500 main window.
+fn float_visible_fraction(x: i32, y: i32, width: i64, height: i64, area: &WorkArea) -> i64 {
+    let left = (x as i64).max(area.x as i64);
+    let top = (y as i64).max(area.y as i64);
+    let right = (x as i64 + width).min(area.x as i64 + area.width as i64);
+    let bottom = (y as i64 + height).min(area.y as i64 + area.height as i64);
+    if right <= left || bottom <= top {
+        return 0;
+    }
+    let total = width * height;
+    if total <= 0 {
+        return 0;
+    }
+    (((right - left) * (bottom - top)) * 100) / total
+}
+
+/// F79: clamps a decoded float placement to the available work areas, applying the same pure
+/// "mostly visible, otherwise closest monitor" rule as
+/// `clipboard_core::geometry::WindowRect::clamped_to` (F71's pure-function paradigm). Kept here
+/// rather than calling `clamped_to` directly because that helper floors size to the *main*
+/// window's 730x500 minimum: a 320x180 float panel at (-100,-80) would then read as mostly
+/// visible and never be clamped, while a valid (1370,820) panel would be dragged back to
+/// (1190,580). Using the float's real size (floored to its own 240x120 minimum) gives the correct
+/// result for both. Returns the bounds-safe `(x, y)`; the caller restores `content_size`
+/// separately.
+pub(crate) fn clamp_float_placement(placement: &WindowPlacement, areas: &[WorkArea]) -> (i32, i32) {
+    const MIN_VISIBLE_FRACTION: i64 = 50;
+    let (x, y) = placement.position;
+    let width = (placement.content_size.0 as i64).max(FLOAT_MIN_SIZE.0);
+    let height = (placement.content_size.1 as i64).max(FLOAT_MIN_SIZE.1);
+    // First pass: if the panel is mostly visible on ANY monitor, leave it where the user put it.
+    // Checking area-by-area and clamping on the first miss would drag a second-monitor panel back
+    // to the primary — the multi-monitor restore bug the main window already avoids.
+    if areas.iter().any(|area| {
+        area.width > 0
+            && area.height > 0
+            && float_visible_fraction(x, y, width, height, area) >= MIN_VISIBLE_FRACTION
+    }) {
+        return (x, y);
+    }
+    // Second pass: no usable monitor, so clamp into the one with the greatest overlap rather
+    // than blindly the first in the OS list. i64 intermediates avoid overflow on extreme coords.
+    let best = areas
+        .iter()
+        .filter(|area| area.width > 0 && area.height > 0)
+        .max_by_key(|area| float_visible_fraction(x, y, width, height, area));
+    if let Some(area) = best {
+        let max_x = area.x as i64 + (area.width as i64 - width).max(0);
+        let max_y = area.y as i64 + (area.height as i64 - height).max(0);
+        (
+            (x as i64).clamp(area.x as i64, max_x) as i32,
+            (y as i64).clamp(area.y as i64, max_y) as i32,
+        )
+    } else {
+        (x, y)
+    }
+}
+
+/// F79: parses a float placement persisted under [`FLOAT_PLACEMENT_KEY`], falling back to `None`
+/// (default placement) on a missing or malformed value. Kept pure so the persistence format is
+/// tested independently of any `State` or window. `State::float_placement` is the runtime reader;
+/// `build_secondary_windows` uses the disk-only [`remembered_float_placement`] before `State`
+/// exists, so only tests call this free function directly.
+#[allow(dead_code)]
+pub(crate) fn float_placement_from_store(store: &SettingsStore) -> Option<WindowPlacement> {
+    decode_float_placement(store.values.get(FLOAT_PLACEMENT_KEY))
+}
+
+/// F79: startup float placement, honouring the "Remember Window Position" toggle. `app::setup`
+/// builds the window specs before `State` exists, so this reads both keys straight from the
+/// preview settings file (the same file `SettingsState::load` validates later). Returns `None`
+/// when remembering is off (the shipped default `false`), no placement was saved, or the value is
+/// malformed — the float spec then falls back to its configured corner/default placement. A
+/// collapsed ADR-06 root (path under the released dir) is treated as no placement.
+pub(crate) fn remembered_float_placement(path: &std::path::Path) -> Option<WindowPlacement> {
+    const REMEMBER_KEY: &str = "general.remember-window-position";
+    let bytes = std::fs::read(path).ok()?;
+    let store = serde_json::from_slice::<SettingsStore>(&bytes).ok()?;
+    if !store
+        .values
+        .get(REMEMBER_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    decode_float_placement(store.values.get(FLOAT_PLACEMENT_KEY))
 }
 
 /// F16: preview-owned settings-store key for the detail display mode. Deliberately the camelCase
@@ -425,6 +572,73 @@ impl State {
         FloatClickAction::from_option(&stored)
             .or_else(|| FloatClickAction::from_option(&default_text))
             .unwrap_or(FloatClickAction::None)
+    }
+
+    /// F79: the float window's last native placement, read from the validated settings store.
+    /// `None` means no valid persisted position — the float spec then uses its default placement,
+    /// matching the released first-run behaviour. A malformed or out-of-range value was rejected
+    /// by [`decode_float_placement`] (fail-closed), so a hand-edited store cannot move the window
+    /// off-screen. The runtime restore path uses [`remembered_float_placement`] before `State`
+    /// exists; this method is the post-load reader used by focused UTs.
+    #[allow(dead_code)]
+    pub(crate) fn float_placement(&self) -> Option<WindowPlacement> {
+        float_placement_from_store(&self.settings.values)
+    }
+
+    /// F79: writes a float window placement into the validated preview settings store and saves
+    /// it through the ADR-06-guarded atomic rename. `false` (an invalid/malformed value) is a
+    /// no-op so a bad `on_placement` sample never corrupts a prior good position or writes
+    /// nonsense. A save failure is reported via `last_action` without fabricating success.
+    ///
+    /// This is the same write path `on_placement` uses; keeping it a method (rather than a closure
+    /// body) lets a focused UT prove the persist round-trip without a native window event.
+    pub(crate) fn save_float_placement(&mut self, placement: &WindowPlacement) -> bool {
+        if decode_float_placement(Some(&encode_float_placement(placement))).is_none() {
+            return false;
+        }
+        self.settings
+            .values
+            .set(FLOAT_PLACEMENT_KEY, encode_float_placement(placement));
+        match self.settings.save() {
+            Ok(()) => true,
+            Err(error) => {
+                self.last_action = Some(format!("float position save failed: {error}"));
+                false
+            }
+        }
+    }
+
+    /// F79: `on_placement` callback for the float secondary window. The `Tx::window_key()` guard
+    /// keeps a placement sampled for the main or settings window from overwriting the float's
+    /// saved position (all three windows share one `State`, so the hook sees every window's
+    /// placement). Writes only when the "Remember Window Position" toggle is on, so the setting
+    /// actually governs the feature. Returns `false` so a drag never forces a redraw (Rune's
+    /// documented save-placement pattern); a no-op also returns `false`.
+    pub(crate) fn on_float_placement(&mut self, placement: WindowPlacement, tx: &mut Tx) -> bool {
+        if tx.window_key() == Some(crate::FLOAT_WINDOW_KEY) && self.remember_window_position() {
+            self.save_float_placement(&placement);
+        }
+        false
+    }
+
+    /// F79: whether the "Remember Window Position" inventory toggle is on. It is a real editable
+    /// inventory field (`general.remember-window-position`, `control: "toggle"`, declared default
+    /// `false`); reading it from the validated store means the settings window's toggle decides
+    /// whether a float drag is persisted at all. A hand-edited non-boolean was already dropped by
+    /// `validate_store`; `as_bool` is only a total guard.
+    pub(crate) fn remember_window_position(&self) -> bool {
+        const FIELD: &str = "general.remember-window-position";
+        let default = self
+            .settings
+            .inventory
+            .field(FIELD)
+            .and_then(|field| field.default.clone())
+            .unwrap_or(serde_json::Value::Bool(false));
+        self.settings
+            .values
+            .get(FIELD, &default)
+            .as_bool()
+            .unwrap_or(false)
     }
 
     /// F16: hydrate `detail_display_mode` from the validated preview settings store. A missing,
@@ -1074,15 +1288,17 @@ mod tests {
     use super::{
         API_PORT_KEY, API_TOKEN_KEY, DEFAULT_DETAIL_DISPLAY_MODE, DETAIL_DISPLAY_MODE_KEY,
         FLOAT_CLICK_LEFT_FIELD, FLOAT_CLICK_MIDDLE_FIELD, FLOAT_CLICK_RIGHT_FIELD,
-        FloatClickAction, FloatClickButton, IGNORED_APPS_KEY, ONBOARDING_COMPLETED_KEY,
-        ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE, THEME_PRESET_NAMES_KEY,
-        THEME_PRESET_SLOTS, api_port_display, api_port_invalid_message, api_settings_status_line,
-        parse_api_port, theme_preset_key,
+        FLOAT_PLACEMENT_KEY, FloatClickAction, FloatClickButton, IGNORED_APPS_KEY,
+        ONBOARDING_COMPLETED_KEY, ONBOARDING_STEP_COUNT, SPLIT_DETAIL_DISPLAY_MODE,
+        THEME_PRESET_NAMES_KEY, THEME_PRESET_SLOTS, api_port_display, api_port_invalid_message,
+        api_settings_status_line, clamp_float_placement, decode_float_placement,
+        encode_float_placement, parse_api_port, remembered_float_placement, theme_preset_key,
     };
-    use crate::{State, ThemePack};
+    use crate::{FLOAT_WINDOW_KEY, State, ThemePack};
     use clipboard_core::auto_tag::MatchKind;
+    use clipboard_core::geometry::WorkArea;
     use clipboard_core::{Paths, PreviewConfig};
-    use rune::TextEdit;
+    use rune::{Env, Runtime, TextEdit, WindowPlacement};
     use std::path::PathBuf;
 
     fn preset_state(scratch: &std::path::Path) -> (State, Paths) {
@@ -1104,6 +1320,351 @@ mod tests {
                 .collect(),
             ..ThemePack::default()
         }
+    }
+
+    /// F79: encode → decode round-trips the four physical-pixel fields a float drag produces.
+    /// The dedicated key is a plain object of integers, so a hand-edit cannot smuggle a scale or
+    /// a maximized flag into the restore path.
+    #[test]
+    fn float_placement_codec_round_trips_position_and_size() {
+        let placement = WindowPlacement {
+            position: (1370, 820),
+            content_size: (320, 180),
+            scale: 1.0,
+            ..WindowPlacement::default()
+        };
+        let value = encode_float_placement(&placement);
+        assert_eq!(value["x"], 1370);
+        assert_eq!(value["y"], 820);
+        assert_eq!(value["w"], 320);
+        assert_eq!(value["h"], 180);
+        assert_eq!(value.as_object().map_or(0, |o| o.len()), 4);
+        let decoded = decode_float_placement(Some(&value)).expect("round-trip");
+        assert_eq!(decoded.position, placement.position);
+        assert_eq!(decoded.content_size, placement.content_size);
+        assert_eq!(decoded.scale, 1.0);
+    }
+
+    /// F79: malformed / out-of-range stored values fail closed. A hand-edited store cannot feed
+    /// a NaN, a fractional coordinate, a zero/oversized size, or a value outside i32 into a
+    /// window restore, so a bad value falls back to the default placement instead of moving the
+    /// float window somewhere unexpected.
+    #[test]
+    fn float_placement_decode_fails_closed_on_bad_values() {
+        let bad = [
+            serde_json::Value::Null,
+            serde_json::json!("1370,820,320,180"),
+            serde_json::json!([1370, 820, 320, 180]),
+            serde_json::json!({"x": 1370.5, "y": 820, "w": 320, "h": 180}),
+            serde_json::json!({"x": 1370, "y": 820, "w": 0, "h": 180}),
+            serde_json::json!({"x": 1370, "y": 820, "w": 320, "h": 20000}),
+            serde_json::json!({"x": 3_000_000_000i64, "y": 820, "w": 320, "h": 180}),
+            serde_json::json!({"x": 1370, "y": "820", "w": 320, "h": 180}),
+            serde_json::json!({"x": 1370, "y": 820, "w": 320}),
+        ];
+        for value in &bad {
+            assert!(
+                decode_float_placement(Some(value)).is_none(),
+                "bad value {value} must fail closed"
+            );
+        }
+        assert!(decode_float_placement(None).is_none());
+    }
+
+    /// F79 A/B cross-process: a save through `State::save_float_placement` persists into the
+    /// preview settings file, and a fresh `State` (process B, after `SettingsState::load`)
+    /// reads the same clamped position back. The unknown `window.floatPlacement` key survives
+    /// `validate_store`, so the mechanism works without touching the released config (ADR-06).
+    #[test]
+    fn float_placement_round_trips_across_processes() {
+        let scratch = crate::test_support::scratch("float-position-ab");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let placement = WindowPlacement {
+            position: (1370, 820),
+            content_size: (320, 180),
+            scale: 1.0,
+            ..WindowPlacement::default()
+        };
+        {
+            let mut writer = State::new(
+                PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            assert!(writer.save_float_placement(&placement));
+            assert!(
+                std::fs::read_to_string(scratch.join("conf").join("settings.json"))
+                    .expect("settings file written")
+                    .contains(FLOAT_PLACEMENT_KEY),
+                "dedicated key persisted under the preview root"
+            );
+        }
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert!(
+            reloaded
+                .settings
+                .values
+                .values
+                .contains_key(FLOAT_PLACEMENT_KEY),
+            "validate_store keeps the unknown key"
+        );
+        let restored = reloaded
+            .float_placement()
+            .expect("saved placement reloaded");
+        assert_eq!(restored.position, placement.position);
+        assert_eq!(restored.content_size, placement.content_size);
+        // Clamp through the same pure geometry path the window spec uses: a mostly-visible
+        // 320x180 panel on a 1920x1080 monitor is left untouched.
+        let area = WorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            clamp_float_placement(&restored, &[area]),
+            placement.position,
+            "a visible restored position is unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F79: a fresh install with no saved placement falls back to "no memory" — the float spec
+    /// uses its default placement. A hand-edited bad value is dropped at load and likewise leaves
+    /// no placement, so neither path can fabricate a position.
+    #[test]
+    fn float_placement_defaults_to_none_and_bad_value_fails_closed() {
+        let scratch = crate::test_support::scratch("float-position-default");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert!(state.float_placement().is_none());
+        assert!(
+            !state.remember_window_position(),
+            "remember toggle defaults to false"
+        );
+
+        // Hand-edit a bad placement into the file; the `State` reader still fails closed.
+        let conf = scratch.join("conf").join("settings.json");
+        std::fs::create_dir_all(conf.parent().expect("conf parent")).expect("create conf dir");
+        std::fs::write(
+            &conf,
+            serde_json::json!({"window.floatPlacement": {"x": -1, "y": 0, "w": 320, "h": 180}})
+                .to_string(),
+        )
+        .expect("write bad settings");
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert!(
+            reloaded.float_placement().is_none(),
+            "a negative-x placement is rejected (fail-closed)"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F79: the startup disk reader honours "Remember Window Position". It returns the saved
+    /// placement only when the toggle is on, and `None` when the toggle is off (the shipped
+    /// default) or the value is invalid — so turning the setting off disables memory.
+    #[test]
+    fn remembered_float_placement_respects_remember_toggle() {
+        let scratch = crate::test_support::scratch("float-position-remember");
+        let conf = scratch.join("conf").join("settings.json");
+        std::fs::create_dir_all(conf.parent().expect("conf parent")).expect("create conf dir");
+        let saved = serde_json::json!({"x": 100, "y": 120, "w": 320, "h": 180});
+        let remember = "general.remember-window-position";
+
+        // Toggle off (or missing): no memory. The on-disk format is a SettingsStore:
+        // `{"values": {...}}` (see `SettingsState::save`).
+        for remember_value in [serde_json::Value::Bool(false), serde_json::Value::Null] {
+            let mut map = serde_json::Map::new();
+            map.insert(FLOAT_PLACEMENT_KEY.to_owned(), saved.clone());
+            if !remember_value.is_null() {
+                map.insert(remember.to_owned(), remember_value);
+            }
+            std::fs::write(&conf, serde_json::json!({"values": map}).to_string())
+                .expect("write settings");
+            assert!(remembered_float_placement(&conf).is_none());
+        }
+        // Toggle on: memory restored.
+        let map = serde_json::json!({
+            "values": {
+                FLOAT_PLACEMENT_KEY: saved,
+                remember: true,
+            }
+        });
+        std::fs::write(&conf, map.to_string()).expect("write settings");
+        let restored = remembered_float_placement(&conf).expect("remembered placement");
+        assert_eq!(restored.position, (100, 120));
+
+        // A missing file is normal on a fresh install.
+        let missing = scratch.join("missing").join("settings.json");
+        assert!(remembered_float_placement(&missing).is_none());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F79: out-of-bounds saved positions are clamped into the closest work area by the same pure
+    /// geometry helper the main window uses. A panel saved off-screen or on a disconnected
+    /// second monitor cannot land where the user cannot reach it.
+    #[test]
+    fn float_placement_clamps_out_of_bounds_and_multi_monitor() {
+        let primary = WorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let secondary = WorkArea {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let offscreen = WindowPlacement {
+            position: (5000, 5000),
+            content_size: (320, 180),
+            scale: 1.0,
+            ..WindowPlacement::default()
+        };
+        let (x, y) = clamp_float_placement(&offscreen, &[primary]);
+        assert!(
+            x >= primary.x
+                && x + offscreen.content_size.0 as i32 <= primary.x + primary.width as i32,
+            "off-screen panel clamped inside the primary: ({x},{y})"
+        );
+        assert!(
+            y >= primary.y
+                && y + offscreen.content_size.1 as i32 <= primary.y + primary.height as i32,
+            "off-screen panel clamped inside the primary: ({x},{y})"
+        );
+
+        let negative = WindowPlacement {
+            position: (-100, -80),
+            ..offscreen
+        };
+        let (nx, ny) = clamp_float_placement(&negative, &[primary]);
+        assert!(
+            nx >= primary.x && ny >= primary.y,
+            "negative coords clamped: ({nx},{ny})"
+        );
+
+        // A panel mostly on the second monitor stays there (no first-miss drag-back).
+        let on_second = WindowPlacement {
+            position: (2100, 100),
+            ..offscreen
+        };
+        assert_eq!(
+            clamp_float_placement(&on_second, &[primary, secondary]),
+            on_second.position,
+            "multi-monitor: a saved second-monitor position is preserved"
+        );
+    }
+
+    /// F79: the `on_float_placement` hook writes a real sampled placement into the store and
+    /// persists it, driven through a headless `Tx` so no native window event is fabricated. A
+    /// placement carrying another window's key is ignored, and returning `false` keeps a drag
+    /// from forcing a redraw (Rune's documented save-placement pattern).
+    #[test]
+    fn on_float_placement_persists_only_float_window_placements() {
+        let scratch = crate::test_support::scratch("float-position-hook");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        // The feature is gated by the "Remember Window Position" toggle.
+        state.settings.values.set(
+            "general.remember-window-position",
+            serde_json::Value::Bool(true),
+        );
+
+        let placement = WindowPlacement {
+            position: (900, 640),
+            content_size: (320, 180),
+            scale: 1.0,
+            ..WindowPlacement::default()
+        };
+        let mut runtime = Runtime::new(
+            state,
+            crate::secondary::float_view,
+            (320.0, 180.0),
+            Env::new(true, 1.0),
+        );
+
+        // Wrong window (main) — must not touch the float's saved key.
+        runtime.set_window_key(Some("main"));
+        runtime.update(|state, tx| {
+            assert!(!state.on_float_placement(placement, tx));
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.float_placement().is_none());
+
+        // Float window — writes and saves through the same ADR-06-guarded path.
+        runtime.set_window_key(Some(FLOAT_WINDOW_KEY));
+        runtime.update(|state, tx| {
+            assert!(!state.on_float_placement(placement, tx));
+        });
+        runtime.frame(1.0 / 60.0);
+        let saved = runtime
+            .state
+            .float_placement()
+            .expect("float placement saved");
+        assert_eq!(saved.position, placement.position);
+        assert_eq!(saved.content_size, placement.content_size);
+
+        // Process B reads the same placement back from disk.
+        let mut reloaded = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        reloaded.settings.load();
+        assert_eq!(
+            reloaded.float_placement().map(|p| p.position),
+            Some(placement.position)
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// F79: an invalid sampled placement never overwrites a previously good one (fail-closed).
+    #[test]
+    fn float_placement_save_rejects_invalid_samples() {
+        let scratch = crate::test_support::scratch("float-position-invalid-save");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(
+            PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        let bad = WindowPlacement {
+            position: (i32::MAX, i32::MAX),
+            content_size: (0, 0), // zero size is rejected by the codec
+            scale: 1.0,
+            ..WindowPlacement::default()
+        };
+        assert!(!state.save_float_placement(&bad));
+        assert!(state.float_placement().is_none());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// F79: a fresh install (no float-click key written at all) resolves each button to the

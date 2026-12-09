@@ -44,6 +44,12 @@ use rune::{AppHandle, Image, ImageCache, TextEdit, Waker};
 /// Reverse-DNS identifier for the preview build (ADR-06).
 const APP_ID: &str = "com.clipboard.desktop.rune";
 
+/// F79: window key of the float secondary window. Shared by `app::setup` (spec construction) and
+/// `app::settings_state` (`on_placement` guard) so a placement sampled for another window can
+/// never overwrite the float's persisted position. Mirrors the literal `"float"` used by
+/// `build_secondary_windows` and by the tray shortcuts.
+pub(crate) const FLOAT_WINDOW_KEY: &str = "float";
+
 const DEFAULT_WIDTH: f32 = 730.0;
 const DEFAULT_HEIGHT: f32 = 700.0;
 const MIN_WIDTH: f32 = 730.0;

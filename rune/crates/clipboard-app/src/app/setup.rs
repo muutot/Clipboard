@@ -13,14 +13,16 @@ use clipboard_core::logging::{Level, Logger};
 use clipboard_core::{Paths, PreviewConfig};
 use rune::{
     App, AppSpec, CloseResponse, DoublePress, SharedWindowSpec, ShortcutModifier, WindowBackdrop,
-    WindowOptions,
+    WindowOptions, WindowPlacement,
 };
 
 use crate::app::input::{
     make_tray, on_global_double_tap, on_key, on_key_capture, on_show_shortcut, poll,
 };
+use crate::app::settings_state::clamp_float_placement;
 use crate::{
-    APP_ID, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, State, api, cli, secondary, view,
+    APP_ID, DEFAULT_HEIGHT, DEFAULT_WIDTH, FLOAT_WINDOW_KEY, MIN_HEIGHT, MIN_WIDTH, State, api,
+    cli, secondary, view,
 };
 
 /// F77: platform layer for the `general.launch-at-startup` preference. Re-exported here so the
@@ -315,7 +317,11 @@ pub fn run() {
             .on_close_request(|_, _| CloseResponse::Close);
     }
 
-    let (settings_window, float_window) = build_secondary_windows(&mut app, headless);
+    let (settings_window, float_window) = build_secondary_windows(
+        &mut app,
+        headless,
+        &paths.data_root().join("conf/settings.json"),
+    );
 
     let mut state = State::new(
         config.clone(),
@@ -416,6 +422,7 @@ pub fn run() {
 fn build_secondary_windows(
     app: &mut App<State>,
     headless: bool,
+    settings_path: &std::path::Path,
 ) -> (rune::WindowHandle, rune::WindowHandle) {
     let settings = SharedWindowSpec::new(
         "settings",
@@ -437,7 +444,7 @@ fn build_secondary_windows(
     let settings_window = app.shared_window(settings);
 
     let float_panel = SharedWindowSpec::new(
-        "float",
+        FLOAT_WINDOW_KEY,
         "Clipboard — Quick",
         (320.0, 180.0),
         secondary::float_view,
@@ -452,6 +459,37 @@ fn build_secondary_windows(
         min_size: Some((240.0, 120.0)),
         ..WindowOptions::default()
     });
+    let float_panel = if headless {
+        // Headless tooling uses virtual desktops and never produces native placement events; a
+        // restored physical position would be meaningless there. Keep the default placement.
+        float_panel
+    } else if let Some(saved) =
+        crate::app::settings_state::remembered_float_placement(settings_path)
+    {
+        // Clamp to the current work areas before restoring, so a window saved on a monitor that
+        // was since disconnected cannot land off-screen (M4/multi-monitor rule). The size is kept
+        // from the saved placement; `window_placement` restores physical pixels on Windows/X11.
+        let areas: Vec<clipboard_core::geometry::WorkArea> = rune::displays()
+            .iter()
+            .map(|display| clipboard_core::geometry::WorkArea {
+                x: display.position.0,
+                y: display.position.1,
+                width: display.size.0,
+                height: display.size.1,
+            })
+            .collect();
+        let (x, y) = clamp_float_placement(&saved, &areas);
+        float_panel.window_placement(WindowPlacement {
+            position: (x, y),
+            ..saved
+        })
+    } else {
+        float_panel
+    };
+    // Persist a real drag when "Remember Window Position" is enabled. The handler is registered
+    // on this shared window only, and `on_float_placement` re-checks `Tx::window_key()` so a
+    // placement from the main/settings windows cannot overwrite the float's saved position.
+    let float_panel = float_panel.on_placement(State::on_float_placement);
     let float_window = app.shared_window(float_panel);
 
     (settings_window, float_window)
