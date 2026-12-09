@@ -13,15 +13,16 @@
 //! path still consumes `palette::Palette`, so these items are exercised by unit tests until the
 //! view switches over. Keep the allow scoped to this module rather than the whole crate.
 //!
-//! Contract-parity note (2026-12-07): of the nine `NumberTokens` fields, four
-//! (`font_size_base`, `font_size_tiny`, `font_size_small`, `radius_panel`) are defined but not
-//! consumed by the Rune render path. They are kept for contract parity with `src/app.css`:
-//! removing them would drop the documented CSS-variable contract and break theme-pack
-//! compatibility. No synthetic render consumption is added for them. Real bindings cover
-//! `font_size_secondary`, `font_size_card_title`, `font_size_card_preview`, `density` and
-//! `font_size_search` (which drives `view::search::search_input_style`). `radius_panel` remains
-//! unconsumed: its candidate surfaces are hardcoded 7pt corners in four separate widgets, so
-//! wiring only one would desynchronise them, and the render files are outside this change's scope.
+//! Contract-parity note (2026-12-09): of the nine `NumberTokens` fields, three
+//! (`font_size_base`, `font_size_tiny`, `radius_panel`) are defined but not consumed by the Rune
+//! render path. They are kept for contract parity with `src/app.css`: removing them would drop
+//! the documented CSS-variable contract and break theme-pack compatibility. No synthetic render
+//! consumption is added for them. Real bindings cover `font_size_secondary`,
+//! `font_size_card_title`, `font_size_card_preview`, `density`, `font_size_search` (which drives
+//! `view::search::search_input_style`) and `font_size_small` (which drives the "History" section
+//! heading in `view::list::history_list`, matching `HistoryList.svelte:230`). `radius_panel`
+//! remains unconsumed: its candidate surfaces are hardcoded 7pt corners in four separate widgets,
+//! so wiring only one would desynchronise them, and that falls under F69 rather than F50.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -232,8 +233,9 @@ pub struct NumberTokens {
     pub font_size_tiny: f32,
     pub font_size_card_title: f32,
     pub font_size_card_preview: f32,
-    /// Defined but not consumed by the Rune render path as of 2026-12-06; kept for contract
-    /// parity with `src/app.css` (`--font-size-small`).
+    /// "Small text" size in points. Drives the `History` section heading in
+    /// `view::list::history_list`; the 12.0 default matches `src/app.css`
+    /// `--font-size-small: calc(--font-size-secondary + 1px)` (11 + 1).
     pub font_size_small: f32,
     /// Extra padding multiplier applied to cards/rows; 1.0 is the released default.
     pub density: f32,
@@ -492,6 +494,46 @@ mod tests {
             Err(TokenError::InvalidNumber(_))
         ));
         assert_eq!(applied.font_size_search, 24.0);
+    }
+
+    #[test]
+    fn font_size_small_default_matches_app_css_secondary_plus_one() {
+        // src/app.css: `--font-size-small: calc(var(--font-size-secondary, 11px) + 1px)`.
+        // An uncustomised pack must keep the released 11 + 1 = 12pt heading text.
+        assert_eq!(NumberTokens::default().font_size_small, 12.0);
+    }
+
+    #[test]
+    fn number_tokens_applies_font_size_small_and_round_trips_through_a_pack() {
+        let mut numbers = NumberTokens::default();
+        let mut overrides = BTreeMap::new();
+        overrides.insert("font-size-small".to_owned(), 15.0);
+        numbers.apply(&overrides).expect("apply");
+        assert_eq!(numbers.font_size_small, 15.0);
+        assert_eq!(
+            numbers.font_size_secondary, 11.0,
+            "unrelated token unchanged"
+        );
+
+        let pack = ThemePack {
+            name: "small".into(),
+            colors: BTreeMap::new(),
+            numbers: overrides,
+        };
+        let json = serde_json::to_string(&pack).expect("serialize");
+        let loaded: ThemePack = serde_json::from_str(&json).expect("deserialize");
+        let mut applied = NumberTokens::default();
+        applied.apply(&loaded.numbers).expect("apply loaded pack");
+        assert_eq!(applied.font_size_small, 15.0);
+
+        // Same finite/positive gate as every other number token: a bad value never overwrites.
+        let mut bad = BTreeMap::new();
+        bad.insert("font-size-small".to_owned(), 0.0);
+        assert!(matches!(
+            applied.apply(&bad),
+            Err(TokenError::InvalidNumber(_))
+        ));
+        assert_eq!(applied.font_size_small, 15.0);
     }
 
     #[test]

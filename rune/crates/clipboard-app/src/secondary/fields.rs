@@ -932,4 +932,69 @@ mod tests {
         assert_eq!(tokens.font_size_card_title, 18.0);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+
+    /// F50: every appearance font slider id in `settings-inventory.json` maps to a real
+    /// `NumberTokens` slot through `commit_value` → `number_token_key`. A regression that leaves
+    /// one slider writing only the settings value (so the theme pack never changes) is caught
+    /// here. `font.size-small` has no slider id of its own — the USER_GUIDE "小文字" slider is
+    /// `font.tiny` → `font-size-tiny` — but `font-size-small` is accepted by
+    /// `valid_number_token` and consumed by the "History" heading; the token-level A/B for it
+    /// lives in `view/list.rs`.
+    #[test]
+    fn every_font_slider_commit_writes_its_number_token_slot() {
+        use crate::tokens::NumberTokens;
+        use clipboard_core::settings_inventory::FieldDef;
+
+        let scratch = crate::test_support::scratch("all-font-slider-tokens");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+
+        // (inventory id, apply key, expected token value)
+        let cases: [(&str, &str, f32); 6] = [
+            ("font.base", "font-size-base", 15.0),
+            ("font.secondary", "font-size-secondary", 12.0),
+            ("font.tiny", "font-size-tiny", 11.0),
+            ("font.search", "font-size-search", 21.0),
+            ("font.card-title", "font-size-cardTitle", 14.0),
+            ("font.card-preview", "font-size-cardPreview", 13.0),
+        ];
+        for (id, key, value) in cases {
+            let field = FieldDef {
+                id: id.into(),
+                label: id.into(),
+                description: String::new(),
+                control: "slider".into(),
+                options: Vec::new(),
+                default: None,
+                keywords: Vec::new(),
+                min: None,
+                max: None,
+                step: None,
+            };
+            commit_value(&mut state, &field, serde_json::json!(value));
+            assert_eq!(
+                state.settings.theme_pack.numbers.get(key),
+                Some(&value),
+                "{id} must write its NumberTokens apply key"
+            );
+        }
+        // Apply the whole map once: every slider wrote a real slot, so all six fields must change
+        // from their defaults (not stay pinned while only the settings value moves).
+        let mut tokens = NumberTokens::default();
+        tokens
+            .apply(&state.settings.theme_pack.numbers)
+            .expect("apply number tokens");
+        assert_eq!(tokens.font_size_base, 15.0);
+        assert_eq!(tokens.font_size_secondary, 12.0);
+        assert_eq!(tokens.font_size_tiny, 11.0);
+        assert_eq!(tokens.font_size_search, 21.0);
+        assert_eq!(tokens.font_size_card_title, 14.0);
+        assert_eq!(tokens.font_size_card_preview, 13.0);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }

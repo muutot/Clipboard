@@ -225,6 +225,14 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
     // together, so scrolling stays O(visible rows) and the 10k/16ms budget is untouched.
     let tokens = number_tokens(state);
     let row_h = virtual_row_height(tokens.density);
+    // F50: the released `HistoryList.svelte` paints its `.section-heading` (the "History" label
+    // and its trailing count) with `font-size: var(--font-size-small)`. Drive both from the same
+    // `NumberTokens::font_size_small` token the appearance "小文字" slider writes, instead of
+    // the pinned `SECTION`/`LABEL` constants. `sized()` keeps each constant's weight/family and
+    // pins the line box to the 18pt heading band so a large token cannot push the count out of
+    // the header. These are plain (non-virtual) rows, so this cannot disturb row height.
+    let heading_font = sized(type_::SECTION, tokens.font_size_small, 18.0);
+    let heading_count_font = sized(type_::LABEL, tokens.font_size_small, 18.0);
     col()
         .key("m1-list-wrap")
         .grow(1.0)
@@ -240,7 +248,7 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
                 .child(
                     text("History")
                         .key("m1-list-title")
-                        .font(type_::SECTION)
+                        .font(heading_font)
                         .color(palette.text_secondary),
                 )
                 .child(el().key("m1-list-heading-spacer").grow(1.0))
@@ -252,7 +260,7 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
                         format!("{} {}", count, state.t("storage.pageSizeUnit"))
                     })
                     .key("m1-list-count")
-                    .font(type_::LABEL)
+                    .font(heading_count_font)
                     .color(palette.text_faint)
                     .truncate(),
                 ),
@@ -740,7 +748,115 @@ mod tests {
         row_text_line, row_type_badge, row_type_badge_color, tag_chip_popup_menu,
     };
     use crate::State;
-    use rune::{El, PopupEntry};
+    use rune::{El, Env, PopupEntry, Runtime};
+
+    /// F50: frame the real main window headlessly, set `font-size-small` through the same
+    /// `State::set_number_token` path the appearance sliders use, then reload into a **fresh**
+    /// `State` before rendering — the settings-window → main-window process boundary that the
+    /// `font-search-token-main-730x700` / `font-search-restored-main-730x700` snapshot A/B crosses.
+    /// Read the resolved `textStyle.size` of the "History" heading (`m1-list-title`) and its count
+    /// (`m1-list-count`): a token write must survive persistence and change a real, user-visible
+    /// main-window text node, not just a struct field in the writer process.
+    fn heading_style_after_small_token(
+        value: f32,
+        width: f32,
+    ) -> (f32, f32, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("small-token-heading");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): the slider writes the token, which persists the store.
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer
+                .set_number_token("font-size-small", value)
+                .expect("font-size-small is a valid number token");
+        }
+        // Process B (main window): a fresh State loads the persisted token before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        state.load_number_tokens();
+        assert_eq!(
+            state.settings.theme_pack.numbers.get("font-size-small"),
+            Some(&value),
+            "token survived the settings-store round trip into the fresh window"
+        );
+        state.rows = vec![clipboard_core::history::HistoryRow {
+            id: "small-token-row".into(),
+            kind: "text".into(),
+            title: "Small token".into(),
+            preview: "heading probe".into(),
+            source_app: "fixture".into(),
+            is_favorite: false,
+            created_at_ms: 0,
+            last_used_at_ms: 0,
+            size_bytes: 0,
+            tags: Vec::new(),
+        }];
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let size = |key: &str| -> f32 {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} must mount in the main window"))
+                .text_style
+                .as_ref()
+                .unwrap_or_else(|| panic!("{key} must be a text element"))
+                .size
+        };
+        let result = (size("m1-list-title"), size("m1-list-count"), elements);
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    }
+
+    #[test]
+    fn small_font_token_drives_heading_text_style_a_b() {
+        // A/B: 18pt then 12pt — the two snapshots must differ and follow the token verbatim.
+        let (title_a, count_a, _) = heading_style_after_small_token(18.0, crate::DEFAULT_WIDTH);
+        let (title_b, count_b, _) = heading_style_after_small_token(12.0, crate::DEFAULT_WIDTH);
+        assert_eq!(title_a, 18.0, "token drives the visible 'History' heading");
+        assert_eq!(count_a, 18.0, "token drives the heading count too");
+        assert_eq!(title_b, 12.0, "restored token restores the heading");
+        assert_eq!(count_b, 12.0);
+        assert_ne!(title_a, title_b, "the two A/B snapshots must differ");
+    }
+
+    #[test]
+    fn small_font_heading_stays_inside_520_and_730() {
+        // A large "小文字" token must not push the heading or count past the window edge. Both
+        // keys keep their stable geometry (18pt band, min_w(0), truncate) at both breakpoints.
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (_, _, elements) = heading_style_after_small_token(18.0, width);
+            for key in ["m1-list-title", "m1-list-count", "m1-list-heading"] {
+                let found = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must mount at {width}pt"));
+                assert!(
+                    found.rect[0] >= -0.5 && found.rect[0] + found.rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found.rect
+                );
+            }
+        }
+    }
 
     #[test]
     fn row_tag_chip_keys_are_stable_and_capped_at_three() {
