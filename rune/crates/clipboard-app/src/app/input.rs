@@ -332,6 +332,47 @@ fn track_modifier_tap(modifier: Modifier, pressed: bool, inferred: bool, now: In
     })
 }
 
+/// F34: mark the currently-held bare modifier press as *interrupted* because another key was
+/// pressed while it was held. A chord key (`Ctrl+C`, `Alt+V`, …) is never a bare tap, so releasing
+/// the modifier after one must not record a clean tap for the double-tap matcher.
+///
+/// Shared by two dispatch points:
+/// - [`on_modifier_double_tap`]'s non-modifier arm, for keys that reach `App::on_key`;
+/// - [`on_key_capture`], which sees every non-modifier key *before* Rune's focused text field can
+///   consume it. A focused editor takes edit chords (`Ctrl+C/V/A/X/Z/Y`, `keys.rs:85-139`) and
+///   returns `Handled` before `app.on_key` (`keys.rs:148`), so the window-level tracker would
+///   otherwise never see the chord key and would record a clean tap — a following Ctrl press inside
+///   300 ms then fired a phantom window toggle. Rune's OS-global double-press hook cancels the
+///   chord itself (`shortcuts/double_tap.rs`), so only this window-level path needed the seam.
+///
+/// Kept as a pure tracker mutation (no `State`, no `Tx`) so it is testable headlessly with the
+/// chord key never entering `on_key`.
+fn interrupt_double_tap_on_key() {
+    DOUBLE_TAP.with(|slot| {
+        let mut tracker = slot.borrow_mut();
+        if tracker.armed.is_some() {
+            tracker.interrupted = true;
+        }
+        // Any other key between two taps cancels the pending sequence, whether it reached
+        // `on_key` or was consumed by a focused field. Keep the original `on_key` arm's exact
+        // behaviour here so the two dispatch points cannot disagree.
+        tracker.ctrl_tap = None;
+        tracker.alt_tap = None;
+    });
+}
+
+/// F34 capture-phase observer: sees every non-modifier key before a focused text field consumes
+/// it, so an edit chord always interrupts the pending bare-modifier tap. Returns `false`
+/// unconditionally — the key continues through Rune's normal routing untouched; this hook only
+/// observes. Modifier keys are skipped: they are handled by [`on_modifier_double_tap`] via
+/// `route_modifier`, which bypasses `on_key_capture` entirely (`runtime/input/keys.rs:13`).
+pub(crate) fn on_key_capture(_state: &mut State, event: &KeyEvent, _tx: &mut rune::Tx) -> bool {
+    if !matches!(event.key, Key::Modifier { .. }) {
+        interrupt_double_tap_on_key();
+    }
+    false
+}
+
 /// Call from `on_key` for every key event: modifier presses/releases drive the F34 double-tap
 /// tracker; every other key while a modifier is held interrupts the pending bare tap. Returns
 /// `true` only when a double tap completes (the caller still decides whether to consume the
@@ -354,14 +395,7 @@ pub(crate) fn on_modifier_double_tap(
         // the 'c' of Ctrl+C, or ordinary typing). The release's `cancel_modifier_sequence`
         // (`keyboard/matcher.rs:108-110`) drops the pending tap in that case; do the same here
         // so only a *bare* Ctrl/Alt press→release→press can toggle.
-        _ => DOUBLE_TAP.with(|slot| {
-            let mut tracker = slot.borrow_mut();
-            if tracker.armed.is_some() {
-                tracker.interrupted = true;
-            }
-            tracker.ctrl_tap = None;
-            tracker.alt_tap = None;
-        }),
+        _ => interrupt_double_tap_on_key(),
     }
     false
 }
@@ -1737,6 +1771,57 @@ mod tests {
             Modifier::ControlLeft,
             base + Duration::from_millis(150)
         ));
+    }
+
+    /// Regression: a chord consumed by a focused text field reaches `on_key_capture` but never
+    /// reaches `on_key` (`runtime/input/keys.rs:108-139` returns `Handled` before :148). The first
+    /// Ctrl press must therefore not become a clean tap, so a second Ctrl press inside 300 ms does
+    /// NOT toggle the window. This is the real-dispatch scenario the old hand-set-`interrupted`
+    /// UT missed; it also pins that the capture observer itself never claims the chord.
+    #[test]
+    fn f34_focused_text_chord_consumed_before_on_key_does_not_fire() {
+        let scratch = test_support::scratch("f34-chord-consumed");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        let mut state = State::new(PreviewConfig::default(), String::new(), scratch, &paths);
+        let mut tx = rune::Tx::default();
+        reset_double_tap();
+        reset_toggle_dedupe();
+
+        let ctrl_down = KeyEvent::from(Key::Modifier {
+            modifier: Modifier::ControlLeft,
+            pressed: true,
+        });
+        // Modifier presses bypass `on_key_capture` (keys.rs:13) and go straight to `on_key`.
+        assert!(!on_key(&mut state, &ctrl_down, &mut tx));
+        assert!(!on_key_capture(&mut state, &ctrl_down, &mut tx));
+
+        // The 'c' of Ctrl+C arrives. A focused text field consumes it, so it is offered only to
+        // the capture-phase observer and never to `on_key`. The observer must not claim it.
+        let chord = KeyEvent::from(Key::Text("c".into()));
+        assert!(!on_key_capture(&mut state, &chord, &mut tx));
+        // Deliberately do NOT call on_key(&chord) — that is the bug's dispatch path.
+
+        // Ctrl release: because the chord interrupted the sequence, this is not a clean tap.
+        let ctrl_up = KeyEvent::from(Key::Modifier {
+            modifier: Modifier::ControlLeft,
+            pressed: false,
+        });
+        assert!(!on_key(&mut state, &ctrl_up, &mut tx));
+
+        // A second Ctrl press 100 ms later must NOT fire the toggle.
+        let second = KeyEvent::from(Key::Modifier {
+            modifier: Modifier::ControlLeft,
+            pressed: true,
+        });
+        assert!(
+            !on_key(&mut state, &second, &mut tx),
+            "consumed chord must break the bare-tap pair"
+        );
+        DOUBLE_TAP.with(|slot| {
+            let tracker = slot.borrow();
+            assert_eq!(tracker.armed, Some(Modifier::ControlLeft));
+            assert!(!tracker.fired, "no phantom double tap fired");
+        });
     }
 
     /// A release Rune inferred from focus loss (Alt+Tab) must not arm a phantom tap.

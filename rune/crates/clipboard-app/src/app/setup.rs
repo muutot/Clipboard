@@ -16,7 +16,9 @@ use rune::{
     WindowOptions,
 };
 
-use crate::app::input::{make_tray, on_global_double_tap, on_key, on_show_shortcut, poll};
+use crate::app::input::{
+    make_tray, on_global_double_tap, on_key, on_key_capture, on_show_shortcut, poll,
+};
 use crate::{
     APP_ID, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH, State, api, cli, secondary, view,
 };
@@ -241,6 +243,10 @@ pub fn run() {
     // never sees the presses/releases and F34 stays missing. Chord matching is unaffected —
     // Rune's built-in shortcut handling ignores such events.
     let mut app = App::new(spec)
+        // F34: see every non-modifier key in the capture phase, before a focused text field can
+        // consume an edit chord and keep it from `on_key`, so Ctrl+C/V/A/X/Z/Y always interrupts
+        // the pending bare-modifier tap (the observer returns false and changes no dispatch).
+        .on_key_capture(on_key_capture)
         .modifier_keys()
         .global_shortcut_named(
             &accelerator,
