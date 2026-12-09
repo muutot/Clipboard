@@ -35,7 +35,7 @@ latest authoritative structural evidence is **ROUND15** (`agent-434`, 2026-12-09
 warnings / zero horizontal overflow / zero duplicate-key violations, and one tooling release build
 (exe covers the final tree). Its verdict is **PASS**, no product FAIL.
 
-**Current tree HEAD is `7a1aba6a` (short `7a1aba6a`, 190 commits on
+**Current tree HEAD is `9bdff570` (short `9bdff570`, 217 commits on
 the rune-relative baseline `v1.8.6..HEAD`).** ROUND15 was executed at HEAD `872afa8e`; the three
 commits after it (`9288ef91` path-namespaced file-payload write API, `28307b50` fullscreen drag pan
 
@@ -80,7 +80,7 @@ Results, latest first:
   invariant scan with zero warnings / zero horizontal overflow / zero duplicate-key violations.
   Verdict **PASS**, no product FAIL. Not human-visual or real-device proof. Evidence:
   `rune/target/unified-style-check/out/ROUND15_REPORT.md`.
-- **Current tree HEAD `9ef6f14d` (190 commits, 749 tests = app 399 + core 349 + bench 1)**: three
+- **Current tree HEAD `9bdff570` (217 commits, 814 tests = app 455 + core 358 + bench 1)**: two code-quality refactors (info.rs/chrome.rs split, zero behaviour change) plus 64 rounds of Rune feature work
   commits after ROUND15 (`9288ef91` path-namespaced file-payload write API, `28307b50` fullscreen
   drag pan + export kind filters, `9ef6f14d` docs) add 12 UTs; no new full round has run against this
   HEAD, so ROUND15 remains the authoritative structural verdict and 734 is the current test count.
