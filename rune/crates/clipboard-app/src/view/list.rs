@@ -4,6 +4,8 @@
 //! `TYPE_ICON_*` statics live here; `ROW_HEIGHT_BASE` is the shared estimate anchor.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use rune::tok::type_;
 use rune::{
@@ -12,6 +14,7 @@ use rune::{
 };
 
 use crate::State;
+use crate::app::settings_state::{preview_line_count, row_height_for_lines};
 use crate::palette::Palette;
 
 use clipboard_core::content::{ContentType, detect_contact_kind, detect_date_or_currency};
@@ -219,12 +222,118 @@ fn classify_rich_text(text: &str) -> RichType {
     }
 }
 
+/// F69 (round 105 / block 2): the signature of the per-row known-height cache. Every field is
+/// read in O(1) from `State`/tokens on the render path; none depends on scroll offset or
+/// selection, so panning and clicking never invalidate the cache (A′ guardrail 3).
+///
+/// `rows_len`/`first_id`/`last_id` are a cheap O(1) *generation proxy* for `State.rows`: the app has
+/// no rows-counter field, and adding one would mean touching `main.rs` (out of this block's scope).
+/// A reorder/query change that keeps the same endpoints reuses the cache; Rune carries known heights
+/// by id across rekeys and prefers a mounted row's measured height, so stale offscreen known values
+/// cannot shift a visible card. The remaining fields are every input the pure height mapping reads:
+/// the applied query, the max-lines setting, secondary-text visibility, and the density-derived
+/// `row_h`/`line_h` bit patterns (the "font token" the mapping depends on — `sized()` pins each
+/// card font's line box to `line_h`, so no other number token enters the height arithmetic).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct RowHeightSignature {
+    rows_len: usize,
+    first_id: Option<String>,
+    last_id: Option<String>,
+    query: String,
+    max_lines: usize,
+    secondary_visible: bool,
+    row_h_bits: u32,
+    line_h_bits: u32,
+}
+
+impl RowHeightSignature {
+    fn capture(state: &State, row_h: f32, line_h: f32) -> Self {
+        Self {
+            rows_len: state.rows.len(),
+            first_id: state.rows.first().map(|row| row.id.clone()),
+            last_id: state.rows.last().map(|row| row.id.clone()),
+            query: state.search.text.clone(),
+            max_lines: state.max_text_lines(),
+            secondary_visible: state.show_secondary_text(),
+            row_h_bits: row_h.to_bits(),
+            line_h_bits: line_h.to_bits(),
+        }
+    }
+}
+
+/// F69 (round 105 / block 2): O(rows) result of the pure height mapping, cached across frames so
+/// the `virtual_row_heights` callback can stay O(1). `recomputes` is a test-only counter used by the
+/// signature hit/invalidate UTs; it is incremented exactly once per signature change.
+struct RowHeightCache {
+    signature: Option<RowHeightSignature>,
+    heights: Rc<[f32]>,
+    recomputes: u64,
+}
+
+impl Default for RowHeightCache {
+    fn default() -> Self {
+        Self {
+            signature: None,
+            heights: Rc::from(Vec::new()),
+            recomputes: 0,
+        }
+    }
+}
+
+thread_local! {
+    /// View-local cache (no `State` field, so `main.rs` stays untouched). Built during the view
+    /// pass; the `virtual_row_heights` callback captures an `Rc` clone of `heights`, so the commit
+    /// pass never borrows this cell or allocates — it reads one `f32` by index.
+    static ROW_HEIGHT_CACHE: RefCell<RowHeightCache> = RefCell::new(RowHeightCache::default());
+}
+
+/// Returns the cached per-row known heights for the current signature. On a miss (first frame or
+/// any signature field changed) the O(rows) mapping runs once; on a hit it returns a clone of the
+/// cached `Rc<[f32]>` — two atomic refcount ops, no text measuring, no lock, no allocation of the
+/// height data. The callback installed on the list captures this `Rc`, so the hot callback is a
+/// single bounds-checked slice read.
+fn row_heights_for(state: &State, row_h: f32, line_h: f32) -> Rc<[f32]> {
+    let signature = RowHeightSignature::capture(state, row_h, line_h);
+    ROW_HEIGHT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.signature.as_ref() == Some(&signature) {
+            return Rc::clone(&cache.heights);
+        }
+        // A′: one O(rows) pass through the block-1 pure functions. No `measure_lines`, no shaping,
+        // no font metrics — `text_len` is a cheap deterministic line-count estimate. Base height is
+        // the list's uniform `row_h` so a 1-line row keeps today's exact extent (zero regression).
+        let secondary_visible = signature.secondary_visible;
+        let max_lines = signature.max_lines;
+        let heights: Vec<f32> = state
+            .rows
+            .iter()
+            .map(|row| {
+                let lines =
+                    preview_line_count(max_lines, secondary_visible, row.preview.chars().count());
+                row_height_for_lines(lines, row_h, line_h)
+            })
+            .collect();
+        let heights: Rc<[f32]> = Rc::from(heights);
+        cache.signature = Some(signature);
+        cache.heights = Rc::clone(&heights);
+        cache.recomputes += 1;
+        heights
+    })
+}
+
 pub(super) fn history_list(state: &State, palette: Palette) -> El {
     let count = state.rows.len();
     // One height for the whole virtual list: density changes the estimate and every row's box
     // together, so scrolling stays O(visible rows) and the 10k/16ms budget is untouched.
     let tokens = number_tokens(state);
     let row_h = virtual_row_height(tokens.density);
+    let line_h = row_line_height(row_h);
+    // F69 (round 105 / block 2): build (or reuse) the per-row known-height cache before mounting
+    // the virtual list, then move an `Rc` clone into the callback. The callback itself only reads
+    // `heights[index]` — no measure/shape/alloc/lock — and returns `Option<f32>` so an out-of-range
+    // index falls back to Rune's uniform estimate. This block lands the cache layer only; the row
+    // card's `.h(row_h - 6)` and the preview's single-line `.truncate()` stay unchanged for block 3.
+    let known_heights = row_heights_for(state, row_h, line_h);
     // F69 (card-gap): the released card paints `margin-bottom: var(--cg)` (`ClipboardCard.svelte:820`),
     // driven by the `layout.card-gap` slider (inventory default 2pt, range 0..=20). The Rune list
     // mounted no inter-row gap at all. Read the same persisted inventory field the settings window
@@ -343,7 +452,10 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
                                     .map_or_else(|| "".into(), |row| row.id.as_str().into())
                             },
                             move |state: &State, index| history_row(state, index, palette, row_h),
-                        ),
+                        )
+                        .virtual_row_heights(move |_state: &State, index| {
+                            known_heights.get(index).copied()
+                        }),
                 )
         })
 }
@@ -802,15 +914,17 @@ pub(super) fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RICH_GOLD, RICH_GRAY, RICH_GREEN, RICH_PINK, RICH_RED, ROW_TAG_CHIP_LIMIT, RichType,
-        TYPE_ICON_CODE, TYPE_ICON_COLOR, TYPE_ICON_CURRENCY, TYPE_ICON_DATE, TYPE_ICON_EMAIL,
-        TYPE_ICON_FILE, TYPE_ICON_IMAGE, TYPE_ICON_LINK, TYPE_ICON_MARKDOWN, TYPE_ICON_PHONE,
-        TYPE_ICON_TEXT, TagChipMenuAction, classify_rich_text, display_source,
-        parse_tag_chip_menu_id, resolve_row_type, row_meta_source_text, row_tag_chip_key,
-        row_text_line, row_type_badge, row_type_badge_color, tag_chip_popup_menu,
+        RICH_GOLD, RICH_GRAY, RICH_GREEN, RICH_PINK, RICH_RED, ROW_HEIGHT_CACHE,
+        ROW_TAG_CHIP_LIMIT, RichType, TYPE_ICON_CODE, TYPE_ICON_COLOR, TYPE_ICON_CURRENCY,
+        TYPE_ICON_DATE, TYPE_ICON_EMAIL, TYPE_ICON_FILE, TYPE_ICON_IMAGE, TYPE_ICON_LINK,
+        TYPE_ICON_MARKDOWN, TYPE_ICON_PHONE, TYPE_ICON_TEXT, TagChipMenuAction, classify_rich_text,
+        display_source, parse_tag_chip_menu_id, resolve_row_type, row_heights_for, row_line_height,
+        row_meta_source_text, row_tag_chip_key, row_text_line, row_type_badge,
+        row_type_badge_color, tag_chip_popup_menu, virtual_row_height,
     };
     use crate::State;
     use rune::{El, Env, PopupEntry, Runtime};
+    use std::rc::Rc;
 
     /// F50: frame the real main window headlessly, set `font-size-small` through the same
     /// `State::set_number_token` path the appearance sliders use, then reload into a **fresh**
@@ -2057,5 +2171,214 @@ mod tests {
         ));
         assert!(matches!(row_text_line("a\nb"), std::borrow::Cow::Owned(_)));
         assert_eq!(row_text_line("a  b"), "a b", "double spaces collapse too");
+    }
+
+    /// F69 (round 105 / block 2): the 10k/16ms M1 budget must still hold with the
+    /// `virtual_row_heights` cache mounted and `general.max-text-lines` set to 1 / 5 / 12 — the
+    /// three extremes of the inventory range. The 480-char preview makes `preview_line_count`
+    /// land exactly on `max_lines` (480/40 = 12 → clamped), so each variant really drives a
+    /// different per-row known height instead of all collapsing to one line. Same 3 warm-up + 7
+    /// samples + fastest-of-7 methodology as `app::history::assert_10k_frame_budget_with_numbers`.
+    fn assert_10k_frame_budget_with_max_lines(value: usize) {
+        use std::time::Instant;
+
+        use rune::{Env, Runtime};
+
+        let scratch = crate::test_support::scratch("10k-max-text-lines");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.values.set(
+            crate::app::settings_state::MAX_TEXT_LINES_FIELD,
+            serde_json::json!(value),
+        );
+        assert_eq!(
+            state.max_text_lines(),
+            value,
+            "the reader honours the persisted max-lines value"
+        );
+        let preview = "x".repeat(480);
+        state.rows = (0..10_000)
+            .map(|index| clipboard_core::history::HistoryRow {
+                id: format!("row-{index}"),
+                kind: "text".into(),
+                title: format!("Item {index}"),
+                preview: preview.clone(),
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: index as i64,
+                last_used_at_ms: index as i64,
+                size_bytes: 48,
+                tags: Vec::new(),
+            })
+            .collect();
+
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (crate::DEFAULT_WIDTH, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let fastest = (0..7)
+            .map(|_| {
+                let started = Instant::now();
+                runtime.frame(1.0 / 60.0);
+                started.elapsed()
+            })
+            .min()
+            .expect("at least one sample");
+
+        assert!(
+            fastest.as_millis() < 16,
+            "max-text-lines={value}: fastest of 7 sampled 10,000-row frames took {fastest:?}; \
+             the M1 budget is 16 ms"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget_with_max_text_lines_one() {
+        assert_10k_frame_budget_with_max_lines(1);
+    }
+
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget_with_max_text_lines_five() {
+        assert_10k_frame_budget_with_max_lines(5);
+    }
+
+    #[test]
+    fn ten_thousand_rows_stay_within_a_frame_budget_with_max_text_lines_twelve() {
+        assert_10k_frame_budget_with_max_lines(12);
+    }
+
+    /// Builds a small mixed-length fixture and returns it together with the two height inputs the
+    /// render path derives (`row_h` / `line_h` from `virtual_row_height` / `row_line_height`).
+    fn cached_height_fixture() -> (crate::State, f32, f32) {
+        let mut state = crate::State::placeholder_init();
+        state.rows = [0usize, 1, 2, 3]
+            .into_iter()
+            .map(|i| clipboard_core::history::HistoryRow {
+                id: format!("cache-row-{i}"),
+                kind: "text".into(),
+                title: format!("Row {i}"),
+                preview: if i == 0 {
+                    String::new()
+                } else {
+                    "x".repeat(40 * i)
+                },
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: i as i64,
+                last_used_at_ms: i as i64,
+                size_bytes: 0,
+                tags: Vec::new(),
+            })
+            .collect();
+        let row_h = virtual_row_height(1.0);
+        let line_h = row_line_height(row_h);
+        (state, row_h, line_h)
+    }
+
+    /// F69 (round 105 / block 2): the O(rows) mapping runs exactly once per signature change. A
+    /// second call with an identical signature reuses the same `Rc` (no recompute); changing
+    /// `max_lines`, the query, or the row-height tokens each invalidates exactly once. Selection
+    /// and scroll-like state are *not* part of the signature and must never invalidate (guardrail 3).
+    #[test]
+    fn virtual_row_height_cache_hits_and_invalidates_on_signature_fields() {
+        use super::RowHeightCache;
+        use crate::app::settings_state::MAX_TEXT_LINES_FIELD;
+
+        let (mut state, row_h, line_h) = cached_height_fixture();
+        ROW_HEIGHT_CACHE.with(|cell| *cell.borrow_mut() = RowHeightCache::default());
+
+        let first = row_heights_for(&state, row_h, line_h);
+        let after_first = ROW_HEIGHT_CACHE.with(|cell| cell.borrow().recomputes);
+        assert_eq!(after_first, 1, "first call populates the cache");
+
+        let second = row_heights_for(&state, row_h, line_h);
+        assert_eq!(
+            ROW_HEIGHT_CACHE.with(|cell| cell.borrow().recomputes),
+            after_first,
+            "identical signature must not recompute"
+        );
+        assert!(Rc::ptr_eq(&first, &second), "hit returns the same Rc");
+
+        // Selection is deliberately absent from the signature.
+        state.selected = Some(2);
+        let third = row_heights_for(&state, row_h, line_h);
+        assert_eq!(
+            ROW_HEIGHT_CACHE.with(|cell| cell.borrow().recomputes),
+            after_first,
+            "selection change must not invalidate the cache"
+        );
+        assert!(Rc::ptr_eq(&first, &third));
+
+        // max_lines change → one recompute.
+        state.settings.values.set(
+            MAX_TEXT_LINES_FIELD,
+            serde_json::json!(state.max_text_lines() + 1),
+        );
+        let fourth = row_heights_for(&state, row_h, line_h);
+        assert_eq!(
+            ROW_HEIGHT_CACHE.with(|cell| cell.borrow().recomputes),
+            after_first + 1,
+            "max_lines change invalidates exactly once"
+        );
+        assert!(!Rc::ptr_eq(&first, &fourth));
+
+        // Query change → one recompute.
+        state.search.text = "needle".into();
+        let fifth = row_heights_for(&state, row_h, line_h);
+        assert_eq!(
+            ROW_HEIGHT_CACHE.with(|cell| cell.borrow().recomputes),
+            after_first + 2,
+            "query change invalidates exactly once"
+        );
+        assert!(!Rc::ptr_eq(&fourth, &fifth));
+
+        // Row-height token change (density → row_h/line_h bits) → one recompute.
+        let tall_row_h = virtual_row_height(1.5);
+        let tall_line_h = row_line_height(tall_row_h);
+        let sixth = row_heights_for(&state, tall_row_h, tall_line_h);
+        assert_eq!(
+            ROW_HEIGHT_CACHE.with(|cell| cell.borrow().recomputes),
+            after_first + 3,
+            "row-height token change invalidates exactly once"
+        );
+        assert!(!Rc::ptr_eq(&fifth, &sixth));
+    }
+
+    /// F69 (round 105 / block 2): the value returned by the `virtual_row_heights` callback is
+    /// bit-for-bit stable for the same rows. Any drift would make Rune's `new_h != old_h`, which
+    /// invalidates the row's measured height and forces a full rekey + up-to-8-pass retry — the
+    /// exact failure mode guardrail 2 forbids. This drives the same `Rc` slice the installed
+    /// callback reads, twice, and compares `f32::to_bits`.
+    #[test]
+    fn virtual_row_height_callback_is_bit_stable_across_repeated_reads() {
+        let (state, row_h, line_h) = cached_height_fixture();
+        let heights = row_heights_for(&state, row_h, line_h);
+        assert_eq!(heights.len(), state.rows.len());
+
+        // Mirrors the callback installed by `history_list`: one bounds-checked slice read.
+        let read = |index: usize| -> Option<f32> { heights.get(index).copied() };
+        for index in 0..state.rows.len() {
+            let a = read(index).expect("in-range index has a known height");
+            let b = read(index).expect("in-range index has a known height");
+            assert_eq!(a.to_bits(), b.to_bits(), "row {index} height drifted");
+        }
+        // A second build from the same rows (signature hit) returns the same bit patterns.
+        let again = row_heights_for(&state, row_h, line_h);
+        for (a, b) in heights.iter().zip(again.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        // Out-of-range indices fall back to Rune's estimate via `None`.
+        assert_eq!(read(state.rows.len()), None);
     }
 }
