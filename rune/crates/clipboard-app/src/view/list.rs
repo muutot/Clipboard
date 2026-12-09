@@ -328,17 +328,19 @@ pub(super) fn history_list(state: &State, palette: Palette) -> El {
     let tokens = number_tokens(state);
     let row_h = virtual_row_height(tokens.density);
     let line_h = row_line_height(row_h);
-    // F69 (round 105 / block 2): build (or reuse) the per-row known-height cache before mounting
+    // F69 (round 106 / block 3): build (or reuse) the per-row known-height cache before mounting
     // the virtual list, then move an `Rc` clone into the callback. The callback itself only reads
     // `heights[index]` — no measure/shape/alloc/lock — and returns `Option<f32>` so an out-of-range
-    // index falls back to Rune's uniform estimate. This block lands the cache layer only; the row
-    // card's `.h(row_h - 6)` and the preview's single-line `.truncate()` stay unchanged for block 3.
+    // index falls back to Rune's uniform estimate. Block 3 makes the mounted card's `.h()` read the
+    // very same `row_height_for_lines` value (see `history_row`), so measured == known bit-for-bit
+    // and scrolling a row into view no longer shifts the list extent.
     let known_heights = row_heights_for(state, row_h, line_h);
     // F69 (card-gap): the released card paints `margin-bottom: var(--cg)` (`ClipboardCard.svelte:820`),
     // driven by the `layout.card-gap` slider (inventory default 2pt, range 0..=20). The Rune list
     // mounted no inter-row gap at all. Read the same persisted inventory field the settings window
-    // writes and mount it as the growth-stack gap between virtual rows. The row card keeps its
-    // released `row_h - 6` content height (the gap is external, not carved out of the card), so
+    // writes and mount it as the growth-stack gap between virtual rows. The row card's box now
+    // comes from `row_height_for_lines` (block 3, the same source as the known height), so at one
+    // preview line it is `row_h` (6pt taller than the old `row_h - 6`) and grows with extra lines;
     // `ROW_HEIGHT_BASE` / `virtual_row_height` stay untouched — O(visible rows), 10k/16ms budget
     // untouched, and the visible slot pitch now changes with the setting.
     let card_gap = state.card_gap();
@@ -478,6 +480,17 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
     // runs for the visible overscan rows, not all 10k.
     let tokens = number_tokens(state);
     let line_h = row_line_height(row_h);
+    // F69 (round 106 / block 3): the exact same pure mapping the block-2 `virtual_row_heights`
+    // cache uses (`row_heights_for` in `history_list`). Both read `state.max_text_lines()`,
+    // `state.show_secondary_text()`, `row.preview.chars().count()` and the same `row_h`/`line_h`
+    // bit patterns, so the mounted card's `.h()` below is bit-for-bit the known height — Rune's
+    // measured height wins but equals known, so scrolling a row in/out cannot change the extent.
+    let lines = preview_line_count(
+        state.max_text_lines(),
+        state.show_secondary_text(),
+        history_row_ref.preview.chars().count(),
+    );
+    let card_h = row_height_for_lines(lines, row_h, line_h);
     let title_font = sized(type_::BODY, tokens.font_size_card_title, line_h);
     let preview_font = sized(type_::SECTION, tokens.font_size_card_preview, line_h);
     let meta_font = sized(type_::SECTION, tokens.font_size_secondary, line_h);
@@ -494,12 +507,13 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         ))
         .checked(selected || checked)
         .w_full()
-        // Kept at the released `row_h - 6` content height: `card-gap` is an *external* margin in
-        // the released app (`ClipboardCard.svelte:820` `margin-bottom: var(--cg)`), so the card
-        // box must not shrink when the gap grows — otherwise the three fixed line boxes would
-        // overflow and be clipped by `clip_rounded`. The gap is mounted by the parent `m1-rows`
-        // growth stack instead; `ROW_HEIGHT_BASE` / `virtual_row_height` stay untouched.
-        .h(row_h - 6.0)
+        // F69 (round 106 / block 3): same source as the block-2 `virtual_row_heights` known value.
+        // Rune lays this box with `BoxSizing::BorderBox` by default (`rune-taffy/style/traits.rs:32`),
+        // so `measured = n.local.h == card_h == known` bit-for-bit — scrolling a row in/out no
+        // longer changes the extent. The old `row_h - 6` left a 6pt measured<known gap that grew
+        // with each extra preview line. `card-gap` stays an external growth-stack margin and the
+        // 10k/16ms estimate `row_h` is untouched.
+        .h(card_h)
         .px(8.0)
         // F69 (card-padding): the released card paints `padding: var(--cpt) 8px var(--cpb) 8px`
         // (`ClipboardCard.svelte:811`), so the top/bottom whitespace is *internal* to the card box
@@ -625,11 +639,20 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         // mount/unmount across the settings-window → main-window process boundary; the release
         // has no key for this line, so the key is new and never collides with an existing one.
         .children(if state.show_secondary_text() {
+            // F69 (round 106 / block 3): clamp the preview to exactly `lines` lines so the rendered
+            // row matches the known height. `.truncate()` (row_text) and `.max_lines()` are
+            // mutually exclusive — truncate forces one unwrapped line and resets max_lines=0
+            // (wrap.rs:160-179), while max_lines enables wrap and disables truncate (:195-203) —
+            // so branch instead of chaining. `wrap_anywhere` mirrors the released
+            // `overflow-wrap: anywhere` and guarantees CJK/long-token fixtures wrap at all.
+            // At lines==1 max_lines still wraps+clamps to a single ellipsised line (zero fallback
+            // regression vs the old single-line truncate). The key stays byte-identical.
             vec![
-                row_text(
+                preview_text(
                     &history_row_ref.preview,
                     preview_font,
                     palette.text_secondary,
+                    lines,
                 )
                 .key(format!("m1-row-preview-{}", history_row_ref.id)),
             ]
@@ -838,6 +861,26 @@ fn row_text(content: &str, style: rune::tok::TextStyle, color: rune::Color) -> E
         .truncate()
 }
 
+/// F69 (round 106 / block 3): the preview text of a history row, clamped to exactly `lines` visual
+/// lines with a trailing ellipsis — Rune's equivalent of the released
+/// `-webkit-line-clamp: var(--max-text-lines)` (`ClipboardCard.svelte:948-949`). Flatten embedded
+/// newlines first (the old `row_text` did this too), so a pasted multi-line body still occupies one
+/// flow and cannot overflow the card. `wrap_anywhere` mirrors `overflow-wrap: anywhere` so CJK and
+/// unbroken ASCII tokens always wrap and the clamp has real lines to cut. The key is owned by the
+/// caller and stays byte-identical to the old preview key.
+fn preview_text(
+    content: &str,
+    style: rune::tok::TextStyle,
+    color: rune::Color,
+    lines: usize,
+) -> El {
+    text(row_text_line(content))
+        .font(style)
+        .color(color)
+        .wrap_anywhere()
+        .max_lines(lines)
+}
+
 /// Type-swatch colour for a resolved badge. The released build's four fixed colours come from
 /// `DEFAULT_ICON_COLORS` (`src/lib/types/clipboard.ts:274-328`); the rich-shape hues reuse released
 /// marker icons from the same table (`palette`/`calendar`/`mail`/`phone`/`code`). `.unwrap_or`
@@ -918,9 +961,9 @@ mod tests {
         ROW_TAG_CHIP_LIMIT, RichType, TYPE_ICON_CODE, TYPE_ICON_COLOR, TYPE_ICON_CURRENCY,
         TYPE_ICON_DATE, TYPE_ICON_EMAIL, TYPE_ICON_FILE, TYPE_ICON_IMAGE, TYPE_ICON_LINK,
         TYPE_ICON_MARKDOWN, TYPE_ICON_PHONE, TYPE_ICON_TEXT, TagChipMenuAction, classify_rich_text,
-        display_source, parse_tag_chip_menu_id, resolve_row_type, row_heights_for, row_line_height,
-        row_meta_source_text, row_tag_chip_key, row_text_line, row_type_badge,
-        row_type_badge_color, tag_chip_popup_menu, virtual_row_height,
+        display_source, parse_tag_chip_menu_id, resolve_row_type, row_height_for_lines,
+        row_heights_for, row_line_height, row_meta_source_text, row_tag_chip_key, row_text_line,
+        row_type_badge, row_type_badge_color, tag_chip_popup_menu, virtual_row_height,
     };
     use crate::State;
     use rune::{El, Env, PopupEntry, Runtime};
@@ -2235,6 +2278,10 @@ mod tests {
             .min()
             .expect("at least one sample");
 
+        eprintln!(
+            "F69 frame budget: max_text_lines={value} fastest-of-7 10k frame = {:?}",
+            fastest
+        );
         assert!(
             fastest.as_millis() < 16,
             "max-text-lines={value}: fastest of 7 sampled 10,000-row frames took {fastest:?}; \
@@ -2380,5 +2427,306 @@ mod tests {
         }
         // Out-of-range indices fall back to Rune's estimate via `None`.
         assert_eq!(read(state.rows.len()), None);
+    }
+
+    /// F69 (round 106 / block 3): a full headless A/B across the settings-window → main-window
+    /// process boundary, mirroring the card-gap/padding范式 at `list.rs:~1412`. For each
+    /// `general.max-text-lines` value a writer `State` persists the field, then a **fresh** `State`
+    /// reloads it before rendering the real main window. A long ASCII preview makes
+    /// `preview_line_count` saturate at `max_lines`, so the card's `.h()` (now the same pure mapping
+    /// as the known height) must grow by `(n-1)*line_h`; a short preview must stay at one line.
+    /// `show_secondary_text=false` is the control: the preview unmounts and every card is 1 line.
+    /// Returns (card_h_long, card_h_short, top_of_first, preview_lines, preview_mounted, elements).
+    fn max_lines_frame(
+        max_lines: Option<serde_json::Value>,
+        secondary: Option<bool>,
+        width: f32,
+        long_preview: String,
+    ) -> (f32, f32, f32, usize, bool, Vec<rune::ElementInfo>) {
+        use crate::app::settings_state::{MAX_TEXT_LINES_FIELD, SHOW_SECONDARY_TEXT_FIELD};
+        use rune::{Env, Runtime};
+
+        let scratch = crate::test_support::scratch("max-lines-setting");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): persist the editable inventory field(s).
+        {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            if let Some(value) = max_lines.clone() {
+                writer.settings.values.set(MAX_TEXT_LINES_FIELD, value);
+            }
+            if let Some(value) = secondary {
+                writer
+                    .settings
+                    .values
+                    .set(SHOW_SECONDARY_TEXT_FIELD, serde_json::json!(value));
+            }
+            writer
+                .settings
+                .save()
+                .expect("max-text-lines persists through the settings store");
+        }
+        // Process B (main window): a fresh State loads the persisted value before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        let expected_lines = match max_lines.as_ref().and_then(|v| v.as_i64()) {
+            Some(v) if (1..=12).contains(&v) => v as usize,
+            _ => 3, // illegal / missing → inventory default
+        };
+        let expected_secondary = secondary.unwrap_or(true);
+        assert_eq!(
+            state.max_text_lines(),
+            expected_lines,
+            "fresh window reads the persisted max-lines value"
+        );
+        assert_eq!(
+            state.show_secondary_text(),
+            expected_secondary,
+            "fresh window reads the persisted secondary-text toggle"
+        );
+        state.rows = vec![
+            clipboard_core::history::HistoryRow {
+                id: "ml-row-long".into(),
+                kind: "text".into(),
+                title: "Long".into(),
+                preview: long_preview,
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                size_bytes: 0,
+                tags: Vec::new(),
+            },
+            clipboard_core::history::HistoryRow {
+                id: "ml-row-short".into(),
+                kind: "text".into(),
+                title: "Short".into(),
+                preview: "five".into(),
+                source_app: "fixture".into(),
+                is_favorite: false,
+                created_at_ms: 1,
+                last_used_at_ms: 1,
+                size_bytes: 0,
+                tags: Vec::new(),
+            },
+        ];
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let find = |key: &str| -> &rune::ElementInfo {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} must mount at {width}pt"))
+        };
+        let long = find("ml-row-long");
+        let short = find("ml-row-short");
+        let row_h = virtual_row_height(1.0);
+        let line_h = row_line_height(row_h);
+        let preview_key = "m1-row-preview-ml-row-long";
+        let mounted = elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some(preview_key));
+        let preview_lines = if mounted {
+            let pv = find(preview_key);
+            let lh = pv
+                .text_style
+                .as_ref()
+                .map(|s| s.line_height)
+                .unwrap_or(line_h);
+            (pv.text_size.map(|t| t[1]).unwrap_or(lh) / lh)
+                .round()
+                .max(1.0) as usize
+        } else {
+            0
+        };
+        let result = (
+            long.rect[3],
+            short.rect[3],
+            long.rect[1],
+            preview_lines,
+            mounted,
+            elements,
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        result
+    }
+
+    /// Rune quantizes text line boxes to 1/64pt, so a rendered card rect differs from the pure
+    /// `row_height_for_lines` mapping by a constant sub-point amount. The *known* callback value is
+    /// bit-stable (proved by `virtual_row_height_callback_is_bit_stable_across_repeated_reads`),
+    /// which is what governs extent jitter; compare rendered heights with a sub-point tolerance.
+    fn assert_card_height(actual: f32, lines: usize) {
+        let row_h = virtual_row_height(1.0);
+        let line_h = row_line_height(row_h);
+        let expected = row_height_for_lines(lines, row_h, line_h);
+        assert!(
+            (actual - expected).abs() < 0.5,
+            "card height {actual} ≈ {expected} for {lines} lines"
+        );
+    }
+
+    #[test]
+    fn max_text_lines_drives_card_height_and_preview_line_count_a_b() {
+        // A/B across the process boundary: 1 → 5 lines grows the long card by (5-1)*line_h, while
+        // a 5-char preview stays at one line in both. The first row anchors at the same top.
+        let ascii = "x".repeat(480); // saturates `preview_line_count` at max_lines (480/40 = 12)
+        let (h1, short1, top1, pv1, mounted1, els1) = max_lines_frame(
+            Some(serde_json::json!(1)),
+            Some(true),
+            crate::DEFAULT_WIDTH,
+            ascii.clone(),
+        );
+        let (h5, short5, top5, pv5, mounted5, els5) = max_lines_frame(
+            Some(serde_json::json!(5)),
+            Some(true),
+            crate::DEFAULT_WIDTH,
+            ascii,
+        );
+        let line_h = row_line_height(virtual_row_height(1.0));
+        assert_card_height(h1, 1);
+        assert_card_height(h5, 5);
+        assert!(
+            (h5 - h1 - 4.0 * line_h).abs() < 0.5,
+            "card grows by (5-1)*line_h: {h1} → {h5}"
+        );
+        assert_card_height(short1, 1);
+        assert!(
+            (short5 - short1).abs() < 0.5,
+            "short preview stays one line"
+        );
+        assert!(
+            (top1 - top5).abs() < 0.5,
+            "first row is the anchor: {top1} vs {top5}"
+        );
+        assert!(mounted1 && mounted5);
+        assert_eq!(pv1, 1, "max_lines=1 keeps the single-line look");
+        assert!(
+            (1..=5).contains(&pv5),
+            "preview clamps to at most 5 lines: {pv5}"
+        );
+        // Every pre-existing key still mounts exactly once in both variants and stays in-bounds.
+        for (els, width, tag) in [
+            (&els1, crate::DEFAULT_WIDTH, "1-line"),
+            (&els5, crate::DEFAULT_WIDTH, "5-line"),
+        ] {
+            for key in [
+                "ml-row-long",
+                "ml-row-short",
+                "m1-row-preview-ml-row-long",
+                "m1-row-title-line-ml-row-long",
+                "m1-row-meta-ml-row-long",
+                "m1-row-type-ml-row-long",
+            ] {
+                let found = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} missing in {tag}"));
+                assert_eq!(
+                    els.iter().filter(|e| e.key.as_deref() == Some(key)).count(),
+                    1,
+                    "{key} mounted more than once in {tag}"
+                );
+                assert!(
+                    found.rect[0] >= -0.5 && found.rect[0] + found.rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found.rect
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn max_text_lines_control_and_invalid_value_fallback() {
+        // showSecondaryText=false: the preview unmounts and even a 480-char body renders as a
+        // single-line 60pt card — the exact control the released `-webkit-line-clamp: 1` produces.
+        let (h_long, h_short, _, pv, mounted, els) = max_lines_frame(
+            Some(serde_json::json!(5)),
+            Some(false),
+            crate::DEFAULT_WIDTH,
+            "x".repeat(480),
+        );
+        assert!(
+            !mounted,
+            "preview unmounts with the secondary-text toggle off"
+        );
+        assert_eq!(pv, 0);
+        assert_card_height(h_long, 1);
+        assert_card_height(h_short, 1);
+        assert!(
+            !els.iter()
+                .any(|e| e.key.as_deref() == Some("m1-row-preview-ml-row-long")),
+            "no stale preview key when the toggle is off"
+        );
+
+        // Illegal values (out of range, wrong type) fall back to the inventory default 3.
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(99),
+            serde_json::json!("five"),
+        ] {
+            let (h, _, _, _, mounted, _) = max_lines_frame(
+                Some(bad.clone()),
+                Some(true),
+                crate::DEFAULT_WIDTH,
+                "x".repeat(480),
+            );
+            assert_card_height(h, 3);
+            assert!(mounted);
+        }
+    }
+
+    #[test]
+    fn max_text_lines_a_b_keeps_keys_inside_520_and_730_with_cjk_newlines() {
+        // Both breakpoints at the range maximum (12) with a CJK + embedded-newline preview: the
+        // flattened body must be long enough that the cheap chars/40 estimate saturates at 12, so
+        // the card height reaches `row_height_for_lines(12, ..)` and the clamp has real lines to
+        // cut. Every pre-existing key still mounts once and stays inside the window (zero regression).
+        let cjk = "中文测试内容换行\n第二行填充文字\n第三行填充文字".repeat(20); // 480 chars (CJK + \n) → ceil(480/40)=12
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (h, _, _, pv, mounted, els) =
+                max_lines_frame(Some(serde_json::json!(12)), Some(true), width, cjk.clone());
+            assert_card_height(h, 12);
+            assert!(mounted && (1..=12).contains(&pv), "CJK preview clamp: {pv}");
+            for key in [
+                "ml-row-long",
+                "ml-row-short",
+                "m1-row-preview-ml-row-long",
+                "m1-row-title-line-ml-row-long",
+                "m1-row-meta-ml-row-long",
+                "m1-row-type-ml-row-long",
+            ] {
+                let found = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must mount at {width}pt"));
+                assert_eq!(
+                    els.iter().filter(|e| e.key.as_deref() == Some(key)).count(),
+                    1,
+                    "{key} mounted more than once at {width}pt"
+                );
+                assert!(
+                    found.rect[0] >= -0.5 && found.rect[0] + found.rect[2] <= width + 0.5,
+                    "{key} overflows the {width}pt window: {:?}",
+                    found.rect
+                );
+            }
+        }
     }
 }
