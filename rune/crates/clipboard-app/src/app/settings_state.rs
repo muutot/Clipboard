@@ -51,6 +51,52 @@ pub(crate) const MAX_TEXT_LINES_FIELD: &str = "general.max-text-lines";
 pub(crate) const CARD_PADDING_TOP_FIELD: &str = "layout.card-padding-top";
 pub(crate) const CARD_PADDING_BOTTOM_FIELD: &str = "layout.card-padding-bottom";
 
+/// F79+: the inventory field id for "Group Tab Style" (`settings-inventory.json:172-181`,
+/// `control: "select"`, declared default `iconText`, options `iconText`/`iconOnly`/`textOnly`).
+/// This is a real editable inventory field: the settings window writes it under its own id through
+/// `secondary::fields::commit_value`, and `SettingsInventory::validate_store` keeps it because a
+/// select accepts one of the declared option strings. Reading it straight from the validated store
+/// needs no State snapshot field and no `app::setup` wiring. Consumed by the filter toolbar so the
+/// seven tabs can show icon+text, icon only, or text only — mirroring the released
+/// `Toolbar.svelte:127-136` gate on `$generalSettings.groupDisplayMode`.
+pub(crate) const GROUP_DISPLAY_MODE_FIELD: &str = "general.group-display-mode";
+
+/// F79+: how the filter/group tabs render, mirroring the released `groupDisplayMode` option strings
+/// byte-for-byte. A typed enum keeps the render branch from falling through to a show-both default
+/// when a stored value is unknown; the reader fails closed to [`Self::IconText`] (the inventory
+/// default), the same zero-regression shape as `FloatClickAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupDisplayMode {
+    IconText,
+    IconOnly,
+    TextOnly,
+}
+
+impl GroupDisplayMode {
+    /// Parses one inventory option string. `None` for anything unknown; the reader then falls back
+    /// to `iconText` (the shipped default), so a hand-edited store cannot hide both icon and text.
+    fn from_option(value: &str) -> Option<Self> {
+        match value {
+            "iconText" => Some(Self::IconText),
+            "iconOnly" => Some(Self::IconOnly),
+            "textOnly" => Some(Self::TextOnly),
+            _ => None,
+        }
+    }
+
+    /// Whether the tab glyph is shown. Released `Toolbar.svelte:127` renders the icon unless the
+    /// mode is `textOnly`.
+    pub(crate) fn shows_icon(self) -> bool {
+        self != Self::TextOnly
+    }
+
+    /// Whether the tab caption is shown. Released `Toolbar.svelte:134` renders the text unless the
+    /// mode is `iconOnly`.
+    pub(crate) fn shows_text(self) -> bool {
+        self != Self::IconOnly
+    }
+}
+
 /// F79 (float-panel click actions): the three editable inventory `select` fields
 /// (`rune/assets/settings-inventory.json:1663/1675/1687`). Each declares the same six options
 /// (`none`/`copy`/`copyPaste`/`favorite`/`detail`/`delete`) with left defaulting to `copy` and
@@ -277,6 +323,37 @@ impl State {
             .as_f64()
             .unwrap_or(default);
         gap as f32
+    }
+
+    /// F79+: how the filter/group tabs render (icon+text / icon only / text only). Reads the
+    /// editable inventory select straight from the validated settings store, falling back to the
+    /// option the inventory declares (`iconText`) when the key was never written — so a fresh
+    /// install keeps the released mixed icon+text look with zero hardcoded fallback of our own.
+    /// A hand-edited non-string or out-of-option value was already dropped by `validate_store` on
+    /// load; `from_option` is the total guard for the in-memory store and the embedded inventory,
+    /// and both fail closed to `IconText` (never a mode that hides both glyph and caption).
+    /// Called on the render path by `view::filter::filter_tab`.
+    pub(crate) fn group_display_mode(&self) -> GroupDisplayMode {
+        let default_text = self
+            .settings
+            .inventory
+            .field(GROUP_DISPLAY_MODE_FIELD)
+            .and_then(|field| field.default.clone())
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "iconText".to_owned());
+        let stored = self
+            .settings
+            .values
+            .get(
+                GROUP_DISPLAY_MODE_FIELD,
+                &serde_json::Value::String(default_text.clone()),
+            )
+            .as_str()
+            .unwrap_or(&default_text)
+            .to_owned();
+        GroupDisplayMode::from_option(&stored)
+            .or_else(|| GroupDisplayMode::from_option(&default_text))
+            .unwrap_or(GroupDisplayMode::IconText)
     }
 
     /// F69 (round 104): maximum number of secondary-text preview lines, read straight from the

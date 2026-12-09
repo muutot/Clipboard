@@ -8,6 +8,7 @@ use rune::{El, Icon, el, icon, row, text};
 
 use crate::HistoryFilterKind;
 use crate::State;
+use crate::app::settings_state::GroupDisplayMode;
 use crate::palette::Palette;
 
 use super::chrome::{
@@ -131,6 +132,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                         state.t(filter_label_key(kind)),
                         state.active_filter == kind,
                         filter_icon(kind),
+                        state.group_display_mode(),
                         palette,
                         move |s| s.set_filter(kind),
                     )
@@ -344,6 +346,7 @@ fn filter_tab(
     label: &'static str,
     active: bool,
     tab_icon: &'static Icon,
+    mode: GroupDisplayMode,
     palette: Palette,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -371,30 +374,45 @@ fn filter_tab(
         // Shrink with the strip at narrow widths; the text truncates rather than hiding the tab.
         .min_w(0.0)
         .shrink()
-        // Tauri Toolbar.svelte:127-133 draws a 16pt AppIcon left of the caption. The glyph takes
-        // the same foreground as its caption (accent on the active tab, secondary otherwise),
-        // matching the released tint rather than the per-group fixed hues in the CSS: those hues
-        // are overridden by the active/hover colour rules. Keep the glyph rigid so only the text
-        // truncates at 520px; the El key remains `m1-filter-{as_str}`.
-        .child(
-            icon(tab_icon, 16.0)
-                .color(if active {
-                    palette.accent
-                } else {
-                    palette.text_secondary
-                })
-                .shrink_by(0.0),
-        )
-        .child(
-            text(label)
-                .font(type_::LABEL)
-                .color(if active {
-                    palette.accent
-                } else {
-                    palette.text_secondary
-                })
-                .min_w(0.0)
-                .truncate(),
+        // `general.group-display-mode` (released `Toolbar.svelte:127-136`) decides which of the two
+        // children mount: icon unless `textOnly`, caption unless `iconOnly`. Both children are
+        // pre-existing Rune building blocks (`icon` / `text`) — no new overlay, popup or tooltip.
+        // The tab El itself keeps its key, role ("tab"), label, checked state and press callback in
+        // every mode, so the headless key (`m1-filter-{as_str}`) and accessibility name stay stable
+        // even when the visible caption is hidden (iconOnly): screen readers still announce the
+        // tab's label, and the Rectangle hit area is the same row the press handler lives on.
+        .children(
+            [
+                mode.shows_icon().then(|| {
+                    icon(tab_icon, 16.0)
+                        .key(format!("m1-filter-icon-{}", key_label))
+                        .color(if active {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        // Tauri Toolbar.svelte:127-133 draws a 16pt AppIcon left of the caption. The
+                        // glyph takes the same foreground as its caption (accent on the active tab,
+                        // secondary otherwise), matching the released tint rather than the per-group
+                        // fixed hues in the CSS: those hues are overridden by the active/hover rules.
+                        // Keep the glyph rigid so only the text truncates at 520px.
+                        .shrink_by(0.0)
+                }),
+                mode.shows_text().then(|| {
+                    text(label)
+                        .key(format!("m1-filter-label-{}", key_label))
+                        .font(type_::LABEL)
+                        .color(if active {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .min_w(0.0)
+                        .truncate()
+                }),
+            ]
+            .into_iter()
+            .flatten(),
         )
 }
 
@@ -402,6 +420,8 @@ fn filter_tab(
 mod tests {
     use super::{FILTERS, filter_icon, filter_label_key};
     use crate::HistoryFilterKind;
+    use crate::app::settings_state::{GROUP_DISPLAY_MODE_FIELD, GroupDisplayMode};
+    use rune::{Env, Runtime};
 
     #[test]
     fn filter_labels_use_dictionary_keys_without_changing_el_keys() {
@@ -475,6 +495,267 @@ mod tests {
             for b in icons.iter().skip(i + 1) {
                 assert_ne!(a.name, b.name, "two filter tabs share an icon name");
                 assert_ne!(a.body, b.body, "two filter tabs share an icon body");
+            }
+        }
+    }
+
+    /// Frames the real main window headlessly after writing `general.group-display-mode` through
+    /// the same validated settings store the settings window uses, then reloading into a **fresh**
+    /// `State` (the settings-window → main-window process boundary, F79 three-key pattern).
+    /// Returns the persisted mode read back from that fresh window plus the full element tree.
+    fn filter_frame_after_mode(
+        value: Option<&str>,
+        width: f32,
+    ) -> (GroupDisplayMode, Vec<rune::ElementInfo>) {
+        let scratch = crate::test_support::scratch("group-display-mode");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        // Process A (settings window): write the editable inventory select if a value was given.
+        if let Some(value) = value {
+            let mut writer = crate::State::new(
+                clipboard_core::PreviewConfig::default(),
+                String::new(),
+                scratch.clone(),
+                &paths,
+            );
+            writer.settings.values.set(
+                GROUP_DISPLAY_MODE_FIELD,
+                serde_json::Value::String(value.to_owned()),
+            );
+            writer
+                .settings
+                .save()
+                .expect("group-display-mode persists through the settings store");
+        }
+        // Process B (main window): a fresh State loads the persisted mode before rendering.
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        let mode = state.group_display_mode();
+        let mut runtime = Runtime::new(
+            state,
+            crate::view::view,
+            (width, crate::DEFAULT_HEIGHT),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let elements = runtime.elements();
+        let _ = std::fs::remove_dir_all(&scratch);
+        (mode, elements)
+    }
+
+    /// Every element whose path is inside the `m1-filter-{as_str}` tab (children carry the tab
+    /// key as a path segment). Used to assert which of icon/caption mounted in a given mode.
+    fn tab_children(
+        elements: &[rune::ElementInfo],
+        kind: HistoryFilterKind,
+    ) -> Vec<&rune::ElementInfo> {
+        let needle = format!("m1-filter-{}", kind.as_str());
+        elements
+            .iter()
+            .filter(|e| e.path.split('/').any(|seg| seg == needle))
+            .collect()
+    }
+
+    #[test]
+    fn filter_tabs_render_by_group_display_mode_across_processes() {
+        // A/B/C across the settings → main process boundary. The tab El, its key, role and label
+        // stay byte-stable in every mode; only the icon/caption children mount or unmount, exactly
+        // like released `Toolbar.svelte:127-136`.
+        // The active interface language may be EN or ZH depending on the host locale; the key is
+        // stable, so derive the expected caption from the active dictionary rather than hardcode.
+        let cases: [(HistoryFilterKind, &str); 3] = [
+            (HistoryFilterKind::All, "filter.all"),
+            (HistoryFilterKind::Favorite, "filter.favorite"),
+            (HistoryFilterKind::Recycle, "filter.deleted"),
+        ];
+        for (kind, label_key) in cases {
+            let en = crate::strings::get("en", label_key);
+            let zh = crate::strings::get("zh-CN", label_key);
+            let tab_key = format!("m1-filter-{}", kind.as_str());
+
+            // iconText (explicit): both children present — the released mixed look.
+            let (mode, elements) = filter_frame_after_mode(Some("iconText"), crate::DEFAULT_WIDTH);
+            assert_eq!(mode, GroupDisplayMode::IconText);
+            let children = tab_children(&elements, kind);
+            assert!(
+                children.iter().any(|e| e.role == "icon"),
+                "iconText: {tab_key} keeps its icon"
+            );
+            assert!(
+                children.iter().any(|e| e.role == "text"),
+                "iconText: {tab_key} keeps its caption"
+            );
+            let tab = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+                .unwrap_or_else(|| panic!("{tab_key} must mount"));
+            assert_eq!(tab.role, "tab");
+            assert!(
+                tab.label.as_deref() == Some(en) || tab.label.as_deref() == Some(zh),
+                "iconText: {tab_key} a11y name must be the localized caption"
+            );
+
+            // iconOnly: the caption text node is gone; the icon, tab key and a11y name remain.
+            let (mode, elements) = filter_frame_after_mode(Some("iconOnly"), crate::DEFAULT_WIDTH);
+            assert_eq!(mode, GroupDisplayMode::IconOnly);
+            let children = tab_children(&elements, kind);
+            assert!(
+                children.iter().any(|e| e.role == "icon"),
+                "iconOnly: {tab_key} keeps its icon"
+            );
+            assert!(
+                !children.iter().any(|e| e.role == "text"),
+                "iconOnly: {tab_key} drops its caption text node"
+            );
+            let tab = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+                .unwrap_or_else(|| panic!("{tab_key} must still mount in iconOnly"));
+            assert_eq!(tab.role, "tab", "iconOnly keeps the tab role");
+            assert!(
+                tab.label.as_deref() == Some(en) || tab.label.as_deref() == Some(zh),
+                "iconOnly keeps the accessible name even with no visible caption"
+            );
+
+            // textOnly: the icon node is gone; the caption, tab key and a11y name remain.
+            let (mode, elements) = filter_frame_after_mode(Some("textOnly"), crate::DEFAULT_WIDTH);
+            assert_eq!(mode, GroupDisplayMode::TextOnly);
+            let children = tab_children(&elements, kind);
+            assert!(
+                !children.iter().any(|e| e.role == "icon"),
+                "textOnly: {tab_key} drops its icon node"
+            );
+            assert!(
+                children.iter().any(|e| e.role == "text"),
+                "textOnly: {tab_key} keeps its caption"
+            );
+            let tab = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+                .unwrap_or_else(|| panic!("{tab_key} must still mount in textOnly"));
+            assert_eq!(tab.role, "tab");
+            assert!(
+                tab.label.as_deref() == Some(en) || tab.label.as_deref() == Some(zh),
+                "textOnly: {tab_key} a11y name must be the localized caption"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_tabs_default_to_icon_text_with_zero_fallback() {
+        // No key written at all: the inventory-declared default `iconText` must mount both children,
+        // i.e. a fresh install keeps the released look byte-for-byte (zero fallback of our own).
+        let (mode, elements) = filter_frame_after_mode(None, crate::DEFAULT_WIDTH);
+        assert_eq!(mode, GroupDisplayMode::IconText);
+        let tab_key = "m1-filter-All";
+        assert!(elements.iter().any(|e| e.key.as_deref() == Some(tab_key)));
+        let children = tab_children(&elements, HistoryFilterKind::All);
+        assert!(children.iter().any(|e| e.role == "icon"));
+        assert!(children.iter().any(|e| e.role == "text"));
+
+        // No key was injected into the store by the reader — the fallback is the inventory
+        // declaration, not a value we wrote.
+        let scratch = crate::test_support::scratch("group-display-default-key");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state.settings.load();
+        assert!(
+            !state
+                .settings
+                .values
+                .values
+                .contains_key(GROUP_DISPLAY_MODE_FIELD),
+            "no group-display-mode key was injected"
+        );
+        let declared = state
+            .settings
+            .inventory
+            .field(GROUP_DISPLAY_MODE_FIELD)
+            .and_then(|f| f.default.clone())
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .expect("inventory declares a default");
+        assert_eq!(declared, "iconText");
+        assert_eq!(state.group_display_mode(), GroupDisplayMode::IconText);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn filter_tabs_fall_back_to_icon_text_on_invalid_values() {
+        // Illegal option strings are dropped by `validate_store` on load; the reader's `from_option`
+        // is the total guard for an in-memory hand-edit. Neither may hide both glyph and caption.
+        for bad in ["", "ICONS", "both", "hidden", "iconOnly ", "42"] {
+            let (mode, elements) = filter_frame_after_mode(Some(bad), crate::DEFAULT_WIDTH);
+            assert_eq!(
+                mode,
+                GroupDisplayMode::IconText,
+                "invalid value {bad:?} fails closed to iconText"
+            );
+            let children = tab_children(&elements, HistoryFilterKind::All);
+            assert!(children.iter().any(|e| e.role == "icon"), "{bad:?}");
+            assert!(children.iter().any(|e| e.role == "text"), "{bad:?}");
+        }
+        // A non-string value (even directly in the in-memory store) also fails closed.
+        let scratch = crate::test_support::scratch("group-display-bad-type");
+        let paths = clipboard_core::Paths::resolve(None, Some(scratch.clone()));
+        let mut state = crate::State::new(
+            clipboard_core::PreviewConfig::default(),
+            String::new(),
+            scratch.clone(),
+            &paths,
+        );
+        state
+            .settings
+            .values
+            .set(GROUP_DISPLAY_MODE_FIELD, serde_json::Value::Bool(true));
+        assert_eq!(state.group_display_mode(), GroupDisplayMode::IconText);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn filter_tabs_keys_stay_unique_and_inside_520_and_730_in_every_mode() {
+        // Every filter tab (all 7, incl. F26 Favorite) keeps a unique, byte-stable key and stays on
+        // window in all three modes at both the 520pt fixture and 730pt native-minimum widths.
+        for value in ["iconText", "iconOnly", "textOnly"] {
+            for width in [520.0, crate::DEFAULT_WIDTH] {
+                let (_, elements) = filter_frame_after_mode(Some(value), width);
+                for kind in FILTERS.iter().copied() {
+                    let key = format!("m1-filter-{}", kind.as_str());
+                    let found: Vec<_> = elements
+                        .iter()
+                        .filter(|e| e.key.as_deref() == Some(key.as_str()))
+                        .collect();
+                    assert_eq!(
+                        found.len(),
+                        1,
+                        "{key} must mount exactly once in {value} at {width}pt"
+                    );
+                    let rect = found[0].rect;
+                    assert!(
+                        rect[0] >= -0.5 && rect[0] + rect[2] <= width + 0.5,
+                        "{key} overflows the {width}pt window in {value}: {rect:?}"
+                    );
+                }
+                // The tab keys are globally unique — no two filters share a headless key.
+                let keys: Vec<_> = elements.iter().filter_map(|e| e.key.as_deref()).collect();
+                for kind in FILTERS.iter().copied() {
+                    let key = format!("m1-filter-{}", kind.as_str());
+                    assert_eq!(
+                        keys.iter().filter(|k| **k == key).count(),
+                        1,
+                        "duplicate tab key {key} in {value} at {width}pt"
+                    );
+                }
             }
         }
     }
