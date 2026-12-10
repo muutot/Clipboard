@@ -175,6 +175,24 @@ it("rolls back a failed bulk favorite without losing a concurrent capture", asyn
   expect(out.store!.current.byId.get("initial")!.favorite).toBe(false);
   expect(out.store!.current.byId.has("arrived")).toBe(true);
 });
+it("bulk delete only unselects the rows it touched, not unrelated selections", async () => {
+  const result = deferred<boolean>();
+  vi.mocked(service.persistBatchDelete).mockReturnValueOnce(result.promise);
+  // A favorite is excluded from the delete plan (planBulkDelete), so it must
+  // stay selected while only the touched non-favorite row is unselected.
+  out.store!.current = appendItems(
+    out.store!.current,
+    [{ ...item("bystander"), favorite: true }],
+    "history",
+  );
+  out.bulk!.selectedIds = new Set(["initial", "bystander"]);
+  out.bulk!.bulkDelete();
+  expect([...out.bulk!.selectedIds]).toEqual(["bystander"]);
+  result.resolve(true);
+  await settle();
+  expect([...out.bulk!.selectedIds]).toEqual(["bystander"]);
+});
+
 it("keeps a later successful edit when an earlier bulk favorite fails", async () => {
   const result = deferred<boolean>();
   vi.mocked(service.persistBatchFavorite).mockReturnValueOnce(result.promise);

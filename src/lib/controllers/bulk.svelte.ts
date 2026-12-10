@@ -250,7 +250,10 @@ export function createBulkController(deps: BulkDependencies) {
     // Removed rows leave every view at once; soft rows are flagged in place, so
     // the open detail pane follows along without a write of its own.
     deps.itemStore.current = removeItems(deps.itemStore.current, removedOptimistic);
-    selectedIds = new Set();
+    // Only drop the rows this operation touched. Clearing the whole selection
+    // here also unselects favorites excluded by planBulkDelete and any row the
+    // user selects while the async persist is in flight.
+    selectedIds = new Set([...selectedIds].filter((id) => !operationIds.has(id)));
 
     const operations: {
       ids: string[];
