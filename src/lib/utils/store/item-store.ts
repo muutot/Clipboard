@@ -601,6 +601,17 @@ export function mergeDeletedHistoryPage(
   return { ...store, byId, historyIds };
 }
 
+/** Drops hydrated bodies from a record kept only for spare search results. */
+function toSearchSummary(item: ClipboardItem): ClipboardItem {
+  return {
+    ...item,
+    contentLoaded: false,
+    textContent: undefined,
+    htmlContent: undefined,
+    rtfContent: undefined,
+  };
+}
+
 /**
  * Merges a freshly fetched backend search page into the spare cache. Records
  * already displayed by the loaded history are dropped from the cache (that
@@ -628,22 +639,40 @@ export function mergeSearchCachePage(
   // A record can leave the map entirely while an id lingers in the order list,
   // so reconcile the order against the map before merging.
   let cacheIds = store.cacheIds.filter((id) => byId.has(id));
+  // Search-only records are a spare result set, not loaded content: keep the
+  // display metadata and content identity, but release full bodies until the
+  // detail pane hydrates the record again.
+  const spareIds = new Set(cacheIds);
+  for (const id of cacheIds) {
+    if (id === store.detailId) continue;
+    const cached = byId.get(id);
+    if (cached && cached.contentLoaded) byId.set(id, toSearchSummary(cached));
+  }
+  const loadedResultIds = new Set<string>();
 
   for (const record of options.results) {
     if (options.loadedIds.has(record.id)) {
       // Only the cache membership goes: the loaded history view still displays
       // the record, so it must stay in the map.
-      cacheIds = cacheIds.filter((id) => id !== record.id);
+      loadedResultIds.add(record.id);
       continue;
     }
-    const cached = cacheIds.includes(record.id);
-    byId.set(record.id, mergeLoadedContent(byId.get(record.id), record));
-    if (!cached) {
-      cacheIds.push(record.id);
+    const isSpare = spareIds.has(record.id);
+    const merged = mergeLoadedContent(byId.get(record.id), record);
+    byId.set(record.id, isSpare && record.id !== store.detailId ? toSearchSummary(merged) : merged);
+    if (!isSpare) {
+      spareIds.add(record.id);
+      if (!loadedResultIds.delete(record.id)) cacheIds.push(record.id);
     } else if (options.policy === "lru") {
-      cacheIds = [...cacheIds.filter((id) => id !== record.id), record.id];
+      const at = cacheIds.indexOf(record.id);
+      if (at >= 0) {
+        cacheIds.splice(at, 1);
+        cacheIds.push(record.id);
+      }
     }
   }
+
+  if (loadedResultIds.size) cacheIds = cacheIds.filter((id) => !loadedResultIds.has(id));
 
   while (cacheIds.length > options.max) cacheIds.shift();
   let bytes = cacheIds.reduce((sum, id) => sum + itemPayloadBytes(byId.get(id)!), 0);

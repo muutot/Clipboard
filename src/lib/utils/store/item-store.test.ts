@@ -785,6 +785,50 @@ describe("mergeSearchCachePage", () => {
     expect(getItems(next, "history").map((i) => i.id)).toEqual(["loaded"]);
   });
 
+  it("keeps only summary bodies for cache-only records", () => {
+    const next = mergeSearchCachePage(cached("a"), {
+      results: [
+        item("a", {
+          contentHash: "same",
+          contentLoaded: true,
+          textContent: "full body",
+          htmlContent: "<b>full body</b>",
+        }),
+      ],
+      loadedIds: new Set(),
+      policy: "fifo",
+      max: 10,
+    });
+    expect(getItems(next, "cache")[0]).toMatchObject({
+      contentLoaded: false,
+      textContent: undefined,
+      htmlContent: undefined,
+    });
+  });
+
+  it("keeps the open detail body even when its id is also cached", () => {
+    const detailed = item("a", {
+      contentHash: "same",
+      contentLoaded: true,
+      textContent: "full body",
+    });
+    let store = setDetailItem(createItemStore(), detailed);
+    store = mergeSearchCachePage(store, {
+      results: [
+        item("a", {
+          contentHash: "same",
+          contentLoaded: true,
+          textContent: "fresh full body",
+        }),
+      ],
+      loadedIds: new Set(),
+      policy: "fifo",
+      max: 10,
+    });
+    expect(getDetailItem(store)?.textContent).toBe("fresh full body");
+    expect(findLoadedItem(store, "a")?.contentLoaded).toBe(true);
+  });
+
   it("refreshes cached content without reordering under fifo", () => {
     const next = mergeSearchCachePage(cached("a", "b"), {
       results: [item("a", { title: "updated" })],
