@@ -105,6 +105,12 @@ impl SearchIndex {
                             .map_err(tantivy::TantivyError::from)?;
                         std::fs::create_dir_all(&layout.index_directory)
                             .map_err(tantivy::TantivyError::from)?;
+                        // Persist the rebuild intent before returning: prepare()
+                        // derives rebuild_required from the on-disk manifest, so
+                        // a crash before begin_full_rebuild() marks Building would
+                        // otherwise restart against a fresh Ready manifest and
+                        // silently serve an empty index.
+                        layout.mark_building()?;
                         layout.rebuild_required = true;
                         let directory = MmapDirectory::open(&layout.index_directory)
                             .map_err(tantivy::TantivyError::from)?;
@@ -462,8 +468,42 @@ fn stored_text<'document>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchIndex, SearchIndexChange};
+    use super::{SearchIndex, SearchIndexChange, SearchIndexLayout};
     use crate::storage::SearchDocument;
+
+    /// A corrupt on-disk index is rebuilt by deleting the directory. That
+    /// recovery must persist a Building manifest, or a crash before the first
+    /// rebuild commits leaves a Ready manifest over an empty index and search
+    /// silently stays empty forever.
+    #[test]
+    fn corrupt_index_recovery_persists_building_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "search-recovery-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let layout = SearchIndexLayout::prepare(root.clone()).unwrap();
+        layout.mark_ready().unwrap();
+        // A valid Ready manifest + meta.json makes prepare() skip rebuild; the
+        // open itself then fails on the corrupt meta and triggers recreation.
+        std::fs::write(layout.index_directory.join("meta.json"), b"{ corrupt").unwrap();
+
+        let _ = SearchIndex::open(&root).unwrap();
+
+        let manifest_path = root.join("manifest.json");
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+        assert!(
+            manifest.contains("building"),
+            "recovery must persist Building, got: {manifest}"
+        );
+        let second = SearchIndexLayout::prepare(root.clone()).unwrap();
+        assert!(
+            second.rebuild_required,
+            "a restart after recovery must still rebuild"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn combined_filter_precedes_candidate_cap_and_does_not_pollute_cache() {
