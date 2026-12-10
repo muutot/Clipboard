@@ -190,16 +190,21 @@ impl OcrEngine for PpOcrEngine {
         let (target_width, target_height, coordinate_scale) =
             ocr_input_geometry(original_width, original_height);
 
+        // Consume the full-resolution decode instead of cloning it: to_rgb8()
+        // borrows and ImageRgb8's clone would keep the full-size DynamicImage
+        // alive through predict(). resize_exact borrows too, so drop the source
+        // explicitly before converting the resized image. Pixel data and the
+        // geometry/coordinate mapping are unchanged.
         let image = if (target_width, target_height) == (original_width, original_height) {
-            decoded.to_rgb8()
+            decoded.into_rgb8()
         } else {
-            decoded
-                .resize_exact(
-                    target_width,
-                    target_height,
-                    image::imageops::FilterType::Lanczos3,
-                )
-                .to_rgb8()
+            let resized = decoded.resize_exact(
+                target_width,
+                target_height,
+                image::imageops::FilterType::Lanczos3,
+            );
+            drop(decoded);
+            resized.into_rgb8()
         };
 
         let result = ocr
@@ -312,6 +317,36 @@ mod tests {
 
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
+
+    /// The buffered-decode fix consumes the source (`into_rgb8` + explicit drop
+    /// after `resize_exact`) instead of cloning it (`to_rgb8`). Both conversions
+    /// must hand `predict` byte-identical RGB, or OCR geometry/coordinates drift.
+    #[test]
+    fn consuming_rgb_conversion_matches_borrowing_conversion() {
+        fn rgb_bytes(decoded: &image::DynamicImage, resize: Option<(u32, u32)>) -> Vec<u8> {
+            match resize {
+                None => decoded.to_rgb8().into_raw(),
+                Some((w, h)) => decoded
+                    .resize_exact(w, h, image::imageops::FilterType::Lanczos3)
+                    .to_rgb8()
+                    .into_raw(),
+            }
+        }
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(9, 7, |x, y| {
+            image::Rgba([(x * 27) as u8, (y * 31) as u8, 128, 255])
+        }));
+        // Same-size branch: into_rgb8 on a clone of the source == to_rgb8.
+        assert_eq!(
+            rgb_bytes(&image, None),
+            image.clone().into_rgb8().into_raw()
+        );
+        // Resize branch: resized.into_rgb8 == resized.to_rgb8 byte-for-byte.
+        let resized = image.resize_exact(4, 3, image::imageops::FilterType::Lanczos3);
+        assert_eq!(
+            rgb_bytes(&image, Some((4, 3))),
+            resized.into_rgb8().into_raw()
+        );
+    }
 
     /// Compile-time lock on the concurrency contract: the engine must keep
     /// deriving Send+Sync from its `Mutex<Option<OAROCR>>` field rather than
