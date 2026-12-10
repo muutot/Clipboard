@@ -42,8 +42,9 @@ fn number_tokens(state: &State) -> NumberTokens {
 }
 
 /// Converts `density` into the single shared virtual row height. At density 1.0 this returns the
-/// released 60pt; the clamp keeps a bad pack from collapsing rows to zero height (which would
-/// make `virtual_rows` build an unbounded number of them per frame and blow the 16ms budget).
+/// released 50pt (single-line card: textHeight 42 + padding 3+3 + gap 2); the clamp keeps a bad pack
+/// from collapsing rows to zero height (which would make `virtual_rows` build an unbounded number
+/// of them per frame and blow the 16ms budget).
 fn virtual_row_height(density: f32) -> f32 {
     (ROW_HEIGHT_BASE * density).max(ROW_HEIGHT_BASE * 0.5)
 }
@@ -710,9 +711,10 @@ mod tests {
     fn virtual_row_height_is_uniform_and_scales_with_density() {
         // The whole virtual list shares one height: only the estimate and every row box change
         // together, so scrolling stays O(visible rows) and the 10k/16ms budget is untouched.
-        assert_eq!(virtual_row_height(1.0), 60.0, "released default unchanged");
-        assert_eq!(virtual_row_height(1.2), 72.0);
-        assert_eq!(virtual_row_height(0.8), 48.0);
+        assert_eq!(virtual_row_height(1.0), 50.0, "released default unchanged");
+        // 1.2f32 * 50 rounds to 60.000004, so compare the scaled value with a sub-point tolerance.
+        assert!((virtual_row_height(1.2) - 60.0).abs() < 1e-3);
+        assert_eq!(virtual_row_height(0.8), 40.0);
         // A malformed pack cannot collapse rows to zero and make virtual_rows build them all.
         assert_eq!(virtual_row_height(0.0), ROW_HEIGHT_BASE * 0.5);
         assert!(virtual_row_height(0.1) >= ROW_HEIGHT_BASE * 0.5);
@@ -722,7 +724,7 @@ mod tests {
     fn token_font_size_drives_style_while_weight_and_line_box_stay_fixed() {
         // A tokenised size changes only `size`; the semantic weight/family from the type_::*
         // constant survive and the line box is pinned so a bigger font cannot overflow its row.
-        let line_h = row_line_height(60.0);
+        let line_h = row_line_height(50.0);
         let title = sized(type_::BODY, 18.0, line_h);
         assert_eq!(title.size, 18.0);
         assert_eq!(title.weight, type_::BODY.weight);
@@ -733,16 +735,16 @@ mod tests {
         assert_eq!(preview.weight, type_::SECTION.weight);
         // The line box is derived from the row box, not the font size, so a larger token cannot
         // grow it: three lines at the pinned height still fit inside the row minus padding.
-        assert!(row_line_height(60.0) >= row_line_height(48.0));
-        assert!(row_line_height(60.0) > 0.0);
+        assert!(row_line_height(50.0) >= row_line_height(40.0));
+        assert!(row_line_height(50.0) > 0.0);
     }
 
     #[test]
     fn number_tokens_resolve_defaults_without_a_pack() {
         // With no numeric overrides the shipped defaults apply, so a colours-only theme pack
-        // renders exactly as before (density 1.0 -> 60pt, default font sizes).
+        // renders exactly as before (density 1.0 -> 50pt, default font sizes).
         let defaults = NumberTokens::default();
-        assert_eq!(virtual_row_height(defaults.density), 60.0);
+        assert_eq!(virtual_row_height(defaults.density), 50.0);
         assert_eq!(defaults.font_size_card_title, 13.0);
         assert_eq!(defaults.font_size_card_preview, 11.0);
         assert_eq!(defaults.font_size_secondary, 11.0);

@@ -28,9 +28,11 @@ pub(in crate::view) use tag_chips::{
 };
 
 /// F50: base virtual row height in points at the default density (1.0), matching the released
-/// layout. `density` scales it at render time; every row shares the one computed value so the
-/// virtual list still lays out in O(visible rows), not O(all rows).
-pub(super) const ROW_HEIGHT_BASE: f32 = 60.0;
+/// layout. Released v1.8.6 single-line card = textHeight 42 + padding 3+3 + gap 2 = **50pt**
+/// (`virtual-scroll.ts:71` + `card-height.ts` + `defaults.ts`); the old 60pt estimate was 20% too
+/// tall and made the real window look oversized. `density` scales it at render time; every row shares
+/// the one computed value so the virtual list still lays out in O(visible rows), not O(all rows).
+pub(super) const ROW_HEIGHT_BASE: f32 = 50.0;
 
 /// Small monochrome type glyphs for the four storage kinds (the `All` filter has no row kind).
 /// Reuses the released icon shapes and the fixed released colours from `row_type_badge_color`,
@@ -808,7 +810,7 @@ pub(super) fn row_text_line(content: &str) -> std::borrow::Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RICH_GOLD, RICH_GRAY, RICH_GREEN, RICH_PINK, RICH_RED, ROW_HEIGHT_CACHE,
+        RICH_GOLD, RICH_GRAY, RICH_GREEN, RICH_PINK, RICH_RED, ROW_HEIGHT_BASE, ROW_HEIGHT_CACHE,
         ROW_TAG_CHIP_LIMIT, RichType, TYPE_ICON_CODE, TYPE_ICON_COLOR, TYPE_ICON_CURRENCY,
         TYPE_ICON_DATE, TYPE_ICON_EMAIL, TYPE_ICON_FILE, TYPE_ICON_IMAGE, TYPE_ICON_LINK,
         TYPE_ICON_MARKDOWN, TYPE_ICON_PHONE, TYPE_ICON_TEXT, TagChipMenuAction, classify_rich_text,
@@ -2503,10 +2505,71 @@ mod tests {
         }
     }
 
+    /// ROW_HEIGHT_BASE=50 must keep the released three-line card comfortable: the title, preview
+    /// and meta boxes stay inside the card's 3pt top/bottom insets, in top-to-bottom order, with no
+    /// vertical overflow at either fixture width. This is the guardrail against "50pt squeezes the
+    /// content" — a pure height assertion alone cannot catch a child painted over its neighbour.
+    #[test]
+    fn row_height_base_fifty_keeps_three_line_card_content_inside_box() {
+        for width in [520.0, crate::DEFAULT_WIDTH] {
+            let (h, _, _, _, mounted, els) = max_lines_frame(
+                Some(serde_json::json!(1)),
+                Some(true),
+                width,
+                "short body".into(),
+            );
+            assert!(mounted, "preview must mount at {width}pt");
+            assert_card_height(h, 1);
+            let find = |key: &str| -> rune::ElementInfo {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} must mount at {width}pt"))
+                    .clone()
+            };
+            let card = find("ml-row-long");
+            let title = find("m1-row-title-line-ml-row-long");
+            let preview = find("m1-row-preview-ml-row-long");
+            let meta = find("m1-row-meta-ml-row-long");
+            let card_top = card.rect[1];
+            let card_bottom = card_top + card.rect[3];
+            assert!(
+                (card.rect[3] - ROW_HEIGHT_BASE).abs() < 0.5,
+                "card box must be the 50pt released anchor: {:?}",
+                card.rect
+            );
+            for (name, child) in [("title", &title), ("preview", &preview), ("meta", &meta)] {
+                assert!(
+                    child.rect[1] >= card_top + 2.5
+                        && child.rect[1] + child.rect[3] <= card_bottom - 2.5,
+                    "{name} line escapes the card's 3pt insets at {width}pt: {:?} vs {:?}",
+                    child.rect,
+                    card.rect
+                );
+            }
+            // The two inter-line gaps are the mounted 2pt card gap; three lines + insets + gaps
+            // occupy well under the 50pt box, so the content is not squeezed at this anchor.
+            let title_bottom = title.rect[1] + title.rect[3];
+            let preview_bottom = preview.rect[1] + preview.rect[3];
+            assert!(
+                (preview.rect[1] - title_bottom - 2.0).abs() < 0.5,
+                "title→preview gap drifted at {width}pt"
+            );
+            assert!(
+                (meta.rect[1] - preview_bottom - 2.0).abs() < 0.5,
+                "preview→meta gap drifted at {width}pt"
+            );
+            let content_span = meta.rect[1] + meta.rect[3] - title.rect[1];
+            assert!(
+                content_span + 2.0 * 3.0 <= card.rect[3],
+                "three lines + 3pt/3pt insets exceed the 50pt card at {width}pt: {content_span}"
+            );
+        }
+    }
+
     #[test]
     fn max_text_lines_control_and_invalid_value_fallback() {
         // showSecondaryText=false: the preview unmounts and even a 480-char body renders as a
-        // single-line 60pt card — the exact control the released `-webkit-line-clamp: 1` produces.
+        // single-line 50pt card — the exact control the released `-webkit-line-clamp: 1` produces.
         let (h_long, h_short, _, pv, mounted, els) = max_lines_frame(
             Some(serde_json::json!(5)),
             Some(false),
