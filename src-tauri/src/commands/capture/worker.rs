@@ -22,7 +22,7 @@ use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::platform;
 use crate::platform::windows::ClipboardChange;
 use crate::state::CaptureState;
-use crate::storage::{Database, OcrRepository};
+use crate::storage::{ClipboardRepository, Database, OcrRepository};
 
 /// Shared clipboard ingestion loop used by both the startup path in `lib.rs`
 /// and the `start_clipboard_monitoring` Tauri command. Handles all clipboard
@@ -63,8 +63,8 @@ fn note_capture_save_failure(
 /// The saved_item argument is the exact row returned by the save's INSERT or
 /// upsert, not the transient capture item. A re-capture de-duplicates onto an
 /// existing row with a frozen created_at_ms, so emitting the in-memory item
-/// would lie about the capture time. Reading that row inside the save avoids a
-/// second database round-trip without changing the emitted payload.
+/// would lie about the capture time. Reading that row inside the save preserves
+/// the stored identity; the post-tag read below refreshes best-effort enrichment.
 fn finish_saved_capture(
     database: &Database,
     capture_state: &CaptureState,
@@ -72,7 +72,16 @@ fn finish_saved_capture(
     saved_item: &ClipboardItem,
 ) {
     apply_capture_auto_tags(database, capture_state, &saved_item.id, saved_item);
-    if let Err(error) = app_handle.emit("clipboard-item-added", saved_item) {
+    // Auto-tags are applied after the save transaction, so `saved_item` is a
+    // stale snapshot of any row that matched a rule. Emit the canonical row;
+    // falling back keeps the event best-effort like the rest of this tail when
+    // a read fails after the save already committed.
+    let emit_item = database
+        .get_item(&saved_item.id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| saved_item.clone());
+    if let Err(error) = app_handle.emit("clipboard-item-added", &emit_item) {
         crate::log_error!("[clipboard-worker] failed to emit item-added: {error}");
     }
     crate::platform::refresh_tray_recent_menu(app_handle);
@@ -635,9 +644,6 @@ mod tests {
 
     #[test]
     fn saved_row_for_emit_matches_readback_for_fresh_and_dedup_saves() {
-        use crate::domain::ClipboardKind;
-        use crate::storage::ClipboardRepository;
-
         let database = Database::open_in_memory().unwrap();
         let base = ClipboardItem {
             id: "fresh-id".to_owned(),
@@ -672,5 +678,58 @@ mod tests {
         assert_eq!(dedup.created_at_ms, 1000);
         assert_eq!(dedup.last_used_at_ms, Some(9000));
         assert_eq!(dedup, database.get_item(&dedup.id).unwrap().unwrap());
+    }
+
+    #[test]
+    fn canonical_emit_row_includes_tags_added_after_the_save() {
+        use crate::config::AutoTagRule;
+        use crate::privacy::PrivacyManager;
+        use crate::tags::compile_auto_tag_rules;
+
+        let database = Database::open_in_memory().unwrap();
+        let capture_state = CaptureState::new(&PrivacyManager::new(), vec![], 0, 100_000);
+        capture_state.set_auto_tag_rules(compile_auto_tag_rules(&[AutoTagRule {
+            pattern: "TODO".to_owned(),
+            tag: "todo".to_owned(),
+            ..AutoTagRule::default()
+        }]));
+        let saved = database
+            .save_item_returning(&ClipboardItem {
+                id: "tagged-id".to_owned(),
+                kind: crate::domain::ClipboardKind::Text,
+                title: "TODO note".to_owned(),
+                text_content: Some("TODO note".to_owned()),
+                html_content: None,
+                rtf_content: None,
+                resource_path: None,
+                preview_path: None,
+                content_hash: "hash-todo".to_owned(),
+                source_app: None,
+                icon_path: None,
+                size_bytes: 9,
+                created_at_ms: 1000,
+                last_used_at_ms: Some(1000),
+                is_favorite: false,
+                metadata_json: None,
+            })
+            .unwrap();
+        let saved_metadata: Option<serde_json::Value> = saved
+            .metadata_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok());
+        assert!(
+            saved_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("tags"))
+                .is_none()
+        );
+
+        apply_capture_auto_tags(&database, &capture_state, &saved.id, &saved);
+        // The capture event reads this canonical row after enrichment; using
+        // `saved` itself would emit an item without the new auto-tag.
+        let emit_item = database.get_item(&saved.id).unwrap().unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_str(emit_item.metadata_json.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["tags"][0], "todo");
     }
 }
