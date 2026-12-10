@@ -640,7 +640,14 @@
     ),
   );
 
-  const selectedIndex = $derived(filteredItems.findIndex((item) => item.id === selectedId));
+  const filteredItemIndexById = $derived.by(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < filteredItems.length; i++) {
+      map.set(filteredItems[i].id, i);
+    }
+    return map;
+  });
+  const selectedIndex = $derived(filteredItemIndexById.get(selectedId) ?? -1);
   // Resolve every selected id against the whole store: a search result can be
   // displayed only by the indexed or cache view, so counting against the
   // history view alone undercounts and makes bulk operations skip search-only
@@ -781,14 +788,6 @@
   const virtualPositions = $derived(
     buildPositions(virtualHeights, VIRTUAL_SCROLL_CONFIG.itemHeight),
   );
-
-  const filteredItemIndexById = $derived.by(() => {
-    const map = new Map<string, number>();
-    for (let i = 0; i < filteredItems.length; i++) {
-      map.set(filteredItems[i].id, i);
-    }
-    return map;
-  });
 
   const virtualList = $derived(
     createVirtualList(

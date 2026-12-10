@@ -859,6 +859,32 @@ describe("mergeSearchCachePage", () => {
       }),
     ).toBe(before);
   });
+
+  it("still evicts by bytes after a no-op call warms the cached byte total", () => {
+    const before = appendItems(
+      createItemStore(),
+      [item("large", { textContent: "x".repeat(1000) })],
+      "cache",
+    );
+    expect(
+      mergeSearchCachePage(before, {
+        results: [],
+        loadedIds: new Set(),
+        policy: "fifo",
+        max: 10,
+        maxBytes: 16 * 1024 * 1024,
+      }),
+    ).toBe(before);
+    const next = mergeSearchCachePage(before, {
+      results: [],
+      loadedIds: new Set(),
+      policy: "fifo",
+      max: 10,
+      maxBytes: 16,
+    });
+    expect(next.cacheIds).toEqual([]);
+    assertConsistent(next);
+  });
 });
 
 describe("promoteFromCache", () => {

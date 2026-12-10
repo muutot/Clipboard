@@ -201,6 +201,20 @@ function itemPayloadBytes(item: ClipboardItem): number {
   return bytes;
 }
 
+/** A store is immutable, so its spare-cache byte total is stable for its lifetime. */
+const cachedStoreBytes = new WeakMap<ItemStore, number>();
+function searchCacheBytes(store: ItemStore): number {
+  const cached = cachedStoreBytes.get(store);
+  if (cached !== undefined) return cached;
+  let bytes = 0;
+  for (const id of store.cacheIds) {
+    const item = store.byId.get(id);
+    if (item) bytes += itemPayloadBytes(item);
+  }
+  cachedStoreBytes.set(store, bytes);
+  return bytes;
+}
+
 /** Points the detail pane at a record, or clears it. */
 export function setDetailItem(store: ItemStore, item: ClipboardItem | null): ItemStore {
   if (item === null) {
@@ -607,10 +621,7 @@ export function mergeSearchCachePage(
   if (
     options.results.length === 0 &&
     store.cacheIds.length <= options.max &&
-    store.cacheIds.reduce(
-      (sum, id) => sum + (store.byId.has(id) ? itemPayloadBytes(store.byId.get(id)!) : 0),
-      0,
-    ) <= (options.maxBytes ?? 16 * 1024 * 1024)
+    searchCacheBytes(store) <= (options.maxBytes ?? 16 * 1024 * 1024)
   )
     return store;
   const byId = new Map(store.byId);
