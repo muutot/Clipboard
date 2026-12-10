@@ -409,6 +409,11 @@ async fn download_ppocr_file(
         .await
         .map_err(|e| e.to_string())?;
     let mut downloaded = 0u64;
+    // Throttle progress events to one per integer percentage. A 100+ MB model
+    // arrives in KB-sized chunks, so emitting every chunk produced thousands
+    // of IPC round-trips and Svelte invalidations for the same displayed value.
+    // Each whole percentage (including 0% and 100%) is still reported once.
+    let mut last_reported_pct: i64 = -2;
 
     while let Some(chunk) = response
         .chunk()
@@ -437,13 +442,19 @@ async fn download_ppocr_file(
         } else {
             -1.0
         };
-        progress(PpOcrDownloadProgress {
-            filename: model_file.filename.to_owned(),
-            label: model_file.label.to_owned(),
-            current: downloaded,
-            total,
-            percentage,
-        });
+        let pct_bucket = percentage.floor() as i64;
+        // Unknown-length downloads (percentage -1) still report every chunk;
+        // known-length ones report only when the displayed percent advances.
+        if total == 0 || pct_bucket != last_reported_pct {
+            last_reported_pct = pct_bucket;
+            progress(PpOcrDownloadProgress {
+                filename: model_file.filename.to_owned(),
+                label: model_file.label.to_owned(),
+                current: downloaded,
+                total,
+                percentage,
+            });
+        }
     }
 
     file.flush().await.map_err(|e| e.to_string())?;
