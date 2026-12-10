@@ -532,10 +532,11 @@ fn history_row(state: &State, index: usize, palette: Palette, row_h: f32) -> El 
         .pt(state.card_padding_top())
         .pb(state.card_padding_bottom())
         .gap(2.0)
-        // F69 (圆角): the released Tauri `ClipboardCard` paints `--cbr: 7px`; the Rune row card
-        // used a hardcoded 7.0 corner. Drive both the visible corner and its matching clip from
-        // the same `NumberTokens::radius_panel` token the theme pack writes, so a theme can restyle
-        // the card corner. The 7.0 default keeps the released look byte-for-byte (zero regression).
+        // F69 (圆角): the released Tauri `ClipboardCard` paints `--cbr: 5px` at runtime (the
+        // `ClipboardCard.svelte:132` prop default injected at :619; the CSS `7px` at :813 is only
+        // the no-prop fallback). Drive both the visible corner and its matching clip from the
+        // same `NumberTokens::radius_panel` token the theme pack writes, so a theme can restyle
+        // the card corner. The 5.0 default keeps the released look byte-for-byte (zero regression).
         // Only the card/row container changes; the tag chip (4pt) and type badge dot (6pt) keep
         // their own radii — they are not card corners.
         .radius(tokens.radius_panel)
@@ -997,24 +998,24 @@ mod tests {
 
     #[test]
     fn radius_panel_token_drives_card_corner_a_b() {
-        // A/B: 12pt then 7pt — the two snapshots must differ and follow the token verbatim.
-        // The 7pt value is the released default, so restoring it restores the shipped look.
+        // A/B: 12pt then 5pt — the two snapshots must differ and follow the token verbatim.
+        // The 5pt value is the released runtime default, so restoring it restores the shipped look.
         let (radius_a, _) = card_radius_after_panel_token(12.0, crate::DEFAULT_WIDTH);
-        let (radius_b, _) = card_radius_after_panel_token(7.0, crate::DEFAULT_WIDTH);
+        let (radius_b, _) = card_radius_after_panel_token(5.0, crate::DEFAULT_WIDTH);
         assert_eq!(radius_a, 12.0, "token drives the visible card corner");
-        assert_eq!(radius_b, 7.0, "restored token restores the released corner");
+        assert_eq!(radius_b, 5.0, "restored token restores the released corner");
         assert_ne!(radius_a, radius_b, "the two A/B snapshots must differ");
     }
 
     #[test]
     fn radius_panel_default_is_zero_regression_and_stays_inside_520_and_730() {
-        // The shipped default is 7.0 (tokens.rs pin) and the 7.0 A/B case above proves the card
-        // renders exactly the released corner, i.e. zero regression with no theme pack installed.
-        assert_eq!(crate::tokens::NumberTokens::default().radius_panel, 7.0);
-        let (radius_default, _) = card_radius_after_panel_token(7.0, crate::DEFAULT_WIDTH);
+        // The shipped default is 5.0 (tokens.rs pin) and the 5.0 A/B case above proves the card
+        // renders exactly the released runtime corner, i.e. zero regression with no theme pack.
+        assert_eq!(crate::tokens::NumberTokens::default().radius_panel, 5.0);
+        let (radius_default, _) = card_radius_after_panel_token(5.0, crate::DEFAULT_WIDTH);
         assert_eq!(
-            radius_default, 7.0,
-            "default corner matches the released 7pt"
+            radius_default, 5.0,
+            "default corner matches the released 5pt"
         );
 
         // An explicit large token keeps the card box inside both breakpoint windows.

@@ -107,8 +107,12 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         .key("m1-toolbar")
         .window_drag()
         .w_full()
-        .h(34.0)
-        .px(10.0)
+        // Released `Toolbar.svelte:292-298`: `padding: 2px 8px 8px` around a 30px-tall filter
+        // tab strip, i.e. a 40px toolbar with 8px horizontal insets. The old Rune value was
+        // 34px / px(10); only the geometry changes — keys, roles, callbacks and shrink guards
+        // stay byte-stable so the 520pt fixture keeps every control on-window.
+        .h(40.0)
+        .px(8.0)
         .gap(10.0)
         .center_y()
         .child(
@@ -174,6 +178,12 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         // truncate; a small `shrink_by` bias keeps the fixed-width Hide/Quit on-window at 520 while
         // captions truncate. Keys/labels/callbacks stay byte-stable, so headless gates still find
         // and press every control at both 520 and 730.
+        // Released `Toolbar.svelte:465-476` paints `.toolbar-actions button` at 30x30 with 0 padding;
+        // Rune keeps text captions (no icon-only glyphs for these controls), so only the HEIGHT is
+        // aligned here via a builder override — widths stay elastic for the 520pt overflow guard.
+        // The released dropdown trigger (`:388-401`) is 29px, but Rune has no dropdown widget in
+        // this row (the released `.filter-dropdowns` media rule at `:495-505` hides one at <=660px),
+        // so no new control or 520-specific branch is introduced.
         .child(
             secondary_button(
                 "m1-open-settings",
@@ -185,6 +195,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                     }
                 },
             )
+            .h(30.0)
             .shrink_by(1.0),
         )
         .child(
@@ -199,9 +210,14 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                     }
                 },
             )
+            .h(30.0)
             .shrink_by(1.0),
         )
-        .child(theme_toggle_button(state, palette, system_dark).shrink_by(1.0))
+        .child(
+            theme_toggle_button(state, palette, system_dark)
+                .h(30.0)
+                .shrink_by(1.0),
+        )
         // Preview/debug-only write controls moved out of the always-on action bar so the idle
         // window matches Tauri's surface height. Keys, labels and callbacks are unchanged; they
         // now share the already-crowded toolbar row and shrink with it at narrow widths.
@@ -215,6 +231,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                     state.report(result);
                 },
             )
+            .h(30.0)
             .shrink_by(1.0),
         )
         .child(
@@ -227,6 +244,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                     state.report(result);
                 },
             )
+            .h(30.0)
             .shrink_by(1.0),
         )
         // F01/F36 (Windows, manual trigger): read the REAL OS clipboard text on an explicit click.
@@ -244,15 +262,18 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         // sets role="button" + min_w(0)/shrink()/truncate() in one builder, so the extra caption
         // absorbs shrink alongside the other right-side controls while the headless gate still
         // sees a button. Key/label/callback stay byte-stable.
-        .child(action_button(
-            CAPTURE_CLIPBOARD_KEY,
-            "Capture clipboard",
-            palette,
-            |state, _| {
-                let result = state.capture_from_clipboard();
-                state.report(result);
-            },
-        ))
+        .child(
+            action_button(
+                CAPTURE_CLIPBOARD_KEY,
+                "Capture clipboard",
+                palette,
+                |state, _| {
+                    let result = state.capture_from_clipboard();
+                    state.report(result);
+                },
+            )
+            .h(30.0),
+        )
         // F01/F36 (Windows, manual trigger): read the REAL OS clipboard's PNG payload on an
         // explicit click, mirroring the text capture button immediately above. Also lives in the
         // always-mounted filter toolbar (not the selection-gated action bar), so it is reachable
@@ -266,12 +287,12 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         // so the extra caption absorbs shrink at the 520pt fixture breakpoint without pushing
         // Hide/Quit out. Only meaningful with `use_preview = true` (ADR-06 refuses the released
         // read-only DB and never even reads the clipboard).
-        .child(action_button(
-            CAPTURE_IMAGE_KEY,
-            "Capture image",
-            palette,
-            |state, tx| state.capture_image_from_clipboard(tx),
-        ))
+        .child(
+            action_button(CAPTURE_IMAGE_KEY, "Capture image", palette, |state, tx| {
+                state.capture_image_from_clipboard(tx)
+            })
+            .h(30.0),
+        )
         // F01 (Windows, manual trigger): read the REAL OS clipboard's `text/uri-list` (CF_HDROP)
         // file payload on an explicit click, mirroring the text/image capture buttons above. Also
         // lives in the always-mounted filter toolbar (not the selection-gated action bar), so the
@@ -285,15 +306,13 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         // so the extra caption absorbs shrink at the 520pt fixture breakpoint without pushing
         // Hide/Quit out. Only meaningful with `use_preview = true` (ADR-06 refuses the released
         // read-only DB). No automatic capture / per-frame poll.
-        .child(action_button(
-            CAPTURE_FILES_KEY,
-            "Capture files",
-            palette,
-            |state, _| {
+        .child(
+            action_button(CAPTURE_FILES_KEY, "Capture files", palette, |state, _| {
                 let result = state.capture_files_from_clipboard();
                 state.report(result);
-            },
-        ))
+            })
+            .h(30.0),
+        )
         // The two Recycle-only actions share the crowded toolbar row with the always-on
         // Hide/Quit controls. Full-size captions ("Delete forever" / "Empty recycle bin") plus
         // all seven filter tabs even collapse the tab strip to zero and still push Hide/Quit
@@ -304,6 +323,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
             secondary_button("m2-delete-forever", "Delete", palette, |state, _| {
                 let _ = state.delete_permanently_selected();
             })
+            .h(30.0)
             .shrink_by(1.0)
             .min_w(0.0)
         } else {
@@ -313,6 +333,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
             secondary_button("m2-empty-recycle", "Empty", palette, |state, _| {
                 let _ = state.empty_recycle_bin();
             })
+            .h(30.0)
             .shrink_by(1.0)
             .min_w(0.0)
         } else {
@@ -325,7 +346,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
                 palette,
                 |_, tx| tx.close_window(),
             )
-            .h(24.0)
+            .h(30.0)
             .px(8.0)
             // Very low shrink weight: at 520pt the other elastic controls absorb most of the
             // overflow and Hide yields only the rest; at 730pt it keeps its full caption.
@@ -335,7 +356,7 @@ pub(super) fn filter_toolbar(state: &State, palette: Palette, system_dark: bool)
         .child(
             // "Quit" has no exact released locale string; kept as an English literal.
             button("m1-quit", "Quit", palette, |_, tx| tx.quit())
-                .h(24.0)
+                .h(30.0)
                 .px(8.0)
                 .shrink_by(0.0),
         )
@@ -355,11 +376,15 @@ fn filter_tab(
         .role("tab")
         .label(label)
         .checked(active)
-        .h(26.0)
-        .px(11.0)
-        .gap(3.0)
+        // Released `Toolbar.svelte:337-343`: `gap:5px; height:30px; padding:3px 8px;
+        // border-radius:6px`. Geometry only — key/role/label/checked/on_press and both
+        // group-display-mode children stay exactly as before; the wider gap pairs with the
+        // narrower px(8) so the strip does not grow at the 520pt fixture breakpoint.
+        .h(30.0)
+        .px(8.0)
+        .gap(5.0)
         .center()
-        .radius(7.0)
+        .radius(6.0)
         // Tauri Toolbar.svelte: filters rest transparent and paint --hover-bg on hover; the
         // active tab keeps a quiet neutral fill, with accent reserved for the "All" tab text.
         .fill(if active {

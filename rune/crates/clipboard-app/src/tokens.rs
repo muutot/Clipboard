@@ -23,9 +23,9 @@
 //! row title/preview), `density` (virtual row height), `font_size_search`
 //! (`view::search::search_input_style`), `font_size_small` ("History" heading in
 //! `view::list::history_list`), `radius_panel` (history row/card corner in
-//! `view::list::history_row`, the released `--cbr: 7px`). The three other hardcoded 7pt corners
-//! live in different widgets and stay untouched to avoid semantic drift; closing those is out of
-//! scope for the "card corner" item.
+//! `view::list::history_row`, the released runtime `--cbr: 5px` (the CSS `7px` is only the no-prop fallback).
+//! The three other hardcoded 7pt corners live in different widgets and stay untouched to avoid
+//! semantic drift; closing those is out of scope for the "card corner" item.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -245,8 +245,9 @@ pub struct NumberTokens {
     pub density: f32,
     /// Panel corner radius in points. Drives the history row/card corner in
     /// `view::list::history_row` (both the visible corner and its matching clip), so a theme pack
-    /// can restyle the card corner. The 7.0 default matches the already-fixed Tauri `--cbr: 7px`
-    /// card radius (see dsh/rune-style-gaps.md); the old 8.0 would introduce a 1px deviation.
+    /// can restyle the card corner. The 5.0 default matches the released Tauri runtime
+    /// `--cbr: 5px` (`ClipboardCard.svelte:132` prop default injected at :619); the CSS `7px` in
+    /// `border-radius: var(--cbr, 7px)` (:813) is only the no-prop fallback, not the shipped value.
     pub radius_panel: f32,
 }
 
@@ -261,7 +262,7 @@ impl Default for NumberTokens {
             font_size_card_preview: 11.0,
             font_size_small: 12.0,
             density: 1.0,
-            radius_panel: 7.0,
+            radius_panel: 5.0,
         }
     }
 }
@@ -607,11 +608,12 @@ mod tests {
     }
 
     #[test]
-    fn radius_panel_default_matches_tauri_7px_card_radius() {
-        // Locked at 7.0 so the default card corner agrees with the already-fixed Tauri
-        // `--cbr: 7px` radius; the old 8.0 caused a 1px deviation. The field is now consumed by
-        // `view::list::history_row`, so this also pins the zero-regression default.
-        assert_eq!(NumberTokens::default().radius_panel, 7.0);
+    fn radius_panel_default_matches_tauri_5px_card_radius() {
+        // Locked at 5.0 so the default card corner agrees with the released Tauri runtime
+        // `--cbr: 5px` (prop default at `ClipboardCard.svelte:132`, injected at :619); the CSS
+        // `7px` in `border-radius: var(--cbr, 7px)` (:813) is only the no-prop fallback.
+        // The field is consumed by `view::list::history_row`, so this also pins the zero-regression default.
+        assert_eq!(NumberTokens::default().radius_panel, 5.0);
     }
 
     #[test]

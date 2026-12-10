@@ -36,8 +36,12 @@ pub(in crate::view) fn status_bar(state: &State, palette: Palette) -> El {
     row()
         .key("m1-status")
         .w_full()
-        .h(32.0)
+        // Released `StatusBar.svelte:25-38`: `min-height:34px; padding:7px 14px`. The old Rune
+        // value was 32px with only the 14px horizontal insets; h(34)+py(7)+px(14) now pins both
+        // axes. The 6x6 status dot below already matches the released `i` rule and stays untouched.
+        .h(34.0)
         .px(14.0)
+        .py(7.0)
         .gap(10.0)
         .center_y()
         .fill(palette.statusbar_bg)
