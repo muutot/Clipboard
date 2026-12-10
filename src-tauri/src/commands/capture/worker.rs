@@ -11,7 +11,7 @@ use crate::commands::signal::{stop_signal_requested, wait_for_stop};
 
 use super::files::{captured_file_metadata, store_captured_file_references};
 use super::helpers::{
-    apply_capture_auto_tags, foreground_app_name, load_emit_item, normalize_platform_image_to_png,
+    apply_capture_auto_tags, foreground_app_name, normalize_platform_image_to_png,
     should_skip_self_triggered_hash, should_skip_self_triggered_text,
 };
 use super::web_source;
@@ -22,7 +22,7 @@ use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::platform;
 use crate::platform::windows::ClipboardChange;
 use crate::state::CaptureState;
-use crate::storage::{ClipboardRepository, Database, OcrRepository};
+use crate::storage::{Database, OcrRepository};
 
 /// Shared clipboard ingestion loop used by both the startup path in `lib.rs`
 /// and the `start_clipboard_monitoring` Tauri command. Handles all clipboard
@@ -59,16 +59,20 @@ fn note_capture_save_failure(
 /// Shared tail of every successful capture save: auto-tags, the item-added
 /// emit, and the tray refresh. Branch-specific work (OCR enqueue, thumbnail
 /// generation) happens in the caller before this runs.
+///
+/// The saved_item argument is the exact row returned by the save's INSERT or
+/// upsert, not the transient capture item. A re-capture de-duplicates onto an
+/// existing row with a frozen created_at_ms, so emitting the in-memory item
+/// would lie about the capture time. Reading that row inside the save avoids a
+/// second database round-trip without changing the emitted payload.
 fn finish_saved_capture(
     database: &Database,
     capture_state: &CaptureState,
     app_handle: &AppHandle,
-    saved_id: &str,
-    item: &ClipboardItem,
+    saved_item: &ClipboardItem,
 ) {
-    apply_capture_auto_tags(database, capture_state, saved_id, item);
-    let emit_item = load_emit_item(database, saved_id, item);
-    if let Err(error) = app_handle.emit("clipboard-item-added", &emit_item) {
+    apply_capture_auto_tags(database, capture_state, &saved_item.id, saved_item);
+    if let Err(error) = app_handle.emit("clipboard-item-added", saved_item) {
         crate::log_error!("[clipboard-worker] failed to emit item-added: {error}");
     }
     crate::platform::refresh_tray_recent_menu(app_handle);
@@ -304,9 +308,10 @@ pub(crate) fn run_capture_loop(
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    match database.save_item(&item) {
-                        Ok(saved_id) => {
+                    match database.save_item_returning(&item) {
+                        Ok(saved) => {
                             consecutive_errors = 0;
+                            let saved_id = saved.id.clone();
                             if let Err(e) = database.enqueue_ocr(&saved_id) {
                                 // A missed enqueue means the screenshot never
                                 // becomes searchable text; at least log it.
@@ -315,13 +320,7 @@ pub(crate) fn run_capture_loop(
                                 );
                             }
                             thumbnail_queue.enqueue(saved_id.clone(), img_path.clone());
-                            finish_saved_capture(
-                                &database,
-                                &capture_state,
-                                &app_handle,
-                                &saved_id,
-                                &item,
-                            );
+                            finish_saved_capture(&database, &capture_state, &app_handle, &saved);
                             continue;
                         }
                         Err(e) => {
@@ -390,15 +389,14 @@ pub(crate) fn run_capture_loop(
                         if stop_flag.load(Ordering::SeqCst) {
                             break;
                         }
-                        match database.save_item(&item) {
-                            Ok(saved_id) => {
+                        match database.save_item_returning(&item) {
+                            Ok(saved) => {
                                 consecutive_errors = 0;
                                 finish_saved_capture(
                                     &database,
                                     &capture_state,
                                     &app_handle,
-                                    &saved_id,
-                                    &item,
+                                    &saved,
                                 );
                             }
                             Err(e) => {
@@ -458,15 +456,14 @@ pub(crate) fn run_capture_loop(
                         if stop_flag.load(Ordering::SeqCst) {
                             break;
                         }
-                        match database.save_item(&item) {
-                            Ok(saved_id) => {
+                        match database.save_item_returning(&item) {
+                            Ok(saved) => {
                                 consecutive_errors = 0;
                                 finish_saved_capture(
                                     &database,
                                     &capture_state,
                                     &app_handle,
-                                    &saved_id,
-                                    &item,
+                                    &saved,
                                 );
                             }
                             Err(e) => {
@@ -494,8 +491,13 @@ pub(crate) fn run_capture_loop(
                     continue;
                 }
 
-                let markers = content::detect_markers(&text);
-                let kind = if markers.is_link {
+                // Only the is_link flag is consumed on the capture path. The
+                // full marker scan would run every regex over the entire text
+                // just to discard its other results; readers, quick actions and
+                // the API still call detect_markers in full. detect_markers
+                // derives is_link from is_standalone_link(trimmed), so this
+                // classification is identical.
+                let kind = if content::detector::is_standalone_link(text.trim()) {
                     ClipboardKind::Link
                 } else {
                     ClipboardKind::Text
@@ -554,16 +556,10 @@ pub(crate) fn run_capture_loop(
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                match database.save_item(&item) {
-                    Ok(saved_id) => {
+                match database.save_item_returning(&item) {
+                    Ok(saved) => {
                         consecutive_errors = 0;
-                        finish_saved_capture(
-                            &database,
-                            &capture_state,
-                            &app_handle,
-                            &saved_id,
-                            &item,
-                        );
+                        finish_saved_capture(&database, &capture_state, &app_handle, &saved);
                     }
                     Err(e) => {
                         if handle_capture_save_failure(
@@ -635,5 +631,46 @@ mod tests {
         ));
         assert_eq!(consecutive, 0, "surviving the pause must reset the breaker");
         drop(sender);
+    }
+
+    #[test]
+    fn saved_row_for_emit_matches_readback_for_fresh_and_dedup_saves() {
+        use crate::domain::ClipboardKind;
+        use crate::storage::ClipboardRepository;
+
+        let database = Database::open_in_memory().unwrap();
+        let base = ClipboardItem {
+            id: "fresh-id".to_owned(),
+            kind: ClipboardKind::Text,
+            title: "fresh".to_owned(),
+            text_content: Some("fresh body".to_owned()),
+            html_content: None,
+            rtf_content: None,
+            resource_path: None,
+            preview_path: None,
+            content_hash: "hash-fresh".to_owned(),
+            source_app: None,
+            icon_path: None,
+            size_bytes: 10,
+            created_at_ms: 1000,
+            last_used_at_ms: Some(1000),
+            is_favorite: false,
+            metadata_json: None,
+        };
+
+        let fresh = database.save_item_returning(&base).unwrap();
+        assert_eq!(fresh, database.get_item(&fresh.id).unwrap().unwrap());
+
+        // A re-capture of the same content hash upserts onto the existing row:
+        // created_at_ms is frozen while last_used_at_ms advances. The row
+        // returned by the save must equal the later readback, which is exactly
+        // the payload the capture loop emits.
+        let mut recapture = base.clone();
+        recapture.created_at_ms = 9000;
+        recapture.last_used_at_ms = Some(9000);
+        let dedup = database.save_item_returning(&recapture).unwrap();
+        assert_eq!(dedup.created_at_ms, 1000);
+        assert_eq!(dedup.last_used_at_ms, Some(9000));
+        assert_eq!(dedup, database.get_item(&dedup.id).unwrap().unwrap());
     }
 }

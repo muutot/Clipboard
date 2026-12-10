@@ -200,7 +200,7 @@ fn extract_ip_addresses(text: &str) -> Vec<String> {
     results
 }
 
-fn is_standalone_link(text: &str) -> bool {
+pub fn is_standalone_link(text: &str) -> bool {
     // Scheme comparison is case-insensitive: `HTTPS://…` is a valid URL and
     // must classify as a link like its lowercase spelling.
     let starts_with_ignore_case = |prefix: &str| {
@@ -319,6 +319,29 @@ mod tests {
         assert!(markers.has_url);
         assert!(markers.is_link);
         assert_eq!(markers.urls, vec!["HTTPS://github.com/user/repo"]);
+    }
+
+    #[test]
+    fn standalone_link_matches_detect_markers_on_large_text() {
+        let url = format!("https://example.com/search?q={}", "abc".repeat(20_000));
+        assert!(is_standalone_link(url.trim()));
+        assert_eq!(
+            is_standalone_link(url.trim()),
+            detect_markers(&url).is_link,
+            "capture fast path must classify a large standalone URL identically"
+        );
+
+        let prose = format!(
+            "{} https://example.com/search?q={}",
+            "word ".repeat(20_000),
+            "abc".repeat(20_000)
+        );
+        assert!(!is_standalone_link(prose.trim()));
+        assert_eq!(
+            is_standalone_link(prose.trim()),
+            detect_markers(&prose).is_link,
+            "capture fast path must classify long prose identically"
+        );
     }
 
     #[test]

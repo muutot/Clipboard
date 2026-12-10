@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::content;
 use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::platform;
-use crate::storage::{ClipboardRepository, Database};
+use crate::storage::Database;
 
 pub fn foreground_app_name(app: &platform::ForegroundApp) -> Option<String> {
     if !app.exe_path.trim().is_empty() {
@@ -129,10 +129,8 @@ pub fn register_image_self_trigger(
     }
 }
 
-/// Loads the stored row for the `clipboard-item-added` event. A re-copied
-/// entry is de-duplicated onto its existing row with a frozen `created_at_ms`
-/// and a refreshed `last_used_at_ms`, so emitting the transient capture
-/// snapshot would lie about the capture time until the next list reload.
+/// Applies the capture-time auto-tag rules to a freshly saved item. Tag
+/// writes are best-effort enrichment and never fail the capture itself.
 pub(super) fn apply_capture_auto_tags(
     database: &Database,
     capture: &crate::CaptureState,
@@ -146,20 +144,4 @@ pub(super) fn apply_capture_auto_tags(
     if let Err(error) = database.add_tags(id, &tags) {
         crate::log_error!("[clipboard-worker] failed to apply auto tags for {id}: {error}");
     }
-}
-
-pub(super) fn load_emit_item(
-    database: &Database,
-    saved_id: &str,
-    fallback: &ClipboardItem,
-) -> ClipboardItem {
-    database
-        .get_item(saved_id)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            let mut item = fallback.clone();
-            item.id = saved_id.to_owned();
-            item
-        })
 }
