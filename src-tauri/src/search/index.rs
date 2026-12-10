@@ -228,26 +228,7 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
 
-        let mut subqueries: Vec<Box<dyn Query>> = Vec::new();
-        if !ngrams.is_empty() {
-            let required_queries = ngrams
-                .into_iter()
-                .map(|ngram| {
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.content, &ngram),
-                        IndexRecordOption::WithFreqs,
-                    )) as Box<dyn Query>
-                })
-                .collect();
-            subqueries.push(Box::new(BooleanQuery::intersection(required_queries)));
-        }
-        if let Some((start, end)) = date_range {
-            subqueries.push(Box::new(RangeQuery::new(
-                Bound::Included(Term::from_field_i64(self.fields.created_at_ms, start)),
-                Bound::Excluded(Term::from_field_i64(self.fields.created_at_ms, end)),
-            )) as Box<dyn Query>);
-        }
-        let query = BooleanQuery::intersection(subqueries);
+        let query = self.build_query(&ngrams, date_range, None);
         let searcher = self.reader.searcher();
         let top_documents =
             searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
@@ -323,35 +304,7 @@ impl SearchIndex {
             return Ok((Vec::new(), 0));
         }
 
-        let mut subqueries: Vec<Box<dyn Query>> = Vec::new();
-        if !ngrams.is_empty() {
-            let required_queries = ngrams
-                .into_iter()
-                .map(|ngram| {
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.content, &ngram),
-                        IndexRecordOption::WithFreqs,
-                    )) as Box<dyn Query>
-                })
-                .collect();
-            subqueries.push(Box::new(BooleanQuery::intersection(required_queries)));
-        }
-        if let Some((start, end)) = date_range {
-            subqueries.push(Box::new(RangeQuery::new(
-                Bound::Included(Term::from_field_i64(self.fields.created_at_ms, start)),
-                Bound::Excluded(Term::from_field_i64(self.fields.created_at_ms, end)),
-            )) as Box<dyn Query>);
-        }
-        if let Some(ids) = allowed_ids {
-            let terms = ids
-                .iter()
-                .map(|id| Term::from_field_text(self.fields.item_id, id));
-            subqueries.push(Box::new(ConstScoreQuery::new(
-                Box::new(TermSetQuery::new(terms)),
-                0.0,
-            )));
-        }
-        let boolean_query = BooleanQuery::intersection(subqueries);
+        let query = self.build_query(&ngrams, date_range, allowed_ids);
         let searcher = self.reader.searcher();
         // Count every match, not just the capped TopDocs below: callers need
         // the true total to report truncation instead of silently dropping
@@ -362,7 +315,7 @@ impl SearchIndex {
         // same order as a dedicated search, so total, ordering and truncation
         // remain identical to the two separate searches.
         let (total_matches, top_documents) = searcher.search(
-            &boolean_query,
+            &query,
             &(Count, TopDocs::with_limit(max_results).order_by_score()),
         )?;
 
@@ -442,6 +395,48 @@ impl SearchIndex {
         // already validates the schema at open time, so this is a best-effort
         // health probe exposed via the `validate_search_index` Tauri command.
         self.search("a", 1).is_ok()
+    }
+
+    /// Builds the single source of truth for Tantivy match semantics.
+    ///
+    /// Both public search entry points share this translation so ngram, date,
+    /// and optional ID filters cannot drift apart. `allowed_ids` only narrows
+    /// the candidate set with a zero-score clause and never changes scores.
+    fn build_query(
+        &self,
+        ngrams: &[String],
+        date_range: Option<(i64, i64)>,
+        allowed_ids: Option<&[String]>,
+    ) -> BooleanQuery {
+        let mut subqueries: Vec<Box<dyn Query>> = Vec::new();
+        if !ngrams.is_empty() {
+            let required_queries = ngrams
+                .iter()
+                .map(|ngram| {
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(self.fields.content, ngram),
+                        IndexRecordOption::WithFreqs,
+                    )) as Box<dyn Query>
+                })
+                .collect();
+            subqueries.push(Box::new(BooleanQuery::intersection(required_queries)));
+        }
+        if let Some((start, end)) = date_range {
+            subqueries.push(Box::new(RangeQuery::new(
+                Bound::Included(Term::from_field_i64(self.fields.created_at_ms, start)),
+                Bound::Excluded(Term::from_field_i64(self.fields.created_at_ms, end)),
+            )) as Box<dyn Query>);
+        }
+        if let Some(ids) = allowed_ids {
+            let terms = ids
+                .iter()
+                .map(|id| Term::from_field_text(self.fields.item_id, id));
+            subqueries.push(Box::new(ConstScoreQuery::new(
+                Box::new(TermSetQuery::new(terms)),
+                0.0,
+            )));
+        }
+        BooleanQuery::intersection(subqueries)
     }
 
     fn to_tantivy_document(&self, source: &SearchDocument) -> TantivyDocument {
@@ -730,6 +725,26 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].item_id, "dense");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn search_entries_share_the_same_match_and_ordering_semantics() {
+        let index = in_memory_index();
+        index
+            .apply_changes(&[
+                SearchIndexChange::Upsert(document("dense", "脸脸脸脸脏脏脏脏")),
+                SearchIndexChange::Upsert(document("sparse", "脸皮特别特别特别厚但是有点脏")),
+                SearchIndexChange::Upsert(document("partial", "只有脸")),
+            ])
+            .unwrap();
+        index.reload_reader().unwrap();
+
+        let hits = index.search("脸 脏", 20).unwrap();
+        let expected: Vec<String> = hits.iter().map(|hit| hit.item_id.clone()).collect();
+        let (ids, total) = index.search_filtered_ids("脸 脏", 20, None).unwrap();
+
+        assert_eq!(ids, expected);
+        assert_eq!(total, 2);
     }
 
     #[test]
