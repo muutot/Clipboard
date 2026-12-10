@@ -350,10 +350,14 @@ impl SearchIndex {
         // Count every match, not just the capped TopDocs below: callers need
         // the true total to report truncation instead of silently dropping
         // matches beyond `max_results`.
-        let total_matches = searcher.search(&boolean_query, &Count)?;
-        let top_documents = searcher.search(
+        // Count and TopDocs share one scoring pass through a tuple collector.
+        // Count accumulates one per collected doc (exact total, independent of
+        // the top-k limit) while TopDocs receives the same scored docs in the
+        // same order as a dedicated search, so total, ordering and truncation
+        // remain identical to the two separate searches.
+        let (total_matches, top_documents) = searcher.search(
             &boolean_query,
-            &TopDocs::with_limit(max_results).order_by_score(),
+            &(Count, TopDocs::with_limit(max_results).order_by_score()),
         )?;
 
         let mut ids = Vec::with_capacity(top_documents.len());
@@ -829,5 +833,63 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(cached_total, 3);
         assert_eq!(limited[0], all[0]);
+    }
+
+    #[test]
+    fn combined_count_and_topdocs_match_separate_searches() {
+        use tantivy::{
+            Term,
+            collector::{Count, TopDocs},
+            query::{BooleanQuery, Query, TermQuery},
+            schema::IndexRecordOption,
+        };
+
+        let index = in_memory_index();
+        let changes = (0..12)
+            .map(|i| {
+                let content = if i % 3 == 0 { "alpha beta" } else { "alpha" };
+                SearchIndexChange::Upsert(document(&format!("row-{i}"), content))
+            })
+            .collect::<Vec<_>>();
+        index.apply_changes(&changes).unwrap();
+        index.reload_reader().unwrap();
+
+        let searcher = index.reader.searcher();
+        let term = Term::from_field_text(index.fields.content, "alpha");
+        let query = BooleanQuery::intersection(vec![Box::new(TermQuery::new(
+            term,
+            IndexRecordOption::WithFreqs,
+        )) as Box<dyn Query>]);
+
+        for limit in [1usize, 5, 50] {
+            // Old path: two independent searches.
+            let old_count: usize = searcher.search(&query, &Count).unwrap();
+            let old_top = searcher
+                .search(&query, &TopDocs::with_limit(limit).order_by_score())
+                .unwrap();
+
+            // New path: one combined search.
+            let (new_count, new_top): (usize, Vec<_>) = searcher
+                .search(
+                    &query,
+                    &(Count, TopDocs::with_limit(limit).order_by_score()),
+                )
+                .unwrap();
+
+            assert_eq!(
+                new_count, old_count,
+                "combined collector must keep the exact total"
+            );
+            assert_eq!(new_top.len(), old_top.len());
+            for ((old_score, old_addr), (new_score, new_addr)) in old_top.iter().zip(new_top.iter())
+            {
+                assert_eq!(
+                    old_score.to_bits(),
+                    new_score.to_bits(),
+                    "score must be bit-identical"
+                );
+                assert_eq!(old_addr, new_addr, "top-k order must be identical");
+            }
+        }
     }
 }

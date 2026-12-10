@@ -1,6 +1,12 @@
 //! Application icon cache: the inventory shown in the icon settings panel and
 //! the delete command that prunes orphan icon files.
 
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{LazyLock, Mutex},
+    time::SystemTime,
+};
+
 use serde::Serialize;
 
 use crate::content::{compute_content_hash, compute_normalized_media_hash, icon_key};
@@ -35,10 +41,109 @@ fn icon_first_char(value: &str) -> String {
         .unwrap_or_default()
 }
 
+const ICON_HASH_CACHE_CAPACITY: usize = 512;
+
+type IconHashKey = (std::path::PathBuf, SystemTime, u64);
+
+/// Bounded memory cache of `(path, mtime, size) -> content hash`. Opening the
+/// icon panel previously re-read and re-hashed every icon file on every call.
+/// A file with unchanged mtime and size still has the same content hash, so
+/// reuse it and skip the full-file read. The bounded FIFO stops the cache from
+/// growing without limit as icons are replaced over a session.
+struct IconHashCache {
+    entries: HashMap<IconHashKey, String>,
+    order: VecDeque<IconHashKey>,
+    #[cfg(test)]
+    hit_paths: HashMap<std::path::PathBuf, u64>,
+}
+
+impl IconHashCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hit_paths: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &IconHashKey) -> Option<String> {
+        let cached = self.entries.get(key).cloned();
+        if cached.is_some() {
+            #[cfg(test)]
+            {
+                *self.hit_paths.entry(key.0.clone()).or_insert(0) += 1;
+            }
+            // Refresh recency without duplicating keys in the FIFO.
+            self.order.retain(|item| item != key);
+            self.order.push_back(key.clone());
+        }
+        cached
+    }
+
+    fn insert(&mut self, key: IconHashKey, value: String) {
+        if self.order.len() >= ICON_HASH_CACHE_CAPACITY
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+static ICON_HASH_CACHE: LazyLock<Mutex<IconHashCache>> =
+    LazyLock::new(|| Mutex::new(IconHashCache::new()));
+
 fn icon_content_hash(path: &std::path::Path) -> Option<String> {
-    std::fs::read(path)
+    // mtime + size identify an unchanged file, so only then is a cached hash
+    // guaranteed to equal a fresh read. Any metadata failure falls back to the
+    // original read-and-hash path.
+    let key = std::fs::metadata(path).ok().and_then(|metadata| {
+        metadata
+            .modified()
+            .ok()
+            .map(|modified| (path.to_path_buf(), modified, metadata.len()))
+    });
+
+    if let Some(key) = key.as_ref()
+        && let Some(cached) = ICON_HASH_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+    {
+        return Some(cached);
+    }
+
+    let hash = std::fs::read(path)
         .ok()
-        .map(|bytes| compute_normalized_media_hash("image", &bytes))
+        .map(|bytes| compute_normalized_media_hash("image", &bytes))?;
+
+    if let Some(key) = key {
+        ICON_HASH_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, hash.clone());
+    }
+    Some(hash)
+}
+
+#[cfg(test)]
+pub(super) fn clear_icon_hash_cache() {
+    *ICON_HASH_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = IconHashCache::new();
+}
+
+#[cfg(test)]
+pub(super) fn icon_hash_hits_for(path: &std::path::Path) -> u64 {
+    ICON_HASH_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .hit_paths
+        .get(path)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Resolves the canonical icon file name for a recorded application. Prefers

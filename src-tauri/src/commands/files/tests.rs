@@ -3,7 +3,8 @@
 
 use super::clipboard::{managed_source_path, save_clipboard_item_file_blocking};
 use super::icons::{
-    app_icon_file_name, build_icon_cache, delete_icon_files_for, icon_reference_matches,
+    app_icon_file_name, build_icon_cache, clear_icon_hash_cache, delete_icon_files_for,
+    icon_hash_hits_for, icon_reference_matches,
 };
 use super::replace::{REPLACE_MAX_SOURCE_BYTES, replace_icon_file_at, validate_replace_source};
 use super::shell::{open_external_url, openable_scheme};
@@ -918,6 +919,34 @@ fn merged_entries_distinguish_apps_with_icon_orphans_and_iconless_apps() {
     assert_eq!(entries[3].app_name, None);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unchanged_icon_files_reuse_the_memoized_content_hash() {
+    clear_icon_hash_cache();
+    let dir = std::env::temp_dir().join(format!("icon-hash-memo-test-{}", uuid::Uuid::new_v4()));
+    touch(&dir, "sample.png", b"icon-bytes-v1");
+    let icon_path = dir.join("sample.png");
+    let apps = || vec![("Sample".to_owned(), Some("sample.png".to_owned()))];
+
+    let first = build_icon_cache(&dir, apps());
+    let first_hash = first[0].content_hash.clone();
+    assert!(first_hash.is_some());
+    assert_eq!(icon_hash_hits_for(&icon_path), 0);
+
+    // Same mtime and size: the second build must reuse the cached hash.
+    let second = build_icon_cache(&dir, apps());
+    assert_eq!(second[0].content_hash, first_hash);
+    assert_eq!(icon_hash_hits_for(&icon_path), 1);
+
+    // Different content with a different size must be re-hashed, not reused.
+    touch(&dir, "sample.png", b"icon-bytes-v2-with-more-data");
+    let third = build_icon_cache(&dir, apps());
+    assert_ne!(third[0].content_hash, first_hash);
+    assert_eq!(icon_hash_hits_for(&icon_path), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    clear_icon_hash_cache();
 }
 
 #[test]
