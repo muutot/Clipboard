@@ -196,11 +196,35 @@ pub fn file_matches_sha256(path: &Path, expected: &str) -> std::io::Result<bool>
     Ok(compute_file_sha256(path)?.eq_ignore_ascii_case(expected))
 }
 
+/// Hashes `path` once, returning the computed digest when it matches `expected`
+/// (case-insensitively) and `None` otherwise. Lets the download path verify the
+/// pinned digest and retain the exact bytes for the TOFU sidecar in one pass.
+pub fn compute_and_verify_sha256(path: &Path, expected: &str) -> std::io::Result<Option<String>> {
+    let digest = compute_file_sha256(path)?;
+    Ok(if digest.eq_ignore_ascii_case(expected) {
+        Some(digest)
+    } else {
+        None
+    })
+}
+
 /// Hashes `path` and persists the digest next to the model file so later
 /// install attempts can detect on-disk corruption or replacement. Publication
 /// replaces the sidecar entry without writing through an existing link.
 pub fn record_model_digest(dir: &Path, file: &PpOcrModelFile) -> std::io::Result<()> {
     let digest = compute_file_sha256(&dir.join(file.filename))?;
+    record_model_digest_with_hash(dir, file, digest)
+}
+
+/// Persists an already-computed lowercase hex digest. Used by the download
+/// path, which verifies the pinned digest on the temporary file immediately
+/// before renaming it into place — re-hashing the renamed bytes would read the
+/// whole model a second time for no new information.
+pub fn record_model_digest_with_hash(
+    dir: &Path,
+    file: &PpOcrModelFile,
+    digest: String,
+) -> std::io::Result<()> {
     let sidecar = model_digest_path(dir, file);
     crate::content::file_store::store_atomically(&sidecar, |temporary| {
         std::fs::write(temporary, digest)
@@ -308,9 +332,43 @@ mod tests {
     use std::time::SystemTime;
 
     use super::{
-        PpOcrModelFile, SUPPORTED_MODEL_SPECS, file_matches_sha256, model_digest_matches,
-        model_is_installed, model_spec, record_model_digest,
+        PpOcrModelFile, SUPPORTED_MODEL_SPECS, compute_and_verify_sha256, file_matches_sha256,
+        model_digest_matches, model_is_installed, model_spec, record_model_digest,
     };
+
+    #[test]
+    fn verify_sha256_returns_the_exact_digest_only_on_match() {
+        let dir = std::env::temp_dir().join(format!("ocr-sha-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("weights.bin");
+        std::fs::write(&file, b"model-bytes-1234567890").unwrap();
+        let expected = super::compute_file_sha256(&file).unwrap();
+
+        // Match: same verdict as file_matches_sha256, and the returned digest
+        // is byte-identical to a fresh hash (the string written to the sidecar).
+        assert!(file_matches_sha256(&file, &expected).unwrap());
+        assert_eq!(
+            compute_and_verify_sha256(&file, &expected)
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        // Case-insensitive match still yields the canonical lowercase digest.
+        assert_eq!(
+            compute_and_verify_sha256(&file, &expected.to_uppercase())
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        // Mismatch: None, consistent with file_matches_sha256 returning false.
+        assert!(!file_matches_sha256(&file, &format!("{:064x}", 0)).unwrap());
+        assert_eq!(
+            compute_and_verify_sha256(&file, &format!("{:064x}", 0)).unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_supported_model_file_has_a_pinned_sha256() {

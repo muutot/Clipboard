@@ -462,19 +462,21 @@ async fn download_ppocr_file(
     // corruption must never reach the native ONNX runtime.
     let temporary_for_hash = temporary.clone();
     let expected_sha256 = model_file.sha256;
-    let digest_ok = tauri::async_runtime::spawn_blocking(move || {
-        ocr::models::file_matches_sha256(&temporary_for_hash, expected_sha256)
+    // One hash pass both verifies the pinned digest and retains the exact
+    // bytes for the TOFU sidecar, avoiding a second full read after rename.
+    let verified_digest = tauri::async_runtime::spawn_blocking(move || {
+        ocr::models::compute_and_verify_sha256(&temporary_for_hash, expected_sha256)
     })
     .await
     .map_err(|e| format!("verify {} digest: {e}", model_file.filename))?
     .map_err(|e| format!("verify {} digest: {e}", model_file.filename))?;
-    if !digest_ok {
+    let Some(digest) = verified_digest else {
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(format!(
             "downloaded {} failed SHA-256 verification",
             model_file.filename
         ));
-    }
+    };
     if tokio::fs::try_exists(&destination).await.unwrap_or(false) {
         tokio::fs::remove_file(&destination)
             .await
@@ -488,7 +490,7 @@ async fn download_ppocr_file(
     // detect on-disk corruption without maintaining upstream hash pins.
     let models_dir_owned = models_dir.to_path_buf();
     let digest_result = tauri::async_runtime::spawn_blocking(move || {
-        ocr::models::record_model_digest(&models_dir_owned, &model_file)
+        ocr::models::record_model_digest_with_hash(&models_dir_owned, &model_file, digest)
     })
     .await
     .map_err(|e| format!("record {} digest: {e}", model_file.filename))?;
