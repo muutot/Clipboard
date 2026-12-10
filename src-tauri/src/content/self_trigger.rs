@@ -18,6 +18,14 @@ const ENTRY_TTL: Duration = Duration::from_secs(5);
 /// screenshot to PNG before it reaches the hash check, and an expired marker
 /// would re-capture the image the app itself just pasted.
 const MEDIA_ENTRY_TTL: Duration = Duration::from_secs(5);
+/// Upper bound on live markers. A normal 5-second burst registers far fewer
+/// hashes; evicting only the oldest entry keeps such bursts fully matchable
+/// while bounding memory from a pathological runaway write storm.
+const MAX_ENTRIES: usize = 4096;
+/// Full retention sweeps are amortised across this many lookups. Expiry is
+/// still checked inline on every lookup, so an expired marker can never match
+/// even between sweeps.
+const CLEANUP_INTERVAL: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupResult {
@@ -34,12 +42,14 @@ struct SelfTriggerEntry {
 
 pub struct SelfTriggerGuard {
     entries: Vec<SelfTriggerEntry>,
+    checks_since_cleanup: u32,
 }
 
 impl SelfTriggerGuard {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            checks_since_cleanup: 0,
         }
     }
 
@@ -59,6 +69,10 @@ impl SelfTriggerGuard {
                 timestamp,
                 ttl,
             }));
+        if self.entries.len() > MAX_ENTRIES {
+            let excess = self.entries.len() - MAX_ENTRIES;
+            self.entries.drain(..excess);
+        }
         registration
     }
 
@@ -75,13 +89,24 @@ impl SelfTriggerGuard {
     /// Rolls back only this write attempt's hashes. Other attempts can own the
     /// same hashes independently, including a successful write before a retry.
     pub fn cancel_registration(&mut self, registration: &str) {
+        // A failed write must not leave its markers (or any other expired
+        // markers) occupying bounded storage until the next capture lookup.
+        self.cleanup_expired();
         self.entries
             .retain(|entry| entry.registration != registration);
     }
 
     pub fn is_self_triggered(&mut self, content_hash: &str) -> bool {
-        self.cleanup_expired();
-        self.entries.iter().any(|entry| entry.hash == content_hash)
+        let now = Instant::now();
+        let matched = self.entries.iter().any(|entry| {
+            entry.hash == content_hash && now.duration_since(entry.timestamp) < entry.ttl
+        });
+        self.checks_since_cleanup += 1;
+        if self.checks_since_cleanup >= CLEANUP_INTERVAL {
+            self.checks_since_cleanup = 0;
+            self.cleanup_expired();
+        }
+        matched
     }
 
     pub fn is_text_write_self_triggered(&mut self, kind_name: &str, text: &str) -> bool {
@@ -288,6 +313,69 @@ mod tests {
         guard.mark_media_write("image", stored.get_ref());
         assert!(
             guard.is_self_triggered(&compute_normalized_media_hash("image", clipboard.get_ref()))
+        );
+    }
+
+    #[test]
+    fn burst_registrations_all_match_within_the_bounded_window() {
+        let mut guard = SelfTriggerGuard::new();
+        let registrations: Vec<_> = (0..512)
+            .map(|n| guard.mark_as_self_triggered(&format!("burst-hash-{n}")))
+            .collect();
+        assert_eq!(registrations.len(), 512);
+        for n in 0..512 {
+            assert!(
+                guard.is_self_triggered(&format!("burst-hash-{n}")),
+                "a normal burst must not be evicted or missed"
+            );
+        }
+        guard.cancel_registration(&registrations[7]);
+        assert!(!guard.is_self_triggered("burst-hash-7"));
+        assert!(guard.is_self_triggered("burst-hash-8"));
+    }
+
+    #[test]
+    fn marker_storage_is_bounded_and_evicts_only_the_oldest() {
+        let mut guard = SelfTriggerGuard::new();
+        guard.mark_as_self_triggered("oldest");
+        for n in 0..MAX_ENTRIES {
+            guard.mark_as_self_triggered(&format!("filler-{n}"));
+        }
+        assert!(guard.entries.len() <= MAX_ENTRIES);
+        assert!(
+            !guard.is_self_triggered("oldest"),
+            "oldest must be evicted first"
+        );
+        assert!(guard.is_self_triggered(&format!("filler-{}", MAX_ENTRIES - 1)));
+    }
+
+    #[test]
+    fn cancel_registration_reaps_expired_entries() {
+        let mut guard = SelfTriggerGuard::new();
+        guard.mark_as_self_triggered("expired");
+        for entry in &mut guard.entries {
+            entry.timestamp -= ENTRY_TTL;
+        }
+        guard.cancel_registration("unknown-registration");
+        assert!(
+            guard.entries.is_empty(),
+            "cancel must also sweep expired entries"
+        );
+        assert!(!guard.is_self_triggered("expired"));
+    }
+
+    #[test]
+    fn expired_markers_never_match_before_a_periodic_sweep() {
+        let mut guard = SelfTriggerGuard::new();
+        guard.mark_as_self_triggered("expired");
+        for entry in &mut guard.entries {
+            entry.timestamp -= ENTRY_TTL;
+        }
+        // No mark/cancel in between: inline expiry alone rejects the marker.
+        assert!(!guard.is_self_triggered("expired"));
+        assert!(
+            !guard.entries.is_empty(),
+            "sweep is amortised, not immediate"
         );
     }
 }

@@ -1,5 +1,10 @@
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
+};
 
 use super::file_store::FileStore;
 use crate::storage::StorageError;
@@ -66,6 +71,10 @@ fn decode_with_limits<R: std::io::BufRead + std::io::Seek>(
 /// byte hash so callers retain a deterministic identity even for malformed
 /// or legacy records.
 pub fn compute_normalized_media_hash(kind: &str, data: &[u8]) -> String {
+    compute_normalized_media_hash_uncached(kind, data)
+}
+
+fn compute_normalized_media_hash_uncached(kind: &str, data: &[u8]) -> String {
     if kind != "image" {
         return compute_media_hash(kind, data);
     }
@@ -82,12 +91,86 @@ pub fn compute_normalized_media_hash(kind: &str, data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Bounded LRU of raw-hash → normalized-hash results. A media write registers
+/// both hashes and the capture of that same write derives them again; decoding
+/// a large screenshot to RGBA8 twice for one identity is pure waste. The cache
+/// is keyed by the already-computed raw SHA-256 and only stores the derived
+/// value, so every hash handed to callers stays byte-for-byte identical to the
+/// algorithm above — self-trigger dedup and content identity are untouched.
+const NORMALIZED_HASH_CACHE_CAPACITY: usize = 64;
+
+struct NormalizedHashCache {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+    #[cfg(test)]
+    hits: u64,
+}
+
+impl NormalizedHashCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &str) -> Option<String> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, value: String) {
+        if self.order.len() >= NORMALIZED_HASH_CACHE_CAPACITY
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn get_or_insert(&mut self, key: &str, compute: impl FnOnce() -> String) -> String {
+        if let Some(value) = self.entries.get(key) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            self.order.retain(|cached| cached != key);
+            self.order.push_back(key.to_owned());
+            return value.clone();
+        }
+        let value = compute();
+        self.insert(key.to_owned(), value.clone());
+        value
+    }
+}
+
+static NORMALIZED_HASH_CACHE: LazyLock<Mutex<NormalizedHashCache>> =
+    LazyLock::new(|| Mutex::new(NormalizedHashCache::new()));
+
 /// Returns the hashes that can be observed for a media write. The raw hash
 /// keeps compatibility with existing persisted image records, while the
 /// normalized hash is the stable identity used across clipboard encodings.
 pub fn compute_media_write_hashes(kind: &str, data: &[u8]) -> Vec<String> {
+    if kind != "image" {
+        return vec![compute_media_hash(kind, data)];
+    }
+    let mut cache = NORMALIZED_HASH_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    compute_media_write_hashes_with_cache(&mut cache, kind, data)
+}
+
+fn compute_media_write_hashes_with_cache(
+    cache: &mut NormalizedHashCache,
+    kind: &str,
+    data: &[u8],
+) -> Vec<String> {
     let raw = compute_media_hash(kind, data);
-    let normalized = compute_normalized_media_hash(kind, data);
+    let normalized =
+        cache.get_or_insert(&raw, || compute_normalized_media_hash_uncached(kind, data));
     if normalized == raw {
         vec![raw]
     } else {
@@ -323,5 +406,45 @@ mod tests {
 
         let small = encode(&image::RgbaImage::new(2, 2));
         assert!(decode_image_bytes(&small).is_some());
+    }
+
+    #[test]
+    fn media_write_cache_reuses_normalized_hash_for_identical_bytes() {
+        use std::io::Cursor;
+
+        let image = image::RgbaImage::from_pixel(3, 2, image::Rgba([9, 40, 250, 255]));
+        let mut png = Cursor::new(Vec::new());
+        image
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("PNG encoding should succeed");
+        let bytes = png.into_inner();
+
+        let mut cache = NormalizedHashCache::new();
+        let first = compute_media_write_hashes_with_cache(&mut cache, "image", &bytes);
+        assert_eq!(cache.hits, 0, "first derivation must decode");
+        let second = compute_media_write_hashes_with_cache(&mut cache, "image", &bytes);
+        assert_eq!(cache.hits, 1, "identical bytes must hit the cache");
+        assert_eq!(first, second);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0], compute_media_hash("image", &bytes));
+        assert_eq!(
+            second[1],
+            compute_normalized_media_hash("image", &bytes),
+            "cached and uncached normalized identities must match exactly"
+        );
+    }
+
+    #[test]
+    fn normalized_hash_cache_evicts_oldest_at_capacity() {
+        let mut cache = NormalizedHashCache::new();
+        for n in 0..NORMALIZED_HASH_CACHE_CAPACITY + 5 {
+            cache.insert(format!("raw-{n}"), format!("normalized-{n}"));
+        }
+        assert_eq!(cache.entries.len(), NORMALIZED_HASH_CACHE_CAPACITY);
+        assert!(cache.get("raw-0").is_none(), "oldest entry must be evicted");
+        assert_eq!(
+            cache.get(&format!("raw-{}", NORMALIZED_HASH_CACHE_CAPACITY + 4)),
+            Some(format!("normalized-{}", NORMALIZED_HASH_CACHE_CAPACITY + 4))
+        );
     }
 }
