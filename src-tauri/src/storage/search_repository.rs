@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::Row;
 
 use super::{Database, StorageError};
 
@@ -72,33 +72,10 @@ impl SearchRepository for Database {
     }
 
     fn get_search_document(&self, item_id: &str) -> Result<Option<SearchDocument>, StorageError> {
-        self.with_connection(|connection| {
-            connection
-                .query_row(
-                    "SELECT
-                        clipboard_items.id,
-                        clipboard_items.kind,
-                        clipboard_items.title,
-                        clipboard_items.text_content,
-                        clipboard_items.source_app,
-                        CASE
-                            WHEN ocr_results.status = 'completed' THEN ocr_results.full_text
-                            ELSE NULL
-                        END,
-                        clipboard_items.created_at_ms,
-                        clipboard_items.is_favorite,
-                        clipboard_items.metadata_json
-                     FROM clipboard_items
-                     LEFT JOIN ocr_results
-                        ON ocr_results.item_id = clipboard_items.id
-                     WHERE clipboard_items.id = ?1
-                       AND clipboard_items.deleted = 0",
-                    [item_id],
-                    SearchDocument::from_row,
-                )
-                .optional()
-                .map_err(Into::into)
-        })
+        Ok(self
+            .get_search_documents(std::slice::from_ref(&item_id))?
+            .into_iter()
+            .next())
     }
 
     fn get_search_documents(
@@ -341,6 +318,46 @@ mod tests {
         let document = database.get_search_document("image").unwrap().unwrap();
 
         assert_eq!(document.content, "title-image\n图片里的文字");
+    }
+
+    #[test]
+    fn single_and_batch_search_documents_are_identical() {
+        let database = Database::open_in_memory().unwrap();
+        let mut item = item("probe", ClipboardKind::Image, "probe-hash");
+        item.source_app = Some("Zen Browser".to_owned());
+        database.save_item(&item).unwrap();
+        database
+            .save_ocr_result(&OcrResult {
+                item_id: "probe".to_owned(),
+                status: OcrStatus::Completed,
+                engine: "test".to_owned(),
+                model_version: "1".to_owned(),
+                language: Some("zh-CN".to_owned()),
+                full_text: "图片里的文字".to_owned(),
+                blocks: vec![],
+                image_hash: "probe-hash".to_owned(),
+                created_at_ms: 100,
+                completed_at_ms: Some(200),
+                error_message: None,
+            })
+            .unwrap();
+        database
+            .set_tags("probe", &["project-x".to_owned()])
+            .unwrap();
+
+        let single = database.get_search_document("probe").unwrap().unwrap();
+        let batch = database
+            .get_search_documents(&["probe"])
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+
+        assert_eq!(single, batch);
+        assert!(single.content.contains("title-probe"));
+        assert!(single.content.contains("图片里的文字"));
+        assert!(single.content.contains("Zen Browser"));
+        assert!(single.content.contains("project-x"));
     }
 
     #[test]
