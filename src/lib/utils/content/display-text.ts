@@ -9,15 +9,21 @@ import type { PersistedClipboardItem } from "#lib/types/clipboard.ts";
  * captured text: the metadata flag wins, then the legacy title comparison. */
 export function isCustomClipboardTitle(
   record: Pick<PersistedClipboardItem, "title" | "textContent" | "metadataJson">,
+  metadata?: Record<string, unknown>,
 ): boolean {
-  if (record.metadataJson) {
+  let parsed = metadata;
+  if (!parsed && record.metadataJson) {
     try {
-      const customTitle = JSON.parse(record.metadataJson)?.customTitle;
-      if (typeof customTitle === "boolean") return customTitle;
+      const value: unknown = JSON.parse(record.metadataJson);
+      parsed =
+        typeof value === "object" && value !== null && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : {};
     } catch {
       /* fall back to the legacy title rule */
     }
   }
+  if (typeof parsed?.customTitle === "boolean") return parsed.customTitle;
 
   if (!record.textContent) return false;
   return record.title !== generatedClipboardTitle(record.textContent);

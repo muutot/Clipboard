@@ -1,3 +1,4 @@
+use image::GenericImageView;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
@@ -82,12 +83,20 @@ fn compute_normalized_media_hash_uncached(kind: &str, data: &[u8]) -> String {
     let Some(image) = decode_image_bytes(data) else {
         return compute_media_hash(kind, data);
     };
-    let rgba = image.to_rgba8();
+    let (width, height) = image.dimensions();
+    // Hash the decoded pixel bytes directly: `to_rgba8()` keeps both the
+    // original DynamicImage buffer and a second full-size RGBA copy alive for
+    // one large screenshot. `as_rgba8()` exposes the same underlying buffer
+    // when the decoder already produced RGBA8; other representations keep the
+    // historical conversion path and unchanged digest.
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
-    hasher.update(rgba.width().to_le_bytes());
-    hasher.update(rgba.height().to_le_bytes());
-    hasher.update(rgba.as_raw());
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    match image.as_rgba8() {
+        Some(rgba) => hasher.update(rgba.as_raw()),
+        None => hasher.update(image.to_rgba8().as_raw()),
+    }
     hex::encode(hasher.finalize())
 }
 

@@ -29,7 +29,8 @@ export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
   const fileLabel = locale === "zh-CN" ? "个文件" : " file(s)";
   const imageLabel = locale === "zh-CN" ? "图片记录" : "Image record";
 
-  const resourceMetadata = parseResourceMetadata(record);
+  const metadata = parseMetadataObject(record.metadataJson);
+  const resourceMetadata = parseResourceMetadata(record, metadata);
   const imageMeta =
     record.kind === "image" &&
     resourceMetadata?.width !== undefined &&
@@ -55,7 +56,7 @@ export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
     createdAt: record.createdAtMs,
     lastUsedAtMs: record.lastUsedAtMs,
     favorite: record.isFavorite,
-    customTitle: isCustomClipboardTitle(record),
+    customTitle: isCustomClipboardTitle(record, metadata),
     fileName:
       record.kind === "image" || record.kind === "file"
         ? primaryFile?.name || fileNameFromPath(record.resourcePath) || record.title
@@ -72,13 +73,13 @@ export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
     rtfContent: record.rtfContent,
     iconPath: record.iconPath,
     metadataJson: record.metadataJson,
-    tags: parseTags(record.metadataJson),
-    webSource: parseWebSource(record.metadataJson),
+    tags: parseTags(metadata),
+    webSource: parseWebSource(metadata),
   };
 }
 
-function parseWebSource(metadataJson: string | null | undefined): WebSourceMetadata | undefined {
-  const web = parseMetadataObject(metadataJson).web;
+function parseWebSource(metadata: Record<string, unknown>): WebSourceMetadata | undefined {
+  const web = metadata.web;
   if (!isObject(web)) return undefined;
   const title = optionalString(web.title);
   const url = optionalString(web.url);
@@ -87,8 +88,7 @@ function parseWebSource(metadataJson: string | null | undefined): WebSourceMetad
   return { title, url, domain };
 }
 
-function parseTags(metadataJson: string | null | undefined): string[] {
-  const metadata = parseMetadataObject(metadataJson);
+function parseTags(metadata: Record<string, unknown>): string[] {
   if (!Array.isArray(metadata.tags)) return [];
   return metadata.tags
     .filter((value): value is string => typeof value === "string")
@@ -104,10 +104,10 @@ export function parseCodeLanguage(metadataJson: string | null | undefined): stri
 
 export function parseResourceMetadata(
   record: PersistedClipboardItem,
+  rawMetadata: Record<string, unknown> = parseMetadataObject(record.metadataJson),
 ): ResourceMetadata | undefined {
   if (record.kind !== "image" && record.kind !== "file") return undefined;
 
-  const rawMetadata = parseMetadataObject(record.metadataJson);
   const schemaVersion = optionalNumber(rawMetadata.schemaVersion);
   const resourcePath = optionalString(rawMetadata.resourcePath) ?? record.resourcePath ?? undefined;
   const previewPath = optionalString(rawMetadata.previewPath) ?? record.previewPath ?? undefined;
