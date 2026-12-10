@@ -326,7 +326,11 @@ pub(super) fn decode_value<T: Decode<()>>(
     let header = &data[..HEADER_LEN];
     let payload = &data[HEADER_LEN..];
     let encrypted = flags & FLAG_ENCRYPTED != 0;
-    let compressed = match (encrypted, key) {
+    // Borrow the already-resident buffer for unencrypted objects instead of
+    // copying the whole payload. `&[u8]` implements Read, so the decoder can
+    // consume the Cow directly; encrypted objects still own their decrypt
+    // output. Wire bytes and size checks are unchanged.
+    let compressed: std::borrow::Cow<'_, [u8]> = match (encrypted, key) {
         (true, None) => {
             return Err("sync v1 object requires an encryption password".to_string());
         }
@@ -340,23 +344,26 @@ pub(super) fn decode_value<T: Decode<()>>(
             if payload.len() < NONCE_LEN + AUTH_TAG_LEN {
                 return Err("encrypted sync v1 object is truncated".to_string());
             }
-            key.cipher()?
-                .decrypt(
-                    &Nonce::try_from(&payload[..NONCE_LEN])
-                        .expect("nonce slice length is checked above"),
-                    Payload {
-                        msg: &payload[NONCE_LEN..],
-                        aad: header,
-                    },
-                )
-                .map_err(|_| {
-                    "failed to decrypt sync v1 object: wrong password or corrupted data".to_string()
-                })?
+            std::borrow::Cow::Owned(
+                key.cipher()?
+                    .decrypt(
+                        &Nonce::try_from(&payload[..NONCE_LEN])
+                            .expect("nonce slice length is checked above"),
+                        Payload {
+                            msg: &payload[NONCE_LEN..],
+                            aad: header,
+                        },
+                    )
+                    .map_err(|_| {
+                        "failed to decrypt sync v1 object: wrong password or corrupted data"
+                            .to_string()
+                    })?,
+            )
         }
-        (false, None) => payload.to_vec(),
+        (false, None) => std::borrow::Cow::Borrowed(payload),
     };
 
-    let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+    let decoder = zstd::stream::read::Decoder::new(compressed.as_ref())
         .map_err(|error| format!("failed to open sync v1 zstd payload: {error}"))?;
     let mut raw = Vec::with_capacity(uncompressed_size.min(16 * 1024 * 1024) as usize);
     decoder

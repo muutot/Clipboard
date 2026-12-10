@@ -178,7 +178,10 @@ fn encode_pack_chunk(
     chunk_header[12..16].copy_from_slice(&raw_size.to_le_bytes());
     chunk_header[16..20].copy_from_slice(&stored_size.to_le_bytes());
 
-    let payload = if let Some(key) = key {
+    // Build the chunk directly: the old code staged `nonce || ciphertext` in
+    // a `payload` Vec and then copied it again into `chunk`. Final bytes are
+    // identical (header || nonce || ciphertext / header || compressed).
+    let chunk = if let Some(key) = key {
         let mut nonce_hasher = Sha256::new();
         nonce_hasher.update(b"clipboard-sync-v1-pack-chunk-nonce\0");
         nonce_hasher.update([kind as u8]);
@@ -201,16 +204,17 @@ fn encode_pack_chunk(
                 },
             )
             .map_err(|_| "failed to encrypt sync v1 pack chunk".to_string())?;
-        let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        payload.extend_from_slice(&nonce);
-        payload.extend_from_slice(&ciphertext);
-        payload
+        let mut chunk = Vec::with_capacity(PACK_CHUNK_HEADER_LEN + NONCE_LEN + ciphertext.len());
+        chunk.extend_from_slice(&chunk_header);
+        chunk.extend_from_slice(&nonce);
+        chunk.extend_from_slice(&ciphertext);
+        chunk
     } else {
-        compressed
+        let mut chunk = Vec::with_capacity(PACK_CHUNK_HEADER_LEN + compressed.len());
+        chunk.extend_from_slice(&chunk_header);
+        chunk.extend_from_slice(&compressed);
+        chunk
     };
-    let mut chunk = Vec::with_capacity(PACK_CHUNK_HEADER_LEN + payload.len());
-    chunk.extend_from_slice(&chunk_header);
-    chunk.extend_from_slice(&payload);
     Ok((chunk, raw.len() as u64))
 }
 
