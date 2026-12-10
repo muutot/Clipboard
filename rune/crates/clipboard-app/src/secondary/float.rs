@@ -15,7 +15,9 @@ const FLOAT_ROW_LIMIT: usize = 100;
 /// list. The released float window (`+page.svelte`) is a header over a scrollable card list where
 /// clicking a row copies it; this is the Rune equivalent, backed entirely by the shared
 /// `State.rows`. Each row reuses the main window's card language (`view.rs::history_row`):
-/// transparent at rest, accent when selected, radius 7, `6/8/4` padding, BODY/SECTION text.
+/// transparent at rest, accent when selected, radius 6, `6/8/6` padding, BODY/SECTION text.
+/// ROUND-UIALIGN3 aligns those raw numbers to the released v1.8.6 `+page.svelte`: row
+/// `padding: 6px 8px; gap: 8px; border-radius: 6px` (two-line Rune text kept: no control added or removed).
 pub fn float_view(state: &State, cx: &mut Cx<State>) -> El {
     let palette = state.palette(cx.system_dark());
     let rows: Vec<El> = state
@@ -111,9 +113,9 @@ pub(super) fn float_row(
         // on hover/focus and mixes the selection colour into the selected surface.
         .px(8.0)
         .pt(6.0)
-        .pb(4.0)
-        .gap(2.0)
-        .radius(7.0)
+        .pb(6.0)
+        .gap(8.0)
+        .radius(6.0)
         .fill(if selected {
             palette.accent.alpha(0.14)
         } else {
@@ -130,7 +132,7 @@ pub(super) fn float_row(
             },
         )
         .hover_border(palette.border_color)
-        .clip_rounded(7.0)
+        .clip_rounded(6.0)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             dispatch_float_click(state, &left_id, left_action, tx);
         })
@@ -535,6 +537,7 @@ mod tests {
     /// F79 zero-regression for the existing float-row element keys at both the 520pt fixture and
     /// the 730pt released minimum: the root/title/list/row keys stay unique and the row stays
     /// inside the window. No configuration is written, so this is the shipped default tree.
+    /// ROUND-UIALIGN3 also locks the released row geometry (radius 6, laid-out inset 6px 8px).
     #[test]
     fn float_row_keys_and_bounds_are_unchanged_at_520_and_730() {
         for width in [520.0, 730.0] {
@@ -560,6 +563,19 @@ mod tests {
                 .collect();
             assert_eq!(rows.len(), 1, "float row stays unique at {width}pt");
             assert_eq!(rows[0].role, "button");
+            // ROUND-UIALIGN3: lock the released v1.8.6 row geometry. `inset` is the laid-out
+            // padding here (the 1pt paint border does not add to layout inset): 6px vertical /
+            // 8px side, i.e. CSS `padding: 6px 8px`.
+            assert_eq!(
+                rows[0].radius, 6.0,
+                "float row corner matches released 6px at {width}pt"
+            );
+            assert_eq!(
+                rows[0].inset,
+                [8.0, 6.0, 8.0, 6.0],
+                "float row inset = released 6px 8px padding at {width}pt: {:?}",
+                rows[0].inset
+            );
             let rect = rows[0].rect;
             assert!(
                 rect[0] >= 0.0 && rect[0] + rect[2] <= width + 0.5,
