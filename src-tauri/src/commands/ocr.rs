@@ -258,6 +258,9 @@ pub async fn install_ppocr(
     worker: tauri::State<'_, OcrWorkerManager>,
     variant: String,
 ) -> Result<String, String> {
+    // `worker` is injected by Tauri's command contract; activation reacquires
+    // it via app.state() inside the blocking task, so mark the guard used here.
+    let _ = &worker;
     let model = ocr::models::model_spec(&variant)
         .ok_or_else(|| format!("unsupported PP-OCR model variant: {variant}"))?;
 
@@ -294,16 +297,27 @@ pub async fn install_ppocr(
     })
     .await?;
 
-    apply_ocr_runtime_settings(
-        &config,
-        &paths,
-        &worker,
-        OcrConfigUpdate {
-            engine: Some("ppocr".to_owned()),
-            ppocr_model_variant: Some(model.id.to_owned()),
-            ..Default::default()
-        },
-    )?;
+    // Activation opens the database, persists settings and restarts the OCR
+    // worker (which can block waiting for an in-flight recognition). Run it on
+    // the blocking pool like set_ocr_config / restart_ocr_engine, not on the
+    // tokio async worker.
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = app.state::<Mutex<ConfigStore>>();
+        let paths = app.state::<StoragePaths>();
+        let worker = app.state::<OcrWorkerManager>();
+        apply_ocr_runtime_settings(
+            config.inner(),
+            paths.inner(),
+            worker.inner(),
+            OcrConfigUpdate {
+                engine: Some("ppocr".to_owned()),
+                ppocr_model_variant: Some(model.id.to_owned()),
+                ..Default::default()
+            },
+        )
+    })
+    .await
+    .map_err(|error| format!("OCR activation task join failed: {error}"))??;
 
     Ok(format!(
         "PP-OCRv6 {} model installed and activated",
