@@ -18,6 +18,20 @@ export interface DateRange {
   to: number;
 }
 
+/**
+ * Case-folded haystack for local keyword filtering, derived on demand from the
+ * live record. It was previously stored on every ClipboardItem, but textContent
+ * can be 2048 chars and duplicating it per loaded record was the largest
+ * per-item memory cost. Deriving it here keeps hydration (full text) and title
+ * edits reflected without an explicit field sync.
+ */
+export function buildSearchableText(item: ClipboardItem): string {
+  return [item.title, item.preview, item.textContent, item.sourceApp]
+    .filter(Boolean)
+    .join(" ")
+    .toLocaleLowerCase();
+}
+
 export function resolveDateRange(
   filter: HistoryDateFilter | string,
   now = Date.now(),
@@ -135,6 +149,7 @@ export function filterHistoryItems(
       return true;
     }
 
-    return keywords.every((keyword) => (item.searchableText ?? "").includes(keyword));
+    const haystack = buildSearchableText(item);
+    return keywords.every((keyword) => haystack.includes(keyword));
   });
 }

@@ -232,7 +232,6 @@
       rtfContent: full.rtfContent,
       hasHtml: full.hasHtml,
       contentLoaded: true,
-      searchableText: full.searchableText,
       sizeLabel: full.sizeLabel,
     };
   }
@@ -1700,7 +1699,6 @@
             resourceMetadata: mapped.resourceMetadata,
             mimeType: mapped.mimeType,
             imageMeta: mapped.imageMeta,
-            searchableText: mapped.searchableText,
           }),
           item,
         );

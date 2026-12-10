@@ -1,4 +1,5 @@
 import type { ClipboardItem, HistoryFilterArgs } from "#lib/types/clipboard.ts";
+import { buildSearchableText } from "./history-filter.ts";
 
 /**
  * Client-side search over the browser-preview demo records (the desktop path
@@ -21,8 +22,12 @@ export function filterDemoSearchResults(
     if (filter.dateFromMs != null && item.createdAt < filter.dateFromMs) return false;
     if (filter.dateToMs != null && item.createdAt > filter.dateToMs) return false;
     if (!needle) return true;
-    return [item.title, item.preview, item.searchableText, item.textContent, item.ocrText].some(
-      (field) => typeof field === "string" && field.toLowerCase().includes(needle),
-    );
+    return [
+      item.title,
+      item.preview,
+      buildSearchableText(item),
+      item.textContent,
+      item.ocrText,
+    ].some((field) => typeof field === "string" && field.toLowerCase().includes(needle));
   });
 }

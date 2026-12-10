@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
   buildHistoryFilterArgs,
+  buildSearchableText,
   filterHistoryItems,
   resolveDateRange,
   type HistoryFilterState,
@@ -23,6 +24,30 @@ function item(overrides: Partial<ClipboardItem> & { id: string }): ClipboardItem
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("buildSearchableText", () => {
+  it("is byte-identical to the former stored formula, including empty-field skipping", () => {
+    const record = item({
+      id: "x",
+      title: "Mixed CASE Title",
+      preview: "second line",
+      textContent: "Body TEXT",
+      sourceApp: "Notepad",
+    });
+    const formerStored = [record.title, record.preview, record.textContent, record.sourceApp]
+      .filter(Boolean)
+      .join(" ")
+      .toLocaleLowerCase();
+    expect(buildSearchableText(record)).toBe(formerStored);
+  });
+
+  it("skips absent fields without leaving separators", () => {
+    const record = item({ id: "y", preview: "", textContent: undefined });
+    expect(buildSearchableText(record)).toBe(
+      [record.title, record.sourceApp].join(" ").toLocaleLowerCase(),
+    );
+  });
 });
 
 describe("resolveDateRange", () => {
@@ -162,8 +187,8 @@ describe("filterHistoryItems", () => {
   });
 
   it("falls back to local keyword matching when the indexed query is stale", () => {
-    const alpha = item({ id: "alpha", searchableText: "alpha bravo" });
-    const charlie = item({ id: "charlie", searchableText: "charlie delta" });
+    const alpha = item({ id: "alpha", textContent: "alpha bravo" });
+    const charlie = item({ id: "charlie", textContent: "charlie delta" });
     const result = filterHistoryItems(
       { items: [alpha, charlie], indexedItems: [alpha], indexedQuery: "stale" },
       { ...base, query: "bravo", activeFilter: "all" },
@@ -188,12 +213,12 @@ describe("filterHistoryItems", () => {
     const capturedYesterday = item({
       id: "captured-yesterday",
       createdAt: new Date(2026, 7, 24, 9).getTime(),
-      searchableText: "daily standup notes",
+      textContent: "daily standup notes",
     });
     const capturedToday = item({
       id: "captured-today",
       createdAt: new Date(2026, 7, 25, 9).getTime(),
-      searchableText: "standup notes",
+      textContent: "standup notes",
     });
 
     const result = filterHistoryItems(
@@ -210,19 +235,19 @@ describe("filterHistoryItems", () => {
     const inRange = item({
       id: "in-range",
       createdAt: new Date(2026, 7, 20).getTime(),
-      searchableText: "invoice scan",
+      textContent: "invoice scan",
       favorite: true,
     });
     const wrongKind = item({
       id: "wrong-kind",
       kind: "link",
       createdAt: new Date(2026, 7, 20).getTime(),
-      searchableText: "invoice link",
+      textContent: "invoice link",
     });
     const outOfRange = item({
       id: "out-of-range",
       createdAt: new Date(2024, 5, 1).getTime(),
-      searchableText: "invoice old",
+      textContent: "invoice old",
     });
 
     const result = run({ activeFilter: "favorite", dateFilter: "month", query: "invoice" }, [

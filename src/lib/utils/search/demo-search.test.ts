@@ -20,7 +20,7 @@ function item(overrides: Partial<ClipboardItem>): ClipboardItem {
 describe("filterDemoSearchResults", () => {
   const items = [
     item({ id: "a" }),
-    item({ id: "b", title: "待办笔记", preview: "", searchableText: "整理 Tauri 键位" }),
+    item({ id: "b", title: "待办笔记", preview: "", textContent: "整理 Tauri 键位" }),
     item({ id: "c", kind: "image", title: "截图", preview: "", sourceApp: "SiYuan" }),
     item({ id: "d", favorite: true, title: "favorite tauri link" }),
   ];

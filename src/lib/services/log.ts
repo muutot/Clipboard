@@ -9,7 +9,7 @@ import { invokeTauri } from "./runtime";
  *
  * Redaction is the caller's responsibility and follows the same rule as the rest
  * of the logging: ids, paths, counts, config keys and error text only, never
- * clipboard content. Passing a record's `textContent`/`preview`/`searchableText`
+ * clipboard content. Passing a record's `textContent`/`preview`
  * here would leak clipboard history into a file on disk.
  */
 export function logFrontendMessage(level: "error" | "warn" | "info", message: string): void {

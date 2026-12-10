@@ -60,10 +60,6 @@ export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
       record.kind === "image" || record.kind === "file"
         ? primaryFile?.name || fileNameFromPath(record.resourcePath) || record.title
         : undefined,
-    searchableText: [record.title, preview, record.textContent, record.sourceApp]
-      .filter(Boolean)
-      .join(" ")
-      .toLocaleLowerCase(),
     imageMeta,
     fileMeta,
     resourceMetadata,
