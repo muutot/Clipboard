@@ -1,36 +1,43 @@
-# Clipboard Desktop v1.8.6
+# Clipboard Desktop v1.8.7
 
-> 历史条目合并、上一应用投递与 OCR 空闲释放修复。
+> 搜索缓存、哈希与 OCR 内存占用优化，以及采集事件、批量选择与索引恢复修复。
 >
-> Released: 2026-12-08
+> Released: 2026-12-10
 
 ---
 
-## 粘贴投递
+## 搜索与缓存
 
-- **上一应用投递加固** — Windows 前台恢复改为显式激活、焦点确认与安全注入；拒绝空句柄、零 PID 与 Clipboard 自身窗口，避免误贴并补齐 release 日志。 | [`c212eb3`](https://github.com/muutot/Clipboard/commit/c212eb3)
-- **焦点恢复失败不再误报粘贴失败** — 内容已写入剪贴板但无法恢复原应用时，明确回退为“已复制”。 | [`c01ef703`](https://github.com/muutot/Clipboard/commit/c01ef703)
+- **释放备用搜索缓存中的完整正文** — 仅保留搜索结果摘要；详情面板打开时再按内容哈希水合，降低长期驻留内存。 | [`8251427d`](https://github.com/muutot/Clipboard/commit/8251427d)
+- **合并命中数与 TopDocs 扫描** — 共享 Tantivy 查询构造和一次 collector 扫描，同时保持总数、排序与截断语义不变。 | [`f77a4663`](https://github.com/muutot/Clipboard/commit/f77a4663) [`9f82d2d7`](https://github.com/muutot/Clipboard/commit/9f82d2d7)
+- **按需派生可搜索文本** — 不再在每条记录上重复保存最长正文的折叠副本，标题编辑和水合后的内容会自动反映到本地过滤。 | [`2275101a`](https://github.com/muutot/Clipboard/commit/2275101a)
+- **统一搜索文档投影** — 单条与批量文档查询共用同一 SQL 投影和行为测试。 | [`3b35f7e7`](https://github.com/muutot/Clipboard/commit/3b35f7e7)
+- **缓存字节总量记忆化** — 复用不可变 store 的 spare-cache 字节统计，并为 id 到下标建立一次性映射。 | [`fff6d38e`](https://github.com/muutot/Clipboard/commit/fff6d38e)
+- **损坏索引恢复持久化 Building 状态** — 重建意图先落盘，避免恢复后崩溃把空索引误判为 Ready。 | [`65b9b616`](https://github.com/muutot/Clipboard/commit/65b9b616)
 
-## 编辑合并
+## 采集与内容处理
 
-- **撞车编辑改为合并** — 编辑内容命中已有记录时合并到原条目，而不是因唯一约束失败；同时保留收藏并恢复回收站中的幸存记录。 | [`f53bf3b4`](https://github.com/muutot/Clipboard/commit/f53bf3b4) [`fbea2421`](https://github.com/muutot/Clipboard/commit/fbea2421)
+- **auto-tag 后的采集事件携带完整记录** — 重新读取应用标签后的 canonical row 再 emit，避免前端卡片与数据库标签不一致。 | [`110f3faf`](https://github.com/muutot/Clipboard/commit/110f3faf)
+- **跳过整段标记扫描与 emit 读回** — 采集路径只做独立的链接判定；保存事务直接返回 canonical row，减少一次数据库读取。 | [`0c0b2c31`](https://github.com/muutot/Clipboard/commit/0c0b2c31)
+- **限制哈希缓存与自触发标记存储** — 有界 LRU、定期清理和逐条过期检查，避免异常写入风暴无界占用内存。 | [`afd1a19b`](https://github.com/muutot/Clipboard/commit/afd1a19b)
+- **减少常见水合与哈希复制** — 复用已解析 metadata，归一化图像哈希和自触发判定共享结果。 | [`1117b9ae`](https://github.com/muutot/Clipboard/commit/1117b9ae)
 
 ## OCR
 
-- **可配置 OCR 空闲释放阈值** — 空闲多久后释放 PP-OCR 会话改为设置项。 | [`fccc1b45`](https://github.com/muutot/Clipboard/commit/fccc1b45)
-- **空闲 10 分钟释放 PP-OCR 会话** — 降低长时间驻留的 OCR 内存占用。 | [`5dce1008`](https://github.com/muutot/Clipboard/commit/5dce1008)
+- **模型激活移入阻塞线程池** — 打开数据库、持久设置和重启 OCR worker 不再占用 Tokio async worker。 | [`c20accfc`](https://github.com/muutot/Clipboard/commit/c20accfc)
+- **复用已验证摘要写入 TOFU sidecar** — 一次哈希同时完成固定摘要校验和 sidecar 记录。 | [`293f9d8f`](https://github.com/muutot/Clipboard/commit/293f9d8f)
+- **释放推理前的全分辨率解码** — 缩放后及时丢弃原始图像，降低 OCR 峰值内存。 | [`8222778b`](https://github.com/muutot/Clipboard/commit/8222778b)
+- **下载进度按百分比节流** — 保留可见进度，同时减少大文件下载期间的大量 IPC 事件。 | [`541ad298`](https://github.com/muutot/Clipboard/commit/541ad298)
 
-## 构建与整理
+## 界面与同步
 
-- **macOS arm64 链接修复** — 构建脚本在 macOS 上把 Clang 的 `libclang_rt.osx.a` 加入二进制链接参数，解决 ONNX Runtime CoreML 的 `___isPlatformVersionAtLeast` 未定义符号。 | [`873ad931`](https://github.com/muutot/Clipboard/commit/873ad931)
-- **依赖升级** — npm 与 Rust 依赖更新到当前兼容版本。 | [`ef27a6e1`](https://github.com/muutot/Clipboard/commit/ef27a6e1)
-- **Prettier 3.10 重排** — Svelte 组件按新版格式统一整理。 | [`29779301`](https://github.com/muutot/Clipboard/commit/29779301)
-- **本地研究目录忽略** — Prettier 忽略本地 `dsh/` 研究输出。 | [`282b4a84`](https://github.com/muutot/Clipboard/commit/282b4a84)
-- **依赖决策记录** — 补充 bincode 替换评估并刷新版本基线。 | [`b581819c`](https://github.com/muutot/Clipboard/commit/b581819c)
+- **批量删除保留无关选择** — 只取消本次操作实际触及的行，避免收藏项和异步期间新增的选择被误清除。 | [`92fce2a9`](https://github.com/muutot/Clipboard/commit/92fce2a9)
+- **代码编辑器光标移动不再重排全文** — active-line 标记改为 DOM class 切换，避免每次移动光标都重新 tokenize。 | [`ceb420c1`](https://github.com/muutot/Clipboard/commit/ceb420c1)
+- **同步加密负载与分包减少复制** — 未加密负载直接借用缓冲区，分包一次组装最终字节。 | [`87a2c864`](https://github.com/muutot/Clipboard/commit/87a2c864)
 
 ---
 
 ## 构建产物
 
-- **MSI 安装包**: `Clipboard_1.8.6_x64_en-US.msi`
-- **NSIS 安装包**: `Clipboard_1.8.6_x64-setup.exe`
+- **MSI 安装包**: `Clipboard_1.8.7_x64_en-US.msi`
+- **NSIS 安装包**: `Clipboard_1.8.7_x64-setup.exe`

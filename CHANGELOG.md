@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.8.7 (2026-12-10)
+
+### 🐛 Bug Fixes
+
+- **capture**: emit canonical row after auto-tags (110f3faf)
+- **ocr**: run model activation on the blocking pool (c20accfc)
+- **search**: persist Building state when recovering a corrupt index (65b9b616)
+- **bulk**: keep unrelated selections when deleting a mixed batch (92fce2a9)
+
+### 🚀 Performance
+
+- **search**: release hydrated bodies from spare cache (8251427d)
+- **runtime**: reduce common hydration and hashing copies (1117b9ae)
+- **ocr**: throttle download progress to whole-percent updates (541ad298)
+- **editor**: decouple caret marker from full-document tokenizing (ceb420c1)
+- **ocr**: reuse verified digest for model sidecar (293f9d8f)
+- **sync**: borrow unencrypted payloads and build pack chunks in one pass (87a2c864)
+- **ocr**: release full-resolution decode before inference (8222778b)
+- **frontend**: derive searchable text on demand instead of storing per record (2275101a)
+- **search**: combine count/topdocs scan and memoize icon hashes (f77a4663)
+- **content**: bound hash cache and self-trigger marker storage (afd1a19b)
+- **capture**: skip full marker scan and drop emit readback (0c0b2c31)
+- **frontend**: reuse id-index map and memoize search cache byte total (fff6d38e)
+
+### ♻️ Refactoring
+
+- **search**: share Tantivy query construction (9f82d2d7)
+- **storage**: unify search document projection (3b35f7e7)
+
 ## 1.8.6 (2026-12-08)
 
 ### ✨ Features
