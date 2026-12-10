@@ -290,6 +290,23 @@ pub fn write_clipboard_text(text: String) -> Result<(), String> {
     result
 }
 
+/// Writes a rich-text payload through the platform adapter, which stages
+/// CF_HTML plus the plain-text/RTF forms and attaches the native self-trigger
+/// marker. WebView2 rejects `navigator.clipboard.write` while the window is
+/// hidden, so desktop format paste and bulk paste must use this command.
+#[tauri::command]
+pub fn write_clipboard_html(
+    html: String,
+    plain_text: Option<String>,
+    rtf: Option<String>,
+) -> Result<(), String> {
+    crate::platform::platform().write_clipboard_html_with_self_trigger(
+        &html,
+        plain_text.as_deref(),
+        rtf.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod rebuild_tests {
     use super::*;
