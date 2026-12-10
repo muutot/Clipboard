@@ -56,6 +56,35 @@ async function render(body: string) {
   return { target, editor, range, change };
 }
 
+it("moves the active-line marker on caret changes without rebuilding backdrop lines", async () => {
+  const { target, editor } = await render("first line\nsecond line\nthird line");
+  const lines = () => [...target.querySelectorAll<HTMLElement>(".code-line")];
+  const activeIndex = () =>
+    lines().findIndex((line) => line.classList.contains("code-line-active"));
+
+  expect(lines()).toHaveLength(3);
+  expect(activeIndex()).toBeGreaterThanOrEqual(0); // render() leaves the caret at the end
+
+  // Place the caret at the very first character and fire the same event the
+  // editor listens to. The marker must move to line 0; line nodes must be
+  // reused (identity), proving no backdrop rebuild happened.
+  const nodesBefore = lines();
+  const range = document.createRange();
+  range.setStart(editor.firstChild!, 0);
+  range.collapse(true);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  document.dispatchEvent(new Event("selectionchange"));
+  flushSync();
+  await settle();
+
+  expect(activeIndex()).toBe(0);
+  expect(lines()).toHaveLength(3);
+  expect(lines()[0]).toBe(nodesBefore[0]);
+  expect(lines()[1]).toBe(nodesBefore[1]);
+});
+
 it.each(["alpha\u200b\n", "alpha\u200b"])(
   "context copy preserves %j without presentation text",
   async (body) => {

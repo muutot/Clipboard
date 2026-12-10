@@ -143,8 +143,10 @@
     // by its zero-width space), so the backdrop mirrors it to keep the gutter
     // and the active-line highlight aligned.
     if (content.endsWith("\n")) lines.push([]);
+    // Active-line marker is applied to the DOM separately (see the effect
+    // below) so caret moves never re-tokenize the whole document.
     return lines
-      .map((line, index) => {
+      .map((line) => {
         const html = line
           .map((token) =>
             token.classes
@@ -152,9 +154,8 @@
               : escapeHtml(token.text),
           )
           .join("");
-        const active = index === caretLine ? " code-line-active" : "";
         // Empty lines get a zero-width space so the block keeps line height.
-        return `<div class="code-line${active}">${line.length === 0 ? "\u200b" : html}</div>`;
+        return `<div class="code-line">${line.length === 0 ? "\u200b" : html}</div>`;
       })
       .join("");
   });
@@ -182,6 +183,22 @@
     wrap;
     highlightEnabled;
     queueMicrotask(measureLineTops);
+  });
+
+  $effect(() => {
+    // Active-line highlight is a DOM class toggle, not part of backdropHtml:
+    // a caret move must not re-tokenize the whole document. Depending on
+    // backdropHtml re-applies the marker after {@html} rebuilds the lines.
+    const marker = caretLine;
+    backdropHtml;
+    queueMicrotask(() => {
+      const backdrop = editor?.parentElement?.querySelector(".highlight-backdrop");
+      if (!backdrop) return;
+      const lines = backdrop.querySelectorAll<HTMLElement>(".code-line");
+      lines.forEach((line, index) => {
+        line.classList.toggle("code-line-active", index === marker);
+      });
+    });
   });
 
   onMount(() => {
