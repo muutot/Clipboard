@@ -413,11 +413,14 @@ impl State {
     /// draft or the navigation changes, via `begin_tag_rename`'s `ensure_writable` gate.
     pub(crate) fn open_tag_rename_in_settings(&mut self, tag: &str) -> Result<(), String> {
         self.begin_tag_rename(tag)?;
-        let section = clipboard_core::settings_registry::sections()
-            .iter()
-            .position(|entry| entry.id == "tags")
-            .unwrap_or(0);
-        self.settings.section = section;
+        // The legacy flat route is still written, but the two-level nav state must move with it:
+        // `tags` owns primary group / tab 0 in `nav_groups()`, so the settings window lands on the
+        // Manage-tags tab instead of inheriting whatever group/tab was last open. Both helpers
+        // fail closed (no nav target → flat route; unknown id → section 0).
+        match crate::secondary::nav_target("tags") {
+            Some((gi, ti)) => crate::secondary::activate_nav_target(self, gi, ti),
+            None => self.settings.section = crate::secondary::section_index("tags"),
+        }
         if let Some(handle) = &self.settings_window {
             handle.open();
         }
@@ -1041,6 +1044,19 @@ mod tests {
             .position(|entry| entry.id == "tags")
             .expect("tags registry section");
         assert_eq!(state.settings.section, tags_section);
+        let (tags_group, tags_tab) = clipboard_core::settings_registry::nav_groups()
+            .iter()
+            .enumerate()
+            .find_map(|(gi, group)| {
+                group
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.section_id == "tags")
+                    .map(|ti| (gi, ti))
+            })
+            .expect("tags nav target");
+        assert_eq!(state.settings.settings_group(), tags_group);
+        assert_eq!(state.settings.settings_tab(), tags_tab);
         assert!(
             state
                 .last_action

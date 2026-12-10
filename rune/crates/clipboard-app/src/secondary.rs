@@ -4,10 +4,11 @@
 //! closing one does not close the app (see `SharedWindowSpec` docs in the pinned revision). This
 //! is the Rune equivalent of the released app's three WebviewWindows, without a WebView.
 //!
-//! Settings layout mirrors `StorageSettingsDialog.svelte`: a 168 px left navigation tree with a
-//! search field and section groups, a parent-owned right detail header (breadcrumb, count,
-//! section tabs, description) over a scrolling card list, and a status bar. All M3 typed editors
-//! and handlers are preserved.
+//! Settings layout mirrors `StorageSettingsDialog.svelte`: a 168 px left navigation with a search
+//! field, ten Chinese primary groups and the active group's secondary tabs, a parent-owned right
+//! detail header (breadcrumb, count, secondary tab row, description) over a scrolling card list,
+//! and a status bar. Searching temporarily switches the sidebar back to the flat result list, as
+//! the release renders search results separately. All M3 typed editors and handlers are preserved.
 //!
 //! The single-file <=800-line rule splits the view and card bodies into the `secondary/`
 //! submodule; this root keeps the window shell, navigation, the extra-card table and the key
@@ -24,7 +25,9 @@ mod theme;
 
 pub use float::float_view;
 
-use clipboard_core::settings_registry::SectionEntry;
+use clipboard_core::settings_registry::{
+    STATISTICS_TAB_MEMORY, STATISTICS_TAB_PERFORMANCE, SectionEntry, nav_groups,
+};
 use rune::tok::type_;
 use rune::{Cx, El, Key, KeyEvent, ScrollSpec, Tx, col, edit_access, el, row, text, text_input};
 
@@ -56,6 +59,46 @@ const EXTRA_CARDS: &[(&str, CardFactory)] = &[
     ("capture", info::ignored_apps_card),
     ("tags_rules", info::auto_tag_rules_info_card),
 ];
+
+/// Registry index for a stable section id. Every `nav_groups()` tab resolves through `sections()`
+/// (cross-checked in `settings_registry`'s tests); `unwrap_or(0)` is a fail-closed guard against a
+/// future table drift, never an expected path.
+pub(crate) fn section_index(section_id: &str) -> usize {
+    clipboard_core::settings_registry::sections()
+        .iter()
+        .position(|entry| entry.id == section_id)
+        .unwrap_or(0)
+}
+
+/// Primary group / secondary tab indices that own `section_id`, if any. `capture_source` is
+/// search-only and has no two-level target, so its flat section route stays as the fallback.
+pub(crate) fn nav_target(section_id: &str) -> Option<(usize, usize)> {
+    nav_groups().iter().enumerate().find_map(|(gi, group)| {
+        group
+            .tabs
+            .iter()
+            .position(|tab| tab.section_id == section_id)
+            .map(|ti| (gi, ti))
+    })
+}
+
+/// Move group, tab, legacy section route and the statistics sub-tab together, so both nav levels,
+/// the detail header and any external `section` consumer read one consistent target. Invalid
+/// indices fail closed to "no change" through the clamped setters' own guards.
+pub(crate) fn activate_nav_target(state: &mut State, gi: usize, ti: usize) {
+    let Some(group) = nav_groups().get(gi) else {
+        return;
+    };
+    let Some(tab) = group.tabs.get(ti) else {
+        return;
+    };
+    state.settings.set_settings_group(gi);
+    state.settings.set_settings_tab(ti);
+    state.settings.section = section_index(tab.section_id);
+    if let Some(statistics_tab) = tab.statistics_tab {
+        state.settings.set_statistics_tab(statistics_tab);
+    }
+}
 
 /// Settings window view: the 29-section registry on the left, the selected panel's typed
 /// controls on the right. Sections with no typed settings yet still have a route; their panel
@@ -200,63 +243,136 @@ fn nav_pane(
     selected: usize,
     palette: Palette,
 ) -> El {
-    // `visible` is the filtered list from `matching_nav_entries`, already promoted under the
-    // right group headings. Searching only narrows the tree — it never opens a section (Tauri
-    // `StorageSettingsDialog.svelte:501-523` shows a separate result list and keeps nav state).
-    let mut children: Vec<El> = Vec::new();
-    let mut last_section: Option<clipboard_core::settings::Section> = None;
+    // Two mutually exclusive nav shapes, matching the release: the two-level group/tab tree at
+    // rest, and the flat hit list while searching (Tauri `StorageSettingsDialog.svelte:501-523`
+    // renders results separately and never reorders the primary nav).
     let searching = !state.settings.query.text.trim().is_empty();
-    for &(index, entry) in visible {
-        if last_section != Some(entry.section) {
-            // A group heading that survived filtering is a hit group. Promote its colour from
-            // text-faint to text-muted while searching, mirroring the way Tauri's sidebar keeps
-            // matching groups visible under their heading (StorageSettingsDialog.svelte:377-386).
+    let mut children: Vec<El> = Vec::new();
+    if searching {
+        let mut last_section: Option<clipboard_core::settings::Section> = None;
+        for &(index, entry) in visible {
+            if last_section != Some(entry.section) {
+                // A group heading that survived filtering is a hit group. Promote its colour from
+                // text-faint to text-muted while searching, mirroring the way Tauri's sidebar keeps
+                // matching groups visible under their heading (StorageSettingsDialog.svelte:377-386).
+                children.push(
+                    row()
+                        .key(format!("nav-group-{}", entry.section.as_str()))
+                        .w_full()
+                        .h(NAV_GROUP_HEIGHT)
+                        .px(5.0)
+                        .center_y()
+                        .child(
+                            text(entry.section.as_str().to_ascii_uppercase())
+                                .font(type_::LABEL)
+                                .color(palette.text_muted),
+                        ),
+                );
+                last_section = Some(entry.section);
+            }
+            let active = index == selected;
+            let section_id = entry.id;
             children.push(
                 row()
-                    .key(format!("nav-group-{}", entry.section.as_str()))
+                    .key(format!("nav-{}", entry.id))
+                    .role("button")
+                    .label(entry.label)
+                    .checked(active)
+                    .w_full()
+                    .h(NAV_ROW_HEIGHT)
+                    .px(10.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if active {
+                        palette.hover_bg
+                    } else {
+                        // Tauri: `.settings-primary-nav button { background: transparent }` over the
+                        // `--surface-bg` sidebar, so match the sidebar surface at rest.
+                        palette.surface_bg
+                    })
+                    .on_press(move |state: &mut State| {
+                        // Keep the flat hit list's byte-stable key and legacy section route, but
+                        // mirror the hit into the two-level state so the detail header agrees.
+                        // `capture_source` has no nav target and keeps its flat-only route.
+                        if let Some((gi, ti)) = nav_target(section_id) {
+                            activate_nav_target(state, gi, ti);
+                        } else {
+                            state.settings.section = index;
+                        }
+                    })
+                    .child(text(entry.label).font(type_::LABEL).color(if active {
+                        // Tauri active rows use `--text-primary`, not the product accent.
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    })),
+            );
+        }
+    } else {
+        // Release parity: ten Chinese primary groups; only the active group expands its secondary
+        // tabs in the sidebar. `settings_tab()` is already clamped to that group, so every key we
+        // paint has a matching in-range target and no click can leave a stale tab index behind.
+        let current_group = state.settings.settings_group();
+        let current_tab = state.settings.settings_tab();
+        for (gi, group) in nav_groups().iter().enumerate() {
+            let group_active = gi == current_group;
+            let group_id = group.id;
+            let group_label = group.label;
+            children.push(
+                row()
+                    .key(format!("settings-group-{group_id}"))
+                    .role("button")
+                    .label(group_label)
+                    .checked(group_active)
                     .w_full()
                     .h(NAV_GROUP_HEIGHT)
                     .px(5.0)
                     .center_y()
-                    .child(
-                        text(entry.section.as_str().to_ascii_uppercase())
-                            .font(type_::LABEL)
-                            .color(if searching {
-                                palette.text_muted
-                            } else {
-                                palette.text_faint
-                            }),
-                    ),
+                    .radius(6.0)
+                    .fill(if group_active {
+                        palette.hover_bg
+                    } else {
+                        palette.surface_bg
+                    })
+                    .on_press(move |state: &mut State| activate_nav_target(state, gi, 0))
+                    .child(text(group_label).font(type_::LABEL).color(if group_active {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    })),
             );
-            last_section = Some(entry.section);
+            if group_active {
+                for (ti, tab) in group.tabs.iter().enumerate() {
+                    let tab_active = tab.statistics_tab.map_or(ti == current_tab, |index| {
+                        index == state.settings.statistics_tab()
+                    });
+                    let tab_label = tab.label;
+                    children.push(
+                        row()
+                            .key(format!("settings-navtab-{group_id}-{ti}"))
+                            .role("button")
+                            .label(tab_label)
+                            .checked(tab_active)
+                            .w_full()
+                            .h(NAV_ROW_HEIGHT)
+                            .px(10.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(if tab_active {
+                                palette.hover_bg
+                            } else {
+                                palette.surface_bg
+                            })
+                            .on_press(move |state: &mut State| activate_nav_target(state, gi, ti))
+                            .child(text(tab_label).font(type_::LABEL).color(if tab_active {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            })),
+                    );
+                }
+            }
         }
-        let active = index == selected;
-        children.push(
-            row()
-                .key(format!("nav-{}", entry.id))
-                .role("button")
-                .label(entry.label)
-                .checked(active)
-                .w_full()
-                .h(NAV_ROW_HEIGHT)
-                .px(10.0)
-                .center_y()
-                .radius(6.0)
-                .fill(if active {
-                    palette.hover_bg
-                } else {
-                    // Tauri: `.settings-primary-nav button { background: transparent }` over the
-                    // `--surface-bg` sidebar, so match the sidebar surface at rest.
-                    palette.surface_bg
-                })
-                .on_press(move |state: &mut State| state.settings.section = index)
-                .child(text(entry.label).font(type_::LABEL).color(if active {
-                    // Tauri active rows use `--text-primary`, not the product accent.
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                })),
-        );
     }
     if children.is_empty() {
         children.push(
@@ -306,7 +422,7 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
     // Every registry id has an inventory section; the generated 163-field inventory is the single
     // source of truth for the detail pane. An empty section is intentional (info only), not a
     // signal to fall back to the small hand-written registry.
-    let fields = state
+    let mut fields = state
         .settings
         .inventory
         .section(entry.id)
@@ -317,7 +433,37 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
         "registry id '{}' has no matching inventory section",
         entry.id
     );
+    // All three statistics tabs share one inventory section. `statistics_tab()` dispatches to
+    // that sub-view's fields (release `StatisticsSettingsPanel` parity) instead of stacking all
+    // 25 storage/performance/memory rows under every tab.
+    if entry.id == "statistics" {
+        let prefix = match state.settings.statistics_tab() {
+            STATISTICS_TAB_PERFORMANCE => "statistics.performance.",
+            STATISTICS_TAB_MEMORY => "statistics.memory.",
+            _ => "statistics.storage.",
+        };
+        fields.retain(|field| field.id.starts_with(prefix));
+    }
     let field_count = fields.len();
+
+    // Breadcrumb and secondary row follow the clamped two-level state, not the flat registry
+    // section: both nav levels, this header and `section` move together through
+    // `activate_nav_target`. This matters for statistics, where all three tabs share one section
+    // id — resolving the label from `entry` alone would pin the breadcrumb to the storage tab.
+    // Search-only `capture_source` has no two-level target, so it keeps its literal breadcrumb and
+    // no secondary row, mirroring the release's separate search-result view.
+    let (gi, ti) = (
+        state.settings.settings_group(),
+        state.settings.settings_tab(),
+    );
+    let group = &nav_groups()[gi];
+    let tab = &group.tabs[ti];
+    let routed = nav_target(entry.id).is_some();
+    let (group_label, tab_label): (&str, &str) = if routed {
+        (group.label, tab.label)
+    } else {
+        (entry.section.as_str(), entry.label)
+    };
 
     col()
         .key("settings-detail")
@@ -340,14 +486,10 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
                         .w_full()
                         .center_y()
                         .child(
-                            text(format!(
-                                "{} / {}",
-                                entry.section.as_str(),
-                                entry.label
-                            ))
-                            .key("settings-breadcrumb")
-                            .font(type_::SECTION)
-                            .color(palette.text_primary),
+                            text(format!("{group_label} / {tab_label}"))
+                                .key("settings-breadcrumb")
+                                .font(type_::SECTION)
+                                .color(palette.text_primary),
                         )
                         .child(el().key("settings-breadcrumb-spacer").grow(1.0))
                         .child(
@@ -362,6 +504,64 @@ fn detail_pane(state: &State, entry: &SectionEntry, palette: Palette, search_emp
                             .color(palette.text_faint),
                         ),
                 )
+                // Tauri `StorageSettingsDialog.svelte:462-495`: a `.settings-subnav` tab row only
+                // for multi-tab groups; OCR / About (one tab) render just the section title.
+                .child(if routed && group.tabs.len() > 1 {
+                    row()
+                        .key("settings-subnav")
+                        .w_full()
+                        .gap(4.0)
+                        .children(
+                            group
+                                .tabs
+                                .iter()
+                                .enumerate()
+                                .map(|(tab_i, nav_tab)| {
+                                    let active = nav_tab.statistics_tab.map_or(
+                                        tab_i == state.settings.settings_tab(),
+                                        |index| index == state.settings.statistics_tab(),
+                                    );
+                                    let label = nav_tab.label;
+                                    row()
+                                        .key(format!("settings-subnav-{gi}-{tab_i}"))
+                                        .role("button")
+                                        .label(label)
+                                        .checked(active)
+                                        .h(28.0)
+                                        .px(12.0)
+                                        .center_y()
+                                        .radius(6.0)
+                                        .fill(if active {
+                                            palette.hover_bg
+                                        } else {
+                                            palette.surface_bg
+                                        })
+                                        .on_press(move |state: &mut State| {
+                                            activate_nav_target(state, gi, tab_i)
+                                        })
+                                        .child(text(label).font(type_::LABEL).color(if active {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        }))
+                                })
+                                .collect::<Vec<El>>(),
+                        )
+                } else if routed {
+                    row()
+                        .key("settings-subnav-single")
+                        .w_full()
+                        .h(28.0)
+                        .center_y()
+                        .child(
+                            text(group_label)
+                                .key("settings-subnav-title")
+                                .font(type_::LABEL)
+                                .color(palette.text_primary),
+                        )
+                } else {
+                    el().key("settings-subnav-hidden")
+                })
                 .child(
                     text(format!("Batch · {}", entry.batch.as_str()))
                         .key("settings-section-subtitle")

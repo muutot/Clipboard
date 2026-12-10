@@ -214,9 +214,262 @@ fn build_sections() -> Vec<SectionEntry> {
     entries
 }
 
+/// A secondary tab inside one primary settings group, mirroring the release's
+/// `SettingsNavTargetDefinition` (`src/lib/settings-navigation.ts:75-301`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavTab {
+    /// Stable section id; every value resolves through `sections()`.
+    pub section_id: &'static str,
+    /// Chinese label, taken verbatim from the release navigation spec.
+    pub label: &'static str,
+    /// Statistics-only sub-tab index: `0` storage / `1` performance / `2` memory. Mirrors the
+    /// release's optional `statisticsTab`; `None` on every other tab.
+    pub statistics_tab: Option<u8>,
+}
+
+/// One primary settings group and its ordered secondary tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavGroup {
+    /// Group id; equal to `Section::as_str()` of every tab's section in this group.
+    pub id: &'static str,
+    /// Chinese label (`"OCR"` is the release's explicit `displayLabel`).
+    pub label: &'static str,
+    /// Ordered secondary tabs shown under this primary group.
+    pub tabs: &'static [NavTab],
+}
+
+/// Statistics sub-tab indices shared by `NavTab::statistics_tab` and
+/// `SettingsState::statistics_tab`.
+pub const STATISTICS_TAB_STORAGE: u8 = 0;
+pub const STATISTICS_TAB_PERFORMANCE: u8 = 1;
+pub const STATISTICS_TAB_MEMORY: u8 = 2;
+
+/// Ten primary groups / 30 tabs (28 unique sections; statistics contributes three tabs to one
+/// section) from `src/lib/settings-navigation.ts:75-301`. `capture_source` is intentionally absent:
+/// the release exposes it only through settings search, never in the two-level navigation.
+///
+/// Pure static data, independent of the 29 `SectionEntry` routes above; tests cross-check the two
+/// tables so they cannot drift (every tab id resolves, group membership matches `Section`, and the
+/// union of tab ids equals the 28 navigable sections).
+static NAV_GROUPS: [NavGroup; 10] = [
+    NavGroup {
+        id: "general",
+        label: "常规",
+        tabs: &[
+            NavTab {
+                section_id: "general_general",
+                label: "通用",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "general_window",
+                label: "窗口",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "general_search",
+                label: "搜索",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "general_items",
+                label: "条目",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "appearance",
+        label: "外观",
+        tabs: &[
+            NavTab {
+                section_id: "theme",
+                label: "主题",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "font",
+                label: "字体",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "layout",
+                label: "布局",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "icons",
+                label: "图标",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "custom_css",
+                label: "自定义 CSS",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "capture",
+        label: "采集",
+        tabs: &[
+            NavTab {
+                section_id: "capture",
+                label: "忽略的应用",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "capture_privacy",
+                label: "敏感内容过滤",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "capture_icons",
+                label: "应用图标",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "storage",
+        label: "存储",
+        tabs: &[
+            NavTab {
+                section_id: "storage_paths",
+                label: "存储路径",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "storage_limits",
+                label: "容量与清理",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "storage_tools",
+                label: "维护工具",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "sync",
+        label: "云端",
+        tabs: &[
+            NavTab {
+                section_id: "sync_cloud",
+                label: "云端",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "sync_advanced",
+                label: "高级设置",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "sync_s3",
+                label: "S3",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "keyboard",
+        label: "快捷键",
+        tabs: &[
+            NavTab {
+                section_id: "keyboard_system",
+                label: "全局",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "keyboard_item",
+                label: "条目操作",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "keyboard_quick",
+                label: "快速复制",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "keyboard_switch",
+                label: "切换",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "keyboard_float",
+                label: "悬浮面板",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "tags",
+        label: "标签",
+        tabs: &[
+            NavTab {
+                section_id: "tags",
+                label: "管理标签",
+                statistics_tab: None,
+            },
+            NavTab {
+                section_id: "tags_rules",
+                label: "自动标签规则",
+                statistics_tab: None,
+            },
+        ],
+    },
+    NavGroup {
+        id: "ocr",
+        label: "OCR",
+        tabs: &[NavTab {
+            section_id: "ocr",
+            label: "文字识别",
+            statistics_tab: None,
+        }],
+    },
+    NavGroup {
+        id: "statistics",
+        label: "统计",
+        tabs: &[
+            NavTab {
+                section_id: "statistics",
+                label: "存储分布",
+                statistics_tab: Some(STATISTICS_TAB_STORAGE),
+            },
+            NavTab {
+                section_id: "statistics",
+                label: "性能",
+                statistics_tab: Some(STATISTICS_TAB_PERFORMANCE),
+            },
+            NavTab {
+                section_id: "statistics",
+                label: "内存分析",
+                statistics_tab: Some(STATISTICS_TAB_MEMORY),
+            },
+        ],
+    },
+    NavGroup {
+        id: "about",
+        label: "关于",
+        tabs: &[NavTab {
+            section_id: "about",
+            label: "关于",
+            statistics_tab: None,
+        }],
+    },
+];
+
+/// The release-parity two-level settings navigation: primary groups in display order, each with
+/// its secondary tabs. Read-only static data; pair it with `SettingsState`'s group/tab indices.
+pub fn nav_groups() -> &'static [NavGroup] {
+    &NAV_GROUPS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn all_29_sections_are_unique_and_stable() {
@@ -263,5 +516,142 @@ mod tests {
                 entry.id
             );
         }
+    }
+
+    /// The ten groups, their Chinese labels and their ordered section ids must match the release's
+    /// `SETTINGS_NAV_GROUP_DEFINITIONS` item by item (agent-567 spec).
+    #[test]
+    fn nav_groups_match_the_release_structure() {
+        let groups = nav_groups();
+        assert_eq!(groups.len(), 10, "10 primary groups");
+        let expected: [(&str, &str, &[&str]); 10] = [
+            (
+                "general",
+                "常规",
+                &[
+                    "general_general",
+                    "general_window",
+                    "general_search",
+                    "general_items",
+                ],
+            ),
+            (
+                "appearance",
+                "外观",
+                &["theme", "font", "layout", "icons", "custom_css"],
+            ),
+            (
+                "capture",
+                "采集",
+                &["capture", "capture_privacy", "capture_icons"],
+            ),
+            (
+                "storage",
+                "存储",
+                &["storage_paths", "storage_limits", "storage_tools"],
+            ),
+            ("sync", "云端", &["sync_cloud", "sync_advanced", "sync_s3"]),
+            (
+                "keyboard",
+                "快捷键",
+                &[
+                    "keyboard_system",
+                    "keyboard_item",
+                    "keyboard_quick",
+                    "keyboard_switch",
+                    "keyboard_float",
+                ],
+            ),
+            ("tags", "标签", &["tags", "tags_rules"]),
+            ("ocr", "OCR", &["ocr"]),
+            (
+                "statistics",
+                "统计",
+                &["statistics", "statistics", "statistics"],
+            ),
+            ("about", "关于", &["about"]),
+        ];
+        for (group, (id, label, tab_ids)) in groups.iter().zip(expected) {
+            assert_eq!(group.id, id);
+            assert_eq!(group.label, label);
+            let actual: Vec<_> = group.tabs.iter().map(|tab| tab.section_id).collect();
+            assert_eq!(actual, tab_ids, "secondary tabs of group {id}");
+        }
+        assert_eq!(
+            groups.iter().map(|group| group.tabs.len()).sum::<usize>(),
+            30,
+            "30 tabs: 28 unique sections + 2 extra statistics tabs"
+        );
+    }
+
+    /// Every tab section exists in the 29-entry route table, and lives under the group whose id it
+    /// matches. This is the cross-check that keeps the navigation table and the section registry
+    /// from drifting apart (capture_source is search-only and never appears here).
+    #[test]
+    fn nav_tabs_resolve_to_registry_sections_of_the_same_group() {
+        for group in nav_groups() {
+            for tab in group.tabs {
+                let entry = sections()
+                    .iter()
+                    .find(|entry| entry.id == tab.section_id)
+                    .unwrap_or_else(|| {
+                        panic!("nav tab {} is not in the section registry", tab.section_id)
+                    });
+                assert_eq!(
+                    entry.section.as_str(),
+                    group.id,
+                    "nav tab {} is under group {} but its registry section is {}",
+                    tab.section_id,
+                    group.id,
+                    entry.section.as_str()
+                );
+            }
+        }
+    }
+
+    /// The union of all tab section ids is exactly the navigable 28 (all 29 minus search-only
+    /// `capture_source`), with `statistics` repeated for its three sub-tabs.
+    #[test]
+    fn nav_covers_exactly_the_navigable_sections() {
+        let tabbed: BTreeSet<_> = nav_groups()
+            .iter()
+            .flat_map(|group| group.tabs.iter().map(|tab| tab.section_id))
+            .collect();
+        let navigable: BTreeSet<_> = sections()
+            .iter()
+            .map(|entry| entry.id)
+            .filter(|id| *id != "capture_source")
+            .collect();
+        assert_eq!(
+            tabbed, navigable,
+            "navigation must cover every navigable section once"
+        );
+        assert_eq!(tabbed.len(), 28);
+    }
+
+    /// Only the statistics group carries `statisticsTab`, and its three tabs are `0/1/2` in that
+    /// order — the same values `SettingsState::statistics_tab` uses.
+    #[test]
+    fn only_statistics_tabs_carry_a_statistics_tab_index() {
+        let mut statistics_tabs = 0;
+        for group in nav_groups() {
+            for tab in group.tabs {
+                if group.id == "statistics" {
+                    assert_eq!(tab.section_id, "statistics");
+                    assert_eq!(tab.statistics_tab, Some(statistics_tabs));
+                    statistics_tabs += 1;
+                } else {
+                    assert_eq!(
+                        tab.statistics_tab, None,
+                        "tab {} is not statistics",
+                        tab.section_id
+                    );
+                }
+            }
+        }
+        assert_eq!(statistics_tabs, 3);
+        assert_eq!(STATISTICS_TAB_STORAGE, 0);
+        assert_eq!(STATISTICS_TAB_PERFORMANCE, 1);
+        assert_eq!(STATISTICS_TAB_MEMORY, 2);
     }
 }

@@ -27,6 +27,7 @@ use clipboard_core::history_write::{StoreStats, WriteStore};
 use clipboard_core::ocr::OcrResult;
 use clipboard_core::settings::SettingsStore;
 use clipboard_core::settings_inventory::SettingsInventory;
+use clipboard_core::settings_registry::{STATISTICS_TAB_MEMORY, nav_groups};
 use clipboard_core::settings_search::SearchIndex;
 use clipboard_core::source_map::SourceRule;
 use clipboard_core::update::Manifest;
@@ -279,6 +280,12 @@ impl DraftEdit {
 pub struct SettingsState {
     // Selected registry route, search filter and edited values.
     section: usize,
+    /// Two-level navigation state (release parity), kept separate from the legacy flat `section`
+    /// route so existing search/detail entry points keep working unchanged. All three start at 0:
+    /// first primary group, its first secondary tab, and the storage statistics sub-tab.
+    pub settings_group: usize,
+    pub settings_tab: usize,
+    pub statistics_tab: u8,
     query: TextEdit,
     values: SettingsStore,
     path: PathBuf,
@@ -297,6 +304,64 @@ pub struct SettingsState {
     /// One reusable editor for text settings; `text_draft` also carries the active field id.
     /// A single editor avoids one `TextEdit` per field while still using Rune's native IME binding.
     text_draft: DraftEdit,
+}
+
+impl SettingsState {
+    /// Clamped primary group index into `nav_groups()`. An out-of-range value reads as the first
+    /// group instead of letting a caller index past the table.
+    pub fn settings_group(&self) -> usize {
+        if self.settings_group < nav_groups().len() {
+            self.settings_group
+        } else {
+            0
+        }
+    }
+
+    /// Pure setter for the primary group index: out-of-range values become `0`. It never touches
+    /// the legacy `section` route or the secondary tab index — callers decide how to sync them.
+    pub fn set_settings_group(&mut self, index: usize) {
+        self.settings_group = if index < nav_groups().len() { index } else { 0 };
+    }
+
+    /// Clamped secondary tab index within the current (itself clamped) primary group.
+    pub fn settings_tab(&self) -> usize {
+        let limit = nav_groups()
+            .get(self.settings_group())
+            .map_or(0, |group| group.tabs.len());
+        if self.settings_tab < limit {
+            self.settings_tab
+        } else {
+            0
+        }
+    }
+
+    /// Pure setter for the secondary tab index, clamped to the current group's tab count; an
+    /// out-of-range value (or an invalid current group) becomes `0`.
+    pub fn set_settings_tab(&mut self, index: usize) {
+        let limit = nav_groups()
+            .get(self.settings_group())
+            .map_or(0, |group| group.tabs.len());
+        self.settings_tab = if index < limit { index } else { 0 };
+    }
+
+    /// Clamped statistics sub-tab index (`0` storage / `1` performance / `2` memory), used only by
+    /// the statistics group. Anything else fails closed to `0`.
+    pub fn statistics_tab(&self) -> u8 {
+        if self.statistics_tab <= STATISTICS_TAB_MEMORY {
+            self.statistics_tab
+        } else {
+            0
+        }
+    }
+
+    /// Pure setter for the statistics sub-tab index; values above `2` become `0`.
+    pub fn set_statistics_tab(&mut self, index: u8) {
+        self.statistics_tab = if index <= STATISTICS_TAB_MEMORY {
+            index
+        } else {
+            0
+        };
+    }
 }
 
 /// Shared state of the Rune preview: M0–M5 capabilities live in one `App` because Rune's
@@ -556,6 +621,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::effective_language_from;
+    use crate::{State, test_support};
+    use clipboard_core::{Paths, PreviewConfig};
+
+    /// A fresh preview state for navigation-state tests; no released database is opened (ADR-06).
+    fn nav_test_state() -> State {
+        let scratch = test_support::scratch("settings-nav");
+        let paths = Paths::resolve(None, Some(scratch.clone()));
+        State::new(PreviewConfig::default(), String::new(), scratch, &paths)
+    }
 
     /// Explicit configured tags are normalized to the dictionary tags; unknown/blank values from
     /// a hand-edited config fall back to English regardless of the OS hint or env locale.
@@ -614,6 +688,74 @@ mod tests {
             effective_language_from(" SYSTEM ", Some("zh"), None),
             "zh-CN"
         );
+    }
+
+    /// Fresh states start on group 0 / tab 0 / statistics storage tab, and the legacy flat section
+    /// route stays at 0 — the two navigation models coexist until the display layer is wired.
+    #[test]
+    fn settings_nav_state_starts_at_first_group_and_tab() {
+        let state = nav_test_state();
+        assert_eq!(state.settings.settings_group, 0);
+        assert_eq!(state.settings.settings_tab, 0);
+        assert_eq!(state.settings.statistics_tab, 0);
+        assert_eq!(state.settings.settings_group(), 0);
+        assert_eq!(state.settings.settings_tab(), 0);
+        assert_eq!(state.settings.statistics_tab(), 0);
+        assert_eq!(state.settings.section, 0);
+    }
+
+    /// Setters fail closed on out-of-range indices and never rewrite the legacy `section` field.
+    #[test]
+    fn settings_nav_setters_clamp_and_leave_section_untouched() {
+        let mut state = nav_test_state();
+        let section_before = state.settings.section;
+
+        state.settings.set_settings_group(usize::MAX);
+        assert_eq!(
+            state.settings.settings_group(),
+            0,
+            "bad group falls back to first"
+        );
+        // Group 8 is statistics (three tabs); group 9 (about) has only one tab.
+        state.settings.set_settings_group(8);
+        assert_eq!(state.settings.settings_group(), 8);
+        state.settings.set_settings_tab(2);
+        assert_eq!(state.settings.settings_tab(), 2);
+
+        state.settings.set_settings_group(9);
+        state.settings.set_settings_tab(4);
+        assert_eq!(
+            state.settings.settings_tab(),
+            0,
+            "tab clamps to the shorter group"
+        );
+        state.settings.set_settings_tab(usize::MAX);
+        assert_eq!(state.settings.settings_tab(), 0);
+
+        state.settings.set_statistics_tab(2);
+        assert_eq!(state.settings.statistics_tab(), 2);
+        state.settings.set_statistics_tab(3);
+        assert_eq!(state.settings.statistics_tab(), 0);
+        state.settings.set_statistics_tab(u8::MAX);
+        assert_eq!(state.settings.statistics_tab(), 0);
+
+        assert_eq!(
+            state.settings.section, section_before,
+            "legacy route is untouched"
+        );
+    }
+
+    /// Getters also clamp raw out-of-range field values, so a direct field write can never make a
+    /// downstream `nav_groups()[group].tabs[tab]` lookup panic.
+    #[test]
+    fn settings_nav_getters_clamp_raw_fields() {
+        let mut state = nav_test_state();
+        state.settings.settings_group = 99;
+        state.settings.settings_tab = 99;
+        state.settings.statistics_tab = 255;
+        assert_eq!(state.settings.settings_group(), 0);
+        assert_eq!(state.settings.settings_tab(), 0);
+        assert_eq!(state.settings.statistics_tab(), 0);
     }
 
     /// The result always matches one of the two dictionary languages, so `State::language` can

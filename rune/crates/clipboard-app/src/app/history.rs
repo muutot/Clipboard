@@ -215,6 +215,10 @@ impl State {
             auto_tag_kind_draft: DraftEdit::default(),
             settings: SettingsState {
                 section: 0,
+                // Two-level settings navigation: first group / first tab / storage statistics.
+                settings_group: 0,
+                settings_tab: 0,
+                statistics_tab: 0,
                 query: TextEdit::new(""),
                 values: SettingsStore::default(),
                 path: paths.data_root().join("conf").join("settings.json"),
