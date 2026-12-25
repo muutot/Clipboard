@@ -56,9 +56,11 @@
     const key =
       lang === "zh-CN"
         ? "general.languageSwitchedZh"
-        : lang === "en"
-          ? "general.languageSwitchedEn"
-          : "general.languageSwitchedSystem";
+        : lang === "zh-TW"
+          ? "general.languageSwitchedZhTw"
+          : lang === "en"
+            ? "general.languageSwitchedEn"
+            : "general.languageSwitchedSystem";
     feedback.show(_t(key), true);
   }
 
@@ -88,7 +90,8 @@
       set: (v) => changeLanguage(v as Language),
       options: [
         { value: "system", label: _t("general.languageSystem") },
-        { value: "zh-CN", label: "中文" },
+        { value: "zh-CN", label: "简体中文" },
+        { value: "zh-TW", label: "繁體中文" },
         { value: "en", label: "English" },
       ],
     },

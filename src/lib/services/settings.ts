@@ -187,7 +187,12 @@ function createSettingsStore() {
         const legacy = readLegacySettings();
         const migrated = normalizeGeneralSettings(legacy.settings, remote);
         const legacyRecord = isRecord(legacy.settings) ? legacy.settings : {};
-        if (legacy.locale && legacyRecord.language !== "zh-CN" && legacyRecord.language !== "en") {
+        if (
+          legacy.locale &&
+          legacyRecord.language !== "zh-CN" &&
+          legacyRecord.language !== "zh-TW" &&
+          legacyRecord.language !== "en"
+        ) {
           migrated.language = legacy.locale;
         }
         pendingPatch = mergeSettingsPatches(diffSettings(remote, migrated), pendingPatch ?? {});

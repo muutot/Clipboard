@@ -11,6 +11,7 @@ const units = [
 
 const justNowLabels: Record<string, string> = {
   "zh-CN": "刚刚",
+  "zh-TW": "剛剛",
   en: "just now",
 };
 

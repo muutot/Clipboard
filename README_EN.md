@@ -265,7 +265,7 @@ clipboard/
 │       ├── components/          # Reusable components
 │       ├── services/            # Tauri IPC wrappers
 │       ├── types/               # TypeScript types
-│       ├── i18n/                # Internationalization (zh-CN / en)
+│       ├── i18n/                # Internationalization (zh-CN / zh-TW / en)
 │       ├── utils/               # Utilities
 │       └── data/                # Browser-preview demo data
 ├── src-tauri/                   # Rust backend

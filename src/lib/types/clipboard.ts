@@ -355,8 +355,8 @@ export interface DisplaySettings {
   searchPageSize: number;
 }
 
-/** `"system"` follows the OS locale: zh → `zh-CN`, anything else → `en`. */
-export type Language = "system" | "zh-CN" | "en";
+/** `"system"` follows the OS locale: zh-Hant/TW/HK/MO → `zh-TW`, other zh → `zh-CN`, anything else → `en`. */
+export type Language = "system" | "zh-CN" | "zh-TW" | "en";
 
 export type WindowEffect = "off" | "acrylic" | "mica";
 
