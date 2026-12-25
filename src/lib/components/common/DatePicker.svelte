@@ -20,7 +20,7 @@
   );
   const monthFmt = $derived(new Intl.DateTimeFormat($locale, { year: "numeric", month: "long" }));
   const weekdayFmt = $derived(
-    new Intl.DateTimeFormat($locale, { weekday: $locale === "zh-CN" ? "narrow" : "short" }),
+    new Intl.DateTimeFormat($locale, { weekday: $locale.startsWith("zh") ? "narrow" : "short" }),
   );
 
   let open = $state(false);

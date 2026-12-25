@@ -115,7 +115,7 @@ src-tauri/              # 后端（Rust）
 ### i18n
 
 - 键名使用点分路径：`"general.language"`
-- 添加到 `zh-CN.ts` 和 `en.ts` 两处
+- 添加到 `zh-CN.ts`、`zh-TW.ts` 和 `en.ts` 三处
 - 同步更新 `types.ts` 中的类型定义
 
 ### 提交规范

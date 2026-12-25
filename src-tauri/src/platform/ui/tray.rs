@@ -237,7 +237,7 @@ impl SystemTray {
                     crate::platform::os_locale_name()
                         .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("zh"))
                 } else {
-                    language == "zh-CN"
+                    language == "zh-CN" || language == "zh-TW"
                 };
                 // A native, non-blocking warning remains visible when the
                 // main WebView is hidden. No runtime/config lock is held.

@@ -273,7 +273,7 @@ clipboard/
 │       ├── components/          # 可复用组件
 │       ├── services/            # Tauri IPC 封装层
 │       ├── types/               # TypeScript 类型定义
-│       ├── i18n/                # 国际化（zh-CN / en）
+│       ├── i18n/                # 国际化（zh-CN / zh-TW / en）
 │       ├── utils/               # 工具函数
 │       └── data/                # 浏览器预览演示数据
 ├── src-tauri/                   # Rust 后端

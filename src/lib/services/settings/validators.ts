@@ -53,7 +53,9 @@ export function booleanValue(value: unknown, fallback: boolean): boolean {
 }
 
 export function validLanguage(value: unknown, fallback: Language): Language {
-  return value === "system" || value === "zh-CN" || value === "en" ? value : fallback;
+  return value === "system" || value === "zh-CN" || value === "zh-TW" || value === "en"
+    ? value
+    : fallback;
 }
 
 export function validTheme(
