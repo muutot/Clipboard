@@ -3,12 +3,24 @@ import { describe, expect, it } from "vitest";
 import { localeFromName, resolvePath } from "./index";
 import en from "./locales/en";
 import zhCN from "./locales/zh-CN";
+import zhTW from "./locales/zh-TW";
 
 function leafKeys(value: unknown, prefix = ""): string[] {
   if (value === null || typeof value !== "object") return [prefix];
   return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) =>
     leafKeys(child, prefix ? `${prefix}.${key}` : key),
   );
+}
+
+function leafEntries(value: unknown, prefix = ""): [string, string][] {
+  if (value === null || typeof value !== "object") return [[prefix, String(value)]];
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) =>
+    leafEntries(child, prefix ? `${prefix}.${key}` : key),
+  );
+}
+
+function placeholders(value: string): string[] {
+  return [...value.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
 }
 
 function resolves(source: unknown, path: string): boolean {
@@ -56,8 +68,18 @@ function collectReferencedKeys(): Map<string, string[]> {
 }
 
 describe("i18n locales", () => {
-  it("keeps en and zh-CN key sets in sync", () => {
+  it("keeps en, zh-CN and zh-TW key sets in sync", () => {
     expect(leafKeys(en).sort()).toEqual(leafKeys(zhCN).sort());
+    expect(leafKeys(en).sort()).toEqual(leafKeys(zhTW).sort());
+  });
+
+  it("keeps placeholders in sync across locales", () => {
+    const expected = new Map(leafEntries(en).map(([key, value]) => [key, placeholders(value)]));
+    for (const locale of [zhCN, zhTW]) {
+      for (const [key, value] of leafEntries(locale)) {
+        expect(placeholders(value), key).toEqual(expected.get(key));
+      }
+    }
   });
 
   it("replaces every placeholder and ignores $ patterns in values", () => {
@@ -70,15 +92,23 @@ describe("i18n locales", () => {
   it("resolves the labels that previously rendered as raw key paths", () => {
     expect(en.actions.save.length).toBeGreaterThan(0);
     expect(zhCN.actions.save.length).toBeGreaterThan(0);
+    expect(zhTW.actions.save.length).toBeGreaterThan(0);
     expect(en.detail.file.length).toBeGreaterThan(0);
     expect(zhCN.detail.file.length).toBeGreaterThan(0);
+    expect(zhTW.detail.file.length).toBeGreaterThan(0);
   });
 
-  it("maps every Chinese locale name to zh-CN", () => {
+  it("maps Simplified Chinese locale names to zh-CN", () => {
     // Webview (`navigator.language`), Windows (`GetUserDefaultLocaleName`) and
     // Linux POSIX values all funnel through this one rule.
-    for (const name of ["zh-CN", "zh", "zh-Hans-CN", "zh_CN", "ZH-TW", "  zh-SG  "]) {
+    for (const name of ["zh-CN", "zh", "zh-Hans-CN", "zh_CN", "  zh-SG  "]) {
       expect(localeFromName(name)).toBe("zh-CN");
+    }
+  });
+
+  it("maps Traditional Chinese locale names to zh-TW", () => {
+    for (const name of ["zh-TW", "ZH-TW", "zh-HK", "zh-MO", "zh-Hant", "zh_Hant_TW", "  zh-TW  "]) {
+      expect(localeFromName(name)).toBe("zh-TW");
     }
   });
 
@@ -127,7 +157,7 @@ describe("i18n locales", () => {
     const missing: string[] = [];
     for (const [key, files] of collectReferencedKeys()) {
       if (NOT_LOCALE_KEYS.has(key)) continue;
-      if (!resolves(en, key) || !resolves(zhCN, key)) {
+      if (!resolves(en, key) || !resolves(zhCN, key) || !resolves(zhTW, key)) {
         missing.push(`${key}  (${files.map((f) => f.split(/[\\/]/).pop()).join(", ")})`);
       }
     }

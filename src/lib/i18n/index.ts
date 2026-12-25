@@ -4,22 +4,28 @@ import { isTauriRuntime } from "#lib/services/runtime.ts";
 import { getOsLocaleName } from "#lib/services/locale.ts";
 import type { Language } from "#lib/types/clipboard.ts";
 import zhCN from "./locales/zh-CN";
+import zhTW from "./locales/zh-TW";
 import en from "./locales/en";
 
 const locales: Record<Locale, LocaleDefinition> = {
   "zh-CN": zhCN,
+  "zh-TW": zhTW,
   en,
 };
 
 const STORAGE_KEY = "clipboard-locale";
 
 /**
- * Maps a BCP-47-ish locale name to a supported UI locale. Any `zh` variant
- * (zh-CN, zh-Hans-CN, zh_TW) resolves to `zh-CN`; everything else resolves to
- * `en`. Pure so both the webview and the OS answer share one rule.
+ * Maps a BCP-47-ish locale name to a supported UI locale. Traditional
+ * Chinese variants (`zh-TW`, `zh-HK`, `zh-MO`, `zh-Hant*`) resolve to
+ * `zh-TW`; other `zh` variants (zh-CN, zh-Hans-CN, zh_SG) resolve to
+ * `zh-CN`; everything else resolves to `en`. Pure so both the webview and
+ * the OS answer share one rule.
  */
 export function localeFromName(name: string | null | undefined): Locale {
-  return name?.trim().toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+  const normalized = name?.trim().toLowerCase().replaceAll("_", "-");
+  if (!normalized?.startsWith("zh")) return "en";
+  return /(^|-)(tw|hk|mo|hant)(-|$)/.test(normalized) ? "zh-TW" : "zh-CN";
 }
 
 /** OS UI locale read once per window; `null` until loaded or when unavailable. */
@@ -56,7 +62,7 @@ export function resolveLanguage(value: Language): Locale {
 function detectLocale(): Locale {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored === "zh-CN" || stored === "en") return stored;
+    if (stored === "zh-CN" || stored === "zh-TW" || stored === "en") return stored;
     if (stored === "system") return resolveSystemLocale();
   } catch {
     // localStorage unavailable

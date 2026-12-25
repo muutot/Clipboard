@@ -15,9 +15,10 @@ import { generatedClipboardTitle, getDisplayTitle } from "#lib/utils/content/dis
 import { formatTextLength, toClipboardItem } from "#lib/services/clipboard/mapping.ts";
 import type { BulkPastePayload } from "#lib/utils/store/bulk-actions.ts";
 import zhCN from "#lib/i18n/locales/zh-CN.ts";
+import zhTW from "#lib/i18n/locales/zh-TW.ts";
 import en from "#lib/i18n/locales/en.ts";
 
-const locales = { "zh-CN": zhCN, en };
+const locales = { "zh-CN": zhCN, "zh-TW": zhTW, en };
 const materializationRequests = new Map<string, Promise<ClipboardItem>>();
 const contentRequests = new Map<string, Promise<ClipboardItem>>();
 

@@ -5,6 +5,7 @@
 
 import { getLocale, resolvePath } from "#lib/i18n/index.ts";
 import zhCN from "#lib/i18n/locales/zh-CN.ts";
+import zhTW from "#lib/i18n/locales/zh-TW.ts";
 import en from "#lib/i18n/locales/en.ts";
 import { formatBytes } from "#lib/utils/content/format.ts";
 import {
@@ -19,15 +20,16 @@ import type {
   WebSourceMetadata,
 } from "#lib/types/clipboard.ts";
 
-const locales = { "zh-CN": zhCN, en };
+const locales = { "zh-CN": zhCN, "zh-TW": zhTW, en };
 
 export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
   const locale = getLocale();
   const messages = locales[locale] ?? locales.en;
   const sourceApp = record.sourceApp?.trim() || resolvePath(messages, "app.name");
 
-  const fileLabel = locale === "zh-CN" ? "个文件" : " file(s)";
-  const imageLabel = locale === "zh-CN" ? "图片记录" : "Image record";
+  const fileLabel = locale === "zh-CN" ? "个文件" : locale === "zh-TW" ? "個檔案" : " file(s)";
+  const imageLabel =
+    locale === "zh-CN" ? "图片记录" : locale === "zh-TW" ? "圖片記錄" : "Image record";
 
   const metadata = parseMetadataObject(record.metadataJson);
   const resourceMetadata = parseResourceMetadata(record, metadata);
@@ -358,6 +360,7 @@ function buildPreview(
 export function formatTextLength(length: number): string {
   const locale = getLocale();
   if (locale === "zh-CN") return `${length} 个字符`;
+  if (locale === "zh-TW") return `${length} 個字元`;
   return `${length} chars`;
 }
 
@@ -374,9 +377,12 @@ function fileNameFromPath(path: string | null): string | undefined {
 
 function sourceTone(sourceApp: string, locale: string): ClipboardItem["sourceTone"] {
   const normalized = sourceApp.toLocaleLowerCase();
-  const unknownLabel = locale === "zh-CN" ? "未知来源" : "unknown";
+  // Stored source names may carry either Chinese spelling of the unknown
+  // placeholder, so accept both under zh-TW.
+  const unknownLabels =
+    locale === "zh-TW" ? ["未知來源", "未知来源"] : locale === "zh-CN" ? ["未知来源"] : ["unknown"];
 
-  if (normalized === unknownLabel) return "neutral";
+  if (unknownLabels.includes(normalized)) return "neutral";
   if (normalized.includes("codex")) return "violet";
   if (normalized.includes("browser") || normalized.includes("chrome")) return "blue";
   return "red";

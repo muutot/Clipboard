@@ -14,8 +14,8 @@ Read `.agents/skills/clipboard-dev/SKILL.md` first. Before editing a subsystem, 
 Hard rules:
 
 - The approved main-page visual language is preserved; do not redesign it in unrelated tasks.
-- i18n contract: `src/lib/i18n/locales/en.ts`, `src/lib/i18n/locales/zh-CN.ts`, and
-  `src/lib/i18n/types.ts` change together.
+- i18n contract: `src/lib/i18n/locales/en.ts`, `src/lib/i18n/locales/zh-CN.ts`,
+  `src/lib/i18n/locales/zh-TW.ts`, and `src/lib/i18n/types.ts` change together.
 - A control bound to backend-loaded settings must hydrate before it renders (shared
   module-level store or a load gate). Settings panels are lazy-loaded and destroyed on every
   section switch — a per-mount fetch flashes wrong values.

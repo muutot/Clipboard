@@ -37,7 +37,8 @@ export function parseStorageObject(key: string): unknown {
 export function readLegacySettings(): { settings: unknown; locale?: Language } {
   const generalRaw = readStorage(STORAGE_KEY);
   const localeRaw = readStorage(LOCALE_STORAGE_KEY);
-  const locale = localeRaw === "zh-CN" || localeRaw === "en" ? localeRaw : undefined;
+  const locale =
+    localeRaw === "zh-CN" || localeRaw === "zh-TW" || localeRaw === "en" ? localeRaw : undefined;
   return {
     settings: parseStorageObject(STORAGE_KEY),
     locale,

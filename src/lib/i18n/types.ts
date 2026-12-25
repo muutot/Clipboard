@@ -1,4 +1,4 @@
-export type Locale = "zh-CN" | "en";
+export type Locale = "zh-CN" | "zh-TW" | "en";
 
 export interface LocaleDefinition {
   customCss: {
@@ -859,6 +859,7 @@ export interface LocaleDefinition {
     languageSystem: string;
     languageDescription: string;
     languageSwitchedZh: string;
+    languageSwitchedZhTw: string;
     languageSwitchedEn: string;
     languageSwitchedSystem: string;
     fontSize: string;

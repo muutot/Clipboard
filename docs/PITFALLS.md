@@ -241,11 +241,12 @@ onclick={closeImageFullscreen}
 
 ## i18n
 
-### 新增翻译键需要改三个文件
+### 新增翻译键需要改四个文件
 
 1. `src/lib/i18n/locales/en.ts` — 英文翻译
-2. `src/lib/i18n/locales/zh-CN.ts` — 中文翻译
-3. `src/lib/i18n/types.ts` — 类型定义
+2. `src/lib/i18n/locales/zh-CN.ts` — 简体中文翻译
+3. `src/lib/i18n/locales/zh-TW.ts` — 繁体中文翻译
+4. `src/lib/i18n/types.ts` — 类型定义
 
 漏改 `types.ts` 不会报编译错误，但会失去类型检查。
 
