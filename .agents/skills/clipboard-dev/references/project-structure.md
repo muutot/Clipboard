@@ -117,6 +117,11 @@ uses the production downloader/session factory and temporary loopback HTTP serve
 to verify interruptions, replacement assets and protocol errors. The GitCode sync
 workflow runs both focused download/upload suites before external mirroring.
 
+Repository governance files are root `SECURITY.md` (private vulnerability reporting and privacy
+boundaries) and `.github/ISSUE_TEMPLATE/` / `.github/pull_request_template.md` (issue forms
+require stripping clipboard contents, tokens, passwords, and personal paths; security issues are
+routed to private advisories). Keep them aligned when privacy boundaries or release channels change.
+
 The Rust toolchain is pinned in root `rust-toolchain.toml` (`channel`, `components = ["rustfmt", "clippy"]`, minimal profile). Every workflow `dtolnay/rust-toolchain` step passes the same explicit `toolchain` and `components`; `node --test scripts/test-toolchain-pin.mjs` fails CI when a workflow and the file drift apart. Keep all three in sync when bumping Rust.
 
 Release helper scripts are gated in `.github/workflows/ci.yml`: the `scripts` job runs the two Python GitCode sync suites, the `installer-scripts` Windows job installs NSIS if absent and runs all three installer helper fixtures with `--makensis`, and the `frontend` job runs the Node release tests including `test-appimage-update-info.mjs` and `test-toolchain-pin.mjs`. "Push" triggers include `v*` tags, so every release tag runs the full three-platform CI. The GitCode sync workflow still runs the same two sync suites before mirroring. In `release.yml`, `verify-frontend` (Prettier, Vitest, svelte-check, Vite build, Node script tests) and `verify-rust` (rustfmt, workspace tests, Clippy) run in parallel with each other and with the platform builds.

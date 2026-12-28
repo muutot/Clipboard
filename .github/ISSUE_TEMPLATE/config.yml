@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私下报告
+    url: https://github.com/muutot/Clipboard/security/advisories/new
+    about: 请勿在公开 issue 中披露漏洞细节、利用代码或真实用户数据。
