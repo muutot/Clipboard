@@ -1,8 +1,8 @@
 # 依赖公告可达性复核
 
-复核日期：2026-11-08；最近一次版本基线更新：2026-11-21（依赖升级后重新核对锁文件版本）。证据基线：应用源码、package-lock.json、src-tauri/Cargo.lock 与 2a43b4df 之前构建的静态前端。后续依赖或部署模式改变时必须重查。
+复核日期：2026-12-28（初版 2026-11-08；2026-11-21 版本基线更新；2026-12-28 按当前锁文件重跑 npm/cargo audit）。证据基线：应用源码、package-lock.json、src-tauri/Cargo.lock 与当前构建的静态前端。后续依赖或部署模式改变时必须重查。
 
-> 2026-11-21 版本基线：SvelteKit 3.4.0、svelte 5.59.1、vitest 5.1.1、TypeScript 6.0.3（TS 7 因 SvelteKit 依赖编译器 JS API 暂缓）；Rust 侧 tantivy 0.27.0、zip 9.8.1、rusqlite 0.43.0、lru 0.18.5、zstd 0.13.5（另有传递依赖 0.14.4）、bincode 2.0.1。下面部分公告的「当前版本适用范围」按旧版本写成历史记录，以本行版本为准重新判断。bincode 停止维护的处置见 [`BINCODE_REPLACEMENT_EVAL.md`](BINCODE_REPLACEMENT_EVAL.md)。
+> 2026-12-28 当前版本基线：SvelteKit 3.4.0、svelte 5.59.1、vitest 5.1.1、TypeScript 6.0.3（TS 7 因 SvelteKit 依赖编译器 JS API 暂缓）；Rust 侧 tantivy 0.27.0、zip 9.9.0、rusqlite 0.43.0、lru 0.18.5、zstd 0.13.5（另有传递依赖 0.14.4）、bincode 2.0.1、glib 0.18.5（Linux 目标）、ort 2.0.0-rc.15、chrono 0.4.45、chrono-tz 0.10.4。下面保留历史扫描段落，旧版本判断以本节之后的「2026-12-28 当前锁文件复核」为准。bincode 停止维护的处置见 [`BINCODE_REPLACEMENT_EVAL.md`](BINCODE_REPLACEMENT_EVAL.md)。
 
 ## npm
 
@@ -48,3 +48,25 @@ zstd 0.13.3 与 zstd-safe 7.3.0 分别有 RUSTSEC-2026-0391、0398、0403 以及
 glib 是 Linux 原生界面依赖，当前 Windows 环境不能证明其原生行为。尝试离线解析 Linux 目标依赖树因本机缺少 openssl 0.10.82 缓存失败；不将该失败解释为编译错误或平台验证通过。没有新增公告忽略项或强制跨主版本升级。
 
 本地扫描结果保存于 `.agents/skills/code-auditor/result/v1.8.4-review/cargo-audit-final.json`（忽略目录）。
+
+## 2026-12-28 当前锁文件复核
+
+本轮在干净的 `v1.8.8` 工作树、当前 `package-lock.json` 与 `src-tauri/Cargo.lock` 上重新执行扫描，不使用历史计数代替当前结果：
+
+- `npm audit --json`：0 个漏洞（info / low / moderate / high / critical 均为 0）。当前安装 SvelteKit 3.4.0、svelte 5.59.1、vite 8.3.8、cookie 2.0.2、deepmerge 4.3.1；上文 4 条 SvelteKit 2 时代的公告随主版本升级不再适用，不保留为已确认产品漏洞。
+- `.tools/cargo-audit/bin/cargo-audit 0.23.0`（RustSec 数据库提交 `9cf119a0fb78a6366f6b65fe71e6a8bdee3d52e8`，1695 条公告，2026-12-28）：扫描 779 个锁文件依赖，0 条漏洞记录、9 条 informational 警告（6 条 unmaintained、1 条 unsound、2 条 yanked）。0 漏洞不是「无风险」结论，剩余项逐项保留如下。
+
+逐项结论：
+
+| 依赖                                  | 当前版本                | 当前扫描/源码证据                                                                                                                                                                                       | 结论                                                                                                                    |
+| ------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| zip                                   | 9.9.0                   | 旧 4 条 ZIP 公告（RUSTSEC-2026-0367/0368/0369/0429）要求 >=9.0.0；当前扫描不再报告 ZIP 漏洞                                                                                                             | 旧 ZIP 公告已消除；升级后的 `ZipFile::name()` API 适配与 Rust 测试/clippy 已在 2026-11-21 记录，本轮未新增 ZIP 相关代码 |
+| lru                                   | 0.18.5                  | RUSTSEC-2026-0253 的 patched 范围为 >=0.18.2，当前扫描不再报告；源码确认 `pop()` 先 detach 再 drop key（上游修复），Tantivy 0.27 `store/reader.rs::BlockCache` 只调用 get/put/len/peek_lru，无 pop 调用 | 旧 lru 公告在当前版本与调用路径均已闭合；若未来缓存键改为带析构行为的类型或新增 pop 调用需复查                          |
+| glib                                  | 0.18.5                  | RUSTSEC-2024-0429（`VariantStrIter` 的 `Iterator`/`DoubleEndedIterator` 实现 unsound，修复版本 >=0.20.0）仍报告；glib 为 Linux GTK/Tauri 依赖链，Windows 运行与测试不覆盖该平台                         | 保留为 Linux 平台边界，未证明 Windows 产品入口可达；不通过忽略列表让扫描变绿，待 Linux GTK/Tauri 依赖链升级时复核       |
+| ort                                   | 2.0.0-rc.15             | 当前 cargo-audit 无 ort 公告；由 `oar-ocr` / `oar-ocr-core` 固定为预发布版本                                                                                                                            | 无已证明需要升级的公告；继续跟踪预发布版本升级兼容性，不将 rc 状态包装为已修复问题                                      |
+| bincode                               | 2.0.1                   | RUSTSEC-2025-0141 为停止维护（unmaintained），非漏洞；当前同步与存储 wire 格式仍依赖 2.x                                                                                                                | 维持 [`BINCODE_REPLACEMENT_EVAL.md`](BINCODE_REPLACEMENT_EVAL.md) 的决策，不无证据跨主版本迁移                          |
+| chrono / chrono-tz                    | 0.4.45 / 0.10.4         | 新增 RUSTSEC-2026-0543、RUSTSEC-2026-0555（均为 unmaintained，非漏洞）                                                                                                                                  | 记录为维护跟踪项；当前无已证明攻击路径，后续替换时间库需单独验证格式/时区兼容性                                         |
+| paste / proc-macro-error / ttf-parser | 1.0.15 / 1.0.4 / 0.25.1 | 仍为 unmaintained 警告（RUSTSEC-2024-0436、RUSTSEC-2024-0370、RUSTSEC-2026-0192）；均为传递依赖                                                                                                         | 不新增直接使用；保留后续依赖替换维护范围                                                                                |
+| field-offset / owned_ttf_parser       | 0.3.6 / 0.25.1          | cargo-audit 的 yanked 警告，无对应公告；为锁文件已解析的传递依赖                                                                                                                                        | 不把 yanked 误报为漏洞；新引入依赖时避开，后续升级传递链时移除                                                          |
+
+本轮未新增公告忽略项，未执行无依据的跨主版本升级；最终集成仍以固定 HEAD 上的 `npm run verify` 为准。扫描原始 JSON 保存在忽略目录 `.tools/cargo-audit-current.json`（不随仓库分发）。

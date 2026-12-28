@@ -193,14 +193,14 @@
 
 ### V02 — 依赖公告可达性与维护
 
-- [ ] 复核 4 个 npm advisory 及 Rust 依赖风险，按可达性处理。
+- [x] 复核 4 个 npm advisory 及 Rust 依赖风险，按可达性处理。
   - [x] 核对 GHSA-pfhg-q3qv-9q6r、GHSA-27mw-82g8-phjj、GHSA-pxg6-pf52-xh8x、GHSA-gcqx-w48m-w2h4 对当前版本的适用性。
   - [x] 追踪静态桌面中的 server/enhance/prerender/cookie/deepmerge 调用与不可信输入，记录可达或不可达证据。
   - [x] 对当前 Cargo.lock 执行适当 advisory 检查，区分运行/构建/测试依赖。
-  - [ ] 对确有必要的依赖更新逐项验证兼容性；未证明可利用的扫描结果不包装成已确认产品漏洞。
+  - [x] 对确有必要的依赖更新逐项验证兼容性；未证明可利用的扫描结果不包装成已确认产品漏洞。
   - [x] Rust edition 从 2021 升级到 2024（src-tauri 两个 crate）：迁移 unsafe 块、`unsafe extern` 块、`expr_2021` 宏片段与 let-chains，格式随 Style 2024 重排，完整 `npm run verify` 通过；macOS/Linux cfg 代码仅过 rustfmt 语法检查，最终验收归属匹配的 CI jobs。
 
-复核证据：[依赖可达性](docs/DEPENDENCY_REACHABILITY.md) 记录 npm 入口/构建边界、764 个 Rust 锁文件依赖扫描及剩余范围；zstd 兼容补丁消除 3 条漏洞记录和 10 条 unsound 警告，19 项 wire 测试通过。ZIP、glib、lru 的维护/平台边界仍保留，V02 父项不勾选。
+复核证据：[依赖可达性](docs/DEPENDENCY_REACHABILITY.md) 的「2026-12-28 当前锁文件复核」记录：`npm audit` 0 漏洞（info/low/moderate/high/critical 全 0），历史 4 条 npm advisory 随 SvelteKit 3 升级消除；cargo-audit 0.23.0 扫描 779 个锁文件依赖，0 条漏洞、9 条 informational 警告（6 unmaintained、1 unsound glib 0.18.5 Linux 平台边界、2 yanked）。ZIP 9.9.0 与 lru 0.18.5 的旧公告已闭合，Tantivy 0.27 `BlockCache` 无 `pop` 调用；ort 2.0.0-rc.15 无当前公告；bincode 2.0.1 维持替换评估决策；chrono/chrono-tz 新 unmaintained 警告记录为维护跟踪。未新增忽略项，不把扫描警告包装成产品漏洞；最终固定 HEAD 验证归 V03。
 
 ### V03 — 最终树集成验收
 
