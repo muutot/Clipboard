@@ -256,6 +256,8 @@ V01 证据（2026-12-28）：备份恢复见 E01 与 `docs/NATIVE_VERIFICATION.m
   - [ ] 将直接实现证据、相关测试与原生/平台验证记录到对应子项；只勾完整验收的任务。
   - [x] 如后续另行发布，先对最终树运行 format/check/lint gate；格式修改单独提交，发布文档生成后复查 Prettier。此清单本身不触发发布。
 
+V03 复核记录（2026-12-28，最终验证树 @ 094bef0b，Windows）：固定 HEAD 工作树干净、`src-tauri/Cargo.lock` 与 HEAD 一致且所有 Cargo 门禁命令带 `--locked`。首次完整 `npm run verify` 因 B 盘空间耗尽导致 rustc 输出失败（清理本包 12.3 GiB 旧构建产物后重跑），随后 clippy 在 `export/backup/codec.rs:514` 报测试辅助返回值 `clippy::type_complexity`，以 `DecodedPayload` 类型别名在 094bef0b 修复。在 094bef0b 上复跑 `npm run verify` 退出码 0：Prettier 与 rustfmt 通过；Vitest 114 passed | 1 skipped（988 passed | 1 skipped；跳过项为需 `CLIPBOARD_BENCHMARK=1` 的 `history-performance.test.ts` 性能测试）；`svelte-check` 496 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte`）；Vite build 成功；Rust 主库 1246 passed / 23 ignored、integration 8 passed、search_bench 0 passed / 3 ignored、`clipboard-sync` 87 passed / 3 ignored、doc tests 0；workspace Clippy `-D warnings` 通过（保留 manifest `unused dependency keyring-core` 警告，未改依赖）。F09 `bounded_command` 用例在本次全量负载下通过。随后只提交本 TODO 记录，不改代码树；F06 符号链接原生实测、E05 平台粘贴降级、V01 四格式剪贴板/双窗口焦点快捷键/安装升级、大文件复制原生性能与 OCR 空闲卸载内存复核仍按各条目记录为环境或平台缺口，V03 父项保持未勾选。
+
 ## 已授权追加：文件复制性能优化
 
 - [x] OCR 引擎空闲卸载：worker 空闲轮询调用 `release_idle_memory`，PP-OCR 会话按 `ocr.idleReleaseSecs` 配置释放（立即/30s/1m/3m/5m/10m 默认/永不），下次识别重建（2026-12-01 授权）。实现证据：`src-tauri/src/ocr/engine.rs`（trait 默认 no-op）、`src-tauri/src/ocr/ppocr.rs`（`should_release_session` 纯函数 + `OCR_IDLE_RELEASE_NEVER` 哨兵）、`src-tauri/src/ocr/worker.rs`（空闲时钟接线）、`config/types.rs`/`store.rs`/`commands/ocr.rs`（设置契约 + getter 归一化）、`OcrSettingsPanel.svelte`（七档下拉 + i18n 三件套 + settings-search）。`cargo test --lib ocr::` 50 项、`config::` 106 项通过；面板生命周期测试 10 项通过（含保存往返与失败回滚）；workspace Clippy `-D warnings` 与 rustfmt 无漂移。
