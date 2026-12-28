@@ -511,7 +511,9 @@ mod tests {
         encoder.finish(records.len() as u64).unwrap()
     }
 
-    fn decode_all(bytes: &[u8], password: &str) -> io::Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    type DecodedPayload = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+    fn decode_all(bytes: &[u8], password: &str) -> io::Result<DecodedPayload> {
         let mut decoder = Decoder::new(bytes, password)?;
         let mut records = Vec::new();
         let mut resources = Vec::new();
