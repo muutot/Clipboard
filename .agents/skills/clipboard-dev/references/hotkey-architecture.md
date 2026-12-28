@@ -214,7 +214,7 @@ Window-only (main window focused):
   window. Keep this guard on top of `resolveKeyAction` when extending it.
 - Plain Escape resolves entirely inside `resolveKeyAction` (the route has no
   capture-phase keydown listener): an already-prevented press, inline editing,
-  image fullscreen, the tag edit/saved-search dialog, or an open card context
+  image fullscreen, the tag edit/saved-search/bulk-tag dialog, or an open card context
   menu owns the key; then a detail-panel editor keeps it; then a bulk
   selection is cleared (`clear-selection`, the same handler as the Backspace
   binding, exempt while focus sits in an editable surface such as the search
@@ -223,6 +223,12 @@ Window-only (main window focused):
   `escape-hide-window` and `escape-toggle-tag` — a capture-phase clear that let
   the same keystroke reach the hide branch made one press both exit
   multi-select and hide the window.
+- `addTag` (default `Ctrl+T`) resolves to `bulk-tag` with `prevent: true` whenever
+  `selectedCount > 0`, matching the other bulk-selection variants; with no bulk
+  selection it resolves to the existing single-item `tag-add` signal. The route's
+  `bulk-tag` case opens `BulkTagDialog` only while the loaded selection is non-empty
+  and entirely active (the same `canBulkTag` gate as the BulkBar button).
+  `hasTagDialog` includes `bulkTagDialogOpen`, so Escape yields while it is open.
 - `findInDetail` (default Ctrl+F, window scope) is claimed unconditionally
   (`prevent: true`) in `resolveKeyAction` whenever its binding exists — even
   with no detail panel open and inside editable targets via its modifier

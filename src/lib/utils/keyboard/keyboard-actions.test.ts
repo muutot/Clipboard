@@ -535,15 +535,16 @@ describe("resolveKeyAction — item shortcuts", () => {
     expect(resolveKeyAction(keyEvent({ key: "g", ctrlKey: true }), bulk).type).toBe(
       "bulk-favorite",
     );
+    expect(resolveKeyAction(keyEvent({ key: "t", ctrlKey: true }), bulk).type).toBe("bulk-tag");
   });
 
-  it("skips single delete on favorites and tag-add under multiselection", () => {
+  it("skips single delete on favorites and routes tag-add through bulk-tag under multiselection", () => {
     expect(
       resolveKeyAction(keyEvent({ key: "d", ctrlKey: true }), ctx({ selectedId: "b" })).type,
     ).toBe("none");
     expect(
       resolveKeyAction(keyEvent({ key: "t", ctrlKey: true }), ctx({ selectedCount: 1 })).type,
-    ).toBe("none");
+    ).toBe("bulk-tag");
     expect(resolveKeyAction(keyEvent({ key: "t", ctrlKey: true }), ctx()).type).toBe("tag-add");
   });
 

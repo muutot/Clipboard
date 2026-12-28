@@ -37,6 +37,7 @@ export type KeyAction =
   | { type: "bulk-delete"; prevent: boolean }
   | { type: "delete-item"; id: string; prevent: boolean }
   | { type: "bulk-favorite"; prevent: boolean }
+  | { type: "bulk-tag"; prevent: boolean }
   | { type: "toggle-favorite"; id: string; prevent: boolean }
   | { type: "tag-add"; prevent: boolean }
   | { type: "find-in-detail"; prevent: boolean }
@@ -353,7 +354,7 @@ export function resolveKeyAction(event: KeyboardEvent, ctx: KeyActionContext): K
         return { type: "open-detail", id: item.id, prevent: true };
       }
       if (matchesAny(ctx.itemBindings.addTag)) {
-        if (ctx.selectedCount > 0) return { type: "none", prevent: false };
+        if (ctx.selectedCount > 0) return { type: "bulk-tag", prevent: true };
         return { type: "tag-add", prevent: true };
       }
       if (matchesAny(ctx.itemBindings.downloadItem)) {

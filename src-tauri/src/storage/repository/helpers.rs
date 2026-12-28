@@ -166,6 +166,37 @@ pub(super) fn insert_item_row(
     Ok(id)
 }
 
+/// Adds non-empty tags to an object metadata snapshot without discarding other
+/// metadata keys. Returns `None` when no tag is new.
+pub(super) fn metadata_with_added_tags(
+    metadata: Option<&str>,
+    tags: &[String],
+) -> Option<serde_json::Value> {
+    let mut value = metadata
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut existing: Vec<String> = value["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str().map(str::to_owned))
+        .collect();
+    let mut changed = false;
+    for tag in tags {
+        let tag = tag.trim();
+        if !tag.is_empty() && !existing.iter().any(|old| old == tag) {
+            existing.push(tag.to_owned());
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    value["tags"] = serde_json::json!(existing);
+    Some(value)
+}
+
 /// Mirrors `metadata_json.tags` into the derived `item_tags` index for one row.
 pub(super) fn sync_item_tags_from_metadata(
     connection: &rusqlite::Connection,

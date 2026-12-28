@@ -313,6 +313,10 @@ export async function persistTags(id: string, tags: string[]): Promise<boolean |
   return invokeTauri<boolean>("set_clipboard_item_tags", { id, tags });
 }
 
+export async function persistBatchAddTags(ids: string[], tags: string[]): Promise<boolean | null> {
+  return invokeTauri<boolean>("batch_add_tags", { ids, tags });
+}
+
 /** Records that a record was reused (copied/pasted out from history) so the
  * optional `LastUsedAt` search sort reflects successful clipboard writes. */
 export async function persistLastUsed(id: string): Promise<boolean | null> {

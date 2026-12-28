@@ -13,6 +13,8 @@
     onpasteall: () => void;
     ondelete: () => void;
     onfavorite: () => void;
+    ontags: () => void;
+    canTag: boolean;
   }
 
   let {
@@ -23,6 +25,8 @@
     onpasteall,
     ondelete,
     onfavorite,
+    ontags,
+    canTag,
   }: Props = $props();
 </script>
 
@@ -46,6 +50,12 @@
         <AppIcon name="star" size={14} />
         <span>{allSelectedFavorites ? _t("bulk.unfavorite") : _t("bulk.favorite")}</span>
       </button>
+      {#if canTag}
+        <button type="button" onclick={ontags}>
+          <AppIcon name="tag" size={14} />
+          <span>{_t("bulk.tag")}</span>
+        </button>
+      {/if}
     </div>
     <button type="button" class="bulk-deselect" onclick={ondeselect} title={_t("bulk.deselectAll")}>
       <AppIcon name="x" size={14} strokeWidth={2.5} />

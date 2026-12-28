@@ -955,6 +955,7 @@ pub fn run() {
             write_clipboard_html,
             set_clipboard_item_favorite,
             set_clipboard_item_tags,
+            batch_add_tags,
             set_item_code_language,
             set_clipboard_item_last_used,
             list_all_tags,

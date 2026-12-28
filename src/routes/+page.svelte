@@ -15,6 +15,7 @@
   import ImageFullscreenOverlay from "#lib/components/detail/ImageFullscreenOverlay.svelte";
   import TagEditDialog from "#lib/components/card/TagEditDialog.svelte";
   import SavedSearchDialog from "#lib/components/common/SavedSearchDialog.svelte";
+  import BulkTagDialog from "#lib/components/common/BulkTagDialog.svelte";
   import OnboardingOverlay from "#lib/components/onboarding/OnboardingOverlay.svelte";
   import { hydrateClipboardItem } from "#lib/services/clipboard.ts";
   import type { SavedSearch } from "#lib/utils/settings/saved-searches.ts";
@@ -332,6 +333,8 @@
   let tagColors = $state<Record<string, string>>({});
   let tagEditDialog = $state<string | null>(null);
   let savedSearchDialog = $state(false);
+  let bulkTagDialogOpen = $state(false);
+  let bulkTagCount = $state(0);
   let onboardingOpen = $state(false);
 
   function completeOnboarding() {
@@ -417,7 +420,7 @@
     },
     translate: _t,
   });
-  const { bulkCopy, bulkPasteAll, bulkFavorite, bulkDelete } = bulk;
+  const { bulkCopy, bulkPasteAll, bulkFavorite, bulkAddTags, bulkDelete } = bulk;
 
   let lastClickedIndex = $state(-1);
 
@@ -661,6 +664,16 @@
   const allSelectedFavorites = $derived(
     selectedLoadedItems.length > 0 && selectedLoadedItems.every((item) => item.favorite),
   );
+  const canBulkTag = $derived(
+    bulk.selectedIds.size > 0 &&
+      selectedLoadedItems.length === bulk.selectedIds.size &&
+      selectedLoadedItems.every((item) => !item.deleted),
+  );
+  function openBulkTagDialog() {
+    if (!canBulkTag) return;
+    bulkTagCount = bulk.selectedIds.size;
+    bulkTagDialogOpen = true;
+  }
   const resultSummary = $derived(
     search.searchPending
       ? _t("status.searching")
@@ -2215,6 +2228,9 @@
       case "bulk-favorite":
         bulkFavorite();
         break;
+      case "bulk-tag":
+        openBulkTagDialog();
+        break;
       case "toggle-favorite":
         toggleFavorite(action.id);
         break;
@@ -2258,7 +2274,7 @@
       resolveKeyAction(event, {
         hasEditing: !!editingId,
         hasFullscreen: !!fullscreenFilePath,
-        hasTagDialog: !!tagEditDialog || savedSearchDialog,
+        hasTagDialog: !!tagEditDialog || savedSearchDialog || bulkTagDialogOpen,
         hasContextMenu: contextMenuOpen,
         hasOnboarding: onboardingOpen,
         hasDetail: !!detailItem,
@@ -2569,6 +2585,8 @@
       onpasteall={bulkPasteAll}
       ondelete={bulkDelete}
       onfavorite={bulkFavorite}
+      ontags={openBulkTagDialog}
+      canTag={canBulkTag}
     />
 
     {#if detailDisplayMode === "split" && detailItem}
@@ -2625,6 +2643,14 @@
     }}
     onapply={applySavedSearch}
     onclose={() => (savedSearchDialog = false)}
+  />
+{/if}
+{#if bulkTagDialogOpen}
+  <BulkTagDialog
+    selectedCount={bulkTagCount}
+    {tagColors}
+    onapply={bulkAddTags}
+    onclose={() => (bulkTagDialogOpen = false)}
   />
 {/if}
 {#if detailDisplayMode !== "split" || !detailItem}

@@ -142,6 +142,146 @@ fn set_tags_replaces_and_removes_tags_in_metadata_json() {
 }
 
 #[test]
+fn add_tags_batch_merges_existing_tags_and_metadata() {
+    let database = Database::open_in_memory().unwrap();
+    for (id, hash, ts) in [("first", "hash-first", 100), ("second", "hash-second", 200)] {
+        database.save_item(&text_item(id, hash, ts)).unwrap();
+    }
+    database
+        .set_tags("first", &["existing".to_owned()])
+        .unwrap();
+    database.set_code_language("first", Some("rust")).unwrap();
+
+    assert!(
+        database
+            .add_tags_batch(
+                &["first".to_owned(), "first".to_owned(), "second".to_owned(),],
+                &["work".to_owned(), " work ".to_owned(), "urgent".to_owned(),],
+            )
+            .unwrap()
+    );
+
+    let first = database.get_item("first").unwrap().unwrap();
+    let first_metadata: serde_json::Value =
+        serde_json::from_str(first.metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        first_metadata["tags"],
+        serde_json::json!(["existing", "work", "urgent"])
+    );
+    assert_eq!(first_metadata["codeLanguage"], "rust");
+    let second = database.get_item("second").unwrap().unwrap();
+    let second_metadata: serde_json::Value =
+        serde_json::from_str(second.metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        second_metadata["tags"],
+        serde_json::json!(["work", "urgent"])
+    );
+
+    let tags = database.list_all_tags().unwrap();
+    let work = tags.iter().find(|tag| tag.name == "work").unwrap();
+    assert_eq!(work.count, 2);
+    let urgent = tags.iter().find(|tag| tag.name == "urgent").unwrap();
+    assert_eq!(urgent.count, 2);
+
+    // Re-applying an existing tag succeeds without duplicating it.
+    assert!(
+        database
+            .add_tags_batch(&["first".to_owned()], &["work".to_owned()])
+            .unwrap()
+    );
+    let first = database.get_item("first").unwrap().unwrap();
+    let first_metadata: serde_json::Value =
+        serde_json::from_str(first.metadata_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        first_metadata["tags"],
+        serde_json::json!(["existing", "work", "urgent"])
+    );
+}
+
+#[test]
+fn add_tags_batch_rejects_empty_missing_and_deleted_inputs_without_changes() {
+    let database = Database::open_in_memory().unwrap();
+    for (id, hash, ts) in [
+        ("first", "hash-first", 100),
+        ("deleted", "hash-deleted", 200),
+    ] {
+        database.save_item(&text_item(id, hash, ts)).unwrap();
+    }
+    database.soft_delete("deleted").unwrap();
+
+    assert!(!database.add_tags_batch(&["first".to_owned()], &[]).unwrap());
+    assert!(!database.add_tags_batch(&[], &["work".to_owned()]).unwrap());
+    assert!(
+        !database
+            .add_tags_batch(
+                &["first".to_owned(), "missing".to_owned()],
+                &["work".to_owned()],
+            )
+            .unwrap()
+    );
+    assert!(
+        !database
+            .add_tags_batch(
+                &["first".to_owned(), "deleted".to_owned()],
+                &["work".to_owned()],
+            )
+            .unwrap()
+    );
+    assert!(
+        database
+            .get_item("first")
+            .unwrap()
+            .unwrap()
+            .metadata_json
+            .is_none()
+    );
+    assert!(
+        database
+            .get_item("deleted")
+            .unwrap()
+            .unwrap()
+            .metadata_json
+            .is_none()
+    );
+    assert!(database.list_all_tags().unwrap().is_empty());
+}
+
+#[test]
+fn add_tags_batch_rolls_back_when_a_later_row_fails() {
+    let database = Database::open_in_memory().unwrap();
+    for (id, hash, ts) in [("first", "hash-first", 100), ("second", "hash-second", 200)] {
+        database.save_item(&text_item(id, hash, ts)).unwrap();
+    }
+    database
+        .with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TRIGGER reject_second BEFORE UPDATE OF metadata_json ON clipboard_items
+                 WHEN NEW.id = 'second' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(
+        database
+            .add_tags_batch(
+                &["first".to_owned(), "second".to_owned()],
+                &["work".to_owned()],
+            )
+            .is_err()
+    );
+    assert!(
+        database
+            .get_item("first")
+            .unwrap()
+            .unwrap()
+            .metadata_json
+            .is_none()
+    );
+    assert!(database.list_all_tags().unwrap().is_empty());
+}
+
+#[test]
 fn list_all_tags_returns_distinct_names_with_counts_and_colors() {
     let database = Database::open_in_memory().unwrap();
     database

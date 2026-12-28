@@ -22,6 +22,7 @@ vi.mock("#lib/services/clipboard.ts", async (original) => ({
   loadDeletedClipboardHistory: vi.fn(async () => []),
   searchClipboardHistory: vi.fn(),
   persistBatchFavorite: vi.fn(),
+  persistBatchAddTags: vi.fn(),
   persistBatchDelete: vi.fn(),
   persistBatchPermanentDelete: vi.fn(),
   persistBatchRestore: vi.fn(),
@@ -174,6 +175,57 @@ it("rolls back a failed bulk favorite without losing a concurrent capture", asyn
   await settle();
   expect(out.store!.current.byId.get("initial")!.favorite).toBe(false);
   expect(out.store!.current.byId.has("arrived")).toBe(true);
+});
+
+it("bulk add tags merges existing tags, dedupes input and clears only applied ids", async () => {
+  const gate = deferred<boolean>();
+  vi.mocked(service.persistBatchAddTags).mockReturnValueOnce(gate.promise);
+  out.store!.current = applyItemPatches(
+    out.store!.current,
+    new Map([["initial", { tags: ["existing"] }]]),
+  );
+  out.bulk!.selectedIds = new Set(["initial"]);
+  const run = out.bulk!.bulkAddTags([" urgent ", "existing", "urgent", "  "]);
+  expect(out.store!.current.byId.get("initial")!.tags).toEqual(["existing", "urgent"]);
+  out.store!.current = appendItems(out.store!.current, [item("arrived")], "history");
+  out.bulk!.selectedIds = new Set(["initial", "arrived"]);
+  await settle();
+  expect(service.persistBatchAddTags).toHaveBeenCalledWith(["initial"], ["urgent", "existing"]);
+  gate.resolve(true);
+  expect(await run).toBe(true);
+  await settle();
+  expect(out.store!.current.byId.get("initial")!.tags).toEqual(["existing", "urgent"]);
+  expect([...out.bulk!.selectedIds]).toEqual(["arrived"]);
+  expect(showToast).toHaveBeenCalledWith("toast.bulkTagSuccess", "success");
+});
+
+it("rolls back a failed bulk tag and keeps the selection for retry", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.mocked(service.persistBatchAddTags).mockResolvedValueOnce(false);
+  out.store!.current = applyItemPatches(
+    out.store!.current,
+    new Map([["initial", { tags: ["existing"] }]]),
+  );
+  out.bulk!.selectedIds = new Set(["initial"]);
+  expect(await out.bulk!.bulkAddTags(["urgent"])).toBe(false);
+  await settle();
+  expect(out.store!.current.byId.get("initial")!.tags).toEqual(["existing"]);
+  expect([...out.bulk!.selectedIds]).toEqual(["initial"]);
+  expect(showToast).toHaveBeenCalledWith("toast.bulkTagFailed", "error");
+});
+
+it("refuses bulk tagging when a selected row is deleted or not loaded", async () => {
+  out.bulk!.selectedIds = new Set(["missing"]);
+  expect(await out.bulk!.bulkAddTags(["urgent"])).toBe(false);
+  expect(service.persistBatchAddTags).not.toHaveBeenCalled();
+
+  out.store!.current = applyItemPatches(
+    out.store!.current,
+    new Map([["initial", { deleted: true }]]),
+  );
+  out.bulk!.selectedIds = new Set(["initial"]);
+  expect(await out.bulk!.bulkAddTags(["urgent"])).toBe(false);
+  expect(service.persistBatchAddTags).not.toHaveBeenCalled();
 });
 it("bulk delete only unselects the rows it touched, not unrelated selections", async () => {
   const result = deferred<boolean>();

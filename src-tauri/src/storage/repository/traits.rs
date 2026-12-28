@@ -188,6 +188,10 @@ pub trait ClipboardRepository {
     /// Replace the tag list for a record. Tags are stored inside `metadata_json`
     /// under the `tags` key; an empty list removes the key.
     fn set_tags(&self, id: &str, tags: &[String]) -> Result<bool, StorageError>;
+    /// Appends tags to every requested active record atomically, preserving
+    /// existing tags and other metadata. Returns `false` without changing any
+    /// record when the id or tag list is empty or any id is missing/deleted.
+    fn add_tags_batch(&self, ids: &[String], tags: &[String]) -> Result<bool, StorageError>;
     /// Set or clear the manual code-language override for a record. Stored
     /// inside `metadata_json` under the `codeLanguage` key; `None` removes it.
     fn set_code_language(&self, id: &str, language: Option<&str>) -> Result<bool, StorageError>;

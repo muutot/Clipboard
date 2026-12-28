@@ -6,7 +6,7 @@
 //! (`history_predicates`, `rewrite_item_tags`, `is_valid_tag_color`) are in
 //! `helpers.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params, params_from_iter};
 
@@ -15,7 +15,8 @@ use super::{
     KindDeleteScope, KindStorageStats, StorageFileReferences, StoredClipboardItem, TagInfo,
     TextItemMerge, TextItemUpdate, content_exists_on_connection, current_time_ms,
     delete_kind_records, history_predicates, is_valid_tag_color, kind_to_storage,
-    query_kind_storage_stats, rewrite_item_tags, unique_ids,
+    metadata_with_added_tags, query_kind_storage_stats, rewrite_item_tags,
+    sync_item_tags_from_metadata, unique_ids,
 };
 use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::storage::{Database, StorageError};
@@ -457,6 +458,64 @@ impl ClipboardRepository for Database {
             }
             transaction.commit()?;
             Ok(changed)
+        })
+    }
+
+    fn add_tags_batch(&self, ids: &[String], tags: &[String]) -> Result<bool, StorageError> {
+        let ids = unique_ids(ids);
+        let mut seen = HashSet::new();
+        let tags: Vec<String> = tags
+            .iter()
+            .map(|tag| tag.trim().to_owned())
+            .filter(|tag| !tag.is_empty() && seen.insert(tag.clone()))
+            .collect();
+        if ids.is_empty() || tags.is_empty() {
+            return Ok(false);
+        }
+
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let placeholders: Vec<String> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, _)| format!("?{}", index + 1))
+                .collect();
+            let where_clause = format!("id IN ({})", placeholders.join(", "));
+            let count: i64 = transaction.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM clipboard_items WHERE {where_clause} AND deleted = 0"
+                ),
+                params_from_iter(ids.iter().map(|id| id.as_str())),
+                |row| row.get(0),
+            )?;
+            if (count as usize) < ids.len() {
+                return Ok(false);
+            }
+
+            for id in &ids {
+                let metadata: Option<Option<String>> = transaction
+                    .query_row(
+                        "SELECT metadata_json FROM clipboard_items WHERE id = ?1 AND deleted = 0",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(metadata_json) = metadata else {
+                    return Ok(false);
+                };
+                let Some(updated) = metadata_with_added_tags(metadata_json.as_deref(), &tags)
+                else {
+                    continue;
+                };
+                transaction.execute(
+                    "UPDATE clipboard_items SET metadata_json = ?2 WHERE id = ?1 AND deleted = 0",
+                    params![id, updated.to_string()],
+                )?;
+                sync_item_tags_from_metadata(&transaction, id)?;
+            }
+            transaction.commit()?;
+            Ok(true)
         })
     }
 

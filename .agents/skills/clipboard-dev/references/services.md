@@ -53,7 +53,7 @@ Owns the record boundary and list operations:
 - loading active and deleted pages (`loadClipboardHistory(limit, offset, filter?)` passes an optional `HistoryFilterArgs` `{kind, favorite, tag, sourceApp, dateFromMs, dateToMs}` to `list_clipboard_items` so filtered pages are fetched from the backend);
 - searching with offset, limit, optional sort rules and combined history filters (`searchClipboardHistory` returns a `SearchPage`: mapped `items` plus the backend `totalCount`/`truncated`, so pagination ends on the true total and truncation is announced);
 - favorite/delete/restore/permanent/batch operations;
-- tag persistence (`persistTags(id, tags)` invokes `set_clipboard_item_tags`);
+- tag persistence (`persistTags(id, tags)` invokes `set_clipboard_item_tags`; `persistBatchAddTags(ids, tags)` invokes `batch_add_tags` to append tags atomically to every active id);
 - tag management wrappers for the settings tag manager: `listAllTags()` (`list_all_tags` → `TagInfo[] {name,count,color}`), `renameTag(old,new)` (`rename_tag` → affected-count), `deleteTag(name)` (`delete_tag`), and `setTagColor(name,color)` (`set_tag_color`);
 - source-app listing and content-action detection;
 - `PersistedClipboardItem` → `ClipboardItem` mapping (including `tags` parsed from `metadata_json.tags`);
@@ -89,10 +89,17 @@ for retry; success clears only the contributed IDs, stamps each with
 `persistLastUsed`, and reports the row count. Mounted controller tests use the
 real paste service with synthetic clipboard/target failures.
 
-Async bulk paste/favorite completion clears only its own processed IDs from the
+Async bulk paste/favorite/tag completion clears only its own processed IDs from the
 current selection. A different row selected while IPC is pending remains selected;
 undelivered paste rows remain only if the user still has them selected. The mounted
 controller tests cover successful/copied/failed paste and delayed favorite saves.
+`bulk.svelte.ts::bulkAddTags(tags)` normalizes and dedupes the input, refuses empty,
+deleted, or incompletely loaded selections, optimistically merges each row's tags
+through `item-mutations.run`, and returns a boolean for the dialog. Persistence uses
+the atomic `batch_add_tags` command; success shows a toast and clears only the applied
+IDs, while a false result or rejection rolls the optimistic tags back, keeps the
+selection and reports the failure. The batch dialog and route integration tests use
+this service/controller contract.
 
 `utils/store/item-mutations.ts` coordinates main-route favorite/title/tag and
 soft-delete/restore writes, plus batch favorite/soft-delete/restore. It retains only touched confirmed fields and pending

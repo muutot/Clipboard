@@ -16,6 +16,7 @@ import {
   endPasteBatch,
   writeClipboardText,
   persistBatchFavorite,
+  persistBatchAddTags,
   persistBatchRestore,
   persistBatchPermanentDelete,
   persistBatchDelete,
@@ -168,6 +169,41 @@ export function createBulkController(deps: BulkDependencies) {
         deps.statusMessage = deps.translate("app.favoriteFailed");
         showToast(deps.translate("app.favoriteFailed"), "error");
       });
+  }
+
+  async function bulkAddTags(inputTags: string[]): Promise<boolean> {
+    const ids = [...selectedIds];
+    const items = deps.selectedLoadedItems;
+    const tags = [...new Set(inputTags.map((tag) => tag.trim()).filter(Boolean))];
+    if (
+      ids.length === 0 ||
+      items.length !== ids.length ||
+      items.some((item) => item.deleted) ||
+      tags.length === 0
+    ) {
+      return false;
+    }
+
+    const idSet = new Set(ids);
+    const patch = new Map<string, Partial<ClipboardItem>>();
+    for (const item of items) {
+      patch.set(item.id, { tags: [...new Set([...(item.tags ?? []), ...tags])] });
+    }
+    try {
+      await deps.metadataMutations.run(patch, () => persistBatchAddTags(ids, tags));
+    } catch (error) {
+      console.error("Bulk tag failed", error);
+      const message = deps.translate("toast.bulkTagFailed");
+      deps.statusMessage = message;
+      showToast(message, "error");
+      return false;
+    }
+    showToast(
+      deps.translate("toast.bulkTagSuccess", { count: ids.length, tags: tags.join(", ") }),
+      "success",
+    );
+    selectedIds = new Set([...selectedIds].filter((id) => !idSet.has(id)));
+    return true;
   }
 
   function bulkRestore() {
@@ -356,6 +392,7 @@ export function createBulkController(deps: BulkDependencies) {
     bulkCopy,
     bulkPasteAll,
     bulkFavorite,
+    bulkAddTags,
     bulkRestore,
     bulkPermanentDelete,
     bulkDelete,

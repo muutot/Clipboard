@@ -36,6 +36,22 @@ pub fn set_clipboard_item_tags(
 }
 
 #[tauri::command]
+pub fn batch_add_tags(
+    app: AppHandle,
+    database: tauri::State<'_, Database>,
+    ids: Vec<String>,
+    tags: Vec<String>,
+) -> Result<bool, String> {
+    let updated = database
+        .add_tags_batch(&ids, &tags)
+        .map_err(|error| error.to_string())?;
+    if updated {
+        broadcast_content_changed(&app, &database, &ids);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
 pub fn set_item_code_language(
     app: AppHandle,
     database: tauri::State<'_, Database>,

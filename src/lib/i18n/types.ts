@@ -714,6 +714,14 @@ export interface LocaleDefinition {
     delete: string;
     deselectAll: string;
     totalN: string;
+    tag: string;
+    tagTitle: string;
+    tagDescription: string;
+    tagPlaceholder: string;
+    tagAdd: string;
+    tagApply: string;
+    tagApplying: string;
+    tagExisting: string;
   };
   toast: {
     copySuccess: string;
@@ -730,6 +738,8 @@ export interface LocaleDefinition {
     bulkUnfavoriteSuccess: string;
     bulkDeleteSuccess: string;
     bulkPasteSuccess: string;
+    bulkTagSuccess: string;
+    bulkTagFailed: string;
     editSaved: string;
     plainCopySuccess: string;
     plainPasteSuccess: string;
