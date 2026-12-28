@@ -35,6 +35,8 @@ const { branch: BRANCH, ref: BRANCH_REF } = resolveBranchRefs(
   execSync("git rev-parse --abbrev-ref HEAD", { cwd: ROOT, encoding: "utf-8" }),
 );
 
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+
 function run(cmd, opts = {}) {
   console.log(`  > ${cmd}`);
   try {
@@ -43,6 +45,9 @@ function run(cmd, opts = {}) {
       encoding: "utf-8",
       stdio: opts.silent ? "pipe" : "inherit",
       shell: true,
+      // `cargo metadata --locked` (without --no-deps) prints several MB of JSON;
+      // Node's default 1 MB maxBuffer fails with ENOBUFS before it can validate.
+      maxBuffer: MAX_OUTPUT_BYTES,
       ...opts,
     });
   } catch (err) {
