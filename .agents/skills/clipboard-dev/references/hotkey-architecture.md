@@ -89,7 +89,7 @@ Global (OS-wide, works unfocused):
 2. Append one row to `keyboard::GLOBAL_HOTKEY_ACTIONS` (`actions.rs`).
 3. Append one row to `HOTKEY_ACTIONS` with `scope: "global"` **at the same
    position** (`keyboard-registry.ts`).
-4. Add i18n `keyboard.*` label/desc keys (`en.ts`, `zh-CN.ts`, `types.ts`).
+4. Add i18n `keyboard.*` label/desc keys (`en.ts`, `zh-CN.ts`, `zh-TW.ts`, `types.ts`).
 5. If it needs a native handler, add one match arm in both `HotkeyManager`
    dispatch loops; otherwise just listen for `global-hotkey` — no backend
    edits needed at all. Pin the new default in `keyboard/config.rs` tests
