@@ -135,24 +135,38 @@ function describeInvokeFailure(error: unknown): string {
   return String(error);
 }
 
+const UNSUPPORTED_HTML_WRITE_MESSAGE = "clipboard HTML writing is not supported on this platform";
+
+function isUnsupportedHtmlWrite(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message === UNSUPPORTED_HTML_WRITE_MESSAGE;
+}
+
 export async function writeClipboardHtml(
   html: string,
   plainText?: string | null,
   rtf?: string | null,
 ): Promise<void> {
   if (isTauriRuntime()) {
-    // Same reason as writeClipboardText: WebView2 rejects
-    // navigator.clipboard.write with NotAllowedError once the window is
-    // hidden, and bulk paste stages each item after the previous delivery
-    // already hid the window. The backend writer attaches the native
-    // self-trigger marker from the plain text itself, so the hash-receipt
-    // mark/unmark round-trips are not needed on this path.
-    await invokeTauriRequired<void>(
-      "write_clipboard_html",
-      { html, plainText: plainText ?? null, rtf: rtf ?? null },
-      "Clipboard writes require the desktop backend",
-    );
-    return;
+    try {
+      // Same reason as writeClipboardText: WebView2 rejects
+      // navigator.clipboard.write with NotAllowedError once the window is
+      // hidden, and bulk paste stages each item after the previous delivery
+      // already hid the window. The backend writer attaches the native
+      // self-trigger marker from the plain text itself, so the hash-receipt
+      // mark/unmark round-trips are not needed on this path.
+      await invokeTauriRequired<void>(
+        "write_clipboard_html",
+        { html, plainText: plainText ?? null, rtf: rtf ?? null },
+        "Clipboard writes require the desktop backend",
+      );
+      return;
+    } catch (error) {
+      // Only the Windows adapter implements the native CF_HTML writer.
+      // macOS/Linux report it as unsupported and keep the WebView clipboard
+      // path; real write failures must still propagate.
+      if (!isUnsupportedHtmlWrite(error)) throw error;
+    }
   }
   const payload: Record<string, Blob> = {
     "text/html": new Blob([html], { type: "text/html" }),

@@ -134,6 +134,19 @@ it("propagates backend html write errors", async () => {
   await expect(writeClipboardHtml("<b>same</b>", "same")).rejects.toBe(failure);
 });
 
+it("falls back to the navigator clipboard when desktop html writing is unsupported", async () => {
+  bridge.invoke.mockRejectedValueOnce("clipboard HTML writing is not supported on this platform");
+  await writeClipboardHtml("<b>same</b>", "same", "{\\rtf1\\ansi same}");
+  expect(bridge.invoke).toHaveBeenCalledWith("write_clipboard_html", {
+    html: "<b>same</b>",
+    plainText: "same",
+    rtf: "{\\rtf1\\ansi same}",
+  });
+  expect(bridge.write).toHaveBeenCalledTimes(1);
+  const [items] = bridge.write.mock.calls[0] as [Array<{ data: Record<string, Blob> }>];
+  expect(Object.keys(items[0].data)).toEqual(["text/html", "text/plain", "text/rtf"]);
+});
+
 it("keeps the browser html fallback on the navigator clipboard", async () => {
   Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
   await writeClipboardHtml("<b>same</b>", "same");
