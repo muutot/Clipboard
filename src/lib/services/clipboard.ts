@@ -687,6 +687,52 @@ export interface TextTransformResult {
   result: string;
 }
 
+/** Text transforms exposed from the card context menu. */
+export type TextTransformOperation =
+  | "trimWhitespace"
+  | "stripUrlTrackingParams"
+  | "jsonFormat"
+  | "base64Encode"
+  | "base64Decode"
+  | "urlEncode"
+  | "urlDecode"
+  | "toUpperCase"
+  | "toLowerCase";
+
+/**
+ * Transforms one text/link record through the backend and copies the result to
+ * the clipboard without pasting it into another application.
+ */
+export async function transformClipboardItemText(
+  item: ClipboardItem,
+  operation: TextTransformOperation,
+): Promise<boolean> {
+  const locale = getLocale();
+  const messages = locales[locale] ?? locales.en;
+  const t = (path: string, params?: Record<string, string | number>) =>
+    resolvePath(messages, path, params);
+
+  try {
+    const hydrated = await hydrateClipboardItem(item);
+    const text = hydrated.textContent || hydrated.title;
+    const transform = await invokeTauriRequired<TextTransformResult>(
+      "transform_text",
+      { operation, input: text },
+      "Text transforms require the desktop backend",
+    );
+    if (typeof transform?.result !== "string") {
+      throw new Error("Text transform returned no result");
+    }
+    await writeClipboardText(transform.result);
+    showToast(t("toast.transformSuccess"), "success");
+    return true;
+  } catch (error) {
+    logFrontendError("transform clipboard item text", error);
+    showToast(t("toast.transformFailed"), "error");
+    return false;
+  }
+}
+
 export type PasteMode = "plain" | "format" | "clean" | "auto";
 
 /** Clipboard staging alone does not confirm delivery to the previous app. */

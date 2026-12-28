@@ -128,6 +128,16 @@ export interface LocaleDefinition {
     pasteFormat: string;
     cleanPaste: string;
     paste: string;
+    transform: string;
+    transformTrimWhitespace: string;
+    transformStripUrlTrackingParams: string;
+    transformJsonFormat: string;
+    transformBase64Encode: string;
+    transformBase64Decode: string;
+    transformUrlEncode: string;
+    transformUrlDecode: string;
+    transformUpperCase: string;
+    transformLowerCase: string;
     duplicateItem: string;
     restore: string;
     fileCountSuffix: string;
@@ -732,6 +742,8 @@ export interface LocaleDefinition {
     cleanCopySuccess: string;
     cleanPasteSuccess: string;
     cleanPasteFailed: string;
+    transformSuccess: string;
+    transformFailed: string;
     imageCopySuccess: string;
     imagePasteSuccess: string;
     imagePasteFailed: string;

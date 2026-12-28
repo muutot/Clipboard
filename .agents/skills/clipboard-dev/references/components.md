@@ -12,7 +12,7 @@ native default text/link copy reads the complete record directly in the backend.
 Format actions use `hasHtml` so omitted rich-text bodies do not hide an available operation.
 A first drag of a summary cancels and requests hydration; retry uses complete plain/HTML data.
 
-Owns one list item: text/link/image/file rendering, source metadata, quick/content actions, context-menu actions, inline editing, favorite/delete/restore/copy/detail/plain-paste/format-paste/clean-paste callbacks, card layout, and measurement reporting. Quick-action detection, its kind-deduped display list, and the date popover live in `src/lib/components/card/quick-actions.svelte.ts`.
+Owns one list item: text/link/image/file rendering, source metadata, quick/content actions, context-menu actions, inline editing, favorite/delete/restore/copy/detail/plain-paste/format-paste/clean-paste/transform callbacks, card layout, and measurement reporting. Text/link context menus also include a `transform` submenu (trim, strip URL tracking parameters, JSON format, Base64/URL encode/decode, uppercase/lowercase) that emits `ontransform(id, operation)` through the same controlled callback path. Quick-action detection, its kind-deduped display list, and the date popover live in `src/lib/components/card/quick-actions.svelte.ts`.
 
 Key contracts:
 

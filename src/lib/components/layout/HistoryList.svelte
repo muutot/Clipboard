@@ -2,6 +2,7 @@
   import AppIcon from "#lib/components/card/AppIcon.svelte";
   import ClipboardCard from "#lib/components/card/ClipboardCard.svelte";
   import type { ClipboardItem } from "#lib/types/clipboard.ts";
+  import type { TextTransformOperation } from "#lib/services/clipboard.ts";
   import type { VirtualListResult } from "#lib/utils/layout/virtual-scroll.ts";
   import { selectionOrder } from "#lib/utils/store/selection-order.ts";
 
@@ -58,6 +59,7 @@
     onplainpaste: (id: string) => void;
     onformatpaste: (id: string) => void;
     oncleanpaste: (id: string) => void;
+    ontransform: (id: string, operation: TextTransformOperation) => void;
     ondblclickpaste: (id: string) => void;
     onrestore: (id: string) => void;
     oncopyPath: (id: string) => void;
@@ -114,6 +116,7 @@
     onplainpaste,
     onformatpaste,
     oncleanpaste,
+    ontransform,
     ondblclickpaste,
     onrestore,
     oncopyPath,
@@ -170,6 +173,7 @@
       {onplainpaste}
       {onformatpaste}
       {oncleanpaste}
+      {ontransform}
       {ondblclickpaste}
       {doubleClickPaste}
       {onrestore}

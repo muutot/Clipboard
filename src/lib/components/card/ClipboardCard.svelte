@@ -11,7 +11,7 @@
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { formatRelativeTime } from "#lib/utils/content/time.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
-  import { writeClipboardText } from "#lib/services/clipboard.ts";
+  import { writeClipboardText, type TextTransformOperation } from "#lib/services/clipboard.ts";
   import { SOURCE_TONE_COLORS } from "#lib/services/clipboard/mapping.ts";
   import { resolveWebSourceName } from "#lib/services/source-mapping.svelte.ts";
   import { getDisplayRemainingLines, getDisplayTitle } from "#lib/utils/content/display-text.ts";
@@ -100,6 +100,7 @@
     onplainpaste: (id: string) => void;
     onformatpaste: (id: string) => void;
     oncleanpaste: (id: string) => void;
+    ontransform?: (id: string, operation: TextTransformOperation) => void;
     ondblclickpaste: (id: string) => void;
     doubleClickPaste?: boolean;
     onsaveasnew: (id: string, title: string, content: string) => void;
@@ -117,6 +118,70 @@
   }
 
   const cardActionIds = CARD_ACTION_IDS;
+  const textTransformActions: {
+    id: string;
+    operation: TextTransformOperation;
+    labelKey: string;
+    icon: IconName;
+  }[] = [
+    {
+      id: "transformTrimWhitespace",
+      operation: "trimWhitespace",
+      labelKey: "card.transformTrimWhitespace",
+      icon: "type",
+    },
+    {
+      id: "transformStripUrlTrackingParams",
+      operation: "stripUrlTrackingParams",
+      labelKey: "card.transformStripUrlTrackingParams",
+      icon: "link",
+    },
+    {
+      id: "transformJsonFormat",
+      operation: "jsonFormat",
+      labelKey: "card.transformJsonFormat",
+      icon: "code",
+    },
+    {
+      id: "transformBase64Encode",
+      operation: "base64Encode",
+      labelKey: "card.transformBase64Encode",
+      icon: "upload",
+    },
+    {
+      id: "transformBase64Decode",
+      operation: "base64Decode",
+      labelKey: "card.transformBase64Decode",
+      icon: "download",
+    },
+    {
+      id: "transformUrlEncode",
+      operation: "urlEncode",
+      labelKey: "card.transformUrlEncode",
+      icon: "globe",
+    },
+    {
+      id: "transformUrlDecode",
+      operation: "urlDecode",
+      labelKey: "card.transformUrlDecode",
+      icon: "link",
+    },
+    {
+      id: "transformUpperCase",
+      operation: "toUpperCase",
+      labelKey: "card.transformUpperCase",
+      icon: "arrow-up",
+    },
+    {
+      id: "transformLowerCase",
+      operation: "toLowerCase",
+      labelKey: "card.transformLowerCase",
+      icon: "arrow-down",
+    },
+  ];
+  const textTransformOperationById = new Map(
+    textTransformActions.map((action) => [action.id, action.operation]),
+  );
 
   let {
     item,
@@ -153,6 +218,7 @@
     onplainpaste,
     onformatpaste,
     oncleanpaste,
+    ontransform,
     ondblclickpaste,
     doubleClickPaste = false,
     onsaveasnew,
@@ -464,6 +530,16 @@
                 { id: "cleanpaste", label: _t("card.cleanPaste"), icon: "scan" as IconName },
               ],
             },
+            {
+              id: "transform",
+              label: _t("card.transform"),
+              icon: "type" as IconName,
+              children: textTransformActions.map((action) => ({
+                id: action.id,
+                label: _t(action.labelKey),
+                icon: action.icon,
+              })),
+            },
           ]
         : []),
       { id: "detail", label: _t("card.viewDetail"), icon: "eye" },
@@ -504,6 +580,11 @@
   }
 
   function handleContextAction(id: string) {
+    const transformOperation = textTransformOperationById.get(id);
+    if (transformOperation) {
+      ontransform?.(item.id, transformOperation);
+      return;
+    }
     if (cardActionIds.includes(id as CardActionId)) {
       runCardAction(id as CardActionId);
     }

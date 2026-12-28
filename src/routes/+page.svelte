@@ -37,6 +37,8 @@
     pasteClipboardItem,
     deriveTextEditPatch,
     writeClipboardText,
+    transformClipboardItemText,
+    type TextTransformOperation,
   } from "#lib/services/clipboard.ts";
   import { toClipboardItem } from "#lib/services/clipboard/mapping.ts";
   import {
@@ -1903,6 +1905,12 @@
     });
   }
 
+  async function transformItem(_id: string, operation: TextTransformOperation) {
+    const item = findLoadedItem(_id);
+    if (!item) return;
+    await transformClipboardItemText(item, operation);
+  }
+
   async function doubleClickPasteItem(id: string) {
     const item = findLoadedItem(id);
     if (!item) return;
@@ -2545,6 +2553,7 @@
       onplainpaste={plainPaste}
       onformatpaste={formatPaste}
       oncleanpaste={cleanPaste}
+      ontransform={transformItem}
       ondblclickpaste={doubleClickPasteItem}
       onrestore={restoreItem}
       onsavetags={saveTags}
