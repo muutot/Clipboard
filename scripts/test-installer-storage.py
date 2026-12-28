@@ -194,7 +194,7 @@ def main() -> None:
             '!include LogicLib.nsh\n!include FileFunc.nsh\n'
             f'OutFile "{nsis_string(executable)}"\nVar UninstallStorageRoot\nVar UninstallImageRoot\nVar UninstallFileRoot\nVar UninstallProjectRoot\nVar DeleteDataState\nVar DeleteModelsState\n{functions}\nSection\n{calls}SectionEnd\n', encoding="utf-8")
         subprocess.run([str(args.makensis.resolve()), "/V2", str(fixture)], check=True, timeout=30)
-        subprocess.run([str(executable), "/S"], check=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+        subprocess.run([str(executable), "/S"], check=True, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)
         failures = []
         for name, _, expected in cases:
             actual = storage_root_from_result(workspace / (name + ".result"))

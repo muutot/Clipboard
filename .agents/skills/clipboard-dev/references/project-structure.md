@@ -117,6 +117,8 @@ uses the production downloader/session factory and temporary loopback HTTP serve
 to verify interruptions, replacement assets and protocol errors. The GitCode sync
 workflow runs both focused download/upload suites before external mirroring.
 
+Release helper scripts are gated in `.github/workflows/ci.yml`: the `scripts` job runs the two Python GitCode sync suites, the `installer-scripts` Windows job installs NSIS if absent and runs all three installer helper fixtures with `--makensis`, and the `frontend` job runs the Node release tests including `test-appimage-update-info.mjs`. The GitCode sync workflow still runs the same two sync suites before mirroring.
+
 Release workflow resolution uses `scripts/validate-release-version.mjs --resolve`
 to validate the requested tag tree and pass one immutable SHA to verify/build jobs.
 Its dispatch, tag, commit-scope and version regressions run with
