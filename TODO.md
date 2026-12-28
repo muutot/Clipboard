@@ -129,7 +129,7 @@
   - [x] 先核对近期修复与当前测试，避免重复修改；在空闲及可控负载下重复运行并记录执行及退出结果。
   - [x] 区分夹具启动成本、输出处理和生产执行预算，确认是测试波动还是真实命令缺陷。
   - [x] 按结论修正夹具或实现，保留生产超时、输出上限与取消保护，不以放宽生产限制换绿灯。
-  - [ ] 在匹配平台测试及最终集成检查中复核；无法复现时记录范围与未确认根因。
+  - [x] 在匹配平台测试及最终集成检查中复核；无法复现时记录范围与未确认根因。
 
 定位：`src-tauri/src/platform/bounded_command.rs`。独立复跑通过不是问题根因已解决的证据。
 
@@ -138,6 +138,8 @@
 复现记录（2026-11-11）：在 41d37415 之后的树上，全量 `npm run verify` 的 Rust 套件中 `output_success_overflow_timeout_and_stop_are_bounded` panic 于 `TimedOut: helper cancelled or timed out`（1179 通过 / 1 失败），同一二进制随后单独复跑 3 次均在 0.7 s 通过。失败只在整套测试负载下出现，仍不能归因到夹具启动成本、输出处理或生产预算中的某一项；未改动生产超时与取消保护。
 
 根因与修正（2026-11-11，8f85f6d0 上复现第二次）：600 ms 生产预算从 spawn 前起算且包含子进程完整启动；夹具以 `current_exe()` 重新启动整个测试二进制，其启动成本随全量套件负载波动，可在产出任何输出前耗尽预算——失败点始终是首个 `normal` 用例（`bounded_command.rs:299`），两次全量复现 + 40 次独立复跑通过支持该归因。修正：预算参数化为私有 `bounded_output_within`，生产 trait 语义不变（仍 600 ms）；仅夹具启动敏感的 `normal` 用例改用 5 s 测试预算，`stall` 超时、stop 取消与 overflow 上限用例继续使用真实 600 ms 预算证明有界性；生产超时、输出上限与取消保护未放宽。聚焦复跑 3 次通过，最终集成检查在 V03 复核。
+
+最终集成复核（2026-12-28，最终集成验证 HEAD 75a483dc，Windows）：`npm run verify` 全量工作区测试中 `platform::bounded_command::tests::output_success_overflow_timeout_and_stop_are_bounded` 通过（主库 1213 passed / 18 ignored），未复现超时；生产 600 ms 预算、取消与输出上限未改动。
 
 ## 能力重新评估（2026-11-08）
 
@@ -243,5 +245,7 @@
 8. 发版门禁：完成修复后先跑 format/check/lint + verify，格式改动单独提交，再走发布流程（本清单不触发发布）。
 
 收尾验证记录（2026-11-08）：在 v1.8.4 / 67a1723a 的代码与锁文件树运行完整 `npm run verify`，退出码 0。Prettier、rustfmt、904 项前端测试、类型检查、前端构建、Rust 工作区测试及 Clippy 均通过；1 项前端测试跳过，类型检查保留 1 项既有测试夹具警告，Rust 忽略项仍不算完成证据。首次门禁的 IDE 元数据格式阻断通过扫描排除解决；语言扫描对 asset.localhost 的误报已精确修正。后续本次提交仅更新验证文档与 TODO，单独复查格式。
+
+收尾验证记录（2026-12-28，最终集成验证 HEAD 75a483dc，Windows）：工作树干净，`src-tauri/Cargo.lock` 与 HEAD 一致且全部门禁命令带 `--locked`。完整 `npm run verify` 退出码 0：Prettier 与 rustfmt 通过；前端 Vitest 108 passed | 1 skipped（931 passed | 1 skipped）；`svelte-check` 486 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte` 的 `state_referenced_locally`）；Vite build 成功；Rust 工作区主库 1213 passed / 18 ignored、`clipboard-sync` 87 passed / 3 ignored、`encrypted_backup_codec` 5 passed、`integration` 8 passed、`search_bench` 0 passed / 3 ignored；workspace Clippy `-D warnings` 通过。F09 有界命令用例在本次全量负载下通过；F09 子项 4 已勾选。仍保留的原生/平台缺口：F06 符号链接与路径越界原生实测（待重登录刷新 `SeCreateSymbolicLinkPrivilege`）、V01 的 Windows 四格式/多窗口/备份恢复与 S3/安装升级验收、E05 平台粘贴降级反馈与跨窗口键盘复核、大文件复制原生性能测量；macOS/Linux 无设备保持未验证。V03 父项不因自动门禁通过而勾选。
 
 F06 的真实临时文件测试覆盖普通路径越界、缺失源、目标覆盖、只读源、硬链接及锁定目标保护并通过；符号链接越界原生实测仍待重登录后补验（原生对话框、托管/外部/缺失源提示已于 2026-11-11 验证）。F09 根因已在 8f85f6d0 修正（夹具启动预算与生产超时分离），最终全量复核见本轮收尾记录。当前安装版 Clipboard 实例正在运行，直接原生剪贴板实验会被其采集进真实历史，本轮未强制执行；F02 原生证据已记录，F07 子项与父项已按桌面证据勾选，macOS/Linux 验收保持未完成，F08 已决策不做。V03 父项不因自动门禁通过而勾选。剩余依赖结果及 lru 的具体触发条件见 [依赖可达性复核](docs/DEPENDENCY_REACHABILITY.md)。
