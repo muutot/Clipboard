@@ -219,7 +219,9 @@ Acceptance candidates (intended gates; no test exists yet):
 ### V2-2. Real S3 CI matrix
 
 Status: wired and green. `.github/workflows/sync-s3.yml` runs 14 S3-dependent correctness
-smokes on pushes and pull requests touching the sync paths, weekly, and on dispatch: 11 in
+smokes on pushes and pull requests touching the sync paths (`src-tauri/src/sync/**`,
+`src-tauri/crates/clipboard-sync/**`, `src-tauri/src/commands/sync/**`,
+`src-tauri/src/storage/sync_run.rs`, and the workflow itself), weekly, and on dispatch: 11 in
 `sync::v1::s3_smoke` and three in `clipboard_sync::s3::tests`. Each invocation requires its
 exact current pass count, so renaming one of the intended tests cannot leave a smaller suite
 that still passes. A first attempt used a pinned MinIO docker container and never passed the

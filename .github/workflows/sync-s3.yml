@@ -29,11 +29,15 @@ on:
     paths:
       - "src-tauri/src/sync/**"
       - "src-tauri/crates/clipboard-sync/**"
+      - "src-tauri/src/commands/sync/**"
+      - "src-tauri/src/storage/sync_run.rs"
       - ".github/workflows/sync-s3.yml"
   pull_request:
     paths:
       - "src-tauri/src/sync/**"
       - "src-tauri/crates/clipboard-sync/**"
+      - "src-tauri/src/commands/sync/**"
+      - "src-tauri/src/storage/sync_run.rs"
       - ".github/workflows/sync-s3.yml"
   schedule:
     # Weekly Monday 03:17 UTC: a quiet slot that still re-proves the wire
