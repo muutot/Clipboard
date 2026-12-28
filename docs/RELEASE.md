@@ -117,6 +117,10 @@ Pushing the tag triggers the CI/CD pipeline (`.github/workflows/release.yml`) wh
 - Intel macOS (x86_64-apple-darwin) is excluded: ort-sys ships no prebuilt ONNX Runtime for it
 - Creates a draft GitHub Release with artifacts attached
 
+The pushed `v*` tag also triggers `.github/workflows/ci.yml` on all three platforms.
+Inside `release.yml`, the frontend and Rust verification jobs run in parallel alongside
+the platform builds; the publish job waits for both verify jobs and every build leg.
+
 ## Special: Regenerate Mode
 
 `--regenerate` re-releases the specified version with updated content:

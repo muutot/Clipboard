@@ -4,8 +4,12 @@ on:
   push:
     # Every branch, so release branches and forks are validated too. The
     # paths-ignore below is the only filter, which keeps the two concerns in
-    # one place instead of a branch list that silently rots.
+    # one place instead of a branch list that silently rots. Tags are included
+    # so a pushed release tag runs the full three-platform gate alongside
+    # release.yml instead of relying only on its single Ubuntu verify job.
     branches: ["**"]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
     # Only pure-documentation changes skip CI. Dependency and version
     # manifests MUST still run clippy/tests/build - an upgrade commit that
     # skips CI would only be validated at the next code change or release.
