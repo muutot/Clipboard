@@ -384,6 +384,8 @@ OCR configuration application (`set_ocr_config`, `restart_ocr_engine`, and post-
 
 Commands are registered in `src-tauri/src/lib.rs` with `tauri::generate_handler!`. Frontend wrappers live primarily under `src/lib/services/`.
 
+`scripts/ipc-contract.test.mjs` scans frontend literal `invoke`/`invokeTauri`/`invokeTauriRequired` call sites and asserts every command name appears in `generate_handler!` (using the last path segment for qualified handlers). Keep command names as string literals at call sites so the check can see them; the dynamic wrapper helpers themselves are exempt. The test runs as part of `npm run test` in CI and `npm run verify`.
+
 `read_clipboard_text` (registered in `lib.rs`, returns `Option<String>`, no arguments) exposes the active `platform::platform()` adapter's clipboard text read so the editor context menu can Paste without depending on the WebView granting `navigator.clipboard.readText`. It only reads; unlike the copy paths it writes nothing and registers no self-trigger. `services/clipboard.ts::readClipboardText()` wraps it (empty string when the clipboard holds no text) and falls back to `navigator.clipboard.readText()` outside Tauri.
 
 `write_clipboard_text` (registered in `lib.rs`, takes `{text}`, returns `Result<(), String>`) writes through the same platform adapter, which attaches the native self-trigger marker before touching the system clipboard. Desktop text writes use it because the WebView's `navigator.clipboard.writeText` rejects with `NotAllowedError` once the window is hidden — the bulk-paste flow hides the window after each delivered item and still has to stage the next one. The browser preview keeps the `navigator.clipboard.writeText` fallback; the browser preview keeps the same fallback for HTML.
