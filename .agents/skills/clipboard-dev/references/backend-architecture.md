@@ -605,6 +605,16 @@ reason the final attempt failed. The attempt-count test exists to catch
 the budget being checked on one path only, which silently made the
 constant mean one more pass than it says.
 
+`list_failed_ocr` and `retry_failed_ocr` back the settings-panel failed-task
+list and run on `spawn_blocking`. The list joins `clipboard_items` for titles,
+orders failed rows by task `created_at_ms` descending (then item id), and clamps
+the requested limit to 1–200 (default 50). `retry_failed_ocr(None)` resets every
+`failed` row to `pending` in one immediate transaction; `Some(ids)` updates only
+matching `failed` rows, so pending/processing/completed rows and
+duplicate/missing ids are untouched and the returned count is the number
+actually queued. Manual retry is unlimited like regenerate and can reuse a
+completed result by image hash.
+
 The worker also drives engine memory releases between polls: its idle
 clock resets whenever a poll did work, and on work-free polls it calls
 `OcrEngine::release_idle_memory(elapsed_idle)` after the stop wait —

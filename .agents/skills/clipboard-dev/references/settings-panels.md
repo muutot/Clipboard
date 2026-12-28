@@ -248,6 +248,11 @@ backend until completion or explicit cancellation.
   its busy flag after teardown. Overlapping full refreshes use a generation
   counter: only the newest request may publish configuration/status, report a
   failure, or clear loading, so an older snapshot cannot replace the saved state.
+  Its failed-task list loads only when the failed count changes (not on every
+  2s poll), has its own generation/lifetime guard, keeps the list on retry
+  failure, clears it when the count reaches zero, and suppresses late list/retry
+  results after teardown. Retry All remains available even when the list load
+  failed.
 - SourceMappingSettingsPanel also checks its lifetime after initial load, save
   and authoritative refresh. It hydrates the editor only from the refreshed
   shared cache and publishes success/failure feedback only while mounted.

@@ -8,6 +8,7 @@ use tauri::{Emitter, Manager};
 
 use crate::commands::lock::lock_state;
 use crate::config::ConfigStore;
+use crate::domain::FailedOcrTask;
 use crate::ocr::{
     self, OCR_IDLE_RELEASE_NEVER, OcrEngine, OcrWorkerManager, PpOcrEngine, TesseractOcrEngine,
 };
@@ -212,6 +213,56 @@ pub fn get_ocr_config(
 ) -> Result<OcrConfigResponse, String> {
     let config = lock_state(&config, "config lock poisoned")?;
     Ok(ocr_config_response(&config))
+}
+
+const FAILED_OCR_LIST_DEFAULT_LIMIT: u32 = 50;
+const FAILED_OCR_LIST_MAX_LIMIT: u32 = 200;
+
+fn failed_ocr_list_limit(limit: Option<u32>) -> u32 {
+    limit
+        .unwrap_or(FAILED_OCR_LIST_DEFAULT_LIMIT)
+        .clamp(1, FAILED_OCR_LIST_MAX_LIMIT)
+}
+
+#[tauri::command]
+pub async fn list_failed_ocr(
+    app: tauri::AppHandle,
+    limit: Option<u32>,
+) -> Result<Vec<FailedOcrTask>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app.state::<Database>();
+        list_failed_ocr_blocking(database.inner(), limit)
+    })
+    .await
+    .map_err(|error| format!("Failed OCR list task join failed: {error}"))?
+}
+
+fn list_failed_ocr_blocking(
+    database: &Database,
+    limit: Option<u32>,
+) -> Result<Vec<FailedOcrTask>, String> {
+    database
+        .list_failed_ocr(failed_ocr_list_limit(limit))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn retry_failed_ocr(
+    app: tauri::AppHandle,
+    ids: Option<Vec<String>>,
+) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app.state::<Database>();
+        retry_failed_ocr_blocking(database.inner(), ids.as_deref())
+    })
+    .await
+    .map_err(|error| format!("Failed OCR retry task join failed: {error}"))?
+}
+
+fn retry_failed_ocr_blocking(database: &Database, ids: Option<&[String]>) -> Result<u64, String> {
+    database
+        .retry_failed_ocr(ids)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -660,6 +711,43 @@ mod tests {
         }
     }
 
+    fn image_item_with(id: &str, title: &str, created_at_ms: i64) -> crate::domain::ClipboardItem {
+        crate::domain::ClipboardItem {
+            id: id.to_owned(),
+            kind: crate::domain::ClipboardKind::Image,
+            title: title.to_owned(),
+            text_content: None,
+            html_content: None,
+            rtf_content: None,
+            resource_path: Some(format!("{id}.png")),
+            preview_path: None,
+            content_hash: format!("{id}-hash"),
+            source_app: None,
+            icon_path: None,
+            size_bytes: 1,
+            created_at_ms,
+            last_used_at_ms: None,
+            is_favorite: false,
+            metadata_json: None,
+        }
+    }
+
+    fn failed_ocr_result(id: &str, error: &str, created_at_ms: i64) -> crate::domain::OcrResult {
+        crate::domain::OcrResult {
+            item_id: id.to_owned(),
+            status: crate::domain::OcrStatus::Failed,
+            engine: String::new(),
+            model_version: String::new(),
+            language: None,
+            full_text: String::new(),
+            blocks: Vec::new(),
+            image_hash: format!("{id}-hash"),
+            created_at_ms,
+            completed_at_ms: None,
+            error_message: Some(error.to_owned()),
+        }
+    }
+
     struct SettingsEngine(String);
 
     impl OcrEngine for SettingsEngine {
@@ -998,6 +1086,85 @@ mod tests {
             status.has_engine, status.tesseract_available,
             "with no installed variants the fallback flag is exactly tesseract availability"
         );
+        drop(database);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn lists_and_retries_failed_ocr_tasks_through_command_helpers() {
+        use crate::domain::OcrStatus;
+        use crate::storage::ClipboardRepository;
+
+        let fixture = fixture("failed-list");
+        fixture.worker.stop();
+        let database = Database::open(&fixture.paths.database).unwrap();
+        for (id, title, created, error) in [
+            ("old", "old.png", 100, "old failure"),
+            ("new", "new.png", 300, "new failure"),
+        ] {
+            database
+                .save_item(&image_item_with(id, title, created))
+                .unwrap();
+            database
+                .save_ocr_result(&failed_ocr_result(id, error, created))
+                .unwrap();
+        }
+        let mut completed = image_item_with("completed", "completed.png", 400);
+        completed.kind = crate::domain::ClipboardKind::Image;
+        database.save_item(&completed).unwrap();
+        database
+            .save_ocr_result(&crate::domain::OcrResult {
+                item_id: "completed".to_owned(),
+                status: OcrStatus::Completed,
+                engine: "test".to_owned(),
+                model_version: "1".to_owned(),
+                language: None,
+                full_text: "done".to_owned(),
+                blocks: Vec::new(),
+                image_hash: "completed-hash".to_owned(),
+                created_at_ms: 400,
+                completed_at_ms: Some(500),
+                error_message: None,
+            })
+            .unwrap();
+
+        let listed = list_failed_ocr_blocking(&database, None).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|task| task.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new", "old"]
+        );
+        assert_eq!(listed[0].title, "new.png");
+        assert_eq!(listed[0].error_message.as_deref(), Some("new failure"));
+        let serialized = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(serialized["itemId"], "new");
+        assert_eq!(serialized["errorMessage"], "new failure");
+        assert_eq!(
+            list_failed_ocr_blocking(&database, Some(0)).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            list_failed_ocr_blocking(&database, Some(u32::MAX))
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let selected = vec!["old".to_owned(), "completed".to_owned()];
+        assert_eq!(
+            retry_failed_ocr_blocking(&database, Some(&selected)).unwrap(),
+            1
+        );
+        assert_eq!(
+            database.get_ocr_result("old").unwrap().unwrap().status,
+            OcrStatus::Pending
+        );
+        assert_eq!(database.count_failed_ocr().unwrap(), 1);
+        assert_eq!(retry_failed_ocr_blocking(&database, None).unwrap(), 1);
+        assert_eq!(database.count_failed_ocr().unwrap(), 0);
+        assert_eq!(retry_failed_ocr_blocking(&database, None).unwrap(), 0);
         drop(database);
         fixture.cleanup();
     }

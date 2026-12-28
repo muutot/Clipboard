@@ -158,6 +158,124 @@ fn persists_failure_and_allows_a_manual_retry() {
 }
 
 #[test]
+fn lists_failed_ocr_tasks_newest_first_and_honors_limit() {
+    let database = Database::open_in_memory().unwrap();
+    for (id, title, created, error) in [
+        ("old", "old.png", 100, "old failure"),
+        ("middle", "middle.png", 200, "middle failure"),
+        ("new", "new.png", 300, "new failure"),
+    ] {
+        let mut item = image_item(id, &format!("{id}-hash"));
+        item.title = title.to_owned();
+        item.created_at_ms = created;
+        database.save_item(&item).unwrap();
+        database
+            .save_ocr_result(&OcrResult {
+                item_id: id.to_owned(),
+                status: OcrStatus::Failed,
+                engine: String::new(),
+                model_version: String::new(),
+                language: None,
+                full_text: String::new(),
+                blocks: Vec::new(),
+                image_hash: format!("{id}-hash"),
+                created_at_ms: created,
+                completed_at_ms: None,
+                error_message: Some(error.to_owned()),
+            })
+            .unwrap();
+    }
+    let mut completed_item = image_item("completed", "completed-hash");
+    completed_item.title = "completed.png".to_owned();
+    database.save_item(&completed_item).unwrap();
+    database
+        .save_ocr_result(&completed_result("completed", "completed-hash"))
+        .unwrap();
+
+    let tasks = database.list_failed_ocr(10).unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new", "middle", "old"]
+    );
+    assert_eq!(tasks[0].title, "new.png");
+    assert_eq!(tasks[0].error_message.as_deref(), Some("new failure"));
+    let limited = database.list_failed_ocr(2).unwrap();
+    assert_eq!(
+        limited
+            .iter()
+            .map(|task| task.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new", "middle"]
+    );
+}
+
+#[test]
+fn retries_selected_and_all_failed_ocr_tasks_without_touching_other_states() {
+    let database = Database::open_in_memory().unwrap();
+    for id in ["a", "b", "completed", "pending"] {
+        database
+            .save_item(&image_item(id, &format!("{id}-hash")))
+            .unwrap();
+    }
+    for id in ["a", "b"] {
+        database
+            .save_ocr_result(&OcrResult {
+                item_id: id.to_owned(),
+                status: OcrStatus::Failed,
+                engine: String::new(),
+                model_version: String::new(),
+                language: None,
+                full_text: String::new(),
+                blocks: Vec::new(),
+                image_hash: format!("{id}-hash"),
+                created_at_ms: 100,
+                completed_at_ms: None,
+                error_message: Some(format!("{id} failure")),
+            })
+            .unwrap();
+    }
+    database
+        .save_ocr_result(&completed_result("completed", "completed-hash"))
+        .unwrap();
+    database.enqueue_ocr("pending").unwrap();
+
+    let selected = vec!["a".to_owned(), "completed".to_owned(), "missing".to_owned()];
+    assert_eq!(database.retry_failed_ocr(Some(&selected)).unwrap(), 1);
+    let retried = database.get_ocr_result("a").unwrap().unwrap();
+    assert_eq!(retried.status, OcrStatus::Pending);
+    assert_eq!(retried.error_message, None);
+    assert_eq!(retried.completed_at_ms, None);
+    assert_eq!(
+        database.get_ocr_result("b").unwrap().unwrap().status,
+        OcrStatus::Failed
+    );
+    assert_eq!(
+        database
+            .get_ocr_result("completed")
+            .unwrap()
+            .unwrap()
+            .status,
+        OcrStatus::Completed
+    );
+    assert_eq!(
+        database.get_ocr_result("pending").unwrap().unwrap().status,
+        OcrStatus::Pending
+    );
+    assert_eq!(database.count_failed_ocr().unwrap(), 1);
+
+    assert_eq!(database.retry_failed_ocr(Some(&[])).unwrap(), 0);
+    assert_eq!(database.retry_failed_ocr(None).unwrap(), 1);
+    assert_eq!(database.count_failed_ocr().unwrap(), 0);
+    let remaining = database.get_ocr_result("b").unwrap().unwrap();
+    assert_eq!(remaining.status, OcrStatus::Pending);
+    assert_eq!(remaining.error_message, None);
+    assert_eq!(database.retry_failed_ocr(None).unwrap(), 0);
+}
+
+#[test]
 fn regenerates_an_image_and_invalidates_same_hash_results() {
     let database = Database::open_in_memory().unwrap();
     database

@@ -461,6 +461,21 @@ const en: LocaleDefinition = {
     ocrLarge: "Large (looser regions, merge spaces)",
     ocrTaskStatus: "Task Status",
     ocrTaskStatusDesc: "Current OCR queue and recognition statistics",
+    ocrFailedTasksTitle: "Failed OCR Tasks",
+    ocrFailedTasksDesc:
+      "Images whose recognition still failed after automatic retries; retry one or all",
+    ocrFailedListLoading: "Loading failed OCR tasks...",
+    ocrFailedListLoadFailed: "Failed to load failed OCR tasks",
+    ocrFailedListEmpty: "No failed OCR tasks found.",
+    ocrFailedUnknownError: "Unknown error",
+    ocrFailedTasksTruncated:
+      "Showing {shown} of {total} failed tasks; Retry All still covers every failed task.",
+    ocrRetry: "Retry",
+    ocrRetryAll: "Retry All",
+    ocrRetrying: "Retrying...",
+    ocrRetryQueued: "Queued {count} failed OCR task(s) for retry",
+    ocrRetryNone: "No failed OCR tasks were queued",
+    ocrRetryFailed: "Failed to retry OCR tasks: {error}",
     ocrIdleReleaseLabel: "Engine Idle Release",
     ocrIdleReleaseDesc:
       "Free the PP-OCR session memory after this much idle time; rebuilt on the next recognition",

@@ -33,6 +33,12 @@
   let ocrPending = $state(0);
   let ocrCompleted = $state(0);
   let ocrFailed = $state(0);
+  let failedTasks = $state<FailedOcrTask[]>([]);
+  let failedTasksLoading = $state(false);
+  let failedTasksLoadFailed = $state(false);
+  let failedTasksLoadedForCount = -1;
+  let failedTasksGeneration = 0;
+  let retryingFailedOcr = $state(false);
   let installedVariants = $state<string[]>([]);
   let activeVariant = $state<string>("");
   let ocrInstalling = $state(false);
@@ -81,6 +87,14 @@
     idleReleaseSecs: number;
   }
 
+  interface FailedOcrTask {
+    itemId: string;
+    title: string;
+    errorMessage: string | null;
+  }
+
+  const FAILED_OCR_LIST_LIMIT = 50;
+
   /// Idle-release choices for the ppocr session. `0` releases as soon as the
   /// task queue drains; `4294967295` (`u32::MAX`) never releases and follows
   /// the app lifetime. The backend normalizes unknown values to 600.
@@ -103,6 +117,7 @@
   onDestroy(() => {
     destroyed = true;
     ocrInstallRequestId += 1;
+    failedTasksGeneration += 1;
     releaseOcrDownloadListener();
   });
 
@@ -116,11 +131,102 @@
     return () => clearInterval(interval);
   });
 
+  function clearFailedTasks(): void {
+    failedTasksGeneration += 1;
+    failedTasksLoading = false;
+    failedTasksLoadFailed = false;
+    failedTasksLoadedForCount = 0;
+    failedTasks = [];
+  }
+
   function applyOcrTaskStatus(result: OcrStatusResult): void {
+    const failedChanged = ocrFailed !== result.failedTasks;
     ocrTotal = result.totalTasks;
     ocrPending = result.pendingTasks;
     ocrCompleted = result.completedTasks;
     ocrFailed = result.failedTasks;
+    if (result.failedTasks === 0) {
+      clearFailedTasks();
+    } else if (failedChanged) {
+      failedTasksLoadedForCount = -1;
+    }
+  }
+
+  function maybeLoadFailedTasks(): void {
+    if (destroyed || ocrFailed === 0) return;
+    if (failedTasksLoadedForCount === ocrFailed) return;
+    failedTasksLoadedForCount = ocrFailed;
+    void loadFailedTasks();
+  }
+
+  async function loadFailedTasks(): Promise<void> {
+    if (destroyed) return;
+    const generation = ++failedTasksGeneration;
+    failedTasksLoading = true;
+    failedTasksLoadFailed = false;
+    try {
+      const result = await invoke<FailedOcrTask[]>("list_failed_ocr", {
+        limit: FAILED_OCR_LIST_LIMIT,
+      });
+      if (destroyed || generation !== failedTasksGeneration) return;
+      failedTasks = Array.isArray(result) ? result : [];
+      failedTasksLoadedForCount = ocrFailed;
+    } catch (error) {
+      if (destroyed || generation !== failedTasksGeneration) return;
+      console.error("Unable to load failed OCR tasks", error);
+      failedTasksLoadFailed = true;
+    } finally {
+      if (!destroyed && generation === failedTasksGeneration) {
+        failedTasksLoading = false;
+      }
+    }
+  }
+
+  function retryFailedTasksLoad(): void {
+    if (destroyed || failedTasksLoading) return;
+    failedTasksLoadedForCount = ocrFailed;
+    void loadFailedTasks();
+  }
+
+  async function retryFailedOcr(ids: string[] | null): Promise<void> {
+    if (destroyed || retryingFailedOcr) return;
+    retryingFailedOcr = true;
+    try {
+      const retried = await invoke<number>("retry_failed_ocr", { ids });
+      if (destroyed) return;
+      if (retried > 0) {
+        ocrFailed = Math.max(0, ocrFailed - retried);
+        ocrPending += retried;
+        if (ids === null) {
+          clearFailedTasks();
+          if (ocrFailed > 0) {
+            failedTasksLoadedForCount = -1;
+            maybeLoadFailedTasks();
+          }
+        } else {
+          const selected = new Set(ids);
+          failedTasks = failedTasks.filter((task) => !selected.has(task.itemId));
+          failedTasksLoadedForCount = ocrFailed;
+          if (ocrFailed === 0) clearFailedTasks();
+        }
+        onfeedback(_t("storage.ocrRetryQueued", { count: retried }), true);
+      } else {
+        failedTasksLoadedForCount = ocrFailed;
+        void loadFailedTasks();
+        onfeedback(_t("storage.ocrRetryNone"), true);
+      }
+    } catch (error) {
+      if (destroyed) return;
+      console.error("Unable to retry failed OCR tasks", error);
+      onfeedback(
+        _t("storage.ocrRetryFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        false,
+      );
+    } finally {
+      if (!destroyed) retryingFailedOcr = false;
+    }
   }
 
   async function loadOcrTaskStatus() {
@@ -128,7 +234,10 @@
     ocrTaskStatusLoading = true;
     try {
       const result = await invoke<OcrStatusResult>("get_ocr_status");
-      if (!destroyed) applyOcrTaskStatus(result);
+      if (!destroyed) {
+        applyOcrTaskStatus(result);
+        maybeLoadFailedTasks();
+      }
     } catch {
       /* ignore */
     } finally {
@@ -184,6 +293,7 @@
         }
       }
       ocrReady = true;
+      maybeLoadFailedTasks();
     } catch (error) {
       if (destroyed || generation !== ocrStatusRefreshGeneration) return;
       ocrReady = false;
@@ -546,5 +656,121 @@
         </span>
       </div>
     </section>
+
+    {#if ocrFailed > 0}
+      <section class="setting-card" data-settings-search-id="ocr.failed-tasks">
+        <EntryHeading
+          icon="scan"
+          label={_t("storage.ocrFailedTasksTitle")}
+          desc={_t("storage.ocrFailedTasksDesc")}
+        >
+          <button
+            type="button"
+            class="settings-action-btn"
+            disabled={retryingFailedOcr}
+            onclick={() => void retryFailedOcr(null)}
+          >
+            {retryingFailedOcr ? _t("storage.ocrRetrying") : _t("storage.ocrRetryAll")}
+          </button>
+        </EntryHeading>
+        {#if failedTasksLoadFailed}
+          <div class="settings-state" role="status">
+            <p>{_t("storage.ocrFailedListLoadFailed")}</p>
+            <button
+              type="button"
+              class="settings-action-btn"
+              disabled={failedTasksLoading}
+              onclick={retryFailedTasksLoad}
+            >
+              {_t("storage.retryLoad")}
+            </button>
+          </div>
+        {:else if failedTasksLoading && failedTasks.length === 0}
+          <div class="settings-state" role="status">{_t("storage.ocrFailedListLoading")}</div>
+        {:else if failedTasks.length === 0}
+          <p class="ocr-failed-note">{_t("storage.ocrFailedListEmpty")}</p>
+        {:else}
+          <ul class="ocr-failed-list">
+            {#each failedTasks as task (task.itemId)}
+              <li class="ocr-failed-item">
+                <div class="ocr-failed-info">
+                  <span class="ocr-failed-title">{task.title}</span>
+                  <span class="ocr-failed-error">
+                    {task.errorMessage || _t("storage.ocrFailedUnknownError")}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="settings-action-btn"
+                  disabled={retryingFailedOcr}
+                  onclick={() => void retryFailedOcr([task.itemId])}
+                >
+                  {_t("storage.ocrRetry")}
+                </button>
+              </li>
+            {/each}
+          </ul>
+          {#if ocrFailed > failedTasks.length}
+            <p class="ocr-failed-note">
+              {_t("storage.ocrFailedTasksTruncated", {
+                shown: failedTasks.length,
+                total: ocrFailed,
+              })}
+            </p>
+          {/if}
+        {/if}
+      </section>
+    {/if}
   {/if}
 </div>
+
+<style>
+  .ocr-failed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .ocr-failed-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+    padding: 9px 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--settings-card-radius);
+    background: var(--input-bg);
+  }
+
+  .ocr-failed-info {
+    display: flex;
+    flex: 1 1 180px;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .ocr-failed-title {
+    color: var(--text-primary);
+    font-size: var(--settings-control-size);
+    font-weight: 560;
+    overflow-wrap: anywhere;
+  }
+
+  .ocr-failed-error {
+    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    font-size: var(--settings-description-size);
+    overflow-wrap: anywhere;
+  }
+
+  .ocr-failed-note {
+    margin: 8px 0 0;
+    color: var(--text-faint);
+    font-size: var(--settings-note-size);
+  }
+</style>

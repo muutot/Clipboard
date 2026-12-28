@@ -1,4 +1,4 @@
-use crate::domain::OcrResult;
+use crate::domain::{FailedOcrTask, OcrResult};
 use crate::ocr::OcrInput;
 use crate::storage::StorageError;
 
@@ -8,6 +8,8 @@ pub trait OcrRepository {
     fn mark_ocr_failed(&self, item_id: &str, error_message: &str) -> Result<bool, StorageError>;
     fn retry_ocr(&self, item_id: &str) -> Result<bool, StorageError>;
     fn regenerate_ocr(&self, item_id: &str) -> Result<bool, StorageError>;
+    fn list_failed_ocr(&self, limit: u32) -> Result<Vec<FailedOcrTask>, StorageError>;
+    fn retry_failed_ocr(&self, ids: Option<&[String]>) -> Result<u64, StorageError>;
     fn requeue_interrupted_ocr(&self) -> Result<u64, StorageError>;
     fn save_ocr_result(&self, result: &OcrResult) -> Result<(), StorageError>;
     fn get_ocr_result(&self, item_id: &str) -> Result<Option<OcrResult>, StorageError>;

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::domain::OcrResult;
+use crate::domain::{FailedOcrTask, OcrResult};
 use crate::ocr::OcrInput;
 use crate::storage::{Database, StorageError};
 
@@ -115,6 +115,65 @@ impl OcrRepository for Database {
                  WHERE item_id = ?1 AND status = 'failed'",
                 [item_id],
             )? > 0)
+        })
+    }
+
+    fn list_failed_ocr(&self, limit: u32) -> Result<Vec<FailedOcrTask>, StorageError> {
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT ocr_results.item_id, clipboard_items.title, ocr_results.error_message
+                 FROM ocr_results
+                 INNER JOIN clipboard_items
+                    ON clipboard_items.id = ocr_results.item_id
+                 WHERE ocr_results.status = 'failed'
+                 ORDER BY ocr_results.created_at_ms DESC, ocr_results.item_id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = statement.query_map([limit], |row| {
+                Ok(FailedOcrTask {
+                    item_id: row.get(0)?,
+                    title: row.get(1)?,
+                    error_message: row.get(2)?,
+                })
+            })?;
+            let mut tasks = Vec::new();
+            for row in rows {
+                tasks.push(row?);
+            }
+            Ok(tasks)
+        })
+    }
+
+    fn retry_failed_ocr(&self, ids: Option<&[String]>) -> Result<u64, StorageError> {
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let updated = match ids {
+                None => transaction.execute(
+                    "UPDATE ocr_results
+                     SET status = 'pending', error_message = NULL, completed_at_ms = NULL
+                     WHERE status = 'failed'",
+                    [],
+                )?,
+                Some(ids) => {
+                    let mut updated = 0usize;
+                    {
+                        let mut statement = transaction.prepare(
+                            "UPDATE ocr_results
+                             SET status = 'pending',
+                                 error_message = NULL,
+                                 completed_at_ms = NULL
+                             WHERE item_id = ?1 AND status = 'failed'",
+                        )?;
+                        for id in ids {
+                            updated += statement.execute([id])?;
+                        }
+                    }
+                    updated
+                }
+            };
+            transaction.commit()?;
+            Ok(updated as u64)
         })
     }
 

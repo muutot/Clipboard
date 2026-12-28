@@ -50,6 +50,12 @@ Frontend `ClipboardItem.ocrBlocks?: OcrTextBlock[]` comes from the existing
 Coordinates refer to original image pixels. This is derived UI state, not a new
 clipboard-row column or sync DTO field.
 
+Failed OCR list/batch retry contract: `list_failed_ocr` returns `FailedOcrTask[]`
+with camelCase `itemId`, `title`, and `errorMessage`; `retry_failed_ocr(ids?: string[] | null)`
+returns the number of failed rows queued (`null` or omitted retries every failed
+row). Both are registered Tauri commands; the settings panel mocks them in its
+mounted tests and `scripts/ipc-contract.test.mjs` checks registration.
+
 | Layer              | Source                                                                           | Role                                                            |
 | ------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | Rust domain        | `src-tauri/src/domain/clipboard_item.rs`                                         | persisted/backend `ClipboardItem` and lowercase `ClipboardKind` |

@@ -20,6 +20,14 @@ pub struct OcrTextBlock {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedOcrTask {
+    pub item_id: String,
+    pub title: String,
+    pub error_message: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrResult {

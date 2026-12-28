@@ -1031,6 +1031,8 @@ pub fn run() {
             set_local_api_enabled,
             reset_local_api_token,
             get_ocr_status,
+            list_failed_ocr,
+            retry_failed_ocr,
             get_ocr_config,
             set_ocr_config,
             restart_ocr_engine,
