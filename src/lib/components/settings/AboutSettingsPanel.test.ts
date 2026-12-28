@@ -5,6 +5,8 @@ import { invokeTauriRequired } from "#lib/services/runtime.ts";
 import type { UpdateInfo } from "#lib/services/update.ts";
 import AboutSettingsPanel from "./AboutSettingsPanel.svelte";
 
+const dialog = vi.hoisted(() => ({ save: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: dialog.save }));
 vi.mock("#lib/services/runtime.ts", () => ({
   isTauriRuntime: () => true,
   invokeTauriRequired: vi.fn(),
@@ -37,6 +39,7 @@ const current: UpdateInfo = {
   releaseNotes: "CURRENT_NOTES",
 };
 const cleanups: (() => Promise<void>)[] = [];
+const feedback = vi.fn();
 const originalModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
 beforeAll(() => {
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
@@ -74,7 +77,12 @@ function render() {
   document.body.append(target);
   const app = mount(AboutSettingsPanel, {
     target,
-    props: { appVersion: "1.8.2", appExecutablePath: "/fixture/Clipboard", onclose: () => {} },
+    props: {
+      appVersion: "1.8.2",
+      appExecutablePath: "/fixture/Clipboard",
+      onclose: () => {},
+      onfeedback: feedback,
+    },
   });
   cleanups.push(async () => {
     await unmount(app);
@@ -82,6 +90,11 @@ function render() {
   });
   flushSync();
   return target;
+}
+function diagnosticsButton(target: HTMLElement) {
+  return target.querySelector<HTMLButtonElement>(
+    '[data-settings-search-id="about.diagnostics"] button',
+  )!;
 }
 function click(target: HTMLElement, key: string) {
   [...target.querySelectorAll<HTMLButtonElement>(".about-update-controls > button")]
@@ -212,4 +225,81 @@ it("clears current-notes failure on a successful retry", async () => {
   expect(target.querySelector('[role="alert"]')).toBeNull();
   expect(target.querySelector('[role="status"]')).toBeNull();
   expect(target.querySelector(".update-dialog")?.textContent).toContain("CURRENT_NOTES");
+});
+
+it("exports a diagnostic bundle and reports the saved path", async () => {
+  dialog.save.mockResolvedValueOnce("C:/fixture/diagnostics.zip");
+  vi.mocked(invokeTauriRequired).mockResolvedValueOnce({
+    path: "C:/fixture/diagnostics.zip",
+    byteCount: 2048,
+  });
+  const target = render();
+  diagnosticsButton(target).click();
+  await vi.waitFor(async () => {
+    await settle();
+    expect(invokeTauriRequired).toHaveBeenCalledWith(
+      "export_diagnostic_bundle",
+      { path: "C:/fixture/diagnostics.zip" },
+      expect.any(String),
+    );
+  });
+  expect(dialog.save).toHaveBeenCalledWith(
+    expect.objectContaining({ defaultPath: "clipboard-diagnostics.zip" }),
+  );
+  expect(feedback).toHaveBeenLastCalledWith(expect.stringContaining("diagnostics.zip"), true);
+  expect(diagnosticsButton(target).disabled).toBe(false);
+});
+
+it("does not export when the save dialog is cancelled", async () => {
+  dialog.save.mockResolvedValueOnce(null);
+  const target = render();
+  diagnosticsButton(target).click();
+  await vi.waitFor(async () => {
+    await settle();
+    expect(diagnosticsButton(target).disabled).toBe(false);
+  });
+  expect(invokeTauriRequired).not.toHaveBeenCalled();
+  expect(feedback).not.toHaveBeenCalled();
+});
+
+it("reports a failed diagnostic export and re-enables the button", async () => {
+  dialog.save.mockResolvedValueOnce("C:/fixture/diagnostics.zip");
+  vi.mocked(invokeTauriRequired).mockRejectedValueOnce(new Error("disk full"));
+  const target = render();
+  diagnosticsButton(target).click();
+  await vi.waitFor(async () => {
+    await settle();
+    expect(feedback).toHaveBeenLastCalledWith(expect.stringContaining("disk full"), false);
+  });
+  expect(diagnosticsButton(target).disabled).toBe(false);
+});
+
+it("ignores a diagnostic export that resolves after unmount", async () => {
+  let resolveExport!: (value: { path: string; byteCount: number }) => void;
+  const pending = new Promise<{ path: string; byteCount: number }>((resolve) => {
+    resolveExport = resolve;
+  });
+  dialog.save.mockResolvedValueOnce("C:/fixture/diagnostics.zip");
+  vi.mocked(invokeTauriRequired).mockReturnValueOnce(pending);
+  const target = document.createElement("div");
+  document.body.append(target);
+  const app = mount(AboutSettingsPanel, {
+    target,
+    props: {
+      appVersion: "1.8.2",
+      appExecutablePath: "/fixture/Clipboard",
+      onclose: () => {},
+      onfeedback: feedback,
+    },
+  });
+  flushSync();
+  diagnosticsButton(target).click();
+  await settle();
+  expect(diagnosticsButton(target).textContent).toContain(t("about.exportingDiagnostics"));
+  expect(diagnosticsButton(target).disabled).toBe(true);
+  await unmount(app);
+  target.remove();
+  resolveExport({ path: "C:/fixture/diagnostics.zip", byteCount: 2048 });
+  await settle();
+  expect(feedback).not.toHaveBeenCalled();
 });

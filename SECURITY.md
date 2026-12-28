@@ -37,6 +37,12 @@ backup files are **not** encrypted at rest by default. A local attacker with acc
 profile is outside the protection of the application unless the deployment adds OS-level disk or
 profile protection.
 
+User-requested diagnostic bundles are generated locally after an explicit save-dialog choice. They
+contain whitelisted runtime/configuration/storage summaries and path-redacted, size-capped logs;
+they exclude clipboard contents, credentials, passwords and hashes, tokens, sensitive patterns,
+custom CSS, tag rules, source mappings, and local paths. They are never uploaded automatically, so
+review a bundle before attaching it to an issue.
+
 Unsupported or best-effort platform integrations (documented in the README platform matrix and
 `TODO.md`) are still in scope for memory-safety and command-injection issues, but missing
 platform features are not vulnerabilities.

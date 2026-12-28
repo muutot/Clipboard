@@ -349,7 +349,7 @@ This is the settings shell and an integration hotspot. It owns:
 - every child panel — including the four General section panels — dynamically imported on first visit with cached module promises and shared loading/error states, so their JavaScript and scoped CSS stay out of the initial settings chunk; the section→panel descriptor table itself lives in `src/lib/components/settings/lazy-panels.ts`;
 - composition of storage, OCR, statistics/performance/memory, icon management, database/search tools, data import/export, and restart-required flows through lazy child panels;
 - `SyncPanel` composition for S3-only v1 configuration, connection testing, encryption, automatic/manual sync, immutable-segment sizing, and resource limits; no remote-backup or compaction UI remains;
-- the lazy `AboutSettingsPanel` section: app version, an update-source dropdown (GitHub/GitCode, persisted via `updateSource`), and update check via `checkForUpdate()`/`update.ts`, with up-to-date/available/error states; when an update is available with release notes, a compact "View Details" button opens `UpdateDialog` to render the notes as markdown;
+- the lazy `AboutSettingsPanel` section: app version, an update-source dropdown (GitHub/GitCode, persisted via `updateSource`), update check via `checkForUpdate()`/`update.ts`, with up-to-date/available/error states, and local-only diagnostic ZIP export; when an update is available with release notes, a compact "View Details" button opens `UpdateDialog` to render the notes as markdown;
 - the `--settings-*` semantic metrics consumed by child panels.
 
 Do not treat its long scoped style block as a copy template. Use `settings-shared.css` and `settings-panels.md` for approved reusable primitives.
@@ -457,6 +457,8 @@ and closing cancels pending dialog presentation. Older check results may still
 update their own check status, while older notes cannot replace the current dialog.
 Each operation has independent error feedback, so a successful prior check cannot
 hide a notes failure. Mounted tests use real update wrappers with controlled IPC.
+
+The About panel also owns the `about.diagnostics` card: it opens the native save dialog for `clipboard-diagnostics.zip`, calls `exportDiagnosticBundle`, and reports the output path/size or failure through `onfeedback`. One export stays in flight, cancelling the save dialog calls no backend, and dialog/backend results arriving after unmount are ignored. This is a local write only; no telemetry or upload path exists.
 
 `IconCacheSettingsPanel.svelte` is the lazy child for the Capture → Icon cache section. It receives `iconsDir` and an `onfeedback(message, success)` callback (the shell owns the shared feedback banner and auto-clear timer) and owns the icon list, selection, delete/replace flows, and the replace modal. Deleting an icon is refused by the backend while any stored record still references that icon file; replacing it remains the way to change a live icon. Its scoped `svelte:window` keydown handler stops Escape propagation while the replace modal is open so the shell dialog stays open, matching the previous shell-level behavior.
 

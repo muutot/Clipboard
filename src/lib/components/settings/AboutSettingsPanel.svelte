@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import AppIcon from "#lib/components/card/AppIcon.svelte";
   import CustomSelect from "#lib/components/common/CustomSelect.svelte";
   import UpdateDialog from "#lib/components/settings/UpdateDialog.svelte";
@@ -6,7 +7,9 @@
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { generalSettings } from "#lib/services/settings.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
+  import { exportDiagnosticBundle } from "#lib/services/diagnostics.ts";
   import { checkForUpdate, getRelease, type UpdateInfo } from "#lib/services/update.ts";
+  import { formatBytes } from "#lib/utils/content/format.ts";
   import { invoke } from "@tauri-apps/api/core";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
@@ -16,11 +19,18 @@
     appVersion: string;
     appExecutablePath: string;
     onclose: () => void;
+    onfeedback: (message: string, success: boolean) => void;
   }
 
-  let { appVersion, appExecutablePath, onclose }: Props = $props();
+  let { appVersion, appExecutablePath, onclose, onfeedback }: Props = $props();
 
   let checkingUpdate = $state(false);
+  let exportingDiagnostics = $state(false);
+  let disposed = false;
+
+  onDestroy(() => {
+    disposed = true;
+  });
   let updateResult = $state<UpdateInfo | null>(null);
   let updateError = $state("");
   let releaseError = $state("");
@@ -78,6 +88,36 @@
     dialogRequest += 1;
     showUpdateDialog = false;
     dialogResult = null;
+  }
+
+  async function handleExportDiagnostics(): Promise<void> {
+    if (disposed || exportingDiagnostics || !isTauriRuntime()) return;
+    exportingDiagnostics = true;
+    try {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      if (disposed) return;
+      const path = await save({
+        defaultPath: "clipboard-diagnostics.zip",
+        filters: [{ name: "ZIP archive", extensions: ["zip"] }],
+      });
+      if (disposed || !path) return;
+      const result = await exportDiagnosticBundle(path);
+      if (disposed) return;
+      onfeedback(
+        _t("about.diagnosticsExported", { path: result.path, size: formatBytes(result.byteCount) }),
+        true,
+      );
+    } catch (error) {
+      if (disposed) return;
+      onfeedback(
+        _t("about.diagnosticsFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        false,
+      );
+    } finally {
+      if (!disposed) exportingDiagnostics = false;
+    }
   }
 </script>
 
@@ -152,6 +192,22 @@
         GitCode
       </button>
     </div>
+  </section>
+
+  <section class="setting-card toggle-card" data-settings-search-id="about.diagnostics">
+    <EntryHeading
+      icon="download"
+      label={_t("about.diagnosticsTitle")}
+      desc={_t("about.diagnosticsDesc")}
+    />
+    <button
+      type="button"
+      class="settings-action-btn"
+      disabled={exportingDiagnostics || !isTauriRuntime()}
+      onclick={handleExportDiagnostics}
+    >
+      {exportingDiagnostics ? _t("about.exportingDiagnostics") : _t("about.exportDiagnostics")}
+    </button>
   </section>
 
   <section class="setting-card toggle-card" data-settings-search-id="about.devtools">

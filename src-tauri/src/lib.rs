@@ -36,6 +36,7 @@ use commands::system::*;
 use commands::update::*;
 pub mod config;
 pub mod content;
+pub mod diagnostics;
 pub mod domain;
 pub mod export;
 pub mod geometry;
@@ -1000,6 +1001,7 @@ pub fn run() {
             get_release,
             export_clipboard_items,
             export_to_file,
+            export_diagnostic_bundle,
             create_resource_backup,
             preview_resource_backup,
             restore_resource_backup,

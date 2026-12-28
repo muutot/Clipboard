@@ -210,7 +210,18 @@ const SECTION_SEARCH_TEXT: Record<SettingsSection, readonly SettingsSearchText[]
   tags: [i18n("storage.tagsTab"), i18n("tags.title"), "标签", "tag"],
   tags_rules: [i18n("storage.tagsTab"), i18n("tags.autoTagTitle"), "规则", "正则", "rule"],
   statistics: [i18n("statistics.title"), "统计", "诊断"],
-  about: [i18n("about.tabLabel"), i18n("about.title"), "更新", "版本", "update", "version"],
+  about: [
+    i18n("about.tabLabel"),
+    i18n("about.title"),
+    "更新",
+    "版本",
+    "update",
+    "version",
+    "诊断",
+    "diagnostic",
+    "log",
+    "日志",
+  ],
 };
 
 const STATISTICS_TAB_SEARCH_TEXT: Record<StatisticsTab, readonly SettingsSearchText[]> = {
@@ -819,6 +830,13 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     "location",
     "executable",
   ]),
+  entry(
+    "about.diagnostics",
+    { section: "about" },
+    i18n("about.diagnosticsTitle"),
+    i18n("about.diagnosticsDesc"),
+    ["diagnostic", "diagnostics", "bundle", "zip", "log", "诊断包", "日志", "troubleshoot"],
+  ),
   entry(
     "about.devtools",
     { section: "about" },

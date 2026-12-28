@@ -554,6 +554,12 @@ export interface LocaleDefinition {
     checkFailed: string;
     repoTitle: string;
     repoDesc: string;
+    diagnosticsTitle: string;
+    diagnosticsDesc: string;
+    exportDiagnostics: string;
+    exportingDiagnostics: string;
+    diagnosticsExported: string;
+    diagnosticsFailed: string;
     devtoolsTitle: string;
     devtoolsDesc: string;
     viewDetails: string;

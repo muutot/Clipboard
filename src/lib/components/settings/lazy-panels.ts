@@ -240,6 +240,7 @@ export function createLazyPanelRegistry(host: LazyPanelHost): LazyPanelRegistry 
         appVersion: host.appVersion,
         appExecutablePath: host.appExecutablePath,
         onclose: host.onclose,
+        onfeedback: host.showFeedback,
       }),
     },
   ];

@@ -104,6 +104,16 @@ pub fn current_level() -> LogLevel {
     }
 }
 
+/// The active log file path once [`init`] has resolved the project directory.
+pub fn active_log_path() -> Option<PathBuf> {
+    ACTIVE_LOG_PATH.get().cloned()
+}
+
+/// The rotated previous log path when logging is active.
+pub fn previous_log_path() -> Option<PathBuf> {
+    active_log_path().map(|path| path.with_file_name(OLD_LOG_FILE_NAME))
+}
+
 /// Redirects process stderr into `<project>/logs/clipboard.log`, rotating the
 /// previous log aside when it exceeds [`MAX_LOG_BYTES`]. `level` is the
 /// configured threshold for the session. Returns the active log path when

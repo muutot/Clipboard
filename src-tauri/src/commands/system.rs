@@ -41,6 +41,67 @@ pub fn log_frontend_message(level: String, message: String) {
     }
 }
 
+/// Exports a local-only diagnostic bundle to a user-chosen ZIP path.
+///
+/// The command performs no network access and never uploads the result. The
+/// bundle contains a whitelisted configuration summary, runtime capabilities,
+/// storage counts, and size-capped logs with known local paths replaced.
+#[tauri::command]
+pub async fn export_diagnostic_bundle(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<crate::diagnostics::DiagnosticBundleResult, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app.state::<Database>();
+        let paths = app.state::<StoragePaths>();
+        let search_index = app.state::<Arc<SearchIndex>>();
+        let config_state = app.state::<std::sync::Mutex<crate::config::ConfigStore>>();
+        let keyboard_state = app.state::<std::sync::Mutex<crate::keyboard::KeyboardManager>>();
+        let (config, config_path, keyboard_config_path) = {
+            let config =
+                crate::commands::lock::lock_state(&config_state, "configuration lock is poisoned")?;
+            let keyboard = crate::commands::lock::lock_state(
+                &keyboard_state,
+                "keyboard configuration lock is poisoned",
+            )?;
+            (
+                crate::diagnostics::DiagnosticConfigSummary::from_config(&config.config),
+                config.path().to_path_buf(),
+                keyboard.path(),
+            )
+        };
+        let storage = crate::diagnostics::DiagnosticStorage::collect(
+            database.inner(),
+            paths.inner(),
+            search_index.inner().as_ref(),
+        )?;
+        let redactor = crate::diagnostics::RedactionPaths::for_application(
+            paths.inner(),
+            &config_path,
+            &keyboard_config_path,
+        );
+        let mut logs = Vec::new();
+        if let Some(log_path) = crate::logging::active_log_path() {
+            logs.push(("logs/clipboard.log", log_path));
+        }
+        if let Some(log_path) = crate::logging::previous_log_path() {
+            logs.push(("logs/clipboard.log.old", log_path));
+        }
+        let input = crate::diagnostics::DiagnosticBundleInput {
+            generated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            runtime: crate::diagnostics::DiagnosticRuntime::collect(),
+            config,
+            storage,
+            redactor,
+            logs,
+        };
+        crate::diagnostics::export_bundle(std::path::Path::new(&path), &input)
+    })
+    .await
+    .map_err(|error| format!("diagnostic export task join failed: {error}"))?
+}
+
 #[tauri::command]
 pub fn detect_content_markers(text: String) -> ContentMarkers {
     content::detect_markers(&text)

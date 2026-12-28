@@ -131,6 +131,7 @@ describe("i18n locales", () => {
       "navigator.language",
       "about.info",
       "about.update",
+      "about.diagnostics",
       "about.devtools",
       "font.family",
       "font.base",

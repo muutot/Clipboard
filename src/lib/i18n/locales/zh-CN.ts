@@ -590,6 +590,13 @@ const zhCN: LocaleDefinition = {
     checkFailed: "检查更新失败：{error}",
     repoTitle: "代码仓库",
     repoDesc: "在 GitHub 或 GitCode 上查看源代码",
+    diagnosticsTitle: "诊断包",
+    diagnosticsDesc:
+      "在本地导出 ZIP，包含版本、平台能力、脱敏设置摘要、存储计数，以及已替换本地路径的日志。不包含剪贴板内容或凭据，也不会自动上传。",
+    exportDiagnostics: "导出诊断包",
+    exportingDiagnostics: "导出中…",
+    diagnosticsExported: "诊断包已保存到 {path}（{size}）",
+    diagnosticsFailed: "导出诊断包失败：{error}",
     devtoolsTitle: "开发者工具",
     devtoolsDesc: "开启后可在任意窗口按 F12 打开 WebView 开发者控制台，用于调试与排查问题。",
     viewDetails: "查看详情",

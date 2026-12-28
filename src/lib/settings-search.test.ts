@@ -23,6 +23,10 @@ describe("settings search section targets", () => {
     expect(sectionFor("storage.max-file-copy-size")).toBe("capture");
   });
 
+  it("points the diagnostic bundle at the About panel", () => {
+    expect(sectionFor("about.diagnostics")).toBe("about");
+  });
+
   it("points local API entries at the general API panel", () => {
     expect(sectionFor("localApi.enabled")).toBe("general_api");
     expect(sectionFor("localApi.endpoint")).toBe("general_api");

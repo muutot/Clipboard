@@ -591,6 +591,13 @@ const zhTW: LocaleDefinition = {
     checkFailed: "檢查更新失敗：{error}",
     repoTitle: "程式碼儲存庫",
     repoDesc: "在 GitHub 或 GitCode 上檢視原始碼",
+    diagnosticsTitle: "診斷包",
+    diagnosticsDesc:
+      "在本機匯出 ZIP，包含版本、平台能力、去識別化設定摘要、儲存計數，以及已替換本機路徑的記錄。不包含剪貼簿內容或憑證，也不會自動上傳。",
+    exportDiagnostics: "匯出診斷包",
+    exportingDiagnostics: "匯出中…",
+    diagnosticsExported: "診斷包已儲存到 {path}（{size}）",
+    diagnosticsFailed: "匯出診斷包失敗：{error}",
     devtoolsTitle: "開發者工具",
     devtoolsDesc: "開啟後可在任意視窗按 F12 開啟 WebView 開發人員主控台，用於偵錯與疑難排解。",
     viewDetails: "檢視詳細資料",

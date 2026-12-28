@@ -615,6 +615,13 @@ const en: LocaleDefinition = {
     checkFailed: "Update check failed: {error}",
     repoTitle: "Source Repository",
     repoDesc: "View the source code on GitHub or GitCode",
+    diagnosticsTitle: "Diagnostic Bundle",
+    diagnosticsDesc:
+      "Export a local ZIP with version, platform capabilities, a redacted settings summary, storage counts, and logs with local paths replaced. No clipboard content or credentials are included, and nothing is uploaded automatically.",
+    exportDiagnostics: "Export Diagnostic Bundle",
+    exportingDiagnostics: "Exporting...",
+    diagnosticsExported: "Diagnostic bundle saved to {path} ({size})",
+    diagnosticsFailed: "Diagnostic export failed: {error}",
     devtoolsTitle: "Developer Tools",
     devtoolsDesc: "When enabled, press F12 in any window to open the WebView developer console.",
     viewDetails: "View Details",

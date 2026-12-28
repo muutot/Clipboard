@@ -30,7 +30,7 @@ Read this file and `css-theming.md` before changing settings markup or CSS.
 | Keyboard         | Global, Item, Quick, Switch → `KeyboardSettingsPanel` with category prop                                                                                                                                                                                                                                                                                                             |
 | OCR              | Single current section → `OcrSettingsPanel`                                                                                                                                                                                                                                                                                                                                          |
 | Statistics       | Storage, Performance, Memory → `StatisticsSettingsPanel`                                                                                                                                                                                                                                                                                                                             |
-| About            | Version, executable-path location, configurable update source dropdown, update check (`check_for_update`), and a developer-tools toggle (`devtoolsShortcutEnabled` gates the F12 shortcut) → `AboutSettingsPanel`                                                                                                                                                                    |
+| About            | Version, executable-path location, configurable update source dropdown, update check (`check_for_update`), a developer-tools toggle (`devtoolsShortcutEnabled` gates the F12 shortcut), and local-only diagnostic ZIP export (`about.diagnostics`) → `AboutSettingsPanel`                                                                                                            |
 
 The left sidebar retains primary categories. The right content pane owns global settings search, item counts, breadcrumb, secondary row, description, and the selected panel.
 
@@ -207,6 +207,10 @@ backend until completion or explicit cancellation.
   state. Only a latest check reports up-to-date. A dialog request generation keeps
   older responses from replacing the most recently requested presentation, and
   close invalidates pending dialog opens; neither operation disables the other.
+- About's diagnostic export owns one in-flight save/export and reports through
+  shared feedback. Cancelling the save dialog invokes no backend command; teardown
+  suppresses late dialog/backend results and skips feedback while still clearing
+  in-flight state only for the mounted panel.
 - Roll optimistic switches back when the backend save or OS synchronization fails.
 - Privacy pause hydration subscribes before fetching status and ignores a snapshot when a newer pause event has arrived. Failed initial status reads retain a retry gate; teardown suppresses late loads and releases even a late listener registration.
 - `SensitiveContentSettingsPanel` keeps pattern drafts separate from saved privacy settings. A save response updates only the submitted field; pattern normalization replaces the editor only if its text is unchanged since submission. Toggling local-only must never reset the pattern draft.
