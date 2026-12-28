@@ -444,6 +444,9 @@ pub fn run() {
             {
                 crate::log_warn!("[sync] failed to clean stale database snapshots: {error}");
             }
+            for error in crate::export::backup::cleanup_stale_backup_scratch() {
+                crate::log_warn!("[backup] {error}");
+            }
             // The static asset scope in tauri.conf.json is empty on purpose:
             // `$EXE` and `$RESOURCE` both resolve to the install directory on
             // Windows, which also holds `conf/api.token`, `conf/conf.json`,
@@ -1004,6 +1007,7 @@ pub fn run() {
             export_diagnostic_bundle,
             create_resource_backup,
             preview_resource_backup,
+            inspect_resource_backup,
             restore_resource_backup,
             import_clipboard_items,
             import_from_file,

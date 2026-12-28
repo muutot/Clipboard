@@ -12,11 +12,12 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-#[allow(dead_code)] // Remove once encrypted backup commands use the codec.
 mod codec;
+mod encrypted;
 
 type Progress<'a> = &'a mut dyn FnMut(OperationPhase, u64, Option<u64>) -> Result<(), String>;
 
@@ -26,6 +27,9 @@ const MAX_RESOURCE: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_LINE: u64 = 32 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
+const SCRATCH_MARKER: &str = ".clipboard-backup-scratch";
+const SCRATCH_MARKER_CONTENT: &[u8] = b"clipboard-backup-scratch-v1\n";
+const STALE_SCRATCH_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,6 +54,12 @@ pub struct BackupPreview {
     pub resource_count: usize,
     pub resource_bytes: u64,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackupFormat {
+    Zip,
+    Encrypted,
+}
 
 /// Each scratch directory is created exclusively and only its owner removes it.
 struct Scratch(PathBuf);
@@ -58,6 +68,10 @@ impl Scratch {
         fs::create_dir_all(parent).map_err(err)?;
         let path = parent.join(format!("clipboard-backup-{}", uuid::Uuid::new_v4()));
         crate::platform::private_directory::create_private_directory(&path).map_err(err)?;
+        if let Err(error) = fs::write(path.join(SCRATCH_MARKER), SCRATCH_MARKER_CONTENT) {
+            let _ = fs::remove_dir_all(&path);
+            return Err(err(error));
+        }
         Ok(Self(path))
     }
 }
@@ -65,6 +79,70 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+pub fn cleanup_stale_backup_scratch() -> Vec<String> {
+    cleanup_stale_backup_scratch_in(&std::env::temp_dir(), STALE_SCRATCH_AGE)
+}
+fn cleanup_stale_backup_scratch_in(parent: &Path, max_age: Duration) -> Vec<String> {
+    let mut errors = Vec::new();
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return errors,
+        Err(error) => {
+            errors.push(format!(
+                "failed to inspect backup scratch directory: {error}"
+            ));
+            return errors;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("clipboard-backup-") {
+            continue;
+        }
+        // DirEntry::file_type does not follow symlinks.
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let Some(age) = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+        else {
+            continue;
+        };
+        if age < max_age {
+            continue;
+        }
+        let marker = path.join(SCRATCH_MARKER);
+        let Ok(marker_metadata) = fs::symlink_metadata(&marker) else {
+            continue;
+        };
+        if !marker_metadata.is_file() {
+            continue;
+        }
+        if fs::read(&marker).ok().as_deref() != Some(SCRATCH_MARKER_CONTENT) {
+            continue;
+        }
+        if let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!(
+                "failed to remove stale backup scratch {name}: {error}"
+            ));
+        }
+    }
+    errors
 }
 fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -654,6 +732,64 @@ pub fn restore_with_progress(
     })
 }
 
+pub fn inspect_backup(path: &Path) -> Result<BackupFormat, String> {
+    let mut file = File::open(path).map_err(err)?;
+    let mut magic = [0u8; 8];
+    let count = file.read(&mut magic).map_err(err)?;
+    let magic = &magic[..count];
+    if magic.starts_with(b"CLIPENC2") {
+        Ok(BackupFormat::Encrypted)
+    } else if magic.starts_with(b"PK\x03\x04")
+        || magic.starts_with(b"PK\x05\x06")
+        || magic.starts_with(b"PK\x07\x08")
+    {
+        Ok(BackupFormat::Zip)
+    } else {
+        Err("unsupported backup format".into())
+    }
+}
+
+pub fn create_backup_with_progress(
+    database: &Database,
+    target: &Path,
+    password: Option<&str>,
+    progress: Progress<'_>,
+) -> Result<u64, String> {
+    match password {
+        None => create_with_progress(database, target, progress),
+        Some("") => Err("a non-empty password is required for encrypted backups".into()),
+        Some(password) => encrypted::create(database, target, password, progress),
+    }
+}
+
+pub fn preview_backup_with_progress(
+    path: &Path,
+    password: Option<&str>,
+    database: &Database,
+    progress: Progress<'_>,
+) -> Result<BackupPreview, String> {
+    match inspect_backup(path)? {
+        BackupFormat::Zip => preview_with_progress(path, database, progress),
+        BackupFormat::Encrypted => encrypted::preview(path, password, database, progress),
+    }
+}
+
+pub fn restore_backup_with_progress(
+    path: &Path,
+    fingerprint: &str,
+    password: Option<&str>,
+    database: &Database,
+    paths: &StoragePaths,
+    progress: Progress<'_>,
+) -> Result<ImportSummary, String> {
+    match inspect_backup(path)? {
+        BackupFormat::Zip => restore_with_progress(path, fingerprint, database, paths, progress),
+        BackupFormat::Encrypted => {
+            encrypted::restore(path, fingerprint, password, database, paths, progress)
+        }
+    }
+}
+
 #[cfg(test)]
 mod scale_bench;
 
@@ -721,7 +857,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    fn assert_no_published_resources(paths: &StoragePaths) {
+    pub(super) fn assert_no_published_resources(paths: &StoragePaths) {
         for root in [&paths.images, &paths.files] {
             assert!(!fs::read_dir(root).unwrap().any(|entry| {
                 entry

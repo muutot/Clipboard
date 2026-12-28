@@ -32,13 +32,16 @@ fn start_backup(app: &tauri::AppHandle) -> Result<crate::background_operations::
 pub async fn create_resource_backup(
     app: tauri::AppHandle,
     path: String,
+    password: Option<String>,
 ) -> Result<ExportFileResult, String> {
+    let password = password.map(zeroize::Zeroizing::new);
     let operation = start_backup(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = (|| {
-            let bytes = crate::export::backup::create_with_progress(
+            let bytes = crate::export::backup::create_backup_with_progress(
                 app.state::<Database>().inner(),
                 std::path::Path::new(&path),
+                password.as_ref().map(|value| value.as_str()),
                 &mut |phase, completed, total| operation.progress(phase, completed, total),
             )?;
             Ok(ExportFileResult {
@@ -57,11 +60,14 @@ pub async fn create_resource_backup(
 pub async fn preview_resource_backup(
     app: tauri::AppHandle,
     path: String,
+    password: Option<String>,
 ) -> Result<crate::export::backup::BackupPreview, String> {
+    let password = password.map(zeroize::Zeroizing::new);
     let operation = start_backup(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let outcome = crate::export::backup::preview_with_progress(
+        let outcome = crate::export::backup::preview_backup_with_progress(
             std::path::Path::new(&path),
+            password.as_ref().map(|value| value.as_str()),
             app.state::<Database>().inner(),
             &mut |phase, completed, total| operation.progress(phase, completed, total),
         );
@@ -72,11 +78,24 @@ pub async fn preview_resource_backup(
 }
 
 #[tauri::command]
+pub async fn inspect_resource_backup(
+    path: String,
+) -> Result<crate::export::backup::BackupFormat, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::export::backup::inspect_backup(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn restore_resource_backup(
     app: tauri::AppHandle,
     path: String,
     fingerprint: String,
+    password: Option<String>,
 ) -> Result<ImportSummary, String> {
+    let password = password.map(zeroize::Zeroizing::new);
     let operation = start_backup(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = (|| {
@@ -86,9 +105,10 @@ pub async fn restore_resource_backup(
                 "storage maintenance lock is poisoned",
             )?;
             let database = app.state::<Database>();
-            let mut result = crate::export::backup::restore_with_progress(
+            let mut result = crate::export::backup::restore_backup_with_progress(
                 std::path::Path::new(&path),
                 &fingerprint,
+                password.as_ref().map(|value| value.as_str()),
                 database.inner(),
                 app.state::<StoragePaths>().inner(),
                 &mut |phase, completed, total| operation.progress(phase, completed, total),

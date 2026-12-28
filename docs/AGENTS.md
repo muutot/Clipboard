@@ -5,7 +5,8 @@ Read `.agents/skills/clipboard-dev/SKILL.md` (documentation currency gate) befor
 - Canonical, maintained development references live in `.agents/skills/clipboard-dev/references/`.
   This folder holds user-facing guides, verification procedures, and point-in-time evidence.
 - Live documents: `USER_GUIDE.md`, `SEARCH.md`, `OCR.md`, `PITFALLS.md`,
-  `DEFAULTS_AND_PRIVACY.md`, `SYNC_V1.md` (current sync protocol), `CUSTOM_CSS.md`,
+  `DEFAULTS_AND_PRIVACY.md`, `SYNC_V1.md` (current sync protocol), `ENCRYPTED_BACKUP_DESIGN.md`
+  (encrypted backup format and integration contract), `CUSTOM_CSS.md`,
   `NATIVE_VERIFICATION.md`, `RELEASE.md` (release process).
 - Archival evidence, retained while cited by `TODO.md` or README: `V1_8_IMPLEMENTATION.md`,
   `V1_8_FOLLOWUP.md`, `PERFORMANCE_V1_8.md`, `SEARCH_OPTIMIZATION_REPORT.md`,
