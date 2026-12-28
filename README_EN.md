@@ -159,7 +159,7 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 ### Requirements
 
 - **Node.js** >= 20.19 (Vite 8 requirement; 22 / 24 recommended, CI uses 24)
-- **Rust** stable toolchain
+- **Rust** 1.101.0 (pinned in root `rust-toolchain.toml`; rustup selects it automatically)
 - [Tauri 2 system dependencies](https://v2.tauri.app/start/prerequisites/) for your platform
 
 ### Install

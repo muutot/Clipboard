@@ -114,7 +114,7 @@ jobs:
 
       - run: npm run test
 
-      - run: node --test scripts/test-release-identity.mjs scripts/test-release-lock.mjs scripts/test-appimage-update-info.mjs
+      - run: node --test scripts/test-release-identity.mjs scripts/test-release-lock.mjs scripts/test-appimage-update-info.mjs scripts/test-toolchain-pin.mjs
 
       - run: npm run check
 
@@ -138,6 +138,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          # Keep in sync with rust-toolchain.toml; test-toolchain-pin.mjs checks it.
+          toolchain: 1.101.0
+          components: rustfmt, clippy
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
