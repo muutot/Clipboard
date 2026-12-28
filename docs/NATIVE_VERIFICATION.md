@@ -112,6 +112,14 @@ Item state: 11 item commands carry `AppHandle` and broadcast
 4. Favorite/copy/delete in one window; assert the other's row updates live.
    Screenshot each step into the run directory.
 
+Partial evidence (2026-12-28): the UI Automation tree of the isolated debug
+main window exposed named roles for the search edit, tabs, list items and
+per-item action buttons, and the settings window exposed named category/tab
+buttons and the confirmation dialog; the theme/width matrix is recorded in
+Item 4. Two real windows, live cross-window updates, focus handoff and full
+keyboard traversal remain unverified because the running installed app owns
+the global shortcuts and the OS clipboard is shared with it.
+
 ## Item 3 — Exit during tags, restore and a slow S3 transfer
 
 `RunEvent::ExitRequested` calls `stop_runtime_services`
@@ -181,6 +189,19 @@ cannot prove the _translucency_ itself. Judge that from an on-screen capture of
 the window over a controlled backdrop. A washed-out `light` + `mica` +
 text-transparency-at-85% frame was observed but is not yet attributed between
 real appearance and the capture method.
+
+Evidence (2026-12-28): `scripts/theme-screenshot-matrix.ps1` ran against the
+embedded debug build with isolated profiles (capture paused) for all nine
+scenarios. `dark`, `light` and `custom` at 746 px and the enforced 730 px
+minimum rendered readable text and a complete tab/search/action row with no
+clipped controls; long content ellipsized as designed. The forced 520 px
+below-minimum capture clipped the right-side action row, matching the
+out-of-contract note above. `acrylic`/`mica` with text transparency remained
+readable in the captured content, but translucency itself still needs an
+on-screen capture. Screenshots are in the local git-ignored
+`.tools/theme-matrix-2026-12-28/`. The seed's Unicode sample is written with
+Python `\u` escapes (commit `94612964`) so Windows PowerShell 5.1 does not
+mojibake it before seeding.
 
 ## Item 5 — Batch paste platform support and degradation (F02)
 
@@ -276,3 +297,27 @@ macOS/Linux remain unverified until run on a matching platform. Evidence
 copies (screenshots, the synthetic `CLIPENC2` archive, the database assertion
 script and a summary) were kept in the local git-ignored
 `.tools/encnative-evidence/` directory.
+
+## Item 8 — Derived data after permanent deletion (V01)
+
+Verified 2026-12-28 on Windows 11 Pro with the embedded debug build and an
+isolated profile (`language=en`, capture paused). The seeded fixture contained
+an active image with a managed resource and a preview under
+`storage\image\previews`, a recycled image, an OCR result row for the active
+image, and a kept text record.
+
+1. Open Settings → Storage → Limits & Cleanup and choose Delete Permanently
+   for the Image kind, then confirm Delete. The image row showed `0 items · 0 B`,
+   the main status bar showed `Records: 1`, and `clipboard_items` kept only
+   `seed-text-keep`.
+2. The OCR row was removed by the foreign-key cascade (`ocr_results` empty),
+   `search_outbox` drained to 0, the `search-index` manifest reported `ready`,
+   and both the image resource file and its preview file were removed from
+   `storage\image` and `storage\image\previews` (only ownership metadata
+   remained).
+3. Main-window search for `derived` and `SYNTHETIC-OCR-DERIVED-TOKEN` returned
+   `Search index returned 0 results`; searching `keep` returned the kept text
+   record with `Search index returned 1 results`.
+
+The screenshot and assertion output are in the local git-ignored
+`.tools/derived-evidence/` directory.
