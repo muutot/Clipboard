@@ -15,6 +15,9 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+#[allow(dead_code)] // Remove once encrypted backup commands use the codec.
+mod codec;
+
 type Progress<'a> = &'a mut dyn FnMut(OperationPhase, u64, Option<u64>) -> Result<(), String>;
 
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
