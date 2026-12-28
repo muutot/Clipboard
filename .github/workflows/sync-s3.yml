@@ -200,7 +200,7 @@ jobs:
               status=1
             fi
           }
-          run_smoke "sync v1 engine smokes" "s3_smoke" 11
+          run_smoke "sync v1 engine smokes" "s3_smoke" 16
           run_smoke "clipboard-sync transport round trip" "disposable_s3_round_trip" 1
           run_smoke "clipboard-sync transport edge branches" "disposable_s3_edge_branches" 1
           run_smoke "clipboard-sync transport connection and streaming" "disposable_s3_connection_and_streaming_paths" 1

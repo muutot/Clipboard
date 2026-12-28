@@ -446,6 +446,108 @@ impl ObjectStore for CancelAfterPut<'_> {
     }
 }
 
+/// Cancels after the first resource body download, proving rotation stops
+/// between materialized items instead of downloading the whole scope.
+struct CancelAfterDownload<'a> {
+    store: &'a S3ObjectStore,
+    token: clipboard_sync::cancellation::CancellationToken,
+}
+
+impl ObjectStore for CancelAfterDownload<'_> {
+    fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<ObjectInfo>, String> {
+        self.store.list(prefix, after)
+    }
+    fn get(&self, key: &str) -> Result<Option<DownloadedObject>, String> {
+        self.store.get(key)
+    }
+    fn head(&self, key: &str) -> Result<Option<ObjectMetadata>, String> {
+        self.store.head(key)
+    }
+    fn get_to_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        max: u64,
+    ) -> Result<Option<DownloadedFile>, String> {
+        let result = self.store.get_to_file(key, path, max)?;
+        if result.is_some() {
+            self.token.cancel();
+        }
+        Ok(result)
+    }
+    fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: PutCondition,
+    ) -> Result<PutOutcome, String> {
+        self.store.put(key, bytes, condition)
+    }
+    fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        sha256: &str,
+        size: u64,
+        condition: PutCondition,
+    ) -> Result<PutOutcome, String> {
+        self.store.put_file(key, path, sha256, size, condition)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.store.delete(key)
+    }
+}
+
+/// Cancels after one old-namespace delete, proving cleanup stops between
+/// objects and leaves the tombstone plus bounded leftovers recoverable.
+struct CancelAfterDelete<'a> {
+    store: &'a S3ObjectStore,
+    token: clipboard_sync::cancellation::CancellationToken,
+}
+
+impl ObjectStore for CancelAfterDelete<'_> {
+    fn list(&self, prefix: &str, after: Option<&str>) -> Result<Vec<ObjectInfo>, String> {
+        self.store.list(prefix, after)
+    }
+    fn get(&self, key: &str) -> Result<Option<DownloadedObject>, String> {
+        self.store.get(key)
+    }
+    fn head(&self, key: &str) -> Result<Option<ObjectMetadata>, String> {
+        self.store.head(key)
+    }
+    fn get_to_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        max: u64,
+    ) -> Result<Option<DownloadedFile>, String> {
+        self.store.get_to_file(key, path, max)
+    }
+    fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: PutCondition,
+    ) -> Result<PutOutcome, String> {
+        self.store.put(key, bytes, condition)
+    }
+    fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        sha256: &str,
+        size: u64,
+        condition: PutCondition,
+    ) -> Result<PutOutcome, String> {
+        self.store.put_file(key, path, sha256, size, condition)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.store.delete(key)?;
+        self.token.cancel();
+        Ok(())
+    }
+}
+
 #[test]
 #[ignore = "requires a disposable S3-compatible server; run scripts/sync-s3-test.ps1"]
 fn real_s3_cancelled_publications_retry_without_losing_pending_records() {
@@ -1165,6 +1267,496 @@ fn real_s3_namespace_rotation_moves_state_and_tombstones() {
 
     drop(source);
     drop(target);
+}
+
+fn rotation_sync_config(remote_path: &str, password: Option<&str>) -> crate::config::SyncConfig {
+    use crate::config::{SyncConfig, SyncProvider};
+    SyncConfig {
+        provider: SyncProvider::S3,
+        endpoint: Some(std::env::var("CLIPBOARD_S3_TEST_ENDPOINT").unwrap()),
+        remote_path: Some(remote_path.to_string()),
+        s3_region: Some("us-east-1".to_string()),
+        s3_bucket: Some("clipboard".to_string()),
+        s3_access_key: Some("access".to_string()),
+        s3_secret_key: Some("secret".to_string()),
+        sync_password: password.map(str::to_string),
+        ..SyncConfig::default()
+    }
+}
+
+fn prefix_keys(store: &S3ObjectStore) -> Vec<String> {
+    store
+        .list("", None)
+        .unwrap()
+        .into_iter()
+        .map(|object| object.key)
+        .collect()
+}
+
+fn cleanup_remote_prefix(config: &SmokeConfig, prefix: &str) {
+    let store = match S3ObjectStore::new(
+        &config.endpoint,
+        &config.region,
+        &config.bucket,
+        &config.access_key,
+        &config.secret_key,
+        prefix,
+    ) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("[sync-smoke] failed to open rotation prefix {prefix:?}: {error}");
+            return;
+        }
+    };
+    match store.list("", None) {
+        Ok(objects) => {
+            for object in objects {
+                if let Err(error) = store.delete(&object.key) {
+                    eprintln!(
+                        "[sync-smoke] failed to delete {:?} under {prefix:?}: {error}",
+                        object.key
+                    );
+                }
+            }
+        }
+        Err(error) => eprintln!("[sync-smoke] failed to list rotation prefix {prefix:?}: {error}"),
+    }
+}
+
+/// A seeded old namespace plus a fresh, empty new namespace for rotation
+/// failure injection. The target device holds metadata only so rotation must
+/// materialize the image bodies before it can republish them.
+struct RotationFixture {
+    scope: SmokeScope,
+    target: SmokeDevice,
+    old_store: S3ObjectStore,
+    old_settings: crate::commands::sync::SyncSettings,
+    new_store: S3ObjectStore,
+    new_settings: crate::commands::sync::SyncSettings,
+    new_password: &'static str,
+    new_prefix: String,
+    old_v1_count: usize,
+}
+
+impl Drop for RotationFixture {
+    fn drop(&mut self) {
+        cleanup_remote_prefix(&self.scope.config, &self.new_prefix);
+    }
+}
+
+fn rotation_fixture(config: &SmokeConfig, purpose: &str, image_count: usize) -> RotationFixture {
+    use crate::commands::sync::SyncSettings;
+
+    let scope = SmokeScope::new(config, purpose);
+    scope.ensure_bucket();
+    let old_store = scope.store(None);
+    let source = SmokeDevice::new(&format!("{purpose}-source"));
+    for index in 0..image_count {
+        let bytes = format!("{purpose} rotating wire image {index} ")
+            .repeat(256)
+            .into_bytes();
+        source.save_image(&format!("{purpose}-image-{index}"), &bytes);
+    }
+    source.save_text(
+        &format!("{purpose}-text"),
+        "rotation failure injection text",
+    );
+
+    let old_settings = SyncSettings::validated_from_sync_config(&rotation_sync_config(
+        &scope.remote_prefix,
+        config.password.as_deref(),
+    ))
+    .unwrap();
+    let (binding, key) = clipboard_sync::v1::namespace::resolve_namespace(
+        &old_store,
+        &old_settings.remote_scope_id(),
+        &old_settings.legacy_scope_id(),
+        config.password.as_deref(),
+        None,
+    )
+    .unwrap();
+    clipboard_sync::v1::engine::sync_database(
+        &old_store,
+        source.database(),
+        &source.engine_paths(),
+        &binding.scope,
+        key.as_ref(),
+        old_settings.engine_options(),
+    )
+    .unwrap();
+    drop(source);
+
+    let target = SmokeDevice::new(&format!("{purpose}-target"));
+    clipboard_sync::v1::engine::sync_database(
+        &old_store,
+        target.database(),
+        &target.engine_paths(),
+        &binding.scope,
+        key.as_ref(),
+        old_settings.engine_options(),
+    )
+    .unwrap();
+    for index in 0..image_count {
+        let item = target
+            .database()
+            .get_item(&format!("{purpose}-image-{index}"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            item.resource_path.is_none(),
+            "the rotating device must hold metadata only before rotation"
+        );
+    }
+    let old_v1_count = prefix_keys(&old_store)
+        .iter()
+        .filter(|key| key.starts_with("v1/"))
+        .count();
+    assert!(old_v1_count >= 3, "old namespace must hold engine objects");
+
+    let new_password = "brand-new-rotation-password";
+    let new_prefix = format!("{}-rotated-1700000000000", scope.remote_prefix);
+    let new_store = S3ObjectStore::new(
+        &config.endpoint,
+        &config.region,
+        &config.bucket,
+        &config.access_key,
+        &config.secret_key,
+        &new_prefix,
+    )
+    .unwrap();
+    let new_settings = SyncSettings::validated_from_sync_config(&rotation_sync_config(
+        &new_prefix,
+        Some(new_password),
+    ))
+    .unwrap();
+
+    RotationFixture {
+        scope,
+        target,
+        old_store,
+        old_settings,
+        new_store,
+        new_settings,
+        new_password,
+        new_prefix,
+        old_v1_count,
+    }
+}
+
+fn assert_new_namespace_complete(fixture: &RotationFixture) {
+    let keys = prefix_keys(&fixture.new_store);
+    assert!(
+        keys.iter().any(|key| key == "v1/namespace.json"),
+        "new namespace must carry its binding"
+    );
+    assert!(
+        keys.iter().any(|key| key.starts_with("v1/heads/")),
+        "new namespace must publish a head"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.starts_with("v1/resources/image/")),
+        "new namespace must republish resource bodies"
+    );
+}
+
+/// Cancellation during materialization stops before any new-namespace object
+/// is published, leaves the old namespace and local config untouched, and is
+/// retryable.
+#[test]
+#[ignore = "requires a disposable S3-compatible server; run scripts/sync-s3-test.ps1"]
+fn real_s3_rotation_cancellation_mid_materialize_keeps_old_namespace() {
+    use crate::commands::sync::perform_namespace_rotation;
+    use clipboard_sync::cancellation::{CANCELLED, CancellationToken};
+
+    let config = require_config!();
+    let fixture = rotation_fixture(&config, "rotate-cancel-materialize", 2);
+    let token = CancellationToken::default();
+    let interrupted = CancelAfterDownload {
+        store: &fixture.old_store,
+        token: token.clone(),
+    };
+    let mut committed = false;
+    let error = perform_namespace_rotation(
+        &interrupted,
+        &fixture.new_store,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &token,
+        &mut || {
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error, CANCELLED);
+    assert!(token.is_cancelled());
+    assert!(!committed, "cancellation must not commit the local config");
+    assert!(
+        prefix_keys(&fixture.new_store).is_empty(),
+        "cancelled materialization must not publish a new namespace"
+    );
+    let old_keys = prefix_keys(&fixture.old_store);
+    assert!(old_keys.iter().any(|key| key == "v1/namespace.json"));
+    assert!(
+        !old_keys.iter().any(|key| key == "rotated-to"),
+        "no tombstone may exist before publication completes"
+    );
+    assert_eq!(
+        old_keys.iter().filter(|key| key.starts_with("v1/")).count(),
+        fixture.old_v1_count
+    );
+
+    let retry = CancellationToken::default();
+    let outcome = perform_namespace_rotation(
+        &fixture.old_store,
+        &fixture.new_store,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &retry,
+        &mut || {
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(committed);
+    assert_eq!(outcome.new_prefix, fixture.new_prefix);
+    assert_new_namespace_complete(&fixture);
+}
+
+/// Cancellation after a snapshot PUT but before publication leaves the new
+/// namespace uninitialized, keeps the old namespace and config, and lets a
+/// later retry finish the rotation.
+#[test]
+#[ignore = "requires a disposable S3-compatible server; run scripts/sync-s3-test.ps1"]
+fn real_s3_rotation_cancellation_mid_publish_keeps_old_namespace() {
+    use crate::commands::sync::perform_namespace_rotation;
+    use clipboard_sync::cancellation::{CANCELLED, CancellationToken};
+
+    let config = require_config!();
+    let fixture = rotation_fixture(&config, "rotate-cancel-publish", 1);
+    let token = CancellationToken::default();
+    let interrupted = CancelAfterPut {
+        store: &fixture.new_store,
+        fragment: "/snapshots/",
+        token: token.clone(),
+    };
+    let mut committed = false;
+    let error = perform_namespace_rotation(
+        &fixture.old_store,
+        &interrupted,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &token,
+        &mut || {
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error, CANCELLED);
+    assert!(token.is_cancelled());
+    assert!(!committed, "unpublished work must not move local config");
+    let new_keys = prefix_keys(&fixture.new_store);
+    assert!(
+        new_keys.iter().any(|key| key.contains("/snapshots/")),
+        "the real snapshot PUT must have happened before cancellation"
+    );
+    assert!(
+        !new_keys.iter().any(|key| key.starts_with("v1/heads/")),
+        "unpublished work must not advance the new head"
+    );
+    let old_keys = prefix_keys(&fixture.old_store);
+    assert!(!old_keys.iter().any(|key| key == "rotated-to"));
+    assert_eq!(
+        old_keys.iter().filter(|key| key.starts_with("v1/")).count(),
+        fixture.old_v1_count
+    );
+
+    let retry = CancellationToken::default();
+    let outcome = perform_namespace_rotation(
+        &fixture.old_store,
+        &fixture.new_store,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &retry,
+        &mut || {
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(committed);
+    assert_eq!(outcome.new_prefix, fixture.new_prefix);
+    assert_new_namespace_complete(&fixture);
+}
+
+/// Cancellation right after the tombstone PUT still finishes the bounded local
+/// config move, leaves old engine objects for a later cleanup, and reports
+/// cancellation before deleting anything.
+#[test]
+#[ignore = "requires a disposable S3-compatible server; run scripts/sync-s3-test.ps1"]
+fn real_s3_rotation_cancellation_after_pointer_keeps_old_objects() {
+    use crate::commands::sync::perform_namespace_rotation;
+    use clipboard_sync::cancellation::{CANCELLED, CancellationToken};
+
+    let config = require_config!();
+    let fixture = rotation_fixture(&config, "rotate-cancel-pointer", 1);
+    let token = CancellationToken::default();
+    let interrupted = CancelAfterPut {
+        store: &fixture.old_store,
+        fragment: "rotated-to",
+        token: token.clone(),
+    };
+    let mut committed = false;
+    let error = perform_namespace_rotation(
+        &interrupted,
+        &fixture.new_store,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &token,
+        &mut || {
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error, CANCELLED);
+    assert!(token.is_cancelled());
+    assert!(
+        committed,
+        "the local config must move before cancellation stops cleanup"
+    );
+    let old_keys = prefix_keys(&fixture.old_store);
+    assert!(old_keys.iter().any(|key| key == "rotated-to"));
+    assert_eq!(
+        old_keys.iter().filter(|key| key.starts_with("v1/")).count(),
+        fixture.old_v1_count,
+        "no old engine object may be deleted after the pointer cancels the run"
+    );
+    assert_new_namespace_complete(&fixture);
+}
+
+/// Cancellation after one old-namespace delete stops the cleanup loop, keeps
+/// the tombstone and bounded leftovers, and leaves the new namespace intact.
+#[test]
+#[ignore = "requires a disposable S3-compatible server; run scripts/sync-s3-test.ps1"]
+fn real_s3_rotation_cancellation_mid_delete_leaves_bounded_leftovers() {
+    use crate::commands::sync::perform_namespace_rotation;
+    use clipboard_sync::cancellation::{CANCELLED, CancellationToken};
+
+    let config = require_config!();
+    let fixture = rotation_fixture(&config, "rotate-cancel-delete", 1);
+    let token = CancellationToken::default();
+    let interrupted = CancelAfterDelete {
+        store: &fixture.old_store,
+        token: token.clone(),
+    };
+    let mut committed = false;
+    let error = perform_namespace_rotation(
+        &interrupted,
+        &fixture.new_store,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &token,
+        &mut || {
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error, CANCELLED);
+    assert!(token.is_cancelled());
+    assert!(committed);
+    let old_keys = prefix_keys(&fixture.old_store);
+    assert!(
+        old_keys.iter().any(|key| key == "rotated-to"),
+        "the tombstone must survive a cancelled cleanup"
+    );
+    let remaining_v1 = old_keys.iter().filter(|key| key.starts_with("v1/")).count();
+    assert_eq!(
+        remaining_v1,
+        fixture.old_v1_count - 1,
+        "cleanup must stop immediately after the first delete"
+    );
+    assert_new_namespace_complete(&fixture);
+}
+
+/// A transient config-commit failure after the tombstone is retried; if the
+/// commit succeeds but cancellation arrived meanwhile, cleanup still stops
+/// before deleting old objects and the run reports cancellation.
+#[test]
+#[ignore = "requires a disposable S3-compatible server; run scripts/sync-s3-test.ps1"]
+fn real_s3_rotation_cancellation_mid_repoint_retries_commit_then_stops() {
+    use crate::commands::sync::perform_namespace_rotation;
+    use clipboard_sync::cancellation::{CANCELLED, CancellationToken};
+
+    let config = require_config!();
+    let fixture = rotation_fixture(&config, "rotate-cancel-repoint", 1);
+    let token = CancellationToken::default();
+    let mut attempts = 0u32;
+    let mut committed = false;
+    let error = perform_namespace_rotation(
+        &fixture.old_store,
+        &fixture.new_store,
+        fixture.target.database(),
+        &fixture.target.paths,
+        &fixture.old_settings,
+        &fixture.new_settings,
+        Some(fixture.new_password),
+        &token,
+        &mut || {
+            attempts += 1;
+            if attempts == 1 {
+                token.cancel();
+                return Err("injected transient config failure".to_string());
+            }
+            committed = true;
+            Ok(())
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error, CANCELLED);
+    assert!(token.is_cancelled());
+    assert_eq!(
+        attempts, 2,
+        "the transient local config failure must be retried"
+    );
+    assert!(committed);
+    let old_keys = prefix_keys(&fixture.old_store);
+    assert!(old_keys.iter().any(|key| key == "rotated-to"));
+    assert_eq!(
+        old_keys.iter().filter(|key| key.starts_with("v1/")).count(),
+        fixture.old_v1_count,
+        "cleanup must not delete old objects after cancellation"
+    );
+    assert_new_namespace_complete(&fixture);
 }
 
 /// The opt-in resource GC modes over the wire: checkpoint sidecar publication,

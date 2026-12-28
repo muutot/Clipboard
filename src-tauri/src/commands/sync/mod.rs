@@ -503,7 +503,15 @@ pub(crate) fn update_sync_config<S: v1::ObjectStore>(
         operation.progress(OperationPhase::Preparing, 0, Some(scopes.len() as u64))?;
         for (index, (scope, key)) in scopes.iter().enumerate() {
             token.check()?;
-            materialize_scope_resources(&store, database, paths, settings, scope, key.as_ref())?;
+            materialize_scope_resources_cancellable(
+                &store,
+                database,
+                paths,
+                settings,
+                scope,
+                key.as_ref(),
+                Some(token),
+            )?;
             operation.progress(
                 OperationPhase::Preparing,
                 index as u64 + 1,
@@ -825,9 +833,37 @@ fn materialize_item_resources(
     refs: Vec<v1::SyncResourceRef>,
     session_key: Option<&v1::SessionKey>,
 ) -> Result<(ClipboardItem, bool), String> {
+    materialize_item_resources_cancellable(
+        store,
+        database,
+        paths,
+        settings,
+        remote_scope,
+        id,
+        refs,
+        session_key,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_item_resources_cancellable(
+    store: &impl v1::ObjectStore,
+    database: &Database,
+    paths: &StoragePaths,
+    settings: &SyncSettings,
+    remote_scope: &str,
+    id: &str,
+    refs: Vec<v1::SyncResourceRef>,
+    session_key: Option<&v1::SessionKey>,
+    cancellation: Option<&clipboard_sync::cancellation::CancellationToken>,
+) -> Result<(ClipboardItem, bool), String> {
     let _resource_publication = database.begin_resource_write().map_err(|e| e.to_string())?;
     let mut materialized = Vec::with_capacity(refs.len());
     for reference in refs {
+        if let Some(token) = cancellation {
+            token.check()?;
+        }
         let parsed = v1::parse_resource_key(&reference.object_key)?;
         let (destination_root, max_bytes) = resource_destination(paths, parsed.category, settings);
         let existing = database
@@ -907,25 +943,31 @@ struct ScopeMaterializationStats {
 /// key into the new namespace (`docs/SYNC_V2.md` constraint 3), so this pass
 /// is a hard prerequisite. Items whose references are already local and
 /// verifying cost no network I/O; the first failure propagates so a rotation
-/// never starts from an incomplete scope.
-fn materialize_scope_resources(
+/// never starts from an incomplete scope. A supplied cancellation token is
+/// checked between items and resource references so rotation can stop without
+/// publishing a partial namespace.
+fn materialize_scope_resources_cancellable(
     store: &impl v1::ObjectStore,
     database: &Database,
     paths: &StoragePaths,
     settings: &SyncSettings,
     remote_scope: &str,
     session_key: Option<&v1::SessionKey>,
+    cancellation: Option<&clipboard_sync::cancellation::CancellationToken>,
 ) -> Result<ScopeMaterializationStats, String> {
     let references = database
         .list_sync_resource_refs_for_scope(remote_scope)
         .map_err(|error| error.to_string())?;
     let mut stats = ScopeMaterializationStats::default();
     for (item_id, refs) in references {
+        if let Some(token) = cancellation {
+            token.check()?;
+        }
         if refs.is_empty() {
             continue;
         }
         stats.items += 1;
-        let (_, changed) = materialize_item_resources(
+        let (_, changed) = materialize_item_resources_cancellable(
             store,
             database,
             paths,
@@ -934,6 +976,7 @@ fn materialize_scope_resources(
             &item_id,
             refs,
             session_key,
+            cancellation,
         )?;
         if changed {
             stats.downloaded_items += 1;
@@ -999,13 +1042,14 @@ pub(crate) fn perform_namespace_rotation(
         previous.as_ref(),
     )?;
     progress(clipboard_sync::v1::engine::SyncPhase::Preparing);
-    let materialized = materialize_scope_resources(
+    let materialized = materialize_scope_resources_cancellable(
         old_store,
         database,
         paths,
         old_settings,
         &old_binding.scope,
         old_session_key.as_ref(),
+        Some(cancellation),
     )?;
     cancellation.check()?;
 
@@ -1105,6 +1149,7 @@ pub(crate) fn perform_namespace_rotation(
     cancellation.check()?;
     let mut deleted_objects = 0u64;
     for object in old_store.list("", None)? {
+        cancellation.check()?;
         // The tombstone is the discovery artifact peers read; only engine
         // objects are replaced by the new prefix's copy.
         if object.key == ROTATED_TO_KEY || !object.key.starts_with("v1/") {
@@ -2048,9 +2093,16 @@ mod tests {
             .unwrap()
             .insert(object_key, bytes.clone());
 
-        let first =
-            materialize_scope_resources(&store, &database, &paths, &settings, &remote_scope, None)
-                .unwrap();
+        let first = materialize_scope_resources_cancellable(
+            &store,
+            &database,
+            &paths,
+            &settings,
+            &remote_scope,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(first.items, 1);
         assert_eq!(first.downloaded_items, 1);
         assert_eq!(store.gets.load(Ordering::Relaxed), 1);
@@ -2066,9 +2118,16 @@ mod tests {
 
         // A second pass must be pure local verification: the rotation flow
         // runs this before every attempt and cannot re-download.
-        let second =
-            materialize_scope_resources(&store, &database, &paths, &settings, &remote_scope, None)
-                .unwrap();
+        let second = materialize_scope_resources_cancellable(
+            &store,
+            &database,
+            &paths,
+            &settings,
+            &remote_scope,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(second.items, 1);
         assert_eq!(second.downloaded_items, 0);
         // The GET counter is cumulative across both passes: still the single

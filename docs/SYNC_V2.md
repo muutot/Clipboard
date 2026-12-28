@@ -1,9 +1,8 @@
 # Sync v2: scoping
 
-Status: partially implemented. V2-2 (real S3 CI matrix) is done, and the V2-1 engine flow plus
-frontend rotation UI shipped in v1.8.1; what remains is the V2-1 rustfs failure-injection smoke
-and the V2-3 integration evidence run. Each item must still leave this file as an independently
-verifiable unit with its own commits and evidence.
+Status: V2-1 and V2-2 complete; the V2-3 integration evidence run remains open. The V2-1 engine
+flow, frontend rotation UI, and rustfs failure-injection smoke have shipped. Each item must still
+leave this file as an independently verifiable unit with its own commits and evidence.
 
 Sibling document: [`SYNC_V1.md`](SYNC_V1.md) defines the only supported sync protocol, and it
 stays supported. A `v2/` wire namespace with no v1 reader is a separate decision that needs its
@@ -50,12 +49,14 @@ Progress (2026-10-15): D1/D2 decided, D3/D4 recommended. Engine level landed:
   `real_s3_namespace_rotation_moves_state_and_tombstones` proves the same flow over the wire
   (materialize-all, encrypted republish, tombstone contents, old-namespace deletion,
   byte-identical body, second-rotation refusal) — smoke run 38662706953 / main CI green on
-  sha e9d1163b. Failure injection at every step boundary (cancel mid-materialize,
-  mid-publish, after the pointer, mid-delete, mid-repoint) is still owed; the destructive
-  cancellation semantics follow the v1.8 long-task model.
+  sha e9d1163b. Failure injection at every step boundary is covered by five real-S3 smokes
+  (cancel mid-materialize, mid-publish, after the pointer, mid-delete, mid-repoint): the
+  materialization and old-object cleanup loops check the cancellation token between
+  items/objects, the post-tombstone local config commit still finishes, and each interrupted
+  state is asserted recoverable. Local rustfs 1.0.1 run on 2026-12-28: 16 passed / 0 failed.
 
-Remaining: the rustfs failure-injection smoke (the frontend flow has shipped — see
-["After the decisions"](#after-the-decisions)).
+Remaining: none for V2-1 (the frontend flow has shipped — see
+["After the decisions"](#after-the-decisions)). V2-3 remains open.
 
 User-visible goal: replace the sync password (or toggle the encryption mode) of an already
 initialized scope without losing remote history or stranding other devices.
@@ -202,26 +203,26 @@ with `MemoryStore` and real-server smokes); step 3 is done (2026-10-15,
 `SyncPanel` rotation section — destructive `<dialog>` confirm with a new-password field,
 progress/cancel through the shared Sync-kind operation monitor, config re-read on success,
 `rotateSyncNamespace` service wrapper, bilingual keys; type check and the frontend suite pass).
-What remains for V2-1 is only the rustfs failure-injection smoke at every step boundary.
+V2-1 is complete: the five failure-injection smokes cover every step boundary listed below.
 
-Acceptance candidates (intended gates; no test exists yet):
+Acceptance coverage (all V2-1 gates now have tests):
 
-- rustfs smoke: two devices, rotate the scope, both converge on the new namespace, no mixed
-  ciphertext, old namespace deleted while the pointer survives at the prefix root;
+- rustfs smoke: the full rotation flow, the five cancellation boundaries, the stale-peer pointer
+  refusal, and the second-rotation refusal;
 - failure injection at every step boundary (cancel mid-materialize, mid-publish, after the
   pointer, mid-delete, mid-repoint) leaves a documented, recoverable state;
 - a stale peer that has not seen the pointer check refuses with the actionable message and
   writes nothing — in particular it must not recreate `namespace.json` from its cached
   binding;
-- a wrong or old password during rotation is a hard error before any local state is cleared;
-- the destructive step requires explicit user confirmation (frontend unit, after the engine).
+- wrong-key rejection is covered by the engine tests and the tombstone key-check path; the
+  destructive UI flow requires explicit user confirmation (frontend unit).
 
 ### V2-2. Real S3 CI matrix
 
-Status: wired and green. `.github/workflows/sync-s3.yml` runs 14 S3-dependent correctness
+Status: wired and green. `.github/workflows/sync-s3.yml` runs 19 S3-dependent correctness
 smokes on pushes and pull requests touching the sync paths (`src-tauri/src/sync/**`,
 `src-tauri/crates/clipboard-sync/**`, `src-tauri/src/commands/sync/**`,
-`src-tauri/src/storage/sync_run.rs`, and the workflow itself), weekly, and on dispatch: 11 in
+`src-tauri/src/storage/sync_run.rs`, and the workflow itself), weekly, and on dispatch: 16 in
 `sync::v1::s3_smoke` and three in `clipboard_sync::s3::tests`. Each invocation requires its
 exact current pass count, so renaming one of the intended tests cannot leave a smaller suite
 that still passes. A first attempt used a pinned MinIO docker container and never passed the
@@ -230,15 +231,16 @@ readiness probe; the job now provisions the pinned rustfs release the local
 starts it in the same step as the tests (no cross-step background-process assumptions, no
 docker daemon). Historical green runs include run 38382124322 (six smokes), run 38506261099
 (the encrypted binary-resource and rotation-pointer smokes, sha a4c30ed), and run 41416923866
-on sha 92304ab7 with the main CI green on the same tree. Only ubuntu runs (pinned
-linux-x86_64-musl asset).
+on sha 92304ab7 with the main CI green on the same tree. The `s3_smoke` count guard was
+updated from 11 to 16 on 2026-12-28; the next remote workflow run will confirm the expanded
+suite. Only ubuntu runs (pinned linux-x86_64-musl asset).
 
 Goal: the S3-dependent ignored tests run in CI so their behavior cannot rot between manual runs
 (retires part of the roadmap's Rust ignored-test debt item).
 
-S3-dependent ignored tests today (16):
+S3-dependent ignored tests today (21):
 
-- `sync::v1::s3_smoke::*` × 11 and `clipboard_sync::s3::tests` × 3 (14 correctness smokes in
+- `sync::v1::s3_smoke::*` × 16 and `clipboard_sync::s3::tests` × 3 (19 correctness smokes in
   the CI gate);
 - `sync::v1::scale_bench::s3_*` × 2 (also needs a release-mode runtime, so these stay opt-in).
 
@@ -272,12 +274,12 @@ and run it once" if full automation is not justified.
 
 1. V2-2 (CI matrix) first — independent of the protocol and unblocks real-server evidence for
    everything after it. **Done** (see V2-2).
-2. V2-1 engine level plus rustfs smoke. **The rotation flow and the peer pointer check are
-   done** (see "After the decisions"); the rustfs failure-injection smoke remains.
+2. V2-1 engine level plus rustfs smoke. **Done**, including the five failure-injection smokes
+   (see "After the decisions").
 3. V2-1 frontend: dedicated destructive flow with progress, cancellation and confirmation.
    **Done**.
-4. V2-3 as a scheduled evidence run.
+4. V2-3 as a scheduled evidence run. **Open** (tracked as S02 in `TODO.md`).
 
 Cross-references: `docs/SYNC_V1.md` and the roadmap's Rust ignored-test debt item (V2-2
-retires part of it). The remaining V2-1 rustfs failure-injection smoke and V2-3 evidence run
-are tracked in this document; `TODO.md` currently has no open sync-v2 item.
+retires part of it). The remaining V2-3 evidence run is tracked in this document and as S02 in
+`TODO.md`; V2-1 is closed.

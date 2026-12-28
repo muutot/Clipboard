@@ -178,6 +178,25 @@
 
 修复进度：已用真实主页面测试复现 materialization 返回无 resourcePath 时，点击可见另存为入口没有反馈；移除路径提前返回，统一进入记录 ID 绑定的能力预检。4 项相关测试通过（新增用例修复前失败、修复后通过），类型检查 0 错误、1 项既有测试夹具警告。子项 1 已由 F06 原生验证覆盖：托管文件保存对话框、外部引用「暂不支持另存为」与缺失源「源文件已丢失或不可用」提示均已实测（2026-11-11）。2026-12-28 源码复核确认单条粘贴恢复失败原因被统一吞为 `pasteRestoreFailedCopied`，且 `capabilities.quickPaste` 未在设置面板使用；已补平台阻塞原因映射（辅助功能权限、Wayland/不支持桌面）、无目标时按 `quickPaste` 能力区分降级提示、批量粘贴无目标时不支持原因提示，并在 Keyboard 设置面板显示 `quickPasteUnsupported` 说明。相关 50 项前端测试通过（clipboard-paste、bulk-paste、KeyboardSettingsPanel、locales）。平台粘贴降级原生验收仍待 V01，跨窗口/键盘/英文提示复核未完成，父项不勾选。
 
+## P1：同步 v2 收口
+
+### S01 — V2-1 命名空间轮换 failure-injection 实机烟测（已完成）
+
+- [x] 在 rustfs 上覆盖命名空间轮换的取消边界：mid-materialize、mid-publish、after pointer、mid-delete、mid-repoint。
+  - [x] 让 materialize 与旧对象删除循环响应 `CancellationToken`（`commands/sync/mod.rs`），取消后不发布半成品命名空间、不无界删除旧对象。
+  - [x] 在 `sync/v1/s3_smoke.rs` 新增 `CancelAfterDownload`、`CancelAfterDelete`、可清理新前缀的 `RotationFixture` 与 5 项 failure-injection smoke，断言旧命名空间/墓碑/本地配置提交顺序与可重试状态。
+  - [x] 将 `.github/workflows/sync-s3.yml` 的精确计数守卫从 11 更新为 16，并同步 `docs/SYNC_V2.md`、`docs/SYNC_V1.md` 与后端参考。
+
+完成证据（2026-12-28）：`scripts/sync-s3-test.ps1` 本地 rustfs 1.0.1 上 `sync::v1::s3_smoke` 16 passed / 0 failed（79.06 s）；`commands::sync::` 24 passed。CI 计数守卫已更新为 16，远端 workflow 需下次推送后确认。V2-2（真实 S3 CI matrix）此前已完成。
+
+### S02 — V2-3 WAN 中断与原生退出时序证据（待执行）
+
+- [ ] 在带延迟/丢包的远端端点运行现有 smoke 与取消套件，并测量活动传输中的原生退出时序，把结果记录到 `docs/SYNC_V1.md`。
+  - [ ] 记录测试环境、注入方式、耗时与失败恢复结果；若无法自动化，记录可复现的手工步骤并至少执行一次。
+  - [ ] 区分确定性 publication-boundary 取消与真实 WAN 中断/进程退出，不把前者当作后者证据。
+
+定位：`docs/SYNC_V2.md` V2-3、`docs/SYNC_V1.md` Cooperative cancellation、`scripts/sync-s3-test.ps1`。需要真实延迟/丢包链路与原生进程退出测量，不能以本地 rustfs 确定性取消测试替代。
+
 ## P2：审计验证缺口与依赖维护
 
 ### V01 — 原生与跨平台证据补齐

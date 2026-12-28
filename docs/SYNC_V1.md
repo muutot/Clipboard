@@ -508,9 +508,11 @@ exit timing remain separate integration checks.
 
 The opt-in real-S3 smoke additionally cancels after successful snapshot and segment PUTs:
 the head remains unchanged, pending local entries survive, and retry converges two devices
-without duplicate records. All four smoke cases passed on local rustfs on 2026-10-09.
-This deterministic publication-boundary test is separate from cancellation of an in-flight
-WAN transfer or measurement of native process exit.
+without duplicate records. It also injects cancellation at each namespace-rotation boundary
+(mid-materialize, mid-publish, after the pointer, mid-delete, mid-repoint) and checks the
+documented recoverable state. The full real-S3 smoke suite (16 cases as of 2026-12-28)
+passed on local rustfs. These deterministic boundary tests are separate from cancellation of
+an in-flight WAN transfer or measurement of native process exit.
 
 ### Real S3 benchmark commands
 
@@ -521,10 +523,10 @@ signing, path-style addressing, conditional writes, ETag quoting, and ListObject
 tokens. Two harnesses exist, both `#[ignore]`d and both skipping cleanly when
 `CLIPBOARD_S3_TEST_ENDPOINT` is unset:
 
-| Target                        | Runtime | Scope                                                                                                                                                                                                |
-| ----------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sync::v1::s3_smoke`          | ~10 s   | Correctness smoke: two-device convergence, idle steady-state transfer counts, conditional-write/ETag contract, and the in-memory segment-read budget. Run this after any transport or engine change. |
-| `sync::v1::scale_bench::s3_*` | ~60 s+  | The 1001-segment pagination and three-device scale benchmarks. Needs the optimized profile to reproduce the documented numbers.                                                                      |
+| Target                        | Runtime                      | Scope                                                                                                                                                                                                                                                                 |
+| ----------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sync::v1::s3_smoke`          | ~10 s CI / ~80 s local debug | Correctness smoke: two-device convergence, idle steady-state transfer counts, conditional-write/ETag contract, namespace rotation and its cancellation boundaries, GC sidecars, and the in-memory segment-read budget. Run this after any transport or engine change. |
+| `sync::v1::scale_bench::s3_*` | ~60 s+                       | The 1001-segment pagination and three-device scale benchmarks. Needs the optimized profile to reproduce the documented numbers.                                                                                                                                       |
 
 On Windows, `scripts/sync-s3-test.ps1` provisions a pinned rustfs release, verifies its published
 SHA-256, starts it on a loopback port, exports the variables below, runs the tests, and stops it.

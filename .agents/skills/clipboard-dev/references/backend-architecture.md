@@ -383,7 +383,10 @@ image resource must upload as multi-chunk ciphertext, defer its body during an o
 and materialize byte-identical on the peer, a rotation tombstone at the prefix root must
 make a stale peer refuse, the full rotation flow (materialize-all → publish at the new
 prefix → tombstone → delete the old namespace → byte-identical body) must hold over the wire
-(`real_s3_namespace_rotation_moves_state_and_tombstones`), the opt-in GC modes must publish
+(`real_s3_namespace_rotation_moves_state_and_tombstones`), and five failure-injection smokes
+cover cancellation mid-materialize (`CancelAfterDownload`), mid-publish (`CancelAfterPut`),
+after the pointer, mid-delete (`CancelAfterDelete`), and mid-repoint (transient local commit
+failure then cancellation). The opt-in GC modes must publish
 and prune checkpoint sidecars, fall back to pack decoding, and retain fresh orphans through
 the server-`LastModified` grace window (`real_s3_resource_gc_reads_sidecars_and_retains_fresh_resources`),
 the typed connection probe must answer success / 403 wrong-secret / 404 missing-bucket
@@ -418,6 +421,10 @@ finish despite late cancellation. That durable marker makes the old prefix refus
 all future sync runs, so returning cancellation before saving the new prefix would
 strand the device. Cancellation resumes before old-object deletion; persistent
 local save failure still reports the new prefix and manual recovery guidance.
+Materialization checks the token between scope items and resource references
+(`materialize_scope_resources_cancellable` / `materialize_item_resources_cancellable`), and
+the old-object cleanup loop checks it before each delete, so cancellation stops bounded work
+without publishing a partial namespace or deleting an unbounded number of objects.
 
 The registered rotation runs through `run_rotation_operation`: scope all work to
 the background operation's child token and pass that same token to the engine and
