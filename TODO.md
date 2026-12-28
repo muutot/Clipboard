@@ -205,11 +205,13 @@
 
 保护脱离设备的备份文件；不承诺本地 SQLite/Tantivy/资源目录静态加密。格式与集成契约见 [ENCRYPTED_BACKUP_DESIGN.md](docs/ENCRYPTED_BACKUP_DESIGN.md)。
 
-- [ ] 交付显式加密的 `.clipbackup` 导出、预览与恢复，并保留旧版未加密 ZIP。
+- [x] 交付显式加密的 `.clipbackup` 导出、预览与恢复，并保留旧版未加密 ZIP。
   - [x] 冻结并实现有界 CLIPENC2 编解码器与格式测试。
   - [x] 实现直接流式密文导出、密文 scratch 校验/两遍恢复、格式探测、可选 password IPC 与过期 scratch 保守回收。
   - [x] 接入前端服务、BackupPanel 密码/确认/校验流程、中英文文案与设置搜索关键字。
-  - [ ] Windows 原生验证恢复/UI（隔离 profile），并检查 scratch 与日志无合成秘密正文；macOS/Linux 保持未验证记录。
+  - [x] Windows 原生验证恢复/UI（隔离 profile），并检查 scratch 与日志无合成秘密正文；macOS/Linux 保持未验证记录。
+
+完成证据（2026-12-28）：Windows 11 Pro、嵌入式 debug 构建（`npx tauri build --debug --no-bundle`）和两个隔离 profile。源 profile 经真实 BackupPanel 创建 1,888 字节 `CLIPENC2` 备份；密文 ASCII 扫描、应用日志均不含口令或合成文本/文件秘密。空 profile 预览时错误口令显示本地化“口令错误或备份损坏”并清空口令且不显示恢复按钮，正确口令显示 3 条记录 / 2 资源 / 111 B，修改口令后预览与恢复按钮清空；恢复结果为 `3 imported, 0 skipped`，主窗口显示 `Records: 3`。恢复后的 SQLite 保留 3 行，文本一致、图片字节与原 PNG 相同、文件字节一致，文件的 `metadata_json`/`text_content` 路径重映射到新 `backup-<uuid>-N` 资源；验证/恢复期间 scratch 仅含 `.clipboard-backup-scratch`（28 字节）与密文 `backup.cipher`（1,888 字节）且无合成秘密，操作后零 scratch、零 `.clipboard-restore-*.tmp` / `.clipboard-export-*.tmp`，日志无秘密。后端/前端测试覆盖旧 ZIP 兼容、篡改、截断、追加、取消与目的地保护；旧版 ZIP 未在本次原生运行中重复创建，macOS/Linux 未验证。证据副本保存在本地被忽略的 `.tools/encnative-evidence/`，过程见 `docs/NATIVE_VERIFICATION.md` Item 7。
 
 ## P2：审计验证缺口与依赖维护
 

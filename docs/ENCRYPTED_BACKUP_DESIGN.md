@@ -1,6 +1,6 @@
 # 加密可携备份设计
 
-状态：CLIPENC2 编解码器、加密流式导出、密文 scratch 预览/恢复、格式探测与 Tauri 命令已实现并有临时数据库/文件测试；前端服务与 BackupPanel 已接入并有 jsdom 组件/生命周期测试。Windows 原生 UI 验证与 scratch/日志检查尚未完成。本文件不能作为功能已可用的证据。
+状态（2026-12-28）：CLIPENC2 编解码器、加密流式导出、密文 scratch 预览/恢复、格式探测与 Tauri 命令已实现并有临时数据库/文件测试；前端服务与 BackupPanel 已接入并有 jsdom 组件/生命周期测试；Windows 原生 UI、scratch 与日志检查已完成，过程见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 保持未验证记录。
 
 ## 保护范围
 
@@ -64,7 +64,7 @@
 1. 独立有界分块编解码器：认证头部/顺序/长度/终止，密钥清除与取消测试。（已完成：`export/backup/codec.rs` 单元测试覆盖头部与随机化、空流、块边界、记录/资源帧、错误口令、篡改、截断、追加、乱序、重复、漏结束/最终帧、非法类型/ID/计数、超量长度、编码器限制与写入失败毒化。）
 2. 直接流式打包和密文 scratch 恢复：复用现有 metadata 与资源授权契约，禁止新增明文 archive/records spool。（已完成：`export/backup/encrypted.rs` 与 `export::backup` 分发、`inspect_resource_backup` 及可选口令命令；临时数据库/文件测试覆盖正确/错误口令、篡改、截断、追加、空备份、块边界、语义计数/引用校验、取消、目的地保护与失败回滚。启动时按所有权标记回收过期 scratch。）
 3. IPC、服务、双语密码/确认流程：预览指纹和操作生命周期保持一致。（已完成：`storage.ts` 的 `inspectResourceBackup` 与可选 password 参数、BackupPanel 格式选择/创建密码确认/加密文件校验/错误口令本地化/改口令清空预览/结束与卸载清理；`BackupPanel.test.ts` 与 `BackupPanel.lifecycle.test.ts` 覆盖创建校验、旧版 ZIP、加密校验与恢复、错误口令、改口令清空预览及销毁后延迟结果。）
-4. 真实临时数据库/文件测试：旧 ZIP 兼容、正确/错误口令、逐字段篡改、截断、追加、空备份、块边界、过量长度、取消、目的地保护和已有数据保护。（后端临时数据库/文件测试与前端 jsdom 组件/生命周期测试已完成；Windows 原生交互测试待接入。）
-5. Windows 原生恢复和 UI 检查；macOS/Linux 仅在匹配环境验收。检查 scratch 及日志中不存在合成秘密正文。
+4. 真实临时数据库/文件测试：旧 ZIP 兼容、正确/错误口令、逐字段篡改、截断、追加、空备份、块边界、过量长度、取消、目的地保护和已有数据保护。（后端临时数据库/文件测试与前端 jsdom 组件/生命周期测试已完成，覆盖旧 ZIP 兼容；Windows 原生交互测试见步骤 5。）
+5. Windows 原生恢复和 UI 检查；macOS/Linux 仅在匹配环境验收。检查 scratch 及日志中不存在合成秘密正文。（已完成：2026-12-28 在 Windows 11 Pro 用隔离 profile 与嵌入式 debug 构建验证加密备份创建、错误/正确口令校验、改口令清空预览、空 profile 恢复与数据库/资源/metadata 重映射；密文、scratch 与日志无合成秘密正文；详见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 未验证。）
 
-未完成以上验证前，不勾选 E01 实现、兼容、交互或父项。参数或备份格式变更必须同时更新本文件和固定格式测试。
+以上验收已完成；参数或备份格式变更必须同时更新本文件和固定格式测试。

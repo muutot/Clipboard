@@ -1,12 +1,12 @@
 # Native desktop verification
 
-`TODO.md` lists the native checks that CI cannot prove (F02/F06 and
-V01). F07's desktop evidence is recorded in Item 6, and F08 was dropped by the
-2026-11-17 decision. Every referenced item is a **runtime or visual evidence gap**, not a
-missing feature: the underlying capture, write, broadcast and shutdown paths
-exist and are covered by unit/contract tests, but the real OS clipboard, real
-second window and real window compositor are outside the scope of
-`npm run verify`.
+`TODO.md` lists the native checks that CI cannot prove (F02/F06, E01 and
+V01). F07's desktop evidence is recorded in Item 6, E01's encrypted-backup
+evidence in Item 7, and F08 was dropped by the 2026-11-17 decision. Every
+referenced item is a **runtime or visual evidence gap**, not a missing feature:
+the underlying capture, write, broadcast and shutdown paths exist and are
+covered by unit/contract tests, but the real OS clipboard, real second window
+and real window compositor are outside the scope of `npm run verify`.
 
 This document is the reproducible procedure. Record the observed result next to
 the matching checkbox in `TODO.md`; leave the box unchecked until it is actually
@@ -230,3 +230,49 @@ profile, real CSP, both `zh-CN` and `en` locales:
 4. Evidence (per-row screenshots, UIA dumps, recorder output) lives in the
    local git-ignored `code-auditor/result/` directory; this document records
    the procedure and observed outcome.
+
+## Item 7 — Encrypted portable backup (E01)
+
+Verified 2026-12-28 on Windows 11 Pro with
+`npx tauri build --debug --no-bundle` (embedded `frontendDist`) and two
+isolated profiles. The BackupPanel defaults to Encrypted (`.clipbackup`) and
+retains an explicit Legacy ZIP (unencrypted) option; format dispatch uses the
+file magic, not the extension. The encrypted path was exercised end to end
+with synthetic `text`, `image` and `file` records:
+
+1. Source profile: open Settings → Storage → Maintenance → Portable resource
+   backup, enter a synthetic passphrase twice and create the backup through
+   the native Save dialog. Result: a 1,888-byte file with the `CLIPENC2`
+   magic. An ASCII scan of the ciphertext found no passphrase, no synthetic
+   record text, no file secret and no PNG payload text.
+2. Preview in the source profile: the wrong passphrase produced the localized
+   "Wrong passphrase or damaged backup" error, cleared the restore field and
+   left no Restore button. The correct passphrase showed
+   `3 records (3 already present), 2 resources, 111 B. All checksums passed.`
+   Editing the restore passphrase cleared the preview and Restore button.
+3. Fresh empty profile: preview showed
+   `3 records (0 already present), 2 resources, 111 B. All checksums passed.`
+   During validation and restore, the only scratch directory was
+   `%TEMP%\clipboard-backup-<uuid>`, containing `.clipboard-backup-scratch`
+   (28 bytes) and `backup.cipher` (1,888 bytes); neither contained the
+   passphrase or synthetic secrets. Zero scratch directories remained after
+   each operation.
+4. Restore: `Import complete: 3 imported, 0 skipped`; the main window reported
+   `Records: 3`. The isolated SQLite database held the three rows: text
+   content matched exactly, image bytes equaled the source PNG, file bytes
+   matched the synthetic secret, and the file record's
+   `metadata_json`/`text_content` paths pointed to the new
+   `storage\image\backup-<uuid>-1.png` and `storage\files\backup-<uuid>-2.bin`
+   copies. No `.clipboard-restore-*.tmp` or `.clipboard-export-*.tmp`
+   remained, and neither profile's `clipboard.log` contained the passphrase or
+   synthetic secrets.
+5. UI check: screenshots of the validated preview and post-restore panel at
+   the settings window size (`776x649`, dark theme) showed no clipped controls;
+   the create passphrase fields were cleared after the operations.
+
+Legacy unencrypted ZIP retention is covered by the Rust backup tests and the
+BackupPanel jsdom/lifecycle tests; it was not re-created natively in this run.
+macOS/Linux remain unverified until run on a matching platform. Evidence
+copies (screenshots, the synthetic `CLIPENC2` archive, the database assertion
+script and a summary) were kept in the local git-ignored
+`.tools/encnative-evidence/` directory.
