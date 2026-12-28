@@ -106,14 +106,21 @@ node .agents/skills/version-release/scripts/release.mjs <version>
 
 The script does the following:
 
-| Step | What                                                                                       |
-| ---- | ------------------------------------------------------------------------------------------ |
-| 1    | Bump version in `package.json`, `package-lock.json`, `tauri.conf.json`, `Cargo.toml`       |
-| 2    | Generate `CHANGELOG.md` from commits since last tag                                        |
-| 3    | Check `RELEASE.md` — if stale, prints instructions and exits cleanly                       |
-| 4    | Commit version files + CHANGELOG.md + RELEASE.md                                           |
-| 5    | Create git tag `vx.x.x`                                                                    |
-| 6    | **Local-only: no remote push.** Print the `git push` commands for the user to run manually |
+| Step | What                                                                                                                                 |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 1    | Bump version in `package.json`, `package-lock.json`, `tauri.conf.json`, `Cargo.toml`, and sync the root version line in `Cargo.lock` |
+| 2    | Generate `CHANGELOG.md` from commits since last tag                                                                                  |
+| 3    | Check `RELEASE.md` — if stale, prints instructions and exits cleanly                                                                 |
+| 4    | Commit version files + CHANGELOG.md + RELEASE.md                                                                                     |
+| 5    | Create git tag `vx.x.x`                                                                                                              |
+| 6    | **Local-only: no remote push.** Print the `git push` commands for the user to run manually                                           |
+
+The script updates only the root package's `version` line in `src-tauri/Cargo.lock` and
+validates it with `cargo metadata --locked`; it also refuses to release if `Cargo.lock`
+changed beyond that line relative to `HEAD`. Never run `cargo generate-lockfile` during a
+release — the v1.8.7 release commit carried 445 lines of unrelated dependency drift from
+that command. Dependency updates belong in their own verified commit, and CI/release Cargo
+commands run with `--locked` so drift fails the gate.
 
 The script is **idempotent**: re-running with the same version skips already-done steps, and
 `changelog.mjs` replaces this version's existing `## <version> (` section instead of prepending a
@@ -267,6 +274,9 @@ The separate `.github/workflows/sync-gitcode.yml` workflow mirrors the published
 | `src-tauri/Cargo.toml`      | `version`  |
 
 All four are updated atomically by `.agents/skills/version-release/scripts/version.mjs`.
+`release.mjs` then syncs only the root package version line in `src-tauri/Cargo.lock`
+through `scripts/cargo-lock.mjs`; `node --test scripts/test-release-lock.mjs` covers the
+minimal-edit and drift-detection rules.
 
 ## Error recovery
 

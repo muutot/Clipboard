@@ -172,7 +172,7 @@ jobs:
             # piping through `tee` would race the guards below. Same flag
             # recipe as the local script: --ignored --nocapture
             # --test-threads=1.
-            cargo test --profile ci --manifest-path src-tauri/Cargo.toml \
+            cargo test --locked --profile ci --manifest-path src-tauri/Cargo.toml \
               --workspace -- --ignored --nocapture --test-threads=1 "$filter" \
               >"$log" 2>&1 || status=1
             cat "$log"

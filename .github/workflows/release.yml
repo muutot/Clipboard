@@ -269,7 +269,7 @@ jobs:
           # single writer that flips it live.
           releaseDraft: true
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
-          args: ${{ matrix.target != '' && format('--target {0}', matrix.target) || '' }}
+          args: ${{ matrix.target != '' && format('--target {0} -- --locked', matrix.target) || '-- --locked' }}
 
       # Authenticode-sign the NSIS installer through SignPath Foundation (free
       # code signing for open source). Gated on SIGNPATH_API_TOKEN so the flow

@@ -4,6 +4,11 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 
+import {
+  cargoLockRootVersion,
+  normalizeCargoLockRootVersion,
+} from "../.agents/skills/version-release/scripts/cargo-lock.mjs";
+
 const resolving = process.argv.includes("--resolve");
 const git = (...args) =>
   execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -64,6 +69,40 @@ try {
   }
 } catch {
   failures.push("could not parse release version files");
+}
+
+// The release may bump only the root package version in Cargo.lock; dependency
+// drift belongs in its own verified commit, not in the tagged release tree.
+try {
+  const cargoManifest = readVersionFile("src-tauri/Cargo.toml");
+  const cargoName = cargoManifest.match(/^name\s*=\s*"([^"]+)"/m)?.[1];
+  const cargoLock = readVersionFile("src-tauri/Cargo.lock");
+  if (!cargoName) {
+    failures.push("src-tauri/Cargo.toml: package name not found");
+  } else {
+    const lockVersion = cargoLockRootVersion(cargoLock, cargoName);
+    if (lockVersion !== version) {
+      failures.push(
+        `src-tauri/Cargo.lock: root package version ${lockVersion ?? "missing"} does not match ${tag}`,
+      );
+    }
+    const parent = git("rev-list", "--parents", "-n", "1", sha).split(" ")[1];
+    if (parent) {
+      try {
+        const parentLock = git("show", `${parent}:src-tauri/Cargo.lock`);
+        if (
+          normalizeCargoLockRootVersion(parentLock.trim(), cargoName) !==
+          normalizeCargoLockRootVersion(cargoLock.trim(), cargoName)
+        ) {
+          failures.push("src-tauri/Cargo.lock changed beyond the root package version");
+        }
+      } catch {
+        // Parent has no Cargo.lock (initial release); nothing to compare.
+      }
+    }
+  }
+} catch {
+  failures.push("could not parse src-tauri/Cargo.lock");
 }
 
 // Dispatch and push must satisfy the same release-commit rules.

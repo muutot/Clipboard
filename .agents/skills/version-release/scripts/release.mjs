@@ -22,11 +22,12 @@
  */
 
 import { execSync } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { argv, exit } from "node:process";
 
 import { resolveBranchRefs } from "./branch-ref.mjs";
+import { normalizeCargoLockRootVersion, replaceCargoLockRootVersion } from "./cargo-lock.mjs";
 
 const ROOT = execSync("git rev-parse --show-toplevel", { encoding: "utf-8" }).trim();
 const RELEASE_PATH = resolve(ROOT, "RELEASE.md");
@@ -52,6 +53,52 @@ function run(cmd, opts = {}) {
 
 function getVersion() {
   return JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8")).version;
+}
+
+function cargoPackageName() {
+  const manifest = readFileSync(resolve(ROOT, "src-tauri/Cargo.toml"), "utf-8");
+  const match = manifest.match(/^name = "([^"]+)"/m);
+  if (!match) throw new Error("Cargo.toml package name not found");
+  return match[1];
+}
+
+/**
+ * Sync only the root package's version line in Cargo.lock. Running
+ * `cargo generate-lockfile` here rewrites unrelated dependency versions (the
+ * v1.8.7 release commit carried 445 lines of such drift), so the lockfile is
+ * edited in place and validated by `cargo metadata --locked` below.
+ */
+function syncCargoLockRootVersion(version) {
+  const lockPath = resolve(ROOT, "src-tauri/Cargo.lock");
+  const lock = readFileSync(lockPath, "utf-8");
+  const updated = replaceCargoLockRootVersion(lock, cargoPackageName(), version);
+  if (updated !== lock) writeFileSync(lockPath, updated, "utf-8");
+}
+
+/** Refuse a release when Cargo.lock changed beyond the root version line. */
+function verifyCargoLockOnlyVersionChanged() {
+  const lockPath = resolve(ROOT, "src-tauri/Cargo.lock");
+  let headLock;
+  try {
+    headLock = execSync("git show HEAD:src-tauri/Cargo.lock", {
+      cwd: ROOT,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    return;
+  }
+  const packageName = cargoPackageName();
+  if (
+    normalizeCargoLockRootVersion(headLock.trim(), packageName) !==
+    normalizeCargoLockRootVersion(readFileSync(lockPath, "utf-8").trim(), packageName)
+  ) {
+    console.error(
+      "\n  ERROR: src-tauri/Cargo.lock changed beyond the root package version.\n" +
+        "  Commit dependency lockfile updates separately before releasing.",
+    );
+    exit(1);
+  }
 }
 
 function checkReleaseMd(ver) {
@@ -308,14 +355,19 @@ if (currentVersion !== versionArg) {
   run(`node .agents/skills/version-release/scripts/version.mjs ${versionArg}`);
   currentVersion = getVersion();
   tagVersion = `v${currentVersion}`;
-  run("cargo generate-lockfile --manifest-path src-tauri/Cargo.toml", { silent: true });
   console.log(`  ✓ ${currentVersion}`);
 } else {
   console.log(`  ✓ Already at ${currentVersion}`);
 }
+syncCargoLockRootVersion(currentVersion);
+verifyCargoLockOnlyVersionChanged();
+run("cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1", {
+  silent: true,
+});
+console.log("  ✓ Cargo.lock root version synced and locked");
 
 // Step 1b: Rust crate ↔ npm package minor sync.
-// `cargo generate-lockfile` can move the Rust-side tauri crates to a newer
+// A dependency lockfile update can move the Rust-side tauri crates to a newer
 // minor while the npm-side @tauri-apps packages stay behind; the tauri CLI's
 // consistency check then aborts every release build after the tag is pushed
 // (this is exactly how the v1.7.2 release lost all three build jobs). Fail

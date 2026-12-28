@@ -29,15 +29,26 @@ function fixture(t) {
       { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     ).trim();
   git("init", "-q");
+  mkdirSync(join(root, "src-tauri"));
   writeFileSync(join(root, "app.txt"), "original code\n");
+  writeFileSync(
+    join(root, "src-tauri/Cargo.lock"),
+    'version = 4\n\n[[package]]\nname = "ab_glyph"\nversion = "0.2.32"\n\n[[package]]\nname = "clipboard-desktop"\nversion = "1.2.2"\n',
+  );
   git("add", ".");
   git("commit", "-qm", "initial fixture");
-  mkdirSync(join(root, "src-tauri"));
   for (const path of ["package.json", "package-lock.json", "src-tauri/tauri.conf.json"]) {
     writeFileSync(join(root, path), '{"version":"1.2.3"}\n');
   }
-  writeFileSync(join(root, "src-tauri/Cargo.toml"), '[package]\nversion = "1.2.3"\n');
-  for (const path of ["src-tauri/Cargo.lock", "CHANGELOG.md", "RELEASE.md"]) {
+  writeFileSync(
+    join(root, "src-tauri/Cargo.toml"),
+    '[package]\nname = "clipboard-desktop"\nversion = "1.2.3"\n',
+  );
+  writeFileSync(
+    join(root, "src-tauri/Cargo.lock"),
+    'version = 4\n\n[[package]]\nname = "ab_glyph"\nversion = "0.2.32"\n\n[[package]]\nname = "clipboard-desktop"\nversion = "1.2.3"\n',
+  );
+  for (const path of ["CHANGELOG.md", "RELEASE.md"]) {
     writeFileSync(join(root, path), "release fixture\n");
   }
   git("add", ".");
@@ -72,6 +83,21 @@ test("dispatch rejects newer same-version code instead of publishing it under an
   git("commit", "-qm", "unreleased fix");
   const result = run();
   assert.notEqual(result.status, 0, result.stdout + result.stderr);
+});
+
+test("release validation rejects Cargo.lock dependency drift", (t) => {
+  const { root, git, run } = fixture(t);
+  const lockPath = join(root, "src-tauri/Cargo.lock");
+  writeFileSync(
+    lockPath,
+    readFileSync(lockPath, "utf8") + '\n[[package]]\nname = "drifted-crate"\nversion = "0.1.0"\n',
+  );
+  git("add", "src-tauri/Cargo.lock");
+  git("commit", "--amend", "--no-edit");
+  git("tag", "-f", "v1.2.3");
+  const result = run();
+  assert.notEqual(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /Cargo\.lock changed beyond the root package version/);
 });
 
 test("dispatch accepts both input prefixes and resolves the tag tree from a newer branch", (t) => {

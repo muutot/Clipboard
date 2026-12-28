@@ -50,7 +50,7 @@ jobs:
 
       - run: npm run test
 
-      - run: node --test scripts/test-release-identity.mjs
+      - run: node --test scripts/test-release-identity.mjs scripts/test-release-lock.mjs
 
       - run: npm run check
 
@@ -142,7 +142,7 @@ jobs:
           # killed run (OOM, full disk) leaves no error line, so the exit code
           # and disk headroom are recorded next to the log.
           code=0
-          cargo clippy --profile ci --manifest-path src-tauri/Cargo.toml \
+          cargo clippy --locked --profile ci --manifest-path src-tauri/Cargo.toml \
             --workspace --all-targets -- -D warnings 2>&1 |
             tee "$RUNNER_TEMP/clippy.log" || code=$?
           {
@@ -171,7 +171,7 @@ jobs:
           # macOS job runs tests that never compile elsewhere) must be
           # visible through the statuses API.
           code=0
-          cargo nextest run --cargo-profile ci --manifest-path src-tauri/Cargo.toml \
+          cargo nextest run --locked --cargo-profile ci --manifest-path src-tauri/Cargo.toml \
             --workspace 2>&1 |
             tee "$RUNNER_TEMP/test.log" || code=$?
           {

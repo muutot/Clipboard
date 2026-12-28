@@ -56,10 +56,10 @@ if (-not $SkipRust) {
         cargo fmt --manifest-path "$rustDir\Cargo.toml" --all -- --check
     }
     Step "Rust: cargo clippy" {
-        cargo clippy -j 1 --manifest-path "$rustDir\Cargo.toml" --workspace --all-targets -- -D warnings
+        cargo clippy --locked -j 1 --manifest-path "$rustDir\Cargo.toml" --workspace --all-targets -- -D warnings
     }
     Step "Rust: cargo test" {
-        cargo test -j 1 --manifest-path "$rustDir\Cargo.toml" --workspace
+        cargo test --locked -j 1 --manifest-path "$rustDir\Cargo.toml" --workspace
     }
 }
 
