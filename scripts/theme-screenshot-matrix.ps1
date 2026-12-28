@@ -103,7 +103,7 @@ rows = [
     ("seed-1", "text", "Release checklist", "Release checklist\n- verify the native clipboard\n- capture the theme matrix", "https://example.com/release", "text-hash-1", "Explorer", 92, 0),
     ("seed-2", "link", "example.com/docs", "https://example.com/docs", None, "link-hash-2", "Edge", 26, 0),
     ("seed-3", "text", "API token rotation notes", "API token rotation notes\nrotate the namespace, then re-sync", None, "text-hash-3", "Code", 64, 1),
-    ("seed-4", "text", "Unicode and quoting sample", "Unicode sample: 你好，世界 — “quoted” and emoji-free", None, "text-hash-4", "Notepad", 58, 0),
+    ("seed-4", "text", "Unicode and quoting sample", "Unicode sample: \u4f60\u597d\uff0c\u4e16\u754c \u2014 \u201cquoted\u201d and emoji-free", None, "text-hash-4", "Notepad", 58, 0),
     ("seed-5", "text", "Long single line", "single line " * 40, None, "text-hash-5", "Terminal", 480, 0),
 ]
 for index, (item_id, kind, title, text, html, content_hash, source, size, favorite) in enumerate(rows):
