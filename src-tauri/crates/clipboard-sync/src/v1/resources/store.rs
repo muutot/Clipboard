@@ -63,14 +63,12 @@ pub fn ensure_resource_uploaded(
     let encrypted_upload = session_key
         .map(|key| encrypt_resource_to_temp(resource, key))
         .transpose()?;
-    let (upload_path, upload_sha256, upload_size) = encrypted_upload.as_ref().map_or_else(
-        || {
-            (
-                resource.source_path.as_path(),
-                resource.plaintext_sha256.as_str(),
-                resource.size_bytes,
-            )
-        },
+    let (upload_path, upload_sha256, upload_size) = encrypted_upload.as_ref().map_or(
+        (
+            resource.source_path.as_path(),
+            resource.plaintext_sha256.as_str(),
+            resource.size_bytes,
+        ),
         |upload| {
             (
                 upload.path.as_path(),
