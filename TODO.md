@@ -176,7 +176,7 @@
 
 证据定位：`src/routes/+page.svelte` 的 `saveItem`、`src-tauri/src/commands/files/clipboard.rs`、`src-tauri/src/platform/platform_info.rs`。预检已有实现，其原生验收归 F06；本项不重复列为新增功能。
 
-修复进度：已用真实主页面测试复现 materialization 返回无 resourcePath 时，点击可见另存为入口没有反馈；移除路径提前返回，统一进入记录 ID 绑定的能力预检。4 项相关测试通过（新增用例修复前失败、修复后通过），类型检查 0 错误、1 项既有测试夹具警告。子项 1 已由 F06 原生验证覆盖：托管文件保存对话框、外部引用「暂不支持另存为」与缺失源「源文件已丢失或不可用」提示均已实测（2026-11-11）。平台粘贴降级验收仍待 V01，跨窗口/键盘/英文提示复核未完成，父项不勾选。
+修复进度：已用真实主页面测试复现 materialization 返回无 resourcePath 时，点击可见另存为入口没有反馈；移除路径提前返回，统一进入记录 ID 绑定的能力预检。4 项相关测试通过（新增用例修复前失败、修复后通过），类型检查 0 错误、1 项既有测试夹具警告。子项 1 已由 F06 原生验证覆盖：托管文件保存对话框、外部引用「暂不支持另存为」与缺失源「源文件已丢失或不可用」提示均已实测（2026-11-11）。2026-12-28 源码复核确认单条粘贴恢复失败原因被统一吞为 `pasteRestoreFailedCopied`，且 `capabilities.quickPaste` 未在设置面板使用；已补平台阻塞原因映射（辅助功能权限、Wayland/不支持桌面）、无目标时按 `quickPaste` 能力区分降级提示、批量粘贴无目标时不支持原因提示，并在 Keyboard 设置面板显示 `quickPasteUnsupported` 说明。相关 50 项前端测试通过（clipboard-paste、bulk-paste、KeyboardSettingsPanel、locales）。平台粘贴降级原生验收仍待 V01，跨窗口/键盘/英文提示复核未完成，父项不勾选。
 
 ## P2：审计验证缺口与依赖维护
 

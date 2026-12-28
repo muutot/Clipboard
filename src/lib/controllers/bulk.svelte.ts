@@ -10,6 +10,7 @@ import {
 } from "#lib/utils/store/item-store.ts";
 import {
   hydrateClipboardItem,
+  isQuickPasteUnsupported,
   pasteBulkPayload,
   persistLastUsed,
   beginPasteBatch,
@@ -107,7 +108,11 @@ export function createBulkController(deps: BulkDependencies) {
       }
       batchToken = await beginPasteBatch();
       if (!batchToken) {
-        showToast(deps.translate("toast.pasteFailed"), "error");
+        const unsupported = await isQuickPasteUnsupported();
+        showToast(
+          deps.translate(unsupported ? "toast.pasteUnsupportedFailed" : "toast.pasteFailed"),
+          "error",
+        );
         return;
       }
       const outcome = await pasteBulkPayload(plan.payload, { batchToken });

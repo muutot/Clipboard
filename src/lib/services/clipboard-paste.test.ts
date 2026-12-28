@@ -61,6 +61,9 @@ function invokeMap(transformResult: string | null) {
     if (command === "transform_text") {
       return { input: item.textContent, operation: "cleanPaste", result: transformResult };
     }
+    if (command === "get_runtime_info") {
+      return { capabilities: { quickPaste: true } };
+    }
     return true;
   };
 }
@@ -147,6 +150,42 @@ describe("paste outcomes", () => {
       expect(bridge.toast).toHaveBeenCalledWith(t("toast.pasteRestoreFailedCopied"), "info");
     },
   );
+  it.each([
+    [
+      "Accessibility permission is required for quick paste",
+      "toast.pasteAccessibilityPermissionCopied",
+    ],
+    ["Wayland quick paste requires Sway or Hyprland and wtype", "toast.pasteUnsupportedCopied"],
+    ["quick paste is only implemented on Windows", "toast.pasteUnsupportedCopied"],
+  ])("explains known platform paste blockers (%s)", async (message, key) => {
+    bridge.cleaning = false;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "paste_to_previous_application") throw new Error(message);
+      return true;
+    });
+    expect(await pasteClipboardItem(item, "plain")).toBe("copied");
+    expect(bridge.toast).toHaveBeenCalledWith(t(key), "info");
+  });
+  it("reports unsupported quick paste when the backend has no target on that platform", async () => {
+    bridge.cleaning = false;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "get_runtime_info") return { capabilities: { quickPaste: false } };
+      if (command === "paste_to_previous_application") return false;
+      return true;
+    });
+    expect(await pasteClipboardItem(item, "plain")).toBe("copied");
+    expect(bridge.toast).toHaveBeenCalledWith(t("toast.pasteUnsupportedCopied"), "info");
+  });
+  it("keeps the mode copy toast when no target exists on a supported platform", async () => {
+    bridge.cleaning = false;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "get_runtime_info") return { capabilities: { quickPaste: true } };
+      if (command === "paste_to_previous_application") return false;
+      return true;
+    });
+    expect(await pasteClipboardItem(item, "plain")).toBe("copied");
+    expect(bridge.toast).toHaveBeenCalledWith(t("toast.plainCopySuccess"), "info");
+  });
   it("reports hydration failure as an explicit outcome", async () => {
     bridge.invoke.mockResolvedValue(null);
     expect(await pasteClipboardItem({ ...item, contentLoaded: false })).toBe("failed");

@@ -74,10 +74,18 @@ fallback. A successful OS write with unavailable target/browser preview is `copi
 a refused restore (no target) also reports the copy-success toast and `copied`;
 hydration or write errors are `failed`. When the OS write succeeded but restoring
 the previous application itself fails (focus/hide/injection error), the single-item
-path falls back to `copied` with the `pasteRestoreFailedCopied` info toast — the
+path falls back to `copied` with an info toast naming known platform blockers:
+Accessibility permission failures use `pasteAccessibilityPermissionCopied`, and
+Wayland/unsupported-backend errors use `pasteUnsupportedCopied`; other restore errors
+use `pasteRestoreFailedCopied`. If `paste_to_previous_application` returns `false`,
+`isQuickPasteUnsupported()` reads `RuntimeInfo.capabilities.quickPaste` so an
+unsupported desktop reports `pasteUnsupportedCopied` instead of pretending a target
+was merely missing; supported platforms keep the mode-specific copy toast. The
 content is already on the clipboard, so a failure toast would be false. The bulk
-merged path keeps `failed` for delivery errors because nothing was delivered. Existing single-row callers retain
-their toast behavior. Bulk paste is merged, not looped: `planBulkPaste`
+merged path keeps `failed` for delivery errors because nothing was delivered; when
+`beginPasteBatch` returns no target and quick paste is unsupported, the controller
+shows `pasteUnsupportedFailed` instead of the generic `pasteFailed`. Existing
+single-row callers retain their toast behavior. Bulk paste is merged, not looped: `planBulkPaste`
 (`utils/store/bulk-actions.ts`) joins the hydrated selection into ONE payload —
 plain text when no row carries HTML (rows separated by a single newline, the same
 separator and media-as-path-text rules as `planBulkCopy`), or one HTML payload

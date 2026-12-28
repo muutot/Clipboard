@@ -723,6 +723,8 @@ const zhTW: LocaleDefinition = {
     toggleFloatPanelDesc: "顯示或隱藏浮動視窗",
     globalShortcutUnsupported:
       "目前平台沒有系統層級快速鍵註冊能力，這兩項綁定僅在主視窗取得焦點時生效。設定照常儲存，在 Windows 上會立即生效。",
+    quickPasteUnsupported:
+      "目前桌面環境沒有可用的快速貼上後端，貼上操作會改為複製。Wayland 下需要 Sway 或 Hyprland 及 wtype。",
   },
   capture: {
     settings: "設定 / 擷取",
@@ -822,6 +824,10 @@ const zhTW: LocaleDefinition = {
     copySourceMissing: "此記錄對應的檔案已不在磁碟上",
     pasteFailed: "貼上失敗",
     pasteRestoreFailedCopied: "無法還原至原應用程式，已改為複製",
+    pasteAccessibilityPermissionCopied:
+      "快速貼上需要輔助使用權限，已改為複製。請在系統設定 → 隱私權與安全性 → 輔助使用中允許存取。",
+    pasteUnsupportedCopied: "目前桌面環境不支援快速貼上，已改為複製。",
+    pasteUnsupportedFailed: "目前桌面環境不支援快速貼上，未複製任何內容。",
     bulkCopySuccess: "已複製 {count} 個項目",
     bulkFavoriteSuccess: "已收藏 {count} 個項目",
     bulkUnfavoriteSuccess: "已取消收藏 {count} 個項目",

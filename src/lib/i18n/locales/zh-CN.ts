@@ -721,6 +721,8 @@ const zhCN: LocaleDefinition = {
     toggleFloatPanelDesc: "唤起或隐藏悬浮窗口",
     globalShortcutUnsupported:
       "当前平台没有系统级快捷键注册能力，这两项绑定仅在主窗口处于焦点时生效。配置照常保存，在 Windows 上会立即生效。",
+    quickPasteUnsupported:
+      "当前桌面环境没有可用的快速粘贴后端，粘贴操作会降级为复制。Wayland 下需要 Sway 或 Hyprland 及 wtype。",
   },
   capture: {
     settings: "设置 / 采集",
@@ -820,6 +822,10 @@ const zhCN: LocaleDefinition = {
     copySourceMissing: "该记录对应的文件已不在磁盘上",
     pasteFailed: "粘贴失败",
     pasteRestoreFailedCopied: "恢复原应用失败，已回退为复制",
+    pasteAccessibilityPermissionCopied:
+      "快速粘贴需要辅助功能权限，已复制到剪贴板。请在系统设置 → 隐私与安全性 → 辅助功能中允许访问。",
+    pasteUnsupportedCopied: "当前桌面环境不支持快速粘贴，已复制到剪贴板。",
+    pasteUnsupportedFailed: "当前桌面环境不支持快速粘贴，未复制任何内容。",
     bulkCopySuccess: "已复制 {count} 项",
     bulkFavoriteSuccess: "已收藏 {count} 项",
     bulkUnfavoriteSuccess: "已取消收藏 {count} 项",

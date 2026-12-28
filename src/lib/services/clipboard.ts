@@ -1,6 +1,11 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { showToast } from "#lib/services/toast.ts";
-import { invokeTauri, invokeTauriRequired, isTauriRuntime } from "#lib/services/runtime.ts";
+import {
+  getRuntimeInfo,
+  invokeTauri,
+  invokeTauriRequired,
+  isTauriRuntime,
+} from "#lib/services/runtime.ts";
 import { logFrontendError, logFrontendMessage } from "#lib/services/log.ts";
 import { generalSettings } from "#lib/services/settings.ts";
 import { get } from "svelte/store";
@@ -769,6 +774,27 @@ async function cleanTextIfEnabled(text: string): Promise<string> {
   }
 }
 
+function pasteFailureToastKey(error: unknown): string {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (message.includes("accessibility permission")) {
+    return "toast.pasteAccessibilityPermissionCopied";
+  }
+  if (
+    message.includes("wayland quick paste requires") ||
+    message.includes("quick paste is only implemented on windows") ||
+    message.includes("quick paste is not supported")
+  ) {
+    return "toast.pasteUnsupportedCopied";
+  }
+  return "toast.pasteRestoreFailedCopied";
+}
+
+/** True only when the backend explicitly reports no working quick-paste backend. */
+export async function isQuickPasteUnsupported(): Promise<boolean> {
+  const runtime = await getRuntimeInfo();
+  return runtime?.capabilities?.quickPaste === false;
+}
+
 async function pasteToPreviousApp(
   item: ClipboardItem,
   keys: PasteMessageKeys,
@@ -819,14 +845,19 @@ async function pasteToPreviousApp(
       "paste_to_previous_application",
       hooks.batchToken ? { batchToken: hooks.batchToken } : undefined,
     );
+    if (!pasted && (await isQuickPasteUnsupported())) {
+      showToast(t("toast.pasteUnsupportedCopied"), "info");
+      return "copied";
+    }
     showToast(t(pasted ? resolvedKeys.paste : resolvedKeys.copy), pasted ? "success" : "info");
     return pasted ? "pasted" : "copied";
   } catch (error) {
     // The write already succeeded, so the content is sitting on the
     // clipboard; only restoring the previous application failed. Fall back
-    // to the copy outcome instead of reporting a total failure.
+    // to the copy outcome instead of reporting a total failure, while naming
+    // known platform blockers (Accessibility permission, unsupported desktop).
     console.error("Unable to restore the previous application and paste", error);
-    showToast(t("toast.pasteRestoreFailedCopied"), "info");
+    showToast(t(pasteFailureToastKey(error)), "info");
     return "copied";
   }
 }

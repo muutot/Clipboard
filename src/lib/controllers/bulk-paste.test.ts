@@ -102,6 +102,30 @@ it.each(["write-error", "target-error", "target-unavailable"])(
     ).toEqual(["a\nb"]);
   },
 );
+it("explains unsupported quick paste when no batch target exists", async () => {
+  bridge.invoke.mockImplementation(async (command: string) => {
+    if (command === "begin_paste_batch") return null;
+    if (command === "get_runtime_info") return { capabilities: { quickPaste: false } };
+    return true;
+  });
+  out.bulk!.selectedIds = new Set(["a", "b"]);
+  await out.bulk!.bulkPasteAll();
+  expect([...out.bulk!.selectedIds]).toEqual(["a", "b"]);
+  expect(bridge.toast).toHaveBeenCalledWith("toast.pasteUnsupportedFailed", "error");
+});
+
+it("keeps the generic paste failure when no target exists on a supported platform", async () => {
+  bridge.invoke.mockImplementation(async (command: string) => {
+    if (command === "begin_paste_batch") return null;
+    if (command === "get_runtime_info") return { capabilities: { quickPaste: true } };
+    return true;
+  });
+  out.bulk!.selectedIds = new Set(["a", "b"]);
+  await out.bulk!.bulkPasteAll();
+  expect([...out.bulk!.selectedIds]).toEqual(["a", "b"]);
+  expect(bridge.toast).toHaveBeenCalledWith("toast.pasteFailed", "error");
+});
+
 it("clears delivered rows and reports success with the real paste service", async () => {
   out.bulk!.selectedIds = new Set(["a", "b"]);
   await out.bulk!.bulkPasteAll();

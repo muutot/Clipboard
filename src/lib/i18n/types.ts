@@ -683,6 +683,7 @@ export interface LocaleDefinition {
     toggleFloatPanel: string;
     toggleFloatPanelDesc: string;
     globalShortcutUnsupported: string;
+    quickPasteUnsupported: string;
   };
   capture: {
     settings: string;
@@ -780,6 +781,9 @@ export interface LocaleDefinition {
     copySourceMissing: string;
     pasteFailed: string;
     pasteRestoreFailedCopied: string;
+    pasteAccessibilityPermissionCopied: string;
+    pasteUnsupportedCopied: string;
+    pasteUnsupportedFailed: string;
     bulkCopySuccess: string;
     bulkFavoriteSuccess: string;
     bulkUnfavoriteSuccess: string;

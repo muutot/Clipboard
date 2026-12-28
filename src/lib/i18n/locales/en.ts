@@ -755,6 +755,8 @@ const en: LocaleDefinition = {
     toggleFloatPanelDesc: "Show or hide the float panel",
     globalShortcutUnsupported:
       "This platform has no system-wide shortcut registration, so these two bindings only apply while the main window is focused. They are saved normally and take effect immediately on Windows.",
+    quickPasteUnsupported:
+      "Quick paste has no working backend on this desktop, so Paste falls back to copying. On Wayland it requires Sway or Hyprland with wtype.",
   },
   capture: {
     settings: "Settings / Capture",
@@ -859,6 +861,10 @@ const en: LocaleDefinition = {
     pasteFailed: "Paste failed",
     pasteRestoreFailedCopied:
       "Could not restore the previous application; the content was copied instead",
+    pasteAccessibilityPermissionCopied:
+      "Accessibility permission is required for quick paste; copied instead. Allow access in System Settings → Privacy & Security → Accessibility.",
+    pasteUnsupportedCopied: "Quick paste is not supported on this desktop; copied instead.",
+    pasteUnsupportedFailed: "Quick paste is not supported on this desktop; nothing was copied.",
     bulkCopySuccess: "Copied {count} items",
     bulkFavoriteSuccess: "Favorited {count} items",
     bulkUnfavoriteSuccess: "Unfavorited {count} items",

@@ -4,7 +4,12 @@ import Panel from "./KeyboardSettingsPanel.svelte";
 import { locale } from "#lib/i18n/index.ts";
 
 const bridge = vi.hoisted(() => ({ get: vi.fn(), configure: vi.fn(), reset: vi.fn() }));
+const runtimeBridge = vi.hoisted(() => ({ getRuntimeInfo: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("#lib/services/runtime.ts", () => ({
+  isTauriRuntime: () => true,
+  getRuntimeInfo: runtimeBridge.getRuntimeInfo,
+}));
 vi.mock("#lib/services/keyboard.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/services/keyboard.ts")>()),
   getKeyboardConfig: bridge.get,
@@ -26,7 +31,7 @@ async function settle() {
     flushSync();
   }
 }
-async function open(category: "switch" | "system" = "switch") {
+async function open(category: "item" | "switch" | "system" = "switch") {
   panel = mount(Panel, { target, props: { onclose() {}, showHeader: false, category } });
   await settle();
 }
@@ -46,6 +51,9 @@ beforeEach(() => {
     shortcuts: { switchFilter1: ["Alt+1"], switchFilter5: ["Alt+5"] },
   });
   bridge.configure.mockReset().mockRejectedValue(conflict);
+  runtimeBridge.getRuntimeInfo.mockReset().mockResolvedValue({
+    capabilities: { globalShortcut: true, quickPaste: true },
+  });
   vi.spyOn(console, "warn").mockImplementation(() => {});
   target = document.createElement("div");
   document.body.append(target);
@@ -136,4 +144,27 @@ it("queues a keyboard reset behind an in-flight binding mutation", async () => {
   finishConfigure(["Ctrl+F12"]);
   await settle();
   expect(bridge.reset).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  [
+    "zh-CN",
+    "当前桌面环境没有可用的快速粘贴后端，粘贴操作会降级为复制。Wayland 下需要 Sway 或 Hyprland 及 wtype。",
+  ],
+  [
+    "en",
+    "Quick paste has no working backend on this desktop, so Paste falls back to copying. On Wayland it requires Sway or Hyprland with wtype.",
+  ],
+] as const)("explains unsupported quick paste in %s", async (lang, expected) => {
+  locale.set(lang);
+  runtimeBridge.getRuntimeInfo.mockResolvedValue({
+    capabilities: { globalShortcut: true, quickPaste: false },
+  });
+  await open("item");
+  expect(target.querySelector(".settings-platform-note")?.textContent).toBe(expected);
+});
+
+it("omits the quick-paste note when the backend supports it", async () => {
+  await open("item");
+  expect(target.querySelector(".settings-platform-note")).toBeNull();
 });
