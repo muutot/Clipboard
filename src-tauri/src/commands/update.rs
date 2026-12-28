@@ -23,7 +23,7 @@ pub struct UpdateInfo {
     published_at: Option<String>,
 }
 
-/// Common fields shared by the GitHub and GitCode latest-release payloads.
+/// Common fields shared by the GitHub and GitCode release payloads.
 #[derive(Debug, Deserialize)]
 struct Release {
     tag_name: String,
@@ -35,6 +35,10 @@ struct Release {
     published_at: Option<String>,
     #[serde(default)]
     created_at: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
 }
 
 impl UpdateSource {
@@ -44,7 +48,11 @@ impl UpdateSource {
                 "https://api.github.com/repos/muutot/Clipboard/releases/latest".to_owned()
             }
             Self::Gitcode => {
-                "https://api.gitcode.com/api/v5/repos/m2u/Clipboard/releases/latest".to_owned()
+                // GitCode's /releases/latest endpoint can keep pointing at an
+                // older release after several mirrors are created close
+                // together. List releases newest-first and pick the highest
+                // stable tag locally instead.
+                "https://api.gitcode.com/api/v5/repos/m2u/Clipboard/releases?per_page=100&sort=created_at&direction=desc".to_owned()
             }
         }
     }
@@ -71,7 +79,7 @@ impl UpdateSource {
     }
 }
 
-async fn fetch_release(url: String) -> Result<Release, String> {
+async fn fetch_release_body(url: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .user_agent("clipboard-desktop")
         .timeout(std::time::Duration::from_secs(10))
@@ -108,8 +116,49 @@ async fn fetch_release(url: String) -> Result<Release, String> {
     }
     // Matches reqwest's text() decoding with the configured charset feature
     // disabled, retaining its UTF-8 replacement behavior within the budget.
-    let body = String::from_utf8_lossy(&bytes);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn fetch_release(url: String) -> Result<Release, String> {
+    let body = fetch_release_body(url).await?;
     serde_json::from_str(&body).map_err(|e| format!("parse release: {e}"))
+}
+
+async fn fetch_release_list(url: String) -> Result<Vec<Release>, String> {
+    let body = fetch_release_body(url).await?;
+    serde_json::from_str(&body).map_err(|e| format!("parse releases: {e}"))
+}
+
+fn select_latest_release(releases: Vec<Release>) -> Option<Release> {
+    let mut latest: Option<(semver::Version, Release)> = None;
+    for release in releases {
+        if release.prerelease || release.draft {
+            continue;
+        }
+        let Some(version) = parse_version(&release.tag_name) else {
+            continue;
+        };
+        if !version.pre.is_empty() {
+            continue;
+        }
+        let newer = latest
+            .as_ref()
+            .is_none_or(|(current, _)| version.cmp_precedence(current).is_gt());
+        if newer {
+            latest = Some((version, release));
+        }
+    }
+    latest.map(|(_, release)| release)
+}
+
+async fn fetch_latest_release(source: UpdateSource) -> Result<Release, String> {
+    match source {
+        UpdateSource::Github => fetch_release(source.latest_api_url()).await,
+        UpdateSource::Gitcode => {
+            let releases = fetch_release_list(source.latest_api_url()).await?;
+            select_latest_release(releases).ok_or_else(|| "no stable release found".to_owned())
+        }
+    }
 }
 
 #[tauri::command]
@@ -123,7 +172,7 @@ pub async fn check_for_update(
     if local_only {
         return Err("update check is disabled: local-only mode is on".to_owned());
     }
-    let release = fetch_release(source.latest_api_url()).await?;
+    let release = fetch_latest_release(source).await?;
 
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let latest_version = release.tag_name.trim_start_matches('v').to_owned();
@@ -368,6 +417,51 @@ mod tests {
                 Some("2026-11-02T00:00:00Z")
             );
         }
+    }
+
+    fn release_fixture(tag: &str) -> Release {
+        Release {
+            tag_name: tag.to_owned(),
+            name: Some(tag.to_owned()),
+            body: None,
+            html_url: None,
+            published_at: None,
+            created_at: None,
+            prerelease: false,
+            draft: false,
+        }
+    }
+
+    #[test]
+    fn gitcode_latest_uses_release_list_and_selects_highest_stable_tag() {
+        let url = UpdateSource::Gitcode.latest_api_url();
+        assert!(
+            url.ends_with("/releases?per_page=100&sort=created_at&direction=desc"),
+            "{url}"
+        );
+
+        let mut prerelease = release_fixture("v2.0.0-beta.1");
+        prerelease.prerelease = true;
+        let mut draft = release_fixture("v9.0.0");
+        draft.draft = true;
+        let releases = vec![
+            release_fixture("v1.8.3"),
+            release_fixture("v1.8.7"),
+            release_fixture("1.8.6"),
+            prerelease,
+            release_fixture("v2.0.0-rc.1"),
+            draft,
+            release_fixture("nightly"),
+            release_fixture("v1.8.7+build.1"),
+        ];
+        let latest = select_latest_release(releases).expect("stable latest release");
+        assert_eq!(latest.tag_name, "v1.8.7");
+    }
+
+    #[test]
+    fn select_latest_release_requires_a_stable_version() {
+        let releases = vec![release_fixture("v2.0.0-beta.1"), release_fixture("nightly")];
+        assert!(select_latest_release(releases).is_none());
     }
 
     #[test]
