@@ -465,6 +465,7 @@ fn persists_general_settings_as_one_configuration_group() {
     settings.window_opacity_affects_text = true;
     settings.search_index_sync_mode = "background".to_owned();
     settings.max_text_capture_bytes = 2_000_000;
+    settings.local_api_enabled = false;
 
     store.set_general_settings(settings.clone()).unwrap();
 
@@ -488,6 +489,7 @@ fn persists_general_settings_as_one_configuration_group() {
     assert_eq!(saved["general"]["searchHistoryEnabled"], true);
     assert_eq!(saved["general"]["showSettingsCloseButton"], false);
     assert_eq!(saved["general"]["searchIndexSyncMode"], "background");
+    assert_eq!(saved["general"]["localApiEnabled"], false);
     fs::remove_dir_all(project).unwrap();
 }
 
@@ -1154,6 +1156,47 @@ fn log_level_defaults_to_info_and_round_trips() {
     let reloaded = ConfigStore::load(&project).unwrap();
     assert_eq!(reloaded.log_level(), crate::logging::LogLevel::Debug);
 
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn local_api_enabled_defaults_to_true_and_round_trips() {
+    let project = temporary_test_directory("local-api-enabled");
+    let mut store = ConfigStore::load(&project).unwrap();
+
+    // Existing installs depend on the loopback API starting automatically, so
+    // both fresh and legacy configurations default to enabled.
+    assert!(store.local_api_enabled());
+
+    store.set_local_api_enabled(false).unwrap();
+    assert!(!store.local_api_enabled());
+    let reloaded = ConfigStore::load(&project).unwrap();
+    assert!(!reloaded.local_api_enabled());
+
+    let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(saved["general"]["localApiEnabled"], false);
+
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn existing_general_settings_default_local_api_to_enabled() {
+    let project = temporary_test_directory("local-api-default");
+    let config_directory = project.join("conf");
+    fs::create_dir_all(&config_directory).unwrap();
+    fs::write(
+        config_directory.join("conf.json"),
+        serde_json::to_vec_pretty(&json!({
+            "general": {
+                "language": "en"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let store = ConfigStore::load(&project).unwrap();
+    assert!(store.local_api_enabled());
     fs::remove_dir_all(project).unwrap();
 }
 

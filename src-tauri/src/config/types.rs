@@ -125,6 +125,10 @@ pub struct GeneralConfig {
     pub update_source: String,
     pub max_text_capture_bytes: u64,
     pub log_level: String,
+    /// Whether the loopback HTTP API starts with the app. Enabled by default
+    /// so existing scripts keep working; the settings panel can turn it off
+    /// and stop the running listener immediately.
+    pub local_api_enabled: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -174,6 +178,7 @@ impl Default for GeneralConfig {
             update_source: "gitcode".to_owned(),
             max_text_capture_bytes: 500_000,
             log_level: "info".to_owned(),
+            local_api_enabled: true,
             extra: BTreeMap::new(),
         }
     }

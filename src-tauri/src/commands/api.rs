@@ -1,8 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::cli::{CliArgs, CliCommand, LocalApiServer};
 use crate::commands::lock::lock_state;
@@ -11,6 +11,17 @@ use crate::state::{CaptureState, SelfTriggerState};
 use crate::storage::{Database, StoragePaths};
 
 const API_TOKEN_FILE_NAME: &str = "api.token";
+
+fn api_token_path(project_directory: &Path) -> PathBuf {
+    project_directory.join("conf").join(API_TOKEN_FILE_NAME)
+}
+
+fn generate_api_token() -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
 
 /// Loads the loopback API bearer token from `conf/api.token`, generating and
 /// persisting a fresh random token on first use so external scripts can read
@@ -24,7 +35,7 @@ const API_TOKEN_FILE_NAME: &str = "api.token";
 /// restrictive mode instead of narrowing it afterwards, and why a failed
 /// narrowing is logged rather than swallowed.
 fn load_or_create_api_token(project_directory: &Path) -> Result<String, String> {
-    let token_path = project_directory.join("conf").join(API_TOKEN_FILE_NAME);
+    let token_path = api_token_path(project_directory);
     if let Ok(existing) = std::fs::read_to_string(&token_path) {
         let token = existing.trim();
         if !token.is_empty() {
@@ -37,11 +48,7 @@ fn load_or_create_api_token(project_directory: &Path) -> Result<String, String> 
         }
     }
 
-    use rand::Rng;
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let token = hex::encode(bytes);
-
+    let token = generate_api_token();
     write_api_token(&token_path, &token)?;
     Ok(token)
 }
@@ -284,6 +291,15 @@ pub struct LocalApiStatus {
     port: u16,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalApiSettingsInfo {
+    enabled: bool,
+    running: bool,
+    port: u16,
+    token: String,
+}
+
 /// Async: CLI dispatch performs blocking SQLite work (and `export` can write
 /// large files), so it runs on the dedicated blocking pool instead of the
 /// main thread.
@@ -386,17 +402,17 @@ fn start_api_and_publish_port(
     })
 }
 
-pub(crate) fn start_local_api_with(
-    app: &tauri::AppHandle,
+#[allow(clippy::too_many_arguments)]
+fn configure_and_start_local_api(
     self_trigger: &SelfTriggerState,
-    api: &Mutex<LocalApiServer>,
+    api: &mut LocalApiServer,
     paths: &StoragePaths,
     config: &Mutex<ConfigStore>,
     capture: &CaptureState,
     port: Option<u16>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LocalApiStatus, String> {
     let database = Arc::new(Database::open(&paths.database).map_err(|error| error.to_string())?);
-    let mut api = lock_state(&api, "local API server lock is poisoned")?;
     if let Some(port) = port {
         api.set_port(port)?;
     }
@@ -412,12 +428,101 @@ pub(crate) fn start_local_api_with(
     // through the clipboard worker, so it needs the live capture policy
     // (pause state, sensitive patterns, size ceiling) to gate itself.
     api.set_capture_state(capture.clone());
-    let app = app.clone();
-    api.set_change_callback(Arc::new(move || {
-        crate::item_operations::invalidate_desktop(&app)
-    }));
+    api.set_change_callback(on_change);
     api.set_token(load_or_create_api_token(&paths.project)?);
-    start_api_and_publish_port(&mut api, database, &paths.project)
+    start_api_and_publish_port(api, database, &paths.project)
+}
+
+/// Applies one enabled/disabled transition to both the persisted flag and the
+/// live listener. The flag is saved before the listener changes so a failed
+/// start can roll the config back; a failed start must never leave the config
+/// claiming the API is enabled while no listener exists.
+fn transition_local_api_enabled(
+    api: &mut LocalApiServer,
+    config: &Mutex<ConfigStore>,
+    enabled: bool,
+    apply: impl FnOnce(&mut LocalApiServer) -> Result<LocalApiStatus, String>,
+) -> Result<LocalApiStatus, String> {
+    let previous_enabled =
+        lock_state(&config, "configuration lock is poisoned")?.local_api_enabled();
+    if previous_enabled != enabled {
+        lock_state(&config, "configuration lock is poisoned")?
+            .set_local_api_enabled(enabled)
+            .map_err(|error| error.to_string())?;
+    }
+    match apply(api) {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            if previous_enabled != enabled {
+                match config.lock() {
+                    Ok(mut store) => {
+                        if let Err(rollback_error) = store.set_local_api_enabled(previous_enabled) {
+                            crate::log_error!(
+                                "[api] failed to roll back localApiEnabled: {rollback_error}"
+                            );
+                        }
+                    }
+                    Err(_) => crate::log_error!(
+                        "[api] configuration lock poisoned while rolling back localApiEnabled"
+                    ),
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn local_api_settings_info_locked(
+    api: &mut LocalApiServer,
+    config: &Mutex<ConfigStore>,
+    paths: &StoragePaths,
+) -> Result<LocalApiSettingsInfo, String> {
+    // conf/api.token is the source of truth. Re-reading and re-asserting its
+    // restrictive permissions keeps the displayed/issued token aligned with a
+    // running listener even if the user or a restore replaced the file.
+    let token = load_or_create_api_token(&paths.project)?;
+    api.set_token(token.clone());
+    let enabled = lock_state(&config, "configuration lock is poisoned")?.local_api_enabled();
+    Ok(LocalApiSettingsInfo {
+        enabled,
+        running: api.is_running(),
+        port: api.port,
+        token,
+    })
+}
+
+fn reset_local_api_token_locked(
+    api: &mut LocalApiServer,
+    project_directory: &Path,
+) -> Result<String, String> {
+    let token = generate_api_token();
+    // Write before touching the live server: a failed write must leave both
+    // the file and the running listener on the previous credential.
+    write_api_token(&api_token_path(project_directory), &token)?;
+    api.set_token(token.clone());
+    Ok(token)
+}
+
+pub(crate) fn start_local_api_with(
+    app: &tauri::AppHandle,
+    self_trigger: &SelfTriggerState,
+    api: &Mutex<LocalApiServer>,
+    paths: &StoragePaths,
+    config: &Mutex<ConfigStore>,
+    capture: &CaptureState,
+    port: Option<u16>,
+) -> Result<LocalApiStatus, String> {
+    let mut api = lock_state(&api, "local API server lock is poisoned")?;
+    let app = app.clone();
+    configure_and_start_local_api(
+        self_trigger,
+        &mut api,
+        paths,
+        config,
+        capture,
+        port,
+        Arc::new(move || crate::item_operations::invalidate_desktop(&app)),
+    )
 }
 
 #[tauri::command]
@@ -463,11 +568,96 @@ pub fn get_local_api_status(
     })
 }
 
+#[tauri::command]
+pub fn get_local_api_settings(
+    api: tauri::State<'_, Mutex<LocalApiServer>>,
+    paths: tauri::State<'_, StoragePaths>,
+    config: tauri::State<'_, Mutex<ConfigStore>>,
+) -> Result<LocalApiSettingsInfo, String> {
+    let mut api = lock_state(&api, "local API server lock is poisoned")?;
+    local_api_settings_info_locked(&mut api, config.inner(), paths.inner())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_local_api_enabled(
+    app: tauri::AppHandle,
+    self_trigger: tauri::State<'_, SelfTriggerState>,
+    api: tauri::State<'_, Mutex<LocalApiServer>>,
+    paths: tauri::State<'_, StoragePaths>,
+    config: tauri::State<'_, Mutex<ConfigStore>>,
+    capture: tauri::State<'_, CaptureState>,
+    enabled: bool,
+) -> Result<LocalApiSettingsInfo, String> {
+    let mut api = lock_state(&api, "local API server lock is poisoned")?;
+    let app_for_callback = app.clone();
+    transition_local_api_enabled(&mut api, config.inner(), enabled, |api| {
+        if enabled {
+            if api.is_running() {
+                return Ok(LocalApiStatus {
+                    running: true,
+                    port: api.port,
+                });
+            }
+            configure_and_start_local_api(
+                self_trigger.inner(),
+                api,
+                paths.inner(),
+                config.inner(),
+                capture.inner(),
+                Some(0),
+                Arc::new(move || crate::item_operations::invalidate_desktop(&app_for_callback)),
+            )
+        } else {
+            api.stop()?;
+            Ok(LocalApiStatus {
+                running: false,
+                port: api.port,
+            })
+        }
+    })?;
+    let info = local_api_settings_info_locked(&mut api, config.inner(), paths.inner())?;
+    let saved = config
+        .lock()
+        .ok()
+        .map(|store| store.general_settings().clone());
+    if let Some(saved) = saved
+        && let Err(error) = app.emit("general-settings-changed", &saved)
+    {
+        crate::log_error!("[settings] failed to emit general-settings-changed: {error}");
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn reset_local_api_token(
+    api: tauri::State<'_, Mutex<LocalApiServer>>,
+    paths: tauri::State<'_, StoragePaths>,
+    config: tauri::State<'_, Mutex<ConfigStore>>,
+) -> Result<LocalApiSettingsInfo, String> {
+    let mut api = lock_state(&api, "local API server lock is poisoned")?;
+    let token = reset_local_api_token_locked(&mut api, &paths.project)?;
+    let enabled = lock_state(&config, "configuration lock is poisoned")?.local_api_enabled();
+    Ok(LocalApiSettingsInfo {
+        enabled,
+        running: api.is_running(),
+        port: api.port,
+        token,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{load_or_create_api_token, start_api_and_publish_port, write_api_token};
+    use super::{
+        LocalApiStatus, load_or_create_api_token, reset_local_api_token_locked,
+        start_api_and_publish_port, transition_local_api_enabled, write_api_token,
+    };
 
-    use std::path::PathBuf;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use crate::config::ConfigStore;
 
     #[test]
     fn api_start_publication_failure_stops_the_new_listener_and_allows_retry() {
@@ -562,6 +752,122 @@ mod tests {
         ));
         std::fs::create_dir_all(&project).unwrap();
         project
+    }
+
+    fn http_status(port: u16, token: &str) -> u16 {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            client,
+            "GET /items HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    fn start_fixture(
+        api: &mut crate::cli::LocalApiServer,
+        project: &Path,
+    ) -> Result<LocalApiStatus, String> {
+        api.set_token("fixture-token".into());
+        let database = Arc::new(crate::storage::Database::open_in_memory().unwrap());
+        start_api_and_publish_port(api, database, project)
+    }
+
+    #[test]
+    fn resetting_the_token_rotates_the_file_and_a_running_listener() {
+        let project = temp_project("reset-live");
+        let first = load_or_create_api_token(&project).unwrap();
+        let database = Arc::new(crate::storage::Database::open_in_memory().unwrap());
+        let mut api = crate::cli::LocalApiServer::new(0);
+        api.set_token(first.clone());
+        let status = start_api_and_publish_port(&mut api, database, &project).unwrap();
+
+        let second = reset_local_api_token_locked(&mut api, &project).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(second.len(), 64, "expected 32 random bytes as hex");
+        assert_eq!(
+            std::fs::read_to_string(project.join("conf/api.token")).unwrap(),
+            format!("{second}\n")
+        );
+        assert_eq!(http_status(status.port, &first), 401);
+        assert_eq!(http_status(status.port, &second), 200);
+        api.stop().unwrap();
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn failed_token_reset_keeps_the_previous_listener_credential() {
+        let project = temp_project("reset-failure");
+        let first = load_or_create_api_token(&project).unwrap();
+        let database = Arc::new(crate::storage::Database::open_in_memory().unwrap());
+        let mut api = crate::cli::LocalApiServer::new(0);
+        api.set_token(first.clone());
+        let status = start_api_and_publish_port(&mut api, database, &project).unwrap();
+        let token_path = project.join("conf/api.token");
+        std::fs::remove_file(&token_path).unwrap();
+        std::fs::create_dir(&token_path).unwrap();
+
+        assert!(reset_local_api_token_locked(&mut api, &project).is_err());
+        assert_eq!(http_status(status.port, &first), 200);
+        api.stop().unwrap();
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn enabling_persists_and_starts_then_disabling_stops_and_persists() {
+        let project = temp_project("transition");
+        let config = Mutex::new(ConfigStore::load(&project).unwrap());
+        config.lock().unwrap().set_local_api_enabled(false).unwrap();
+        let mut api = crate::cli::LocalApiServer::new(0);
+
+        transition_local_api_enabled(&mut api, &config, true, |api| start_fixture(api, &project))
+            .unwrap();
+        assert!(api.is_running());
+        assert!(config.lock().unwrap().local_api_enabled());
+        assert!(ConfigStore::load(&project).unwrap().local_api_enabled());
+
+        transition_local_api_enabled(&mut api, &config, false, |api| {
+            api.stop()?;
+            Ok(LocalApiStatus {
+                running: false,
+                port: api.port,
+            })
+        })
+        .unwrap();
+        assert!(!api.is_running());
+        assert!(!config.lock().unwrap().local_api_enabled());
+        assert!(!ConfigStore::load(&project).unwrap().local_api_enabled());
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn failed_enable_or_disable_transition_rolls_back_the_persisted_flag() {
+        let project = temp_project("transition-rollback");
+        let config = Mutex::new(ConfigStore::load(&project).unwrap());
+        config.lock().unwrap().set_local_api_enabled(false).unwrap();
+        let mut api = crate::cli::LocalApiServer::new(0);
+
+        let error =
+            transition_local_api_enabled(&mut api, &config, true, |_| Err("bind failed".into()))
+                .unwrap_err();
+        assert!(error.contains("bind failed"));
+        assert!(!config.lock().unwrap().local_api_enabled());
+        assert!(!ConfigStore::load(&project).unwrap().local_api_enabled());
+
+        config.lock().unwrap().set_local_api_enabled(true).unwrap();
+        let error =
+            transition_local_api_enabled(&mut api, &config, false, |_| Err("stop failed".into()))
+                .unwrap_err();
+        assert!(error.contains("stop failed"));
+        assert!(config.lock().unwrap().local_api_enabled());
+        assert!(ConfigStore::load(&project).unwrap().local_api_enabled());
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     /// The token is an integration point: `cli/api.rs` sends a user to this

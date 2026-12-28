@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,10 @@ fn request(method: &str, target: &str, body: &[u8]) -> HttpRequest {
         headers: Vec::new(),
         body: body.to_vec(),
     }
+}
+
+fn token_slot(token: &str) -> RwLock<Arc<String>> {
+    RwLock::new(Arc::new(token.to_owned()))
 }
 
 fn authorized_request(method: &str, target: &str, token: &str, port: u16) -> HttpRequest {
@@ -347,12 +351,13 @@ fn run_framed_paste_bytes(
     client.shutdown(Shutdown::Write).unwrap();
     let (stream, _) = listener.accept().unwrap();
     let changes = AtomicUsize::new(0);
+    let token = token_slot("test");
     let result = handle_connection(
         stream,
         &database,
         500,
         500,
-        "test",
+        &token,
         port,
         &CopyContext::default(),
         Some(&gated_capture_state(false, 500_000)),
@@ -621,6 +626,7 @@ fn accepted_nonblocking_connection_waits_for_delayed_request_bytes() {
         let (ready, started) = mpsc::channel();
         let worker = scope.spawn(move || {
             let database = Database::open_in_memory().unwrap();
+            let token = token_slot("test");
             ready.send(()).unwrap();
             finished
                 .send(handle_connection(
@@ -628,7 +634,7 @@ fn accepted_nonblocking_connection_waits_for_delayed_request_bytes() {
                     &database,
                     500,
                     500,
-                    "test",
+                    &token,
                     port,
                     &CopyContext::default(),
                     None,
@@ -672,7 +678,7 @@ fn stop_closes_accepted_clients_before_they_can_submit_a_write() {
         database: Arc::clone(&database),
         page_size_limit: 500,
         search_page_size_limit: 500,
-        token: Arc::new("fixture-token".into()),
+        token: Arc::new(token_slot("fixture-token")),
         port,
         active_connections: Arc::clone(&active),
         copy_context: CopyContext::default(),
@@ -713,6 +719,36 @@ fn server_binds_loopback_and_stops_cleanly() {
     assert!(port > 0);
     server.stop().unwrap();
     assert!(!server.is_running());
+}
+
+fn loopback_status(port: u16, path: &str, token: &str) -> u16 {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = BufReader::new(socket);
+    let mut line = String::new();
+    response.read_line(&mut line).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn rotating_the_token_while_running_applies_to_the_next_request() {
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let mut server = LocalApiServer::with_database(0, database);
+    server.set_token("first-token".to_owned());
+    let port = server.start().unwrap();
+    assert_eq!(loopback_status(port, "/items", "first-token"), 200);
+
+    server.set_token("second-token".to_owned());
+    assert_eq!(loopback_status(port, "/items", "first-token"), 401);
+    assert_eq!(loopback_status(port, "/items", "second-token"), 200);
+    server.stop().unwrap();
 }
 
 #[test]

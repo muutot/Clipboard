@@ -11,14 +11,14 @@
 
 use std::net::TcpListener;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use crate::item_operations::CopyContext;
 use crate::state::CaptureState;
 use crate::storage::Database;
 
-use http::{ServeContext, serve};
+use http::{ServeContext, SharedToken, serve};
 
 mod http;
 mod routes;
@@ -28,9 +28,10 @@ mod tests;
 
 /// A loopback-only HTTP API for scripts and local automation.
 ///
-/// The server is opt-in from the Tauri command layer and never binds a public
-/// interface. It owns a separate SQLite connection wrapped in `Arc`, so API
-/// requests can safely run alongside the desktop UI.
+/// The server starts by default from the Tauri startup path (the settings
+/// panel can disable it) and never binds a public interface. It owns a
+/// separate SQLite connection wrapped in `Arc`, so API requests can safely run
+/// alongside the desktop UI.
 ///
 /// Every request must present `Authorization: Bearer <token>` (the token is
 /// persisted beside the config at `conf/api.token`), must target
@@ -45,7 +46,7 @@ pub struct LocalApiServer {
     handle: Option<JoinHandle<()>>,
     page_size_limit: u32,
     search_page_size_limit: u32,
-    token: Option<Arc<String>>,
+    token: Option<SharedToken>,
     copy_context: CopyContext,
     capture: Option<CaptureState>,
     on_change: Arc<dyn Fn() + Send + Sync>,
@@ -73,7 +74,8 @@ impl LocalApiServer {
         server
     }
 
-    /// Sets the bearer token clients must present. Required before start.
+    /// Installs the file/self-trigger context used when API requests write to
+    /// the database. Required before start in production.
     pub fn set_copy_context(&mut self, context: CopyContext) {
         self.copy_context = context;
     }
@@ -87,8 +89,19 @@ impl LocalApiServer {
     pub fn set_change_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
         self.on_change = callback;
     }
+
+    /// Sets or rotates the bearer token clients must present. A token is
+    /// required before start; rotating while running takes effect on the next
+    /// request.
     pub fn set_token(&mut self, token: String) {
-        self.token = Some(Arc::new(token));
+        match &self.token {
+            Some(shared) => {
+                *shared
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(token);
+            }
+            None => self.token = Some(Arc::new(RwLock::new(Arc::new(token)))),
+        }
     }
 
     pub fn start(&mut self) -> Result<u16, String> {

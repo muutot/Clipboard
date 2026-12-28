@@ -29,6 +29,10 @@ Browser-preview flow uses localStorage and the browser `storage` event. Do not d
 
 When changing settings, update normalization, valid unions, numeric ranges, cloning of nested values, legacy migration, backend `GeneralConfig`, UI, and `settings-reference.md` as applicable. Call `flush()` before a lifecycle boundary when pending persistence must be guaranteed.
 
+## `local-api.ts`
+
+`local-api.ts` is the desktop-only wrapper for the local loopback API settings: `getLocalApiSettings()` (`get_local_api_settings`), `setLocalApiEnabled(enabled)` (`set_local_api_enabled`), and `resetLocalApiToken()` (`reset_local_api_token`), each returning `LocalApiSettingsInfo {enabled, running, port, token}`. All three use `invokeTauriRequired` with a desktop-only error, so browser preview rejects instead of fabricating a token or endpoint. See `backend-architecture.md` for the listener and credential lifecycle.
+
 ## `clipboard.ts`
 
 `clipboard.ts` is the IPC-facing service module. Pure display-text helpers

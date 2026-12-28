@@ -2,7 +2,8 @@
 //
 // Backward-compatibility re-exports — items migrated to dedicated modules.
 pub use super::api::{
-    LocalApiStatus, get_local_api_status, run_cli_command, start_local_api, stop_local_api,
+    LocalApiSettingsInfo, LocalApiStatus, get_local_api_settings, get_local_api_status,
+    reset_local_api_token, run_cli_command, set_local_api_enabled, start_local_api, stop_local_api,
 };
 pub use super::cleanup::{
     StorageCleanupResult, cleanup_orphan_storage_files, cleanup_orphan_storage_files_with_grace,

@@ -550,6 +550,34 @@ export interface LocaleDefinition {
     loadingReleaseNotes: string;
     releaseNotesFailed: string;
   };
+  localApi: {
+    tabLabel: string;
+    title: string;
+    description: string;
+    enabledTitle: string;
+    enabledDescription: string;
+    running: string;
+    stopped: string;
+    enabledSaved: string;
+    disabledSaved: string;
+    toggleFailed: string;
+    endpointTitle: string;
+    endpointDescription: string;
+    notRunning: string;
+    tokenTitle: string;
+    tokenDescription: string;
+    tokenLabel: string;
+    copyToken: string;
+    copyingToken: string;
+    tokenCopied: string;
+    tokenCopyFailed: string;
+    resetToken: string;
+    resettingToken: string;
+    resetTokenConfirm: string;
+    tokenReset: string;
+    tokenResetFailed: string;
+    loadFailed: string;
+  };
   keyboard: {
     settings: string;
     title: string;

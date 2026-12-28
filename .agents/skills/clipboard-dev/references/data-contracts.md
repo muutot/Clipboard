@@ -512,6 +512,18 @@ A new empty file may remain for retry. The canonical
 parent preserves verbatim long paths. A filesystem unable to establish a DACL can
 reject Windows token creation/rewriting. Unix mode handling is unchanged.
 
+The token file is the durable credential; the running listener reads a shared
+`RwLock<Arc<String>>` slot on every request. `reset_local_api_token` generates a
+fresh token, writes it through the same `write_api_token` path, and updates the
+slot only after the write succeeds — a failed rewrite leaves both the file and
+the live credential unchanged. `set_local_api_enabled` persists
+`general.localApiEnabled` before starting/stopping the listener and rolls the
+persisted flag back when the transition fails. `get_local_api_settings`,
+`set_local_api_enabled`, and `reset_local_api_token` are registered Tauri commands
+returning `{enabled, running, port, token}` (camelCase). `localApiEnabled` is an
+explicit typed `GeneralConfig` field defaulting to `true`; legacy configs without
+it load as enabled.
+
 ### Bincode decode allocation bounds
 
 Metadata bincode decoding uses verified raw input length to limit container

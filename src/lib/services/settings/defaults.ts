@@ -69,4 +69,5 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   iconColors: {},
   loadTolerance: 100,
   logLevel: "info",
+  localApiEnabled: true,
 };

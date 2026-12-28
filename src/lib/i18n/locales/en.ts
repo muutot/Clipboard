@@ -609,6 +609,39 @@ const en: LocaleDefinition = {
     loadingReleaseNotes: "Loading...",
     releaseNotesFailed: "Failed to load release notes: {error}",
   },
+  localApi: {
+    tabLabel: "Local API",
+    title: "Local API",
+    description:
+      "Loopback-only HTTP API for scripts and local automation; authenticated with a bearer token.",
+    enabledTitle: "Enable Local API",
+    enabledDescription:
+      "Start the API with the app and listen on 127.0.0.1. Turning it off stops the listener immediately.",
+    running: "Running",
+    stopped: "Stopped",
+    enabledSaved: "Local API enabled",
+    disabledSaved: "Local API disabled",
+    toggleFailed: "Failed to update Local API: {error}",
+    endpointTitle: "Endpoint",
+    endpointDescription:
+      "Send requests to this loopback address with the bearer token below. Browser-origin requests are rejected.",
+    notRunning: "Not running",
+    tokenTitle: "Bearer Token",
+    tokenDescription:
+      "Stored in conf/api.token with owner-only permissions. Reset it to revoke existing script access immediately.",
+    tokenLabel: "Local API bearer token",
+    copyToken: "Copy Token",
+    copyingToken: "Copying...",
+    tokenCopied: "Token copied",
+    tokenCopyFailed: "Failed to copy token: {error}",
+    resetToken: "Reset Token",
+    resettingToken: "Resetting...",
+    resetTokenConfirm:
+      "Reset the Local API token? Existing scripts will receive 401 until they use the new token.",
+    tokenReset: "Local API token reset",
+    tokenResetFailed: "Failed to reset token: {error}",
+    loadFailed: "Unable to load Local API settings",
+  },
   keyboard: {
     settings: "Settings / Shortcuts",
     title: "Keyboard & Activation",

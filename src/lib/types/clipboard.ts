@@ -450,6 +450,8 @@ export interface GeneralSettings {
   loadTolerance: number;
   /** 写入诊断日志的最低等级；低于该等级的日志会被丢弃 */
   logLevel: LogLevel;
+  /** 是否随应用启动本地环回 HTTP API；关闭后立即停止监听，默认开启 */
+  localApiEnabled: boolean;
 }
 
 export type SortField = "createdAt" | "lastUsedAt" | "title" | "size" | "kind" | "favorite";

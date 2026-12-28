@@ -515,6 +515,16 @@ impl ConfigStore {
         crate::logging::LogLevel::from_str_lossy(&self.config.general.log_level)
     }
 
+    pub fn local_api_enabled(&self) -> bool {
+        self.config.general.local_api_enabled
+    }
+
+    pub fn set_local_api_enabled(&mut self, enabled: bool) -> Result<(), StorageError> {
+        self.mutate_and_save(|config| {
+            config.general.local_api_enabled = enabled;
+        })
+    }
+
     pub fn det_box_threshold(&self) -> f32 {
         self.config.ocr.det_box_threshold.clamp(0.0, 1.0)
     }

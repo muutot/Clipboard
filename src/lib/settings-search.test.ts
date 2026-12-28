@@ -23,6 +23,12 @@ describe("settings search section targets", () => {
     expect(sectionFor("storage.max-file-copy-size")).toBe("capture");
   });
 
+  it("points local API entries at the general API panel", () => {
+    expect(sectionFor("localApi.enabled")).toBe("general_api");
+    expect(sectionFor("localApi.endpoint")).toBe("general_api");
+    expect(sectionFor("localApi.token")).toBe("general_api");
+  });
+
   // The font panel renders two sub-tabs; without the target sub-tab a search
   // jump opens the interface sliders even for a card-font match.
   it("routes font search hits to the matching sub-tab", () => {

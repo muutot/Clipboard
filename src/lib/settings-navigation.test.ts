@@ -17,6 +17,10 @@ describe("resolveSettingsNavPath", () => {
       "storage.generalTab",
       "storage.generalWindowTab",
     ]);
+    expect(resolveSettingsNavPath(t, "general_api")).toEqual([
+      "storage.generalTab",
+      "localApi.tabLabel",
+    ]);
     expect(resolveSettingsNavPath(t, "storage_paths")).toEqual([
       "storage.storageTab",
       "storage.storagePathsTab",

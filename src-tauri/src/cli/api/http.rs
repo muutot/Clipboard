@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -36,11 +36,15 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// legitimate caller.
 const MAX_READ_DURATION: Duration = Duration::from_secs(10);
 
+/// Shared, mutable bearer-token slot so the Tauri command layer can rotate the
+/// credential of a running listener without restarting it.
+pub(super) type SharedToken = Arc<RwLock<Arc<String>>>;
+
 pub(super) struct ServeContext {
     pub(super) database: Arc<Database>,
     pub(super) page_size_limit: u32,
     pub(super) search_page_size_limit: u32,
-    pub(super) token: Arc<String>,
+    pub(super) token: SharedToken,
     pub(super) port: u16,
     pub(super) active_connections: Arc<AtomicUsize>,
     pub(super) copy_context: CopyContext,
@@ -187,7 +191,7 @@ pub(super) fn handle_connection(
     database: &Database,
     page_size_limit: u32,
     search_page_size_limit: u32,
-    token: &str,
+    token: &RwLock<Arc<String>>,
     port: u16,
     copy_context: &CopyContext,
     capture: Option<&CaptureState>,
@@ -206,7 +210,13 @@ pub(super) fn handle_connection(
         .set_write_timeout(Some(WRITE_TIMEOUT))
         .map_err(|error| error.to_string())?;
     let request = read_request(&mut stream)?;
-    if let Some(rejection) = authorize(&request, token, port) {
+    // Read the current token on every request and release the lock before any
+    // further IO so a live rotation applies immediately without blocking it.
+    let expected_token = token
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(rejection) = authorize(&request, expected_token.as_str(), port) {
         return write_response(&mut stream, &rejection);
     }
     let response = dispatch_with_context(

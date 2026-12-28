@@ -827,15 +827,17 @@ pub fn run() {
             app.manage(Mutex::new(thumbnail_worker));
             app.manage(Mutex::new(cleanup_worker));
             app.manage(Mutex::new(LocalApiServer::new(0)));
-            if let Err(error) = commands::api::start_local_api_with(
-                app.handle(),
-                app.state::<SelfTriggerState>().inner(),
-                app.state::<Mutex<LocalApiServer>>().inner(),
-                app.state::<StoragePaths>().inner(),
-                app.state::<Mutex<ConfigStore>>().inner(),
-                app.state::<CaptureState>().inner(),
-                Some(0),
-            ) {
+            if startup_general.local_api_enabled
+                && let Err(error) = commands::api::start_local_api_with(
+                    app.handle(),
+                    app.state::<SelfTriggerState>().inner(),
+                    app.state::<Mutex<LocalApiServer>>().inner(),
+                    app.state::<StoragePaths>().inner(),
+                    app.state::<Mutex<ConfigStore>>().inner(),
+                    app.state::<CaptureState>().inner(),
+                    Some(0),
+                )
+            {
                 crate::log_warn!("[api] failed to start local API: {error}");
             }
 
@@ -1025,6 +1027,9 @@ pub fn run() {
             start_local_api,
             stop_local_api,
             get_local_api_status,
+            get_local_api_settings,
+            set_local_api_enabled,
+            reset_local_api_token,
             get_ocr_status,
             get_ocr_config,
             set_ocr_config,

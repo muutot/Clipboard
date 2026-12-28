@@ -407,6 +407,10 @@ export function normalizeGeneralSettings(
     source.logLevel ?? fallback("logLevel"),
     defaultSettings.logLevel,
   );
+  result.localApiEnabled = booleanValue(
+    source.localApiEnabled ?? fallback("localApiEnabled"),
+    defaultSettings.localApiEnabled,
+  );
 
   return result;
 }

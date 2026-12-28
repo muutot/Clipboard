@@ -132,6 +132,14 @@ describe("generalSettings store normalization", () => {
     expect(get(generalSettings).activePresetId).toBeUndefined();
   });
 
+  it("normalizes localApiEnabled to a boolean and defaults it to enabled", () => {
+    expect(get(generalSettings).localApiEnabled).toBe(true);
+    generalSettings.updateSetting("localApiEnabled", false);
+    expect(get(generalSettings).localApiEnabled).toBe(false);
+    generalSettings.updateSetting("localApiEnabled", "yes" as unknown as boolean);
+    expect(get(generalSettings).localApiEnabled).toBe(true);
+  });
+
   it("persists normalized values to localStorage after the debounce window", () => {
     vi.useFakeTimers();
     generalSettings.updateSetting("pinCopiedToTop", false);

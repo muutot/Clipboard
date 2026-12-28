@@ -71,6 +71,11 @@ export function createLazyPanelRegistry(host: LazyPanelHost): LazyPanelRegistry 
       props: () => ({ onclose: host.onclose, showHeader: false }),
     },
     {
+      sections: ["general_api"],
+      load: () => import("#lib/components/settings/LocalApiSettingsPanel.svelte"),
+      props: () => ({ onfeedback: host.showFeedback }),
+    },
+    {
       sections: ["layout"],
       load: () => import("#lib/components/settings/LayoutSettingsPanel.svelte"),
       props: () => ({ onclose: host.onclose, showHeader: false }),
