@@ -150,9 +150,9 @@ Alt+C 唤起 → 键入关键词搜索 → ↑↓ 导航 → Enter 粘贴
 | :------- | :------------------------- | :--------------------------------------------------------- |
 | 桌面框架 | **Tauri 2**                | 轻量跨平台桌面壳，Rust 后端 + Web 前端                     |
 | 后端     | **Rust** (edition 2024)    | 剪贴板监听、存储、搜索、OCR、快捷键                        |
-| 数据库   | **SQLite** (rusqlite 0.40) | 版本化 Schema，仓储模式，自动备份恢复                      |
-| 搜索引擎 | **Tantivy 0.26**           | 全文检索，自定义 N-gram 分词（中文友好）                   |
-| OCR      | **oar-ocr 0.9** (PP-OCR)   | 本地 ONNX 推理，支持 Tesseract 备选                        |
+| 数据库   | **SQLite** (rusqlite 0.43) | 版本化 Schema，仓储模式，自动备份恢复                      |
+| 搜索引擎 | **Tantivy 0.27**           | 全文检索，自定义 N-gram 分词（中文友好）                   |
+| OCR      | **oar-ocr 0.11** (PP-OCR)  | 本地 ONNX 推理，支持 Tesseract 备选                        |
 | 前端     | **Svelte 5 + SvelteKit**   | Runes 响应式语法，SPA 模式                                 |
 | 构建     | **Vite 8 + Cargo**         | 前端 HMR + Rust 增量编译                                   |
 | 打包     | **Tauri Bundler**          | NSIS (Windows) / App Bundle (macOS) / Deb/AppImage (Linux) |
@@ -207,21 +207,22 @@ npm run tauri build  # 在 src-tauri/target/release/bundle/ 生成安装包
 
 ## 多平台支持状态
 
-| 功能                       | Windows       | macOS                                   | Linux X11                               | Linux Wayland                               |
-| :------------------------- | :------------ | :-------------------------------------- | :-------------------------------------- | :------------------------------------------ |
-| 读取剪贴板文本             | ✅ 原生 Win32 | ✅ 原生 ObjC FFI                        | ✅ 原生 Xlib FFI                        | ⚠️ `wl-paste`                               |
-| 写入剪贴板（含自触发标记） | ✅ 原生 Win32 | ⚠️ `pbcopy`（无标记）                   | ⚠️ `xclip`（无标记）                    | ⚠️ `wl-copy`（无标记）                      |
-| 读取剪贴板图片             | ✅ 原生 Win32 | ⚠️ `pngpaste` / `osascript`+`sips`      | ⚠️ `xclip`                              | ⚠️ `wl-paste`                               |
-| 读取文件路径               | ✅ 原生 Win32 | ✅ 原生 `NSFilenamesPboardType`¹        | ⚠️ `xclip`（uri-list）                  | ⚠️ `wl-paste`（uri-list）                   |
-| 获取前台应用               | ✅ 原生 Win32 | ✅ 原生 ObjC FFI                        | ✅ 原生 Xlib + `/proc`                  | ⚠️ `swaymsg`/`hyprctl`/`xdotool`            |
-| 提取应用图标               | ✅ 原生 Win32 | ⚠️ `plutil` + `sips`                    | ⚠️ freedesktop 图标                     | ⚠️ freedesktop 图标                         |
-| 全局热键 / 双击修饰键      | ✅ 原生 Win32 | ⚠️ 原生组合键 / 10ms 双击采样（待验证） | ⚠️ 原生组合键 / 10ms 双击采样（待验证） | ⚠️ GlobalShortcuts portal；不支持修饰键双击 |
-| 快速粘贴到上一个窗口       | ✅ 原生 Win32 | ⚠️ 原生激活 + CGEvent（需辅助功能权限） | ⚠️ 原生 EWMH + XTest                    | ⚠️ Sway/Hyprland + wtype                    |
-| 窗口透明 / 毛玻璃特效      | ✅ 原生 Win32 | ⚠️ 原生透明度 / Vibrancy（待平台验证）  | ⚠️ GTK 透明度 / KWin 兼容模糊请求       | ⚠️ GTK 透明度；模糊由合成器控制             |
-| 富文本 RTF 采集            | ✅ 原生 Win32 | ⚠️ 原生 public.rtf（待平台验证）        | ⚠️ `xclip` / `wl-paste`                 | ⚠️ `xclip` / `wl-paste`                     |
-| 剪贴板序列号（多格式竞态） | ✅ 原生 Win32 | ⚠️ 原生 changeCount（待平台验证）       | ⚠️ 双读校验与有限重试                   | ⚠️ 双读校验与有限重试                       |
-| 单实例唤醒已有实例         | ✅ 原命名事件 | ⚠️ 本地认证 IPC（待平台验证）           | ⚠️ 本地认证 IPC（待平台验证）           | ⚠️ 本地认证 IPC（窗口激活由合成器决定）     |
-| 秘密存储（OS 级钥匙串）    | ✅ DPAPI      | ⚠️ Keychain（不可达则明文回退）         | ⚠️ Secret Service（同左）               | ⚠️ Secret Service（同左）                   |
+| 功能                        | Windows               | macOS                                                                  | Linux X11                               | Linux Wayland                               |
+| :-------------------------- | :-------------------- | :--------------------------------------------------------------------- | :-------------------------------------- | :------------------------------------------ |
+| 读取剪贴板文本              | ✅ 原生 Win32         | ✅ 原生 ObjC FFI                                                       | ✅ 原生 Xlib FFI                        | ⚠️ `wl-paste`                               |
+| 写入剪贴板（含自触发标记）  | ✅ 原生 Win32         | ⚠️ `pbcopy`（无标记）                                                  | ⚠️ `xclip`（无标记）                    | ⚠️ `wl-copy`（无标记）                      |
+| 读取剪贴板图片              | ✅ 原生 Win32         | ⚠️ `pngpaste` / `osascript`+`sips`                                     | ⚠️ `xclip`                              | ⚠️ `wl-paste`                               |
+| 读取文件路径                | ✅ 原生 Win32         | ✅ 原生 `NSFilenamesPboardType`¹                                       | ⚠️ `xclip`（uri-list）                  | ⚠️ `wl-paste`（uri-list）                   |
+| 获取前台应用                | ✅ 原生 Win32         | ✅ 原生 ObjC FFI                                                       | ✅ 原生 Xlib + `/proc`                  | ⚠️ `swaymsg`/`hyprctl`/`xdotool`            |
+| 提取应用图标                | ✅ 原生 Win32         | ⚠️ `plutil` + `sips`                                                   | ⚠️ freedesktop 图标                     | ⚠️ freedesktop 图标                         |
+| 全局热键 / 双击修饰键       | ✅ 原生 Win32         | ⚠️ 原生组合键 / 10ms 双击采样（待验证）                                | ⚠️ 原生组合键 / 10ms 双击采样（待验证） | ⚠️ GlobalShortcuts portal；不支持修饰键双击 |
+| 快速粘贴到上一个窗口        | ✅ 原生 Win32         | ⚠️ 原生激活 + CGEvent（需辅助功能权限）                                | ⚠️ 原生 EWMH + XTest                    | ⚠️ Sway/Hyprland + wtype                    |
+| 窗口透明 / 毛玻璃特效       | ✅ 原生 Win32         | ⚠️ 原生透明度 / Vibrancy（待平台验证）                                 | ⚠️ GTK 透明度 / KWin 兼容模糊请求       | ⚠️ GTK 透明度；模糊由合成器控制             |
+| 富文本 RTF 采集             | ✅ 原生 Win32         | ⚠️ 原生 public.rtf（待平台验证）                                       | ⚠️ `xclip` / `wl-paste`                 | ⚠️ `xclip` / `wl-paste`                     |
+| 带格式粘贴（HTML/RTF 写入） | ✅ 原生 CF_HTML + RTF | ⚠️ WebView `navigator.clipboard.write`（无原生标记；隐藏窗口可能被拒） | ⚠️ 同左                                 | ⚠️ 同左                                     |
+| 剪贴板序列号（多格式竞态）  | ✅ 原生 Win32         | ⚠️ 原生 changeCount（待平台验证）                                      | ⚠️ 双读校验与有限重试                   | ⚠️ 双读校验与有限重试                       |
+| 单实例唤醒已有实例          | ✅ 原命名事件         | ⚠️ 本地认证 IPC（待平台验证）                                          | ⚠️ 本地认证 IPC（待平台验证）           | ⚠️ 本地认证 IPC（窗口激活由合成器决定）     |
+| 秘密存储（OS 级钥匙串）     | ✅ DPAPI              | ⚠️ Keychain（不可达则明文回退）                                        | ⚠️ Secret Service（同左）               | ⚠️ Secret Service（同左）                   |
 
 - ✅ **原生 API** — 直接 FFI 调用系统接口，无外部依赖
 - ⚠️ **部分支持** — 依赖外部命令行工具，或受来源应用写入格式等条件限制
@@ -234,7 +235,7 @@ npm run tauri build  # 在 src-tauri/target/release/bundle/ 生成安装包
 > ¹ macOS 文件路径读取是原生 `NSFilenamesPboardType` 实现（`platform/macos/clipboard.rs::read_nsfilenames_paths`），不依赖外部命令；
 > 该文件只在 macOS 编译，其改判依据为对应平台 CI：`Rust (macos-latest)` job 自 2026-10-15 起编译并
 > 运行该模块（含不 panic 冒烟测试），故由 ⚠️ 改判 ✅。真实 Finder 复制文件的取路径实测仍未做，
-> 属 `TODO.md` 开放项 A 的桌面验收部分。
+> 属 `TODO.md` V01 记录的 macOS 桌面验收缺口（无设备保持未验证）。
 
 ---
 

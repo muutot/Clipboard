@@ -1,7 +1,8 @@
 # Native desktop verification
 
-`TODO.md` lists the native checks that CI cannot prove (F02/F06/F07/F08 and
-V01). Every referenced item is a **runtime or visual evidence gap**, not a
+`TODO.md` lists the native checks that CI cannot prove (F02/F06 and
+V01). F07's desktop evidence is recorded in Item 6, and F08 was dropped by the
+2026-11-17 decision. Every referenced item is a **runtime or visual evidence gap**, not a
 missing feature: the underlying capture, write, broadcast and shutdown paths
 exist and are covered by unit/contract tests, but the real OS clipboard, real
 second window and real window compositor are outside the scope of
@@ -50,10 +51,12 @@ and remote media — stay manual below.
 Capture side: a producer writes CF_HTML (`"HTML Format"`) to the clipboard. The
 isolated app must store the fragment in `html_content` unchanged. Read path:
 `src-tauri/src/platform/windows/html.rs`. Write path for a formatted paste:
-`writeClipboardHtml` in `src/lib/services/clipboard.ts` through the WebView's
-`navigator.clipboard.write`, which registers CF_HTML/
-`Rich Text Format` — the backend only owns plain text and CF_HDROP, so a CLI
-process cannot reproduce the formatted write.
+`writeClipboardHtml` in `src/lib/services/clipboard.ts` invokes the registered
+`write_clipboard_html` command, which on Windows writes CF_HTML,
+`CF_UNICODETEXT`, optional `Rich Text Format`, and the native self-trigger
+marker (`platform/windows/html.rs` / `write.rs`). macOS/Linux adapters report
+the native writer as unsupported and the frontend falls back to
+`navigator.clipboard.write`; the CLI still does not expose a formatted write.
 
 1. Set a CF_HTML payload containing a unique fragment (`<b>marker-<guid></b>`).
 2. Wait for the capture worker, then read the record:

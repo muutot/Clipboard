@@ -23,7 +23,7 @@ namespace`) and publishes nothing, so the user stays on the old password or lose
 encryption_mode_change_is_rejected_before_a_new_device_publishes}`.
 2. **Real-server CI coverage was deferred to this track.** The real-S3 smokes need a disposable
    S3-compatible server; only `scripts/sync-s3-test.ps1` (Windows, pinned rustfs) provides one
-   locally, and the TODO 1.5.3 decision deferred the CI matrix to the v2 surgery. CI
+   locally, and an earlier TODO decision deferred the CI matrix to the v2 surgery. CI
    (`.github/workflows/ci.yml`) runs three OSes with no S3 job, so the 8 S3-dependent ignored
    tests never run in CI.
 3. **Integration evidence gaps are explicit, not fixed.** Real WAN interruption timing and
@@ -276,5 +276,6 @@ and run it once" if full automation is not justified.
    **Done**.
 4. V2-3 as a scheduled evidence run.
 
-Cross-references: `TODO.md` open item C ("同步 v2"), `docs/SYNC_V1.md`, and the roadmap's Rust
-ignored-test debt item (V2-2 retires part of it).
+Cross-references: `docs/SYNC_V1.md` and the roadmap's Rust ignored-test debt item (V2-2
+retires part of it). The remaining V2-1 rustfs failure-injection smoke and V2-3 evidence run
+are tracked in this document; `TODO.md` currently has no open sync-v2 item.

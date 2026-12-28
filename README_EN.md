@@ -34,7 +34,7 @@ Clipboard Desktop is a **high-performance, cross-platform, local-first** clipboa
 Alt+C to open → type keywords to search → ↑↓ to navigate → Enter to paste
 ```
 
-> Global hotkeys and "paste to the previous window" are currently **Windows only**; macOS and Linux have no system-level registration path yet, so shortcuts only work while the main window is focused (see [Platform support status](#platform-support-status)).
+> Global hotkeys and "paste to the previous window" have native macOS/X11 backends pending acceptance; Wayland hotkeys require portal authorization and quick paste is limited to Sway/Hyprland + wtype (see [Platform support status](#platform-support-status)).
 
 ---
 
@@ -145,9 +145,9 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 | :------- | :------------------------- | :------------------------------------------------------------ |
 | Desktop  | **Tauri 2**                | Lightweight cross-platform shell, Rust backend + web frontend |
 | Backend  | **Rust** (edition 2024)    | Clipboard watch, storage, search, OCR, shortcuts              |
-| Database | **SQLite** (rusqlite 0.40) | Versioned schema, repository pattern, backup/restore          |
-| Search   | **Tantivy 0.26**           | Full-text, custom N-gram tokenizer (Chinese-friendly)         |
-| OCR      | **oar-ocr 0.9** (PP-OCR)   | Local ONNX inference, Tesseract fallback                      |
+| Database | **SQLite** (rusqlite 0.43) | Versioned schema, repository pattern, backup/restore          |
+| Search   | **Tantivy 0.27**           | Full-text, custom N-gram tokenizer (Chinese-friendly)         |
+| OCR      | **oar-ocr 0.11** (PP-OCR)  | Local ONNX inference, Tesseract fallback                      |
 | Frontend | **Svelte 5 + SvelteKit**   | Runes reactivity, SPA mode                                    |
 | Build    | **Vite 8 + Cargo**         | Frontend HMR + incremental Rust builds                        |
 | Bundle   | **Tauri Bundler**          | NSIS (Windows) / App Bundle (macOS) / Deb/AppImage (Linux)    |
@@ -202,21 +202,22 @@ npm run tauri build  # installers land in src-tauri/target/release/bundle/
 
 ## Platform support status
 
-| Feature                             | Windows         | macOS                                                        | Linux X11                                                  | Linux Wayland                                                   |
-| :---------------------------------- | :-------------- | :----------------------------------------------------------- | :--------------------------------------------------------- | :-------------------------------------------------------------- |
-| Read clipboard text                 | ✅ Native Win32 | ✅ Native ObjC FFI                                           | ✅ Native Xlib FFI                                         | ⚠️ `wl-paste`                                                   |
-| Write clipboard (self-trigger flag) | ✅ Native Win32 | ⚠️ `pbcopy` (no flag)                                        | ⚠️ `xclip` (no flag)                                       | ⚠️ `wl-copy` (no flag)                                          |
-| Read clipboard image                | ✅ Native Win32 | ⚠️ `pngpaste` / `osascript`+`sips`                           | ⚠️ `xclip`                                                 | ⚠️ `wl-paste`                                                   |
-| Read file paths                     | ✅ Native Win32 | ✅ Native `NSFilenamesPboardType`¹                           | ⚠️ `xclip` (uri-list)                                      | ⚠️ `wl-paste` (uri-list)                                        |
-| Foreground application              | ✅ Native Win32 | ✅ Native ObjC FFI                                           | ✅ Native Xlib + `/proc`                                   | ⚠️ `swaymsg`/`hyprctl`/`xdotool`                                |
-| Extract app icons                   | ✅ Native Win32 | ⚠️ `plutil` + `sips`                                         | ⚠️ freedesktop icons                                       | ⚠️ freedesktop icons                                            |
-| Global hotkey / double modifier     | ✅ Native Win32 | ⚠️ Native chords / 10ms double-tap sampling (unverified)     | ⚠️ Native chords / 10ms double-tap sampling (unverified)   | ⚠️ GlobalShortcuts portal; no double modifier tap               |
-| Quick paste to previous window      | ✅ Native Win32 | ⚠️ Native activation + CGEvent (accessibility permission)    | ⚠️ Native EWMH + XTest                                     | ⚠️ Sway/Hyprland + wtype                                        |
-| Window transparency / blur          | ✅ Native Win32 | ⚠️ Native opacity / Vibrancy (pending platform verification) | ⚠️ GTK opacity / KWin-compatible blur request              | ⚠️ GTK opacity; blur is compositor-controlled                   |
-| RTF capture                         | ✅ Native Win32 | ⚠️ Native public.rtf (pending platform verification)         | ⚠️ `xclip` / `wl-paste`                                    | ⚠️ `xclip` / `wl-paste`                                         |
-| Clipboard sequence number           | ✅ Native Win32 | ⚠️ Native changeCount (pending platform verification)        | ⚠️ Double-read validation and bounded retries              | ⚠️ Double-read validation and bounded retries                   |
-| Single-instance wake-up             | ✅ Named event  | ⚠️ Local authenticated IPC (pending platform verification)   | ⚠️ Local authenticated IPC (pending platform verification) | ⚠️ Local authenticated IPC (activation is compositor-dependent) |
-| Secret storage (OS keychain)        | ✅ DPAPI        | ⚠️ Keychain (falls back to plaintext)                        | ⚠️ Secret Service (same)                                   | ⚠️ Secret Service (same)                                        |
+| Feature                                | Windows                 | macOS                                                                                     | Linux X11                                                  | Linux Wayland                                                   |
+| :------------------------------------- | :---------------------- | :---------------------------------------------------------------------------------------- | :--------------------------------------------------------- | :-------------------------------------------------------------- |
+| Read clipboard text                    | ✅ Native Win32         | ✅ Native ObjC FFI                                                                        | ✅ Native Xlib FFI                                         | ⚠️ `wl-paste`                                                   |
+| Write clipboard (self-trigger flag)    | ✅ Native Win32         | ⚠️ `pbcopy` (no flag)                                                                     | ⚠️ `xclip` (no flag)                                       | ⚠️ `wl-copy` (no flag)                                          |
+| Read clipboard image                   | ✅ Native Win32         | ⚠️ `pngpaste` / `osascript`+`sips`                                                        | ⚠️ `xclip`                                                 | ⚠️ `wl-paste`                                                   |
+| Read file paths                        | ✅ Native Win32         | ✅ Native `NSFilenamesPboardType`¹                                                        | ⚠️ `xclip` (uri-list)                                      | ⚠️ `wl-paste` (uri-list)                                        |
+| Foreground application                 | ✅ Native Win32         | ✅ Native ObjC FFI                                                                        | ✅ Native Xlib + `/proc`                                   | ⚠️ `swaymsg`/`hyprctl`/`xdotool`                                |
+| Extract app icons                      | ✅ Native Win32         | ⚠️ `plutil` + `sips`                                                                      | ⚠️ freedesktop icons                                       | ⚠️ freedesktop icons                                            |
+| Global hotkey / double modifier        | ✅ Native Win32         | ⚠️ Native chords / 10ms double-tap sampling (unverified)                                  | ⚠️ Native chords / 10ms double-tap sampling (unverified)   | ⚠️ GlobalShortcuts portal; no double modifier tap               |
+| Quick paste to previous window         | ✅ Native Win32         | ⚠️ Native activation + CGEvent (accessibility permission)                                 | ⚠️ Native EWMH + XTest                                     | ⚠️ Sway/Hyprland + wtype                                        |
+| Window transparency / blur             | ✅ Native Win32         | ⚠️ Native opacity / Vibrancy (pending platform verification)                              | ⚠️ GTK opacity / KWin-compatible blur request              | ⚠️ GTK opacity; blur is compositor-controlled                   |
+| RTF capture                            | ✅ Native Win32         | ⚠️ Native public.rtf (pending platform verification)                                      | ⚠️ `xclip` / `wl-paste`                                    | ⚠️ `xclip` / `wl-paste`                                         |
+| Paste with formatting (HTML/RTF write) | ✅ Native CF_HTML + RTF | ⚠️ WebView `navigator.clipboard.write` (no native marker; hidden windows may be rejected) | ⚠️ Same                                                    | ⚠️ Same                                                         |
+| Clipboard sequence number              | ✅ Native Win32         | ⚠️ Native changeCount (pending platform verification)                                     | ⚠️ Double-read validation and bounded retries              | ⚠️ Double-read validation and bounded retries                   |
+| Single-instance wake-up                | ✅ Named event          | ⚠️ Local authenticated IPC (pending platform verification)                                | ⚠️ Local authenticated IPC (pending platform verification) | ⚠️ Local authenticated IPC (activation is compositor-dependent) |
+| Secret storage (OS keychain)           | ✅ DPAPI                | ⚠️ Keychain (falls back to plaintext)                                                     | ⚠️ Secret Service (same)                                   | ⚠️ Secret Service (same)                                        |
 
 - ✅ **Native API** — direct FFI calls, no external dependencies
 - ⚠️ **Partial** — relies on external command-line tools or source-format constraints
@@ -226,7 +227,7 @@ npm run tauri build  # installers land in src-tauri/target/release/bundle/
 
 > **Hotkey note**: System-wide chords register natively through `global-hotkey` on macOS and X11, and a double modifier tap is recognized by sampling key state for 10ms (a tap shorter than the sampling interval may be missed; macOS requires input-monitoring permission). Wayland requests desktop authorization through the GlobalShortcuts portal and reports availability only after the binding succeeds; a double modifier tap has no general interface and fails with an explicit error. Quick paste adds native macOS/X11 backends; Wayland is supported only when Sway/Hyprland and `wtype` are available. External foreground windows are tracked continuously, and window/process identity is rechecked after focus is restored. **Platform CI status**: the macOS and Linux jobs (which compile every `#[cfg(target_os = ...)]` block and run its unit tests) have been green since 2026-10-15; the remaining gap behind the "unverified / pending platform verification" annotations is real-desktop functional testing, not a compile gate.
 
-> ¹ macOS file paths are read via a native `NSFilenamesPboardType` implementation (`platform/macos/clipboard.rs::read_nsfilenames_paths`), not external commands. The file is macOS-only, and its verdict follows the matching platform CI: the `Rust (macos-latest)` job has compiled and exercised the module (including a no-panic smoke test) since 2026-10-15, so the cell moved from ⚠️ to ✅. Reading paths from a real Finder copy is still an open desktop acceptance item (`TODO.md` open items, A).
+> ¹ macOS file paths are read via a native `NSFilenamesPboardType` implementation (`platform/macos/clipboard.rs::read_nsfilenames_paths`), not external commands. The file is macOS-only, and its verdict follows the matching platform CI: the `Rust (macos-latest)` job has compiled and exercised the module (including a no-panic smoke test) since 2026-10-15, so the cell moved from ⚠️ to ✅. Reading paths from a real Finder copy is still an unverified macOS desktop gap recorded in `TODO.md` V01 (no macOS device is available).
 
 ---
 
