@@ -9,19 +9,24 @@ enum DatePeriod {
     ThisMonth,
 }
 
-/// The supported Chinese phrases mapped to their [`DatePeriod`].
+/// The supported Chinese phrases (Simplified and Traditional) mapped to their
+/// [`DatePeriod`].
 ///
 /// Longer phrases are listed first so an exact match is preferred; aliases such
-/// as `今日` / `昨日` / `这周` / `这个月` are accepted alongside the canonical form.
+/// as `今日` / `昨日` / `这周` / `本週` / `這個月` are accepted alongside the
+/// canonical form.
 const RULES: &[(&str, DatePeriod)] = &[
     ("今天", DatePeriod::Today),
     ("今日", DatePeriod::Today),
     ("昨天", DatePeriod::Yesterday),
     ("昨日", DatePeriod::Yesterday),
     ("本周", DatePeriod::ThisWeek),
+    ("本週", DatePeriod::ThisWeek),
     ("这周", DatePeriod::ThisWeek),
+    ("這週", DatePeriod::ThisWeek),
     ("本月", DatePeriod::ThisMonth),
     ("这个月", DatePeriod::ThisMonth),
+    ("這個月", DatePeriod::ThisMonth),
 ];
 
 /// Extracts a Chinese relative-date phrase from `input`.
@@ -219,7 +224,7 @@ mod tests {
 
     #[test]
     fn aliases_are_recognized() {
-        for phrase in ["今日", "昨日", "这周", "这个月"] {
+        for phrase in ["今日", "昨日", "这周", "这个月", "本週", "這週", "這個月"] {
             assert!(
                 extract_date_range(phrase).0.is_some(),
                 "{phrase} should be recognized"

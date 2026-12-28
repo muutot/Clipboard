@@ -71,6 +71,8 @@ describe("parseDateQuery", () => {
     expect(range.from).toBe(ts(2026, 8, 24, 0));
     expect(range.to).toBe(endOfDay(Date.now()));
     expect(parseDateQuery("本周")).toEqual(range);
+    expect(parseDateQuery("本週")).toEqual(range);
+    expect(parseDateQuery("這週")).toEqual(range);
   });
 
   it("parses last week as the full previous Monday..Sunday window", () => {
@@ -79,6 +81,7 @@ describe("parseDateQuery", () => {
     expect(range.from).toBe(ts(2026, 8, 17, 0));
     expect(range.to).toBe(endOfDay(ts(2026, 8, 23, 12)));
     expect(parseDateQuery("上周")).toEqual(range);
+    expect(parseDateQuery("上週")).toEqual(range);
   });
 
   it("parses this month from the first of the month", () => {
@@ -87,6 +90,7 @@ describe("parseDateQuery", () => {
     expect(range.from).toBe(ts(2026, 8, 1, 0));
     expect(range.to).toBe(endOfDay(Date.now()));
     expect(parseDateQuery("本月")).toEqual(range);
+    expect(parseDateQuery("這個月")).toEqual(range);
   });
 
   it("parses last month across its exact boundaries including shorter months", () => {
@@ -95,6 +99,7 @@ describe("parseDateQuery", () => {
     expect(range.from).toBe(ts(2026, 2, 1, 0));
     expect(range.to).toBe(endOfDay(ts(2026, 2, 28, 12)));
     expect(parseDateQuery("上个月")).toEqual(range);
+    expect(parseDateQuery("上個月")).toEqual(range);
 
     // A month after a 31-day month resolves the boundary via Date rollover.
     vi.setSystemTime(ts(2026, 4, 2, 9));

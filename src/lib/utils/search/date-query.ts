@@ -49,18 +49,18 @@ const patterns: Array<{ regex: RegExp; resolver: (now: number) => DateRange }> =
     },
   },
   {
-    regex: /^(本周|this week|这周)$/i,
+    regex: /^(本周|本週|this week|这周|這週)$/i,
     resolver: (now) => ({ from: startOfWeek(now), to: endOfDay(now) }),
   },
   {
-    regex: /^(上周|last week)$/i,
+    regex: /^(上周|上週|last week)$/i,
     resolver: (now) => {
       const lastWeekStart = startOfWeek(shiftCalendarDays(now, -7));
       return { from: lastWeekStart, to: endOfDay(shiftCalendarDays(lastWeekStart, 6)) };
     },
   },
   {
-    regex: /^(本月|this month|这个月)$/i,
+    regex: /^(本月|this month|这个月|這個月)$/i,
     resolver: (now) => {
       const d = new Date(now);
       d.setDate(1);
@@ -69,7 +69,7 @@ const patterns: Array<{ regex: RegExp; resolver: (now: number) => DateRange }> =
     },
   },
   {
-    regex: /^(上月|last month|上个月)$/i,
+    regex: /^(上月|last month|上个月|上個月)$/i,
     resolver: (now) => {
       const d = new Date(now);
       // Normalize the day first so short months never roll the decremented
