@@ -26,6 +26,7 @@ vi.mock("#lib/services/storage.ts", () => ({
   createResourceBackup: vi.fn(),
   previewResourceBackup: vi.fn(),
   restoreResourceBackup: vi.fn(),
+  inspectResourceBackup: vi.fn(),
   rebuildSearchIndex: vi.fn(),
   repairDatabase: vi.fn(),
 }));

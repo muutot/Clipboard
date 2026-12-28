@@ -233,7 +233,11 @@ backend until completion or explicit cancellation.
 - TransferPanel import/export and its nested BackupPanel create/preview/restore
   actions follow that lifetime boundary as well: teardown discards late format
   loads, preview state, warnings and shared success/failure feedback without
-  cancelling work already submitted.
+  cancelling work already submitted. BackupPanel validates encrypted create
+  password/confirmation locally, clears password state after create/validate/
+  restore and on unmount, and drops an encrypted preview when its restore
+  password changes. Only the backup file is encrypted; local history, index,
+  previews and restore staging in the managed folder stay plaintext.
 - IconCacheSettingsPanel applies the same boundary to cache listing, deletion,
   replacement and the image picker. A dialog that resolves after teardown must
   not start a replacement from the disposed panel.

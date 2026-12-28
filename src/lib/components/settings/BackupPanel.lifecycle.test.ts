@@ -7,6 +7,7 @@ const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
   open: vi.fn(),
   save: vi.fn(),
+  inspect: vi.fn(),
   create: vi.fn(),
   preview: vi.fn(),
   restore: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock("#lib/services/settings.ts", async () => {
   return { generalSettings: writable({ colorIcons: false }) };
 });
 vi.mock("#lib/services/storage.ts", () => ({
+  inspectResourceBackup: bridge.inspect,
   createResourceBackup: bridge.create,
   previewResourceBackup: bridge.preview,
   restoreResourceBackup: bridge.restore,
@@ -49,11 +51,21 @@ function button(label: string) {
   )!;
 }
 
+function fillCreatePasswords() {
+  for (const id of ["backup-create-password", "backup-create-confirm"]) {
+    const field = target.querySelector<HTMLInputElement>(`#${id}`)!;
+    field.value = "secret phrase";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  flushSync();
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   bridge.invoke.mockResolvedValue(null);
   bridge.open.mockResolvedValue("fixture.clipbackup");
   bridge.save.mockResolvedValue("fixture.clipbackup");
+  bridge.inspect.mockResolvedValue("zip");
   bridge.create.mockResolvedValue({ path: "fixture.clipbackup", byteCount: 64 });
   bridge.preview.mockResolvedValue({
     fingerprint: "sha256",
@@ -96,6 +108,8 @@ it.each([
       await settle();
       expect(button("Restore validated backup")).toBeTruthy();
     });
+  } else {
+    fillCreatePasswords();
   }
 
   let finish!: (value: unknown) => void;

@@ -40,6 +40,21 @@ export interface LocaleDefinition {
   backup: {
     title: string;
     description: string;
+    mode: string;
+    modeEncrypted: string;
+    modeLegacy: string;
+    password: string;
+    confirmPassword: string;
+    restorePassword: string;
+    validateEncrypted: string;
+    encryptedNote: string;
+    localPlaintextNote: string;
+    legacyNote: string;
+    encryptedFileNote: string;
+    passwordRequired: string;
+    passwordMismatch: string;
+    passwordTooLong: string;
+    authFailed: string;
     create: string;
     preview: string;
     restore: string;

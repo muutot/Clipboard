@@ -297,22 +297,30 @@ export interface BackupPreview {
   resourceCount: number;
   resourceBytes: number;
 }
-export const createResourceBackup = (path: string) =>
+export type BackupFormat = "zip" | "encrypted";
+export const inspectResourceBackup = (path: string) =>
+  invokeTauriRequired<BackupFormat>(
+    "inspect_resource_backup",
+    { path },
+    "Backup requires the desktop app",
+  );
+const backupPasswordArgs = (password?: string) => (password === undefined ? {} : { password });
+export const createResourceBackup = (path: string, password?: string) =>
   invokeTauriRequired<ExportFileResult>(
     "create_resource_backup",
-    { path },
+    { path, ...backupPasswordArgs(password) },
     "Backup requires the desktop app",
   );
-export const previewResourceBackup = (path: string) =>
+export const previewResourceBackup = (path: string, password?: string) =>
   invokeTauriRequired<BackupPreview>(
     "preview_resource_backup",
-    { path },
+    { path, ...backupPasswordArgs(password) },
     "Backup requires the desktop app",
   );
-export const restoreResourceBackup = (path: string, fingerprint: string) =>
+export const restoreResourceBackup = (path: string, fingerprint: string, password?: string) =>
   invokeTauriRequired<ImportSummary>(
     "restore_resource_backup",
-    { path, fingerprint },
+    { path, fingerprint, ...backupPasswordArgs(password) },
     "Backup requires the desktop app",
   );
 

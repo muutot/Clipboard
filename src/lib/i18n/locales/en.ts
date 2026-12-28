@@ -43,6 +43,25 @@ const en: LocaleDefinition = {
     title: "Portable resource backup",
     description:
       "Includes all active records, rich text, tags and original image/file bytes. Excludes settings, recycle bin and derived previews. Missing resources stop the backup. Restore keeps existing records and skips duplicate content.",
+    mode: "Backup format",
+    modeEncrypted: "Encrypted (.clipbackup)",
+    modeLegacy: "Legacy ZIP (unencrypted)",
+    password: "Backup password",
+    confirmPassword: "Confirm password",
+    restorePassword: "Backup password",
+    validateEncrypted: "Validate encrypted backup",
+    encryptedNote:
+      "Encrypted backup protects this backup file only. Local history remains unencrypted. A lost password cannot be recovered.",
+    localPlaintextNote:
+      "Restoring decrypts resources into the local managed folder before import; local history, search index and previews remain unencrypted.",
+    legacyNote:
+      "Legacy ZIP backups are not encrypted. Anyone with the file can read its records and resources.",
+    encryptedFileNote:
+      "This backup is encrypted. Enter its password to validate it before restoring.",
+    passwordRequired: "Enter a non-empty backup password.",
+    passwordMismatch: "The backup password confirmation does not match.",
+    passwordTooLong: "Backup password is too long.",
+    authFailed: "Wrong password or damaged backup",
     create: "Create backup",
     preview: "Select and validate backup",
     restore: "Restore validated backup",

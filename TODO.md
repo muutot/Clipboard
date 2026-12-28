@@ -199,6 +199,18 @@
 
 完成证据（2026-12-28）：新增 `scripts/sync-wan-proxy.mjs`（无依赖 loopback 明文 HTTP S3 代理，支持逐 chunk 延迟、限速、PUT 丢弃计数/字节与状态文件）。Windows 11 Pro、嵌入式 debug 构建（`npx tauri build --debug --no-bundle`）、隔离 profile、本地 rustfs 1.0.1、600 条合成数据：`--delay-ms 20` 下取消 smoke 1 passed（15.25 s）与 5 项 rotation 取消边界 5 passed / 0 failed（57.37 s）；`--drop-put-count 4 --drop-after-bytes 65536` 时 snapshot PUT（416,519 bytes）4 次在 65,536 bytes 处断开（单次 drop 曾被传输层透明重试吸收），`MAX_SEND_ATTEMPTS` 耗尽并记录 `[auto-sync] failed: streaming upload failed`，远端仅 `namespace.json`、本地 600 items / outbox 0 / 无 head cache，恢复链路后 1,668 ms 发布完成、设备 B 2,176 ms 收敛 600 items；`--throttle-kbps 64 --status-file` 下 snapshot PUT 转发 130,338 / 416,397 bytes 时关闭主窗口，进程 153 ms 退出（空闲基线 159 ms），远端仅 `namespace.json`，重启后 1,490 ms 完成发布、设备 B 1,788 ms 收敛。结果与局限已记录在 `docs/SYNC_V1.md`、`docs/SYNC_V2.md`、`docs/NATIVE_VERIFICATION.md` Item 3；loopback 代理不等同真实云 WAN，macOS/Linux 原生退出时序未测。
 
+## P1：加密可携带备份
+
+### E01 — 加密可携带备份 `.clipbackup`
+
+保护脱离设备的备份文件；不承诺本地 SQLite/Tantivy/资源目录静态加密。格式与集成契约见 [ENCRYPTED_BACKUP_DESIGN.md](docs/ENCRYPTED_BACKUP_DESIGN.md)。
+
+- [ ] 交付显式加密的 `.clipbackup` 导出、预览与恢复，并保留旧版未加密 ZIP。
+  - [x] 冻结并实现有界 CLIPENC2 编解码器与格式测试。
+  - [x] 实现直接流式密文导出、密文 scratch 校验/两遍恢复、格式探测、可选 password IPC 与过期 scratch 保守回收。
+  - [x] 接入前端服务、BackupPanel 密码/确认/校验流程、中英文文案与设置搜索关键字。
+  - [ ] Windows 原生验证恢复/UI（隔离 profile），并检查 scratch 与日志无合成秘密正文；macOS/Linux 保持未验证记录。
+
 ## P2：审计验证缺口与依赖维护
 
 ### V01 — 原生与跨平台证据补齐

@@ -783,7 +783,7 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     { section: "storage_tools" },
     i18n("backup.title"),
     i18n("backup.description"),
-    ["资源备份", "校验", "恢复", "backup", "restore", "checksum"],
+    ["资源备份", "校验", "恢复", "加密", "backup", "restore", "checksum", "encrypted"],
   ),
   entry(
     "storage.export-data",
