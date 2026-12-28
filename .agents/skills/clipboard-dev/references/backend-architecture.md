@@ -399,6 +399,12 @@ and PUT/GET/LIST/HEAD must agree on the raw quoted ETag text
 `scripts/sync-s3-test.ps1 -Test smoke`, which exports the password. None of it proves native
 exit timing.
 
+`scripts/sync-wan-proxy.mjs` is the dependency-free loopback plain-HTTP TCP proxy used for the
+WAN-interruption and native-exit evidence: it supports `--delay-ms`, `--throttle-kbps`,
+`--drop-first-put` / `--drop-put-count` / `--drop-min-bytes` / `--drop-after-bytes`, and a
+`--status-file` for live request/PUT counters. It is a measurement harness for
+`docs/SYNC_V1.md` "WAN interruption and native exit evidence", not part of the sync runtime.
+
 Every sync run first reads `{configured_prefix}/rotated-to`
 (`commands/sync::refuse_if_prefix_rotated`) and refuses before namespace resolution when the
 tombstone exists: repairing the old binding from cache would bootstrap a second namespace

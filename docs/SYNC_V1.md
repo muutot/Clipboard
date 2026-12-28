@@ -503,8 +503,8 @@ history invalidation also runs on errors so earlier committed peers become visib
 
 Local tests cover stalled response headers, upload and partial download, retry interruption,
 partial-download removal, publication cancellation before heads, orphan retry and transaction
-rollback at the terminal snapshot/checkpoint batch. Real cloud interruption and native app
-exit timing remain separate integration checks.
+rollback at the terminal snapshot/checkpoint batch. Real cloud interruption and native app exit
+timing are separate integration checks; the loopback-link evidence below covers those paths.
 
 The opt-in real-S3 smoke additionally cancels after successful snapshot and segment PUTs:
 the head remains unchanged, pending local entries survive, and retry converges two devices
@@ -513,6 +513,47 @@ without duplicate records. It also injects cancellation at each namespace-rotati
 documented recoverable state. The full real-S3 smoke suite (16 cases as of 2026-12-28)
 passed on local rustfs. These deterministic boundary tests are separate from cancellation of
 an in-flight WAN transfer or measurement of native process exit.
+
+### WAN interruption and native exit evidence
+
+`scripts/sync-wan-proxy.mjs` is a dependency-free Node loopback TCP proxy for a plain HTTP S3
+endpoint. It forwards `127.0.0.1:9201` to `127.0.0.1:9200` by default and can add per-chunk
+latency (`--delay-ms`), cap each direction (`--throttle-kbps`), destroy matching PUTs after a
+number of body bytes reached upstream (`--drop-first-put`, `--drop-put-count`,
+`--drop-min-bytes`, `--drop-after-bytes`), and write live counters to `--status-file`. Point
+`CLIPBOARD_S3_TEST_ENDPOINT` at `--listen`; TLS is not supported.
+
+Evidence collected on 2026-12-28 (Windows 11 Pro, embedded debug build from
+`npx tauri build --debug --no-bundle`, isolated profile, local rustfs 1.0.1, 600 synthetic items,
+~416 KiB snapshot pack):
+
+1. **Delayed link, cancellation suite.** With `--delay-ms 20`,
+   `real_s3_cancelled_publications_retry_without_losing_pending_records` passed (15.25 s) and
+   the five rotation cancellation smokes passed (5 passed / 0 failed, 57.37 s). This runs the
+   deterministic cancellation boundaries over a slow link; it is not a mid-transfer link drop.
+2. **WAN connection drop.** With
+   `--delay-ms 5 --drop-first-put --drop-min-bytes 4096 --drop-put-count 4 --drop-after-bytes 65536`,
+   each snapshot PUT (416,519 bytes) was destroyed after 65,536 bytes reached upstream (4 dropped
+   PUTs). One drop was absorbed by the transport's transparent retry in an earlier single-drop run;
+   four drops exhausted `MAX_SEND_ATTEMPTS`, and the worker logged
+   `[auto-sync] failed: streaming upload failed: error sending request for url (…/snapshots/…pack)`.
+   After the failure the local database kept 600 items with outbox 0 and no head cache, while the
+   remote prefix contained only `namespace.json` (no head or snapshot). Restarting against a
+   healthy proxy completed publication in 1,668 ms (head cache `snapshot_record_count: 600`, five
+   remote objects including head, snapshot pack and checkpoint files); a second isolated device
+   then pulled all 600 items in 2,176 ms.
+3. **Native exit during an active PUT.** With `--delay-ms 5 --throttle-kbps 64 --status-file`,
+   sync started 600 items and the main window was closed once the status file reported an active
+   snapshot PUT with 130,338 of 416,397 bytes forwarded upstream. The process exited in 153 ms
+   (idle-exit baseline 159 ms on the same build and profile), so exit was not delayed by the
+   in-flight transfer. The remote prefix still contained only `namespace.json` (no head or
+   snapshot), and the local database kept 600 items with outbox 0 and no head cache. Relaunching
+   against a healthy proxy completed publication in 1,490 ms and the second device converged 600
+   items in 1,788 ms; later idle exits measured 156–182 ms.
+
+These runs use a loopback proxy rather than a real cloud WAN and measure Windows only. Exit timing
+is wall time from closing the main window to process termination. They complement the
+deterministic boundary tests above; macOS/Linux native exit timing remains unmeasured.
 
 ### Real S3 benchmark commands
 

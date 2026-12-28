@@ -130,6 +130,15 @@ backup operations before stopping every worker.
    assert the published head did not advance and pending work survives a
    restart-then-retry convergence.
 
+   Evidence (2026-12-28): on Windows 11 Pro with an embedded debug build
+   (`npx tauri build --debug --no-bundle`), isolated profile, local rustfs 1.0.1 and
+   `scripts/sync-wan-proxy.mjs --throttle-kbps 64 --delay-ms 5 --status-file`, 600 synthetic
+   items were synced. Closing the main window while a snapshot PUT had forwarded 130,338 of
+   416,397 bytes exited in 153 ms (idle baseline 159 ms). The remote prefix contained only
+   `namespace.json` (no head or snapshot), and local data kept 600 items with no head cache.
+   Relaunch against a healthy proxy retried in 1,490 ms; a second isolated device converged
+   600 items in 1,788 ms. Steps 1 and 2 (tag apply and restore exit) remain unverified.
+
 ## Item 4 — Theme and width visual matrix
 
 Capture the **real** window, not browser fixtures. Structural/type checks do not

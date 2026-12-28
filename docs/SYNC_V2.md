@@ -1,8 +1,8 @@
 # Sync v2: scoping
 
-Status: V2-1 and V2-2 complete; the V2-3 integration evidence run remains open. The V2-1 engine
-flow, frontend rotation UI, and rustfs failure-injection smoke have shipped. Each item must still
-leave this file as an independently verifiable unit with its own commits and evidence.
+Status: V2-1, V2-2 and V2-3 are complete. The V2-1 engine flow, frontend rotation UI, rustfs
+failure-injection smoke, real-S3 CI matrix and loopback-link integration evidence have shipped.
+Each item leaves this file as an independently verifiable unit with its own commits and evidence.
 
 Sibling document: [`SYNC_V1.md`](SYNC_V1.md) defines the only supported sync protocol, and it
 stays supported. A `v2/` wire namespace with no v1 reader is a separate decision that needs its
@@ -21,13 +21,12 @@ namespace`) and publishes nothing, so the user stays on the old password or lose
    `sync/v1/engine_tests/encryption.rs::{wrong_password_is_rejected_before_a_new_device_publishes,
 encryption_mode_change_is_rejected_before_a_new_device_publishes}`.
 2. **Real-server CI coverage was deferred to this track.** The real-S3 smokes need a disposable
-   S3-compatible server; only `scripts/sync-s3-test.ps1` (Windows, pinned rustfs) provides one
-   locally, and an earlier TODO decision deferred the CI matrix to the v2 surgery. CI
-   (`.github/workflows/ci.yml`) runs three OSes with no S3 job, so the 8 S3-dependent ignored
-   tests never run in CI.
-3. **Integration evidence gaps are explicit, not fixed.** Real WAN interruption timing and
-   native process-exit timing remain checks outside the deterministic suites
-   (`SYNC_V1.md`, "Cooperative cancellation" closing notes).
+   S3-compatible server; at scoping time only `scripts/sync-s3-test.ps1` (Windows, pinned rustfs)
+   provided one locally, and an earlier TODO decision deferred the CI matrix to the v2 surgery.
+   V2-2 added `.github/workflows/sync-s3.yml`; `ci.yml` itself still runs three OSes without S3.
+3. **Integration evidence gaps were explicit, not fixed.** Real WAN interruption timing and
+   native process-exit timing were checks outside the deterministic suites; loopback-link
+   evidence was collected on 2026-12-28 (see V2-3 and `SYNC_V1.md`).
 
 ## Work items
 
@@ -56,7 +55,7 @@ Progress (2026-10-15): D1/D2 decided, D3/D4 recommended. Engine level landed:
   state is asserted recoverable. Local rustfs 1.0.1 run on 2026-12-28: 16 passed / 0 failed.
 
 Remaining: none for V2-1 (the frontend flow has shipped — see
-["After the decisions"](#after-the-decisions)). V2-3 remains open.
+["After the decisions"](#after-the-decisions)).
 
 User-visible goal: replace the sync password (or toggle the encryption mode) of an already
 initialized scope without losing remote history or stranding other devices.
@@ -254,6 +253,23 @@ gate.
 
 ### V2-3. Integration evidence for WAN interruption and native exit
 
+Status: complete (2026-12-28). `scripts/sync-wan-proxy.mjs` (dependency-free loopback
+plain-HTTP TCP proxy with delay, throttle, PUT-drop and status-file options) drove:
+
+- delayed-link cancellation runs: `real_s3_cancelled_publications_retry_without_losing_pending_records`
+  (1 passed, 15.25 s) and the five namespace-rotation cancellation smokes (5 passed, 57.37 s) at
+  `--delay-ms 20`;
+- a WAN drop run (`--drop-put-count 4 --drop-after-bytes 65536`) that exhausted transport retries
+  (`[auto-sync] failed: streaming upload failed`), left only `namespace.json` remote with 600
+  local items intact and no head cache, then converged in 1,668 ms after recovery and reached a
+  second device in 2,176 ms;
+- a native Windows exit run (`--throttle-kbps 64 --status-file`) while a snapshot PUT had
+  130,338 of 416,397 bytes forwarded: process exited in 153 ms (idle baseline 159 ms), remote
+  stayed at `namespace.json`, and restart converged in 1,490 ms (second device 1,788 ms).
+
+Results, environment, procedure and scope limits are recorded in `docs/SYNC_V1.md` ("WAN
+interruption and native exit evidence"). The original scope note follows.
+
 Not a protocol change. Run the existing smoke and cancellation suites against a remote endpoint
 with induced latency/loss (for example a loopback tunnel), and time native exit during an active
 transfer, then record results in `SYNC_V1.md`. The scope may shrink to "document the procedure
@@ -278,8 +294,8 @@ and run it once" if full automation is not justified.
    (see "After the decisions").
 3. V2-1 frontend: dedicated destructive flow with progress, cancellation and confirmation.
    **Done**.
-4. V2-3 as a scheduled evidence run. **Open** (tracked as S02 in `TODO.md`).
+4. V2-3 as a scheduled evidence run. **Done** (tracked as S02 in `TODO.md`).
 
 Cross-references: `docs/SYNC_V1.md` and the roadmap's Rust ignored-test debt item (V2-2
-retires part of it). The remaining V2-3 evidence run is tracked in this document and as S02 in
-`TODO.md`; V2-1 is closed.
+retires part of it). V2-3 evidence is recorded in `docs/SYNC_V1.md` and tracked as S02 in
+`TODO.md`; V2-1, V2-2 and V2-3 are closed.

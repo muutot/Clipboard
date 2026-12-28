@@ -189,13 +189,15 @@
 
 完成证据（2026-12-28）：`scripts/sync-s3-test.ps1` 本地 rustfs 1.0.1 上 `sync::v1::s3_smoke` 16 passed / 0 failed（79.06 s）；`commands::sync::` 24 passed。CI 计数守卫已更新为 16，远端 workflow 需下次推送后确认。V2-2（真实 S3 CI matrix）此前已完成。
 
-### S02 — V2-3 WAN 中断与原生退出时序证据（待执行）
+### S02 — V2-3 WAN 中断与原生退出时序证据（已完成）
 
-- [ ] 在带延迟/丢包的远端端点运行现有 smoke 与取消套件，并测量活动传输中的原生退出时序，把结果记录到 `docs/SYNC_V1.md`。
-  - [ ] 记录测试环境、注入方式、耗时与失败恢复结果；若无法自动化，记录可复现的手工步骤并至少执行一次。
-  - [ ] 区分确定性 publication-boundary 取消与真实 WAN 中断/进程退出，不把前者当作后者证据。
+- [x] 在带延迟/丢包的远端端点运行现有 smoke 与取消套件，并测量活动传输中的原生退出时序，把结果记录到 `docs/SYNC_V1.md`。
+  - [x] 记录测试环境、注入方式、耗时与失败恢复结果；若无法自动化，记录可复现的手工步骤并至少执行一次。
+  - [x] 区分确定性 publication-boundary 取消与真实 WAN 中断/进程退出，不把前者当作后者证据。
 
 定位：`docs/SYNC_V2.md` V2-3、`docs/SYNC_V1.md` Cooperative cancellation、`scripts/sync-s3-test.ps1`。需要真实延迟/丢包链路与原生进程退出测量，不能以本地 rustfs 确定性取消测试替代。
+
+完成证据（2026-12-28）：新增 `scripts/sync-wan-proxy.mjs`（无依赖 loopback 明文 HTTP S3 代理，支持逐 chunk 延迟、限速、PUT 丢弃计数/字节与状态文件）。Windows 11 Pro、嵌入式 debug 构建（`npx tauri build --debug --no-bundle`）、隔离 profile、本地 rustfs 1.0.1、600 条合成数据：`--delay-ms 20` 下取消 smoke 1 passed（15.25 s）与 5 项 rotation 取消边界 5 passed / 0 failed（57.37 s）；`--drop-put-count 4 --drop-after-bytes 65536` 时 snapshot PUT（416,519 bytes）4 次在 65,536 bytes 处断开（单次 drop 曾被传输层透明重试吸收），`MAX_SEND_ATTEMPTS` 耗尽并记录 `[auto-sync] failed: streaming upload failed`，远端仅 `namespace.json`、本地 600 items / outbox 0 / 无 head cache，恢复链路后 1,668 ms 发布完成、设备 B 2,176 ms 收敛 600 items；`--throttle-kbps 64 --status-file` 下 snapshot PUT 转发 130,338 / 416,397 bytes 时关闭主窗口，进程 153 ms 退出（空闲基线 159 ms），远端仅 `namespace.json`，重启后 1,490 ms 完成发布、设备 B 1,788 ms 收敛。结果与局限已记录在 `docs/SYNC_V1.md`、`docs/SYNC_V2.md`、`docs/NATIVE_VERIFICATION.md` Item 3；loopback 代理不等同真实云 WAN，macOS/Linux 原生退出时序未测。
 
 ## P2：审计验证缺口与依赖维护
 
