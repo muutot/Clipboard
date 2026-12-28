@@ -1029,7 +1029,7 @@ including duplicates, and retain identity sets for cross-row uniqueness. Preview
 body after validation/counting; restore retains it for the atomic apply. Progress uses a
 separate processed-row counter, so EOF cancellation and manifest counts do not depend on
 the retained vector length. The opt-in `export/backup/scale_bench.rs` measures actual
-preview RSS/time with synthetic archives; see `docs/PERFORMANCE_V1_8.md` for limits.
+preview RSS/time with synthetic archives; see `docs/archive/PERFORMANCE_V1_8.md` for limits.
 
 `export::backup` implements version-1 `.clipbackup` ZIP bundles of active records and original resource bytes. Before archiving, creation drops path references that are not regular files (directory-valued file captures, missing/imported placeholders) while preserving tags/other metadata; a valid history row must not abort the whole bundle. Export uses the snapshot visitor, streams binaries and spools JSONL to disk. Derived previews/icons and configuration are excluded. Restore first copies the archive to private scratch space, validates entry names/counts, SHA-256, expanded sizes and record constraints, then remaps every known resource reference to newly published flat files under the matching managed image/file root. A strict SQLite transaction skips duplicate content and rolls back on any other failure; rollback removes the newly published files. The Tauri restore command holds storage_maintenance_lock against cleanup, clears the search result cache and invalidates history/tags after success. It reports retention limits without truncating during restore. The snapshot visitor holds the DB mutex during export; very large exports may delay capture.
 

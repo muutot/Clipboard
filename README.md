@@ -321,8 +321,12 @@ clipboard/
 | [CONTRIBUTING.md](CONTRIBUTING.md)                                       | 开发环境搭建、编码规范、提交规范              |
 | [docs/SEARCH.md](docs/SEARCH.md)                                         | 搜索架构：Tantivy 索引、N-gram 分词、查询策略 |
 | [docs/OCR.md](docs/OCR.md)                                               | OCR 管线：引擎选择、模型管理、任务队列        |
+| [docs/SYNC_V1.md](docs/SYNC_V1.md)                                       | 同步协议与加密 wire 格式                      |
+| [docs/ENCRYPTED_BACKUP_DESIGN.md](docs/ENCRYPTED_BACKUP_DESIGN.md)       | 加密可携备份格式与集成契约                    |
 | [docs/PITFALLS.md](docs/PITFALLS.md)                                     | Svelte 5 / Tauri / Rust 开发陷阱              |
 | [docs/DEFAULTS_AND_PRIVACY.md](docs/DEFAULTS_AND_PRIVACY.md)             | 默认策略与隐私边界                            |
+| [docs/NATIVE_VERIFICATION.md](docs/NATIVE_VERIFICATION.md)               | 原生桌面验证流程与证据记录                    |
+| [docs/RELEASE.md](docs/RELEASE.md)                                       | 发布流程、分支模型与发布节奏                  |
 | [docs/SEARCH_OPTIMIZATION_REPORT.md](docs/SEARCH_OPTIMIZATION_REPORT.md) | 搜索优化对比测试报告                          |
 
 ---

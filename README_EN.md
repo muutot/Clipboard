@@ -308,8 +308,12 @@ clipboard/
 | [CONTRIBUTING.md](CONTRIBUTING.md)                                       | Dev setup, coding conventions, commit conventions          |
 | [docs/SEARCH.md](docs/SEARCH.md)                                         | Search architecture: Tantivy, N-gram tokenization, queries |
 | [docs/OCR.md](docs/OCR.md)                                               | OCR pipeline: engines, models, task queue                  |
+| [docs/SYNC_V1.md](docs/SYNC_V1.md)                                       | Sync protocol and encrypted wire format                    |
+| [docs/ENCRYPTED_BACKUP_DESIGN.md](docs/ENCRYPTED_BACKUP_DESIGN.md)       | Encrypted portable backup format and integration contract  |
 | [docs/PITFALLS.md](docs/PITFALLS.md)                                     | Svelte 5 / Tauri / Rust pitfalls                           |
 | [docs/DEFAULTS_AND_PRIVACY.md](docs/DEFAULTS_AND_PRIVACY.md)             | Default policies and privacy boundaries                    |
+| [docs/NATIVE_VERIFICATION.md](docs/NATIVE_VERIFICATION.md)               | Native desktop verification procedures and evidence        |
+| [docs/RELEASE.md](docs/RELEASE.md)                                       | Release process, branch model and release cadence          |
 | [docs/SEARCH_OPTIMIZATION_REPORT.md](docs/SEARCH_OPTIMIZATION_REPORT.md) | Search optimization benchmark report                       |
 
 ---

@@ -24,6 +24,25 @@ node .agents/skills/version-release/scripts/release.mjs --regenerate 0.1.0
 - Pre-release gate passes: `npm run format:check`, `npm run check`, and `npm run lint:rust`
 - Git remote is configured for push
 
+## Branch model and release cadence
+
+- `core` is the default, long-lived mainline branch. Pull requests and new clones target
+  `core`; it should contain the released history.
+- `vX.Y.Z` branches are short-lived integration/release branches cut from `core` (or from
+  the previous release branch when a release train is still open). Finish the release work
+  there, create the release commit and tag `vX.Y.Z`, push or fast-forward the result into
+  `core`, then delete the version branch. A local branch must not keep the same name as an
+  existing tag: `git rev-parse vX.Y.Z` becomes ambiguous when both `refs/heads/vX.Y.Z` and
+  `refs/tags/vX.Y.Z` exist.
+- Releases are local-only until the user pushes them; the script prints push commands for
+  the checked-out branch using its disambiguated ref. When the release commit is on `core`,
+  those commands are `git push origin refs/heads/core` and `git push origin refs/tags/vX.Y.Z`.
+- Release cadence: patch releases (`x.y.z`) ship every 1–2 weeks for verified fixes and
+  regressions. Feature work is batched into the next minor release (for example `v1.9.0`)
+  instead of being mixed into patch releases. A release ships only after the pre-release
+  gate, final `npm run verify`, and any platform-specific native evidence required by
+  `TODO.md`.
+
 ## Release Flow
 
 ### 1. Pre-flight
@@ -104,12 +123,16 @@ The pre-release gate is `npm run format:check` + `npm run check` +
 
 ### 7. Publish
 
-After successful build, push to remote:
+After successful build, push the branch that contains the release commit, then the tag:
 
 ```sh
-git push origin refs/heads/core
+git push origin refs/heads/<current-branch>
 git push origin refs/tags/v0.2.0
 ```
+
+The release script prints the exact disambiguated branch ref for the checked-out branch;
+`<current-branch>` is `core` in the mainline flow. Push the branch first and the tag last,
+because the tag triggers the release workflow.
 
 Pushing the tag triggers the CI/CD pipeline (`.github/workflows/release.yml`) which:
 
@@ -156,7 +179,7 @@ If a release commit and tag already exist for the version, the script automatica
 The old release commit is **removed from the Git DAG**, as if it never existed. All subsequent commits are rewired on top of the parent, preserving their timestamps and content. After pushing:
 
 ```sh
-git push origin refs/heads/core --force-with-lease
+git push origin refs/heads/<current-branch> --force-with-lease
 git push origin refs/tags/v<version> --force
 ```
 
