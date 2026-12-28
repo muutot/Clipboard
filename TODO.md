@@ -209,7 +209,7 @@
   - [x] 确认格式扫描范围；对 `.openidea/changelists.json` 的阻断记录处理结论，不擅自格式化用户 IDE 文件。
   - [x] 按仓库流程运行一次 `npm run verify`，处理真实失败并记录跳过的验证。
   - [ ] 将直接实现证据、相关测试与原生/平台验证记录到对应子项；只勾完整验收的任务。
-  - [ ] 如后续另行发布，先对最终树运行 format/check/lint gate；格式修改单独提交，发布文档生成后复查 Prettier。此清单本身不触发发布。
+  - [x] 如后续另行发布，先对最终树运行 format/check/lint gate；格式修改单独提交，发布文档生成后复查 Prettier。此清单本身不触发发布。
 
 ## 已授权追加：文件复制性能优化
 
@@ -246,6 +246,9 @@
 
 收尾验证记录（2026-11-08）：在 v1.8.4 / 67a1723a 的代码与锁文件树运行完整 `npm run verify`，退出码 0。Prettier、rustfmt、904 项前端测试、类型检查、前端构建、Rust 工作区测试及 Clippy 均通过；1 项前端测试跳过，类型检查保留 1 项既有测试夹具警告，Rust 忽略项仍不算完成证据。首次门禁的 IDE 元数据格式阻断通过扫描排除解决；语言扫描对 asset.localhost 的误报已精确修正。后续本次提交仅更新验证文档与 TODO，单独复查格式。
 
-收尾验证记录（2026-12-28，最终集成验证 HEAD 75a483dc，Windows）：工作树干净，`src-tauri/Cargo.lock` 与 HEAD 一致且全部门禁命令带 `--locked`。完整 `npm run verify` 退出码 0：Prettier 与 rustfmt 通过；前端 Vitest 108 passed | 1 skipped（931 passed | 1 skipped）；`svelte-check` 486 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte` 的 `state_referenced_locally`）；Vite build 成功；Rust 工作区主库 1213 passed / 18 ignored、`clipboard-sync` 87 passed / 3 ignored、`encrypted_backup_codec` 5 passed、`integration` 8 passed、`search_bench` 0 passed / 3 ignored；workspace Clippy `-D warnings` 通过。F09 有界命令用例在本次全量负载下通过；F09 子项 4 已勾选。仍保留的原生/平台缺口：F06 符号链接与路径越界原生实测（待重登录刷新 `SeCreateSymbolicLinkPrivilege`）、V01 的 Windows 四格式/多窗口/备份恢复与 S3/安装升级验收、E05 平台粘贴降级反馈与跨窗口键盘复核、大文件复制原生性能测量；macOS/Linux 无设备保持未验证。V03 父项不因自动门禁通过而勾选。
+收尾验证记录（2026-12-28，最终集成验证 HEAD 75a483dc，Windows）：工作树干净，`src-tauri/Cargo.lock` 与 HEAD 一致且全部门禁命令带 `--locked`。完整 `npm run verify` 退出码 0：Prettier 与 rustfmt 通过；前端 Vitest 108 passed | 1 skipped（931 passed | 1 skipped）；`svelte-check` 486 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte` 的 `state_referenced_locally`）；Vite build 成功；Rust 工作区主库 1213 passed / 18 ignored、`clipboard-sync` 87 passed / 3 ignored、`encrypted_backup_codec` 5 passed、`integration` 8 passed、`search_bench` 0 passed / 3 ignored；workspace Clippy `-D warnings` 通过。F09 有界命令用例在本次全量负载下通过；F09 子项 4 已勾选。随后提交发布脚本输出缓冲修复 16945832（`cargo metadata --locked` 输出约 3.9 MB，原 1 MB 缓冲触发 ENOBUFS；修复经 `node --check`、Prettier 与真实 metadata 命令验证）。仍保留的原生/平台缺口：F06 符号链接与路径越界原生实测（待重登录刷新 `SeCreateSymbolicLinkPrivilege`）、V01 的 Windows 四格式/多窗口/备份恢复与 S3/安装升级验收、E05 平台粘贴降级反馈与跨窗口键盘复核、大文件复制原生性能测量；macOS/Linux 无设备保持未验证。V03 父项不因自动门禁通过而勾选。
+
+
+发布前门禁（2026-12-28）：在 16945832 的最终代码树上运行 `npm run format:check`、`npm run check`、`npm run lint:rust` 全部通过（svelte-check 0 errors、1 既有 warning；Clippy `-D warnings` 通过），无格式改动需要单独提交。
 
 F06 的真实临时文件测试覆盖普通路径越界、缺失源、目标覆盖、只读源、硬链接及锁定目标保护并通过；符号链接越界原生实测仍待重登录后补验（原生对话框、托管/外部/缺失源提示已于 2026-11-11 验证）。F09 根因已在 8f85f6d0 修正（夹具启动预算与生产超时分离），最终全量复核见本轮收尾记录。当前安装版 Clipboard 实例正在运行，直接原生剪贴板实验会被其采集进真实历史，本轮未强制执行；F02 原生证据已记录，F07 子项与父项已按桌面证据勾选，macOS/Linux 验收保持未完成，F08 已决策不做。V03 父项不因自动门禁通过而勾选。剩余依赖结果及 lru 的具体触发条件见 [依赖可达性复核](docs/DEPENDENCY_REACHABILITY.md)。
