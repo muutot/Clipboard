@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "clipboard-desktop"
-version = "1.8.7"
+version = "1.9.0"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",

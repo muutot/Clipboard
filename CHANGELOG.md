@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.9.0 (2026-12-29)
+
+### ✨ Features
+
+- **backup**: add encrypted backup panel flow (e8119596)
+- **backup**: wire encrypted backup create, preview and restore (a62867f2)
+- **backup**: add bounded CLIPENC2 stream codec (0d2120f6)
+- **diagnostics**: add local-only diagnostic bundle export (f80ec0b7)
+- **ocr**: add failed task list and batch retry (c2946dad)
+- **api**: add local API settings panel (2e7dacb5)
+- **tags**: add bulk tagging for selected items (9ad95324)
+- **transform**: expose text transforms in card menu (bf0d572f)
+- **i18n**: add Traditional Chinese (zh-TW) locale (5d561064)
+
+### 🐛 Bug Fixes
+
+- **storage**: retry transient Windows atomic replace sharing errors (07431978)
+- **paste**: surface platform paste fallback reasons (30ed7b3c)
+- **release**: raise output buffer for cargo metadata (16945832)
+- **update**: pick highest stable GitCode release (75a483dc)
+- **search**: recognize Traditional Chinese relative date aliases (b318c4d7)
+- **paste**: fall back to navigator clipboard on unsupported html writes (edca29b8)
+- **paste**: register the rich clipboard writer command (113ad2d4)
+
+### ♻️ Refactoring
+
+- **backup**: name codec test decode payload type (094bef0b)
+
+### 📝 Documentation
+
+- **release**: record PR re-landing and v1.9.0 release history (d46d1dd0)
+- **release**: document draft release retry and runner queue pitfalls (edda11a5)
+- **verify**: record final V03 integration verification (8e759120)
+- **files**: record save capability and paste feedback evidence (18baf3b6)
+- **verify**: record native theme matrix and derived cleanup evidence (2c8f15ee)
+- **repo**: archive v1.8 records and define release branch model (fa02605d)
+- **backup**: record Windows native encrypted backup verification (60815880)
+- **deps**: refresh dependency audit conclusions (15b4013a)
+- **repo**: add issue templates and security policy (3322cdf0)
+- **verify**: record pre-release gate for release script fix (f283db6e)
+- **verify**: record final bounded command verification evidence (5072be02)
+- **i18n**: document Traditional Chinese locale contract (dc6e03cb)
+- **todo**: reconcile audit evidence and platform notes (ea3a8c90)
+
+### ✅ Testing
+
+- **sync**: add WAN proxy and record interruption evidence (5b31cb5f)
+- **sync**: cover namespace rotation cancellation boundaries (0625368a)
+- **ipc**: guard frontend commands against handler registration (7517022c)
+
+### 🔧 Chores
+
+- **scripts**: keep theme matrix seed text encoding-safe (46b43154)
+- **ci**: parallelize release verification and run CI on tags (2e287df2)
+- **ci**: widen sync smoke path filters (2392540c)
+- **ci**: pin Rust toolchain and enforce workflow sync (5cbbf638)
+- **ci**: gate release and installer scripts in CI (aa2925bc)
+- **release**: avoid Cargo.lock drift and enforce --locked (855fcd12)
+
 ## 1.8.7 (2026-12-10)
 
 ### 🐛 Bug Fixes
