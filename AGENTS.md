@@ -41,7 +41,8 @@ Note: `RELEASE.md` and `CHANGELOG.md` are generated **after** this gate runs. Be
 All agent skills live under `.agents/skills/`. DSH discovers this directory
 automatically: each `<name>/SKILL.md` with valid frontmatter appears in the session
 skill catalog and is loaded with the `skill` tool. The first-party skills are
-`clipboard-dev`, `code-auditor`, `version-release`, and `delete-remote-release`.
+`clipboard-dev`, `code-auditor`, `version-release`, `delete-remote-release`, and
+`merge-pr`.
 A small, curated set of [mattpocock/skills](https://github.com/mattpocock/skills) is
 also vendored here (`tdd`, `diagnosing-bugs`, `codebase-design`, `code-review`,
 `domain-modeling`, `grilling`); no plugin or skills.sh installer is wired into this

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Merge PR"
+  short_description: "Land a GitHub PR as one mainline commit using its title and description"
+  default_prompt: "Use $merge-pr to inspect the PR, squash-merge it as exactly one commit whose first line is the PR title and whose body is the PR description after a blank line, then verify the result."
