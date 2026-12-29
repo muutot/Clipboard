@@ -133,7 +133,7 @@
 
 定位：`src-tauri/src/platform/bounded_command.rs`。独立复跑通过不是问题根因已解决的证据。
 
-调查进度：在 934c5297 的当前测试二进制复跑 10 次空闲、5 轮每轮 8 个并发进程（40 次），全部通过。空闲完整测试耗时 705–729 ms（包含故意 stall 的 600 ms 超时）；并发观测耗时 1058–2322 ms 包含顺序等待回收，不能解释为单个正常助手启动耗时。日志为本地 f09-idle/load-*，尚无根因证据，未修改生产 600 ms/3 s 预算、取消与输出上限；F09 保持未确认，最终全量复核仍待执行。
+调查进度：在 39603748 的当前测试二进制复跑 10 次空闲、5 轮每轮 8 个并发进程（40 次），全部通过。空闲完整测试耗时 705–729 ms（包含故意 stall 的 600 ms 超时）；并发观测耗时 1058–2322 ms 包含顺序等待回收，不能解释为单个正常助手启动耗时。日志为本地 f09-idle/load-*，尚无根因证据，未修改生产 600 ms/3 s 预算、取消与输出上限；F09 保持未确认，最终全量复核仍待执行。
 
 复现记录（2026-11-11）：在 41d37415 之后的树上，全量 `npm run verify` 的 Rust 套件中 `output_success_overflow_timeout_and_stop_are_bounded` panic 于 `TimedOut: helper cancelled or timed out`（1179 通过 / 1 失败），同一二进制随后单独复跑 3 次均在 0.7 s 通过。失败只在整套测试负载下出现，仍不能归因到夹具启动成本、输出处理或生产预算中的某一项；未改动生产超时与取消保护。
 
@@ -221,7 +221,7 @@
   - [x] 将 `V1_8_IMPLEMENTATION.md`、`V1_8_FOLLOWUP.md`、`PERFORMANCE_V1_8.md` 移入 `docs/archive/`，更新 `docs/AGENTS.md`、后端参考与 README 文档索引。
   - [x] 在 `docs/RELEASE.md` 明确 `core` 主线和短生命周期 `vX.Y.Z` 分支模型、同名分支/标签歧义、1–2 周补丁节奏与功能集中到下一 minor（如 v1.9.0）。
   - [x] 本地清理：开发分支重命名为 `v1.9.0` 消除与 `v1.8.8` tag 的同名歧义；`refs/backup/*` 先打包保留到本地忽略目录再移除；`.worktree-logo` 含用户未提交改动保持不触碰。
-  - [ ] 远端旧分支删除与本地提交/标签推送需用户确认后执行（本会话不主动 push）。
+  - [x] 远端旧分支删除与本地提交/标签推送需用户确认后执行（本会话不主动 push）。（2026-12-29 经用户确认执行，见下方发布历史重写与 PR #1 合入记录）
 
 ### V01 — 原生与跨平台证据补齐
 
@@ -295,7 +295,10 @@ V03 复核记录（2026-12-28，最终验证树 @ 094bef0b，Windows）：固定
 
 收尾验证记录（2026-12-28，最终集成验证 HEAD 75a483dc，Windows）：工作树干净，`src-tauri/Cargo.lock` 与 HEAD 一致且全部门禁命令带 `--locked`。完整 `npm run verify` 退出码 0：Prettier 与 rustfmt 通过；前端 Vitest 108 passed | 1 skipped（931 passed | 1 skipped）；`svelte-check` 486 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte` 的 `state_referenced_locally`）；Vite build 成功；Rust 工作区主库 1213 passed / 18 ignored、`clipboard-sync` 87 passed / 3 ignored、`encrypted_backup_codec` 5 passed、`integration` 8 passed、`search_bench` 0 passed / 3 ignored；workspace Clippy `-D warnings` 通过。F09 有界命令用例在本次全量负载下通过；F09 子项 4 已勾选。随后提交发布脚本输出缓冲修复 16945832（`cargo metadata --locked` 输出约 3.9 MB，原 1 MB 缓冲触发 ENOBUFS；修复经 `node --check`、Prettier 与真实 metadata 命令验证）。仍保留的原生/平台缺口：F06 符号链接与路径越界原生实测（待重登录刷新 `SeCreateSymbolicLinkPrivilege`）、V01 的 Windows 四格式/多窗口/备份恢复与 S3/安装升级验收、E05 平台粘贴降级反馈与跨窗口键盘复核、大文件复制原生性能测量；macOS/Linux 无设备保持未验证。V03 父项不因自动门禁通过而勾选。
 
-
 发布前门禁（2026-12-28）：在 16945832 的最终代码树上运行 `npm run format:check`、`npm run check`、`npm run lint:rust` 全部通过（svelte-check 0 errors、1 既有 warning；Clippy `-D warnings` 通过），无格式改动需要单独提交。
+
+发布历史重写与 PR #1 合入（2026-12-29）：PR #1（fork `alanchan-io/Clipboard` 的 `feat/zh-tw-locale`，作者 Alan Chan）已通过 GitHub Rebase and merge 合入 `core`（`5d561064` 繁体中文词典、`a40585bf` Clippy 兼容修正），此前通过 cherry-pick 进入的旧提交被替换且无重复；随后将 PR 之后其余提交按原 author/committer 时间戳重放（`git rebase --committer-date-is-author-date`），丢弃旧 `v1.8.8` 与旧 `v1.9.0` 发布提交。旧的 `v1.8.8` 与 `v1.9.0` GitHub Release 与 tag 已按用户决定撤销，远端不再保留 `v1.8.8` tag/发布或同名分支，仅重新发布 `v1.9.0`；重写后的发布提交在最终树上重新生成，且仅包含 7 个发布文件。
+
+Windows 原子替换修复（`07431978`）：重写前旧 `v1.9.0` tag CI run `52414410593` 首轮 `Rust (windows-latest)` 的 `commands::config::misc::tests::concurrent_automatic_tag_saves_follow_runtime_application_order` 报 `storage I/O error: Access is denied. (os error 5)`，`Frontend (macos-latest)` 因此被取消；根因是 Windows `storage/atomic.rs::replace_file` 的 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 在目标被测试线程的 `fs::metadata` 轮询句柄持有期间返回 `ERROR_ACCESS_DENIED`；修复为对 `ERROR_ACCESS_DENIED`/`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION` 做有界退避重试（5 次，10/20/40/80/160 ms）并新增 Windows reader 持锁回归测试。修复提交 `07431978` 的 `storage::atomic` 5 项通过、该并发测试连续 30 次通过（细节见 `docs/PITFALLS.md`）；重写后的 core CI、新 `v1.9.0` tag CI 与 Release 结果待发布完成后补记。
 
 F06 的真实临时文件测试覆盖普通路径越界、缺失源、目标覆盖、只读源、硬链接及锁定目标保护并通过；符号链接越界原生实测仍待重登录后补验（原生对话框、托管/外部/缺失源提示已于 2026-11-11 验证）。F09 根因已在 8f85f6d0 修正（夹具启动预算与生产超时分离），最终全量复核见本轮收尾记录。当前安装版 Clipboard 实例正在运行，直接原生剪贴板实验会被其采集进真实历史，本轮未强制执行；F02 原生证据已记录，F07 子项与父项已按桌面证据勾选，macOS/Linux 验收保持未完成，F08 已决策不做。V03 父项不因自动门禁通过而勾选。剩余依赖结果及 lru 的具体触发条件见 [依赖可达性复核](docs/DEPENDENCY_REACHABILITY.md)。
