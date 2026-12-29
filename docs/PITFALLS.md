@@ -408,6 +408,16 @@ gh run rerun <run-id> --failed
 
 `--failed` 会重跑失败或 cancelled 的 job 以及因此被跳过的依赖 job；该 tag 重跑中 `publish` 就在 macOS 成功后自动执行并发布。若 `publish` 仍为 skipped，等全部平台资产与 checksum 上传完成后再用 `gh release edit <tag> --draft=false` 发布。注意 `publish` 对正式版固定带 `--latest`，补发旧版本后要用 `gh release edit <current-latest> --latest` 把 Latest 指回当前最新版本。另一次 attempt 中 `Build (macos-arm64)` 在 `queued` 约 15 分钟后被取消，annotation 为 `The job was not acquired by Runner of type hosted even after multiple attempts`（macOS hosted runner 容量不足），不是构建失败；直接对同一 run 再次 `gh run rerun --failed`，不要改 tag 或重发 release commit。
 
+## Windows `MOVEFILE_WRITE_THROUGH` 会被并发 reader 拒绝为 `Access is denied`
+
+`storage/atomic.rs::replace_file` 在 Windows 用 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 做原子替换。`MOVEFILE_WRITE_THROUGH` 在目标文件仍被**任何**句柄打开时都会失败，包括 `File::open` 出来的普通 reader 和 `fs::metadata` 这类只读属性查询（即使共享模式允许 delete），返回 `ERROR_ACCESS_DENIED (os error 5)`；不带 `WRITE_THROUGH` 的普通 `fs::rename` 则不会失败。2026-12-29 重写前已撤销的 `v1.9.0` tag 的 CI run `52414410593` 中，`commands::config::misc::tests::concurrent_automatic_tag_saves_follow_runtime_application_order` 在 `Rust (windows-latest)` 报 `storage I/O error: Access is denied. (os error 5)`，原因是测试主线程每 5 ms 用 `fs::metadata(conf/conf.json)` 轮询文件长度，撞上了首个保存线程的 `replace_file`；本地实验 3 秒内 768 次替换中有 440 次被拒绝，复现稳定。
+
+处理：`replace_file` 对 `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION` 做有界退避重试（5 次，10/20/40/80/160 ms，共约 310 ms），其他错误立即返回；Windows UT 用线程持 `File::open` 40 ms 后释放验证重试能等到替换成功。规则：
+
+- Windows 上「原子替换 + 写穿」路径要考虑并发读者；`MOVEFILE_WRITE_THROUGH` 的失败不能直接当作权限问题，先看是否只是短暂共享。
+- 测试里尽量避免依赖「文件可随时替换」的时序假设；确实需要轮询时，短暂共享冲突应由底层有界重试吸收。
+- 已推送 tag 上的 CI 无法改代码补救，只能重跑失败 job；根因修复随下一个提交进入主线。
+
 ## 等异步 UI 用时钟，不要用固定轮数
 
 `settle(n)` 每轮只推进一个宏任务，40 轮在本地约 0.2 s：CI 负载一高，懒加载 chunk 还没到就已经耗尽，于是变成「本地从不红、CI 偶发红」的假失败（`StorageSettingsDialog.test.ts` 的 `waitFor`，同一提交在 ubuntu 上四跑两红）。等条件的上限要按 `Date.now()` 算（该文件取 2 s），命中就立刻返回；断言也从「`settle()` 若干轮 + `!` 直接取」换成同一个等候函数，别让等待轮数成为隐式的断言。

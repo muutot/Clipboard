@@ -70,7 +70,14 @@ Shared `storage/atomic.rs::replace_file` rejects NUL in either Windows native
 path before calling MoveFileExW. It canonicalizes each parent, preserving the
 final directory entry while supplying a verbatim prefix for long paths.
 Targets need not exist; a symlink target's referent is not resolved or rewritten.
-Focused native file UTs cover long paths, invalid strings and ordinary replacement;
+On Windows, `MOVEFILE_WRITE_THROUGH` returns `ERROR_ACCESS_DENIED` while any
+handle keeps the destination open — including ordinary `File::open` readers and
+`fs::metadata` attribute queries, even with delete sharing — so `replace_file`
+retries `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` /
+`ERROR_LOCK_VIOLATION` with a bounded backoff (`10/20/40/80/160` ms, about
+310 ms total) and reports the last error if the collision persists; other
+errors fail immediately. Focused native file UTs cover long paths, invalid
+strings, ordinary replacement and a reader-held target during replacement;
 Unix rename and directory-sync behavior is unchanged.
 
 Ordinary text edits pass an optional typed `TextItemUpdate.custom_title`, rather
@@ -733,9 +740,10 @@ blocked policy write, poisoned runtime and failed config save.
 `apply_auto_tag_rules` retains the config mutex from its normalized save through
 the capture-policy update. Concurrent callers cannot publish a newer config ahead
 of an older runtime application. Validation and save failures retain the old
-running rules. Its regression blocks the real policy write and observes only
-config-file size during concurrent saves, avoiding Windows reader sharing that
-would itself prevent replacement.
+running rules. Its regression blocks the real policy write and polls the
+config-file size with `fs::metadata` during concurrent saves; on Windows that
+attribute query can make `MOVEFILE_WRITE_THROUGH` report `ERROR_ACCESS_DENIED`,
+which `replace_file`'s bounded retry absorbs instead of failing the save.
 
 Tray pause toggles hold the privacy-manager lock through the capture update and config save. A failed save keeps the requested session state, emits `privacy-pause-changed`, and opens a non-blocking native warning that explains the restart risk even with the main window hidden. Settings-command toggles use the same lock ordering but retain the previous state on save failure. The tray warning's English/Chinese strings intentionally live in Rust rather than the WebView catalog; they follow `general.language` and the OS locale for `system`. Native dialog appearance still needs runtime verification.
 
