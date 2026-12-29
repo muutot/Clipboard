@@ -120,6 +120,59 @@ Item 4. Two real windows, live cross-window updates, focus handoff and full
 keyboard traversal remain unverified because the running installed app owns
 the global shortcuts and the OS clipboard is shared with it.
 
+Evidence (2026-12-29, Windows 11 Pro): embedded debug build from clean `core`
+@ `8cd22aa6`; isolated temp profile with `WEBVIEW2_USER_DATA_FOLDER` and
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9340`; unique
+isolated global bindings `Ctrl+Alt+Shift+F9` (`toggleWindow`) and
+`Ctrl+Alt+Shift+F10` (`toggleFloatPanel`) so the installed app's `Alt+C`/`Alt+V`
+stay untouched. The installed packaged instance was never closed or driven,
+the OS clipboard was not written, and `scripts/native-clipboard-verify.ps1`
+was not used.
+
+- Multi-window and settings: settings opened from the main toolbar; changing
+  dark to light in settings updated the main window without reload and
+  persisted `theme=light`; concurrent settings patches (`rememberWindowPosition`
+  from settings, `pinCopiedToTop` from main) merged without clobbering each
+  other. Item state synced live both ways: main `Ctrl+G` favorite/unfavorite
+  updated the float row marker without reload, and float click favorite/delete
+  updated/removed the main card.
+- Global hotkeys and focus: OS `keybd_event` injection of `Ctrl+Alt+Shift+F9`
+  hid the main window (foreground moved to the external owner) and restored it
+  focused; `Ctrl+Alt+Shift+F10` opened the 320 px float panel with foreground
+  equal to the Float HWND, hid it when focused, and reopened it focused after
+  Escape hid it. Escape in the float returned foreground to the main HWND.
+  Opening settings from foreground main focused the Settings HWND while main
+  and float stayed visible; closing settings returned foreground to main.
+- Keyboard traversal (CDP key events): main Tab order visits search, active
+  toolbar tab, Apps, Time, Saved searches, Pin, Settings and each card's
+  action buttons, then cycles; detail dialog traps Tab across nine controls;
+  Escape closes the detail find bar first, then the detail, returning focus to
+  the selected card; `Ctrl+K` focuses search, typing `beta` filters to one
+  record and Escape clears; blur plus printable `a` triggers type-to-search;
+  `Alt+ArrowRight`/`Alt+ArrowLeft` and `Alt+1`/`Alt+6` switch filters;
+  ArrowUp/Down move selection; Space opens detail; `Ctrl+F` opens and focuses
+  detail find (`alpha` -> 1/1); `Ctrl+A` selects all, Backspace clears, and
+  Escape clears bulk selection without hiding the window; Enter opens Apps and
+  Time dropdowns, Tab reaches the source-app search input, and Escape closes
+  the dropdown and refocuses its toggle. Float Tab order cycles its tabs,
+  close button and three rows.
+- Screen reader tree: CDP `Accessibility.getFullAXTree` on main returned 169
+  nodes (126 non-ignored) with named `RootWebArea`, `main`, `status`,
+  `sectionheader`, `tablist` (six tabs), `textbox`, `listbox` (three options),
+  and 21 named buttons; float returned named `tablist`, tabs, close button and
+  row buttons; settings returned named dialog, searchbox, category buttons,
+  Close settings button and switches.
+- Observations recorded without code changes: toolbar and float tablists set
+  inactive tabs to `tabindex=-1` and do not implement Arrow/Home/End navigation
+  (filter switching remains keyboard-accessible via `Alt+1..6`); choosing
+  delete for a favorite item from the float panel shows the generic delete
+  failure toast, matching the backend's intentional favorite protection and
+  the main window's hidden Delete button.
+- Remaining unverified on this host: four-format OS clipboard fidelity,
+  large-file copy timing, install/upgrade, and symlink/path-traversal native
+  checks (see their owning TODO items); macOS/Linux platform paths stay
+  unverified for lack of a matching device/session.
+
 ## Item 3 — Exit during tags, restore and a slow S3 transfer
 
 `RunEvent::ExitRequested` calls `stop_runtime_services`

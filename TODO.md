@@ -176,7 +176,7 @@
 
 证据定位：`src/routes/+page.svelte` 的 `saveItem`、`src-tauri/src/commands/files/clipboard.rs`、`src-tauri/src/platform/platform_info.rs`。预检已有实现，其原生验收归 F06；本项不重复列为新增功能。
 
-修复进度：已用真实主页面测试复现 materialization 返回无 resourcePath 时，点击可见另存为入口没有反馈；移除路径提前返回，统一进入记录 ID 绑定的能力预检。4 项相关测试通过（新增用例修复前失败、修复后通过），类型检查 0 错误、1 项既有测试夹具警告。子项 1 已由 F06 原生验证覆盖：托管文件保存对话框、外部引用「暂不支持另存为」与缺失源「源文件已丢失或不可用」提示均已实测（2026-11-11）。2026-12-28 源码复核确认单条粘贴恢复失败原因被统一吞为 `pasteRestoreFailedCopied`，且 `capabilities.quickPaste` 未在设置面板使用；已补平台阻塞原因映射（辅助功能权限、Wayland/不支持桌面）、无目标时按 `quickPaste` 能力区分降级提示、批量粘贴无目标时不支持原因提示，并在 Keyboard 设置面板显示 `quickPasteUnsupported` 说明。相关 50 项前端测试通过（clipboard-paste、bulk-paste、KeyboardSettingsPanel、locales），中英文提示与 Keyboard 面板能力说明由测试覆盖。平台粘贴降级原生验收仍待 V01：可触发降级的路径属于 macOS 辅助功能权限或 Linux Wayland/不支持桌面，本机 Windows 无法复现；且当前运行中的用户安装版占用剪贴板与全局热键，本会话不能在不干扰真实历史和焦点的情况下执行粘贴原生实验。跨窗口状态与完整键盘入口的原生复核同样因此未完成，父项不勾选。
+修复进度：已用真实主页面测试复现 materialization 返回无 resourcePath 时，点击可见另存为入口没有反馈；移除路径提前返回，统一进入记录 ID 绑定的能力预检。4 项相关测试通过（新增用例修复前失败、修复后通过），类型检查 0 错误、1 项既有测试夹具警告。子项 1 已由 F06 原生验证覆盖：托管文件保存对话框、外部引用「暂不支持另存为」与缺失源「源文件已丢失或不可用」提示均已实测（2026-11-11）。2026-12-28 源码复核确认单条粘贴恢复失败原因被统一吞为 `pasteRestoreFailedCopied`，且 `capabilities.quickPaste` 未在设置面板使用；已补平台阻塞原因映射（辅助功能权限、Wayland/不支持桌面）、无目标时按 `quickPaste` 能力区分降级提示、批量粘贴无目标时不支持原因提示，并在 Keyboard 设置面板显示 `quickPasteUnsupported` 说明。相关 50 项前端测试通过（clipboard-paste、bulk-paste、KeyboardSettingsPanel、locales），中英文提示与 Keyboard 面板能力说明由测试覆盖。平台粘贴降级原生验收仍待 V01：可触发降级的路径属于 macOS 辅助功能权限或 Linux Wayland/不支持桌面，本机 Windows 无法复现；且当前运行中的用户安装版占用剪贴板与全局热键，本会话不能在不干扰真实历史和焦点的情况下执行粘贴原生实验。跨窗口状态与完整键盘入口已在 2026-12-29 V01 隔离原生复核中覆盖（见 `docs/NATIVE_VERIFICATION.md` Item 2），但平台降级路径仍无 Windows 复现条件，子项 2/3 与父项不勾选。
 
 ## P1：同步 v2 收口
 
@@ -229,12 +229,14 @@
 
 - [ ] 对关键链路建立隔离原生验证记录，优先复用 F02/F06/F07 的 Windows 证据，避免重复执行。
   - [ ] 验证文本、富文本、图像及多文件采集/复制/粘贴的格式保真（Windows）。
-  - [ ] 验证多窗口、焦点、快捷键、窄窗口与主题，补充键盘/屏幕阅读器检查（Windows）。
+  - [x] 验证多窗口、焦点、快捷键、窄窗口与主题，补充键盘/屏幕阅读器检查（Windows）。
   - [x] 验证备份恢复、可选 S3 同步和删除后的派生数据处理；不操作用户真实数据库或做激进远端 GC（Windows）。
   - [ ] 使用正常本地配置验证安装/升级路径，记录缺失环境和未覆盖项；禁止本地 extreme-release 构建（Windows）。
   - 非本轮范围：macOS/Linux 平台专属路径验证（无设备/CI 无 GUI 会话，保持未验证记录，不勾完成）。
 
-V01 证据（2026-12-28）：备份恢复见 E01 与 `docs/NATIVE_VERIFICATION.md` Item 7；可选 S3 同步见 S01/S02 与 Item 3；删除后的派生数据见 `docs/NATIVE_VERIFICATION.md` Item 8（隔离 profile 经 Storage 按类别永久删除图片：活动/回收站记录、OCR 级联、search_outbox、资源与 preview 文件、搜索索引结果均清理，保留文本可检索）。主题/宽度矩阵 9 场景已完成（Item 4），UIA 无障碍树已抽查（Item 2）；双窗口实时同步、焦点/快捷键与完整键盘遍历仍待验证，四格式剪贴板和安装升级因当前用户安装版占用剪贴板/全局热键且不能干扰而保留未验证记录。
+V01 证据（2026-12-28）：备份恢复见 E01 与 `docs/NATIVE_VERIFICATION.md` Item 7；可选 S3 同步见 S01/S02 与 Item 3；删除后的派生数据见 `docs/NATIVE_VERIFICATION.md` Item 8（隔离 profile 经 Storage 按类别永久删除图片：活动/回收站记录、OCR 级联、search_outbox、资源与 preview 文件、搜索索引结果均清理，保留文本可检索）。主题/宽度矩阵 9 场景已完成（Item 4），UIA 无障碍树已抽查（Item 2）。
+
+V01 补充证据（2026-12-29，Windows 11 Pro，干净 `core` @ 8cd22aa6 的嵌入式 debug 构建，隔离 temp profile + `WEBVIEW2_USER_DATA_FOLDER`，详见 `docs/NATIVE_VERIFICATION.md` Item 2）：主窗口、设置窗口与 320 px 浮窗三个真实窗口之间的设置和条目状态实时同步已实测；并发设置 patch 合并不丢字段；唯一隔离全局热键 `Ctrl+Alt+Shift+F9`/`F10` 经系统按键注入可显示/隐藏主窗口与浮窗并交接焦点；浮窗 Escape 隐藏后焦点回主窗口；设置窗口打开聚焦、关闭后焦点回主窗口；详情对话框 Tab 焦点陷阱、Escape 两级关闭并返回卡片焦点；主/浮窗 Tab 顺序、搜索/筛选/选择/收藏/详情查找/批量选择/工具栏下拉键盘入口已用 CDP 键盘事件验证；主窗口、浮窗与设置窗口的无障碍树含命名 tab/tablist/textbox/listbox/option/button/switch/close 控件。已记录观察项：工具栏与浮窗 tablist 的未激活 tab 为 `tabindex=-1` 且未实现 Arrow/Home/End 导航（筛选切换仍可用 Alt+1..6 快捷键）；收藏条目在浮窗执行删除动作会显示通用删除失败提示，与主窗口隐藏删除按钮及后端收藏保护一致。四格式剪贴板（第 231 行）、安装/升级（第 234 行）仍因当前用户安装版占用 OS 剪贴板/全局热键且未执行隔离安装升级而保持未验证；因此 V01 父项保持未勾选。
 
 ### V02 — 依赖公告可达性与维护
 
@@ -257,6 +259,8 @@ V01 证据（2026-12-28）：备份恢复见 E01 与 `docs/NATIVE_VERIFICATION.m
   - [x] 如后续另行发布，先对最终树运行 format/check/lint gate；格式修改单独提交，发布文档生成后复查 Prettier。此清单本身不触发发布。
 
 V03 复核记录（2026-12-28，最终验证树 @ 094bef0b，Windows）：固定 HEAD 工作树干净、`src-tauri/Cargo.lock` 与 HEAD 一致且所有 Cargo 门禁命令带 `--locked`。首次完整 `npm run verify` 因 B 盘空间耗尽导致 rustc 输出失败（清理本包 12.3 GiB 旧构建产物后重跑），随后 clippy 在 `export/backup/codec.rs:514` 报测试辅助返回值 `clippy::type_complexity`，以 `DecodedPayload` 类型别名在 094bef0b 修复。在 094bef0b 上复跑 `npm run verify` 退出码 0：Prettier 与 rustfmt 通过；Vitest 114 passed | 1 skipped（988 passed | 1 skipped；跳过项为需 `CLIPBOARD_BENCHMARK=1` 的 `history-performance.test.ts` 性能测试）；`svelte-check` 496 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte`）；Vite build 成功；Rust 主库 1246 passed / 23 ignored、integration 8 passed、search_bench 0 passed / 3 ignored、`clipboard-sync` 87 passed / 3 ignored、doc tests 0；workspace Clippy `-D warnings` 通过（保留 manifest `unused dependency keyring-core` 警告，未改依赖）。F09 `bounded_command` 用例在本次全量负载下通过。随后只提交本 TODO 记录，不改代码树；F06 符号链接原生实测、E05 平台粘贴降级、V01 四格式剪贴板/双窗口焦点快捷键/安装升级、大文件复制原生性能与 OCR 空闲卸载内存复核仍按各条目记录为环境或平台缺口，V03 父项保持未勾选。
+
+V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`/`docs/NATIVE_VERIFICATION.md` 文档变更，Windows）：工作树无代码改动，`src-tauri/Cargo.lock` 与 HEAD 一致，`npm run verify` 退出码 0（日志 `.tools/roadmap-verify-final.log`）：Prettier 与 rustfmt 通过；Vitest 114 passed | 1 skipped（988 passed | 1 skipped，仍为 `history-performance.test.ts` benchmark 跳过）；`svelte-check` 496 files、0 errors、1 既有 warning（`DetailPanel.probe.svelte`）；Vite build 成功；Rust 主库 1247 passed / 23 ignored、integration 8 passed、search_bench 0 passed / 3 ignored、`clipboard-sync` 87 passed / 3 ignored、doc tests 0；workspace Clippy `-D warnings` 通过（保留 manifest `unused dependency keyring-core` 警告）。随后仅提交本轮文档/验证记录，不改代码树。F06 符号链接原生实测、E05 平台粘贴降级、V01 四格式剪贴板/安装升级、大文件复制原生性能与 OCR 空闲卸载内存复核仍按各条目记录为环境或平台缺口，V03 父项保持未勾选。
 
 ## 已授权追加：文件复制性能优化
 
