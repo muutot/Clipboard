@@ -390,6 +390,24 @@ called `Result::unwrap()` on an `Err` value: Os { code: 3, NotFound, ... }
 
 GitHub 默认每个 job 上限 6 小时。`ci.yml` 的 `frontend` / `rust` 因此显式设了 `timeout-minutes`（20 / 45；历史全绿耗时分别约 1–2 分钟与 4–11 分钟），让卡住的测试尽快变成 job 失败，而不是把 run 长时间留在 `in_progress`。判断是「卡住」还是「排队」看 Test 步骤尾部的 `SLOW [>Ns]` 行就够（见上一节的 `local_wake` 实例）。
 
+## 补跑旧 tag 发布：草稿创建 403 与 macOS runner 排队超时
+
+`release.yml` 的 `build` 矩阵三条平台链路并行，谁先完成谁通过 `tauri-action` 创建草稿 release。2026-12-29 历史补跑旧 `v1.8.8` tag（该 tag 及其发布随后已按用户决定撤销）时，`Build (linux-x64)` 与 `Build (windows-x64)` 连续两次在 `Looking for a draft release with tag v1.8.8... / Couldn't find release with tag v1.8.8. Creating one.` 后报：
+
+```text
+##[error]Resource not accessible by integration - https://docs.github.com/rest/releases/releases#create-a-release
+```
+
+同一 job 日志开头的 `GITHUB_TOKEN Permissions` 明确列出 `Contents: write`，同一轮次另一个正式 tag 能正常建草稿，单独重跑失败 job 仍复现。恢复办法是先用用户 token 建空草稿，再重跑 failed jobs，让 `tauri-action` 命中已有草稿并上传资产：
+
+```sh
+git show <tag>^{}:RELEASE.md > release-body.md
+gh release create <tag> --draft --verify-tag --title <tag> --notes-file release-body.md
+gh run rerun <run-id> --failed
+```
+
+`--failed` 会重跑失败或 cancelled 的 job 以及因此被跳过的依赖 job；该 tag 重跑中 `publish` 就在 macOS 成功后自动执行并发布。若 `publish` 仍为 skipped，等全部平台资产与 checksum 上传完成后再用 `gh release edit <tag> --draft=false` 发布。注意 `publish` 对正式版固定带 `--latest`，补发旧版本后要用 `gh release edit <current-latest> --latest` 把 Latest 指回当前最新版本。另一次 attempt 中 `Build (macos-arm64)` 在 `queued` 约 15 分钟后被取消，annotation 为 `The job was not acquired by Runner of type hosted even after multiple attempts`（macOS hosted runner 容量不足），不是构建失败；直接对同一 run 再次 `gh run rerun --failed`，不要改 tag 或重发 release commit。
+
 ## 等异步 UI 用时钟，不要用固定轮数
 
 `settle(n)` 每轮只推进一个宏任务，40 轮在本地约 0.2 s：CI 负载一高，懒加载 chunk 还没到就已经耗尽，于是变成「本地从不红、CI 偶发红」的假失败（`StorageSettingsDialog.test.ts` 的 `waitFor`，同一提交在 ubuntu 上四跑两红）。等条件的上限要按 `Date.now()` 算（该文件取 2 s），命中就立刻返回；断言也从「`settle()` 若干轮 + `!` 直接取」换成同一个等候函数，别让等待轮数成为隐式的断言。
