@@ -628,7 +628,6 @@
     min-height: 8em;
     margin: 0;
     padding: 10px 12px;
-    outline: none;
     color: var(--code-fg);
     background: transparent;
     caret-color: var(--selection-color);
@@ -661,10 +660,6 @@
 
   .editor-stack.composing .code-input.highlighted {
     color: var(--code-fg);
-  }
-
-  .code-input:focus {
-    outline: none;
   }
 
   .code-input:empty::before {

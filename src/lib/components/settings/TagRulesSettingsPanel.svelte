@@ -357,7 +357,6 @@
 
   .autotag-pattern:focus,
   .autotag-tag:focus {
-    outline: none;
     border-color: var(--text-faint);
   }
 

@@ -896,7 +896,6 @@
     background: transparent;
     cursor: default;
     overflow: hidden;
-    outline: none;
     transition: background 120ms ease;
     margin-bottom: var(--cg, 5px);
     box-sizing: border-box;
@@ -1090,7 +1089,6 @@
     background: var(--input-bg);
     font: inherit;
     font-size: 10.5px;
-    outline: none;
   }
 
   .file-icon {
@@ -1252,7 +1250,6 @@
     background: var(--input-bg);
     font: inherit;
     font-size: var(--font-size-small);
-    outline: none;
     box-sizing: border-box;
   }
 
@@ -1273,7 +1270,6 @@
       Consolas,
       monospace;
     resize: vertical;
-    outline: none;
   }
 
   .edit-actions {

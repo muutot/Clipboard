@@ -142,7 +142,6 @@
   }
 
   .confirm-actions button:focus-visible {
-    outline: none;
     border-color: var(--text-faint);
   }
 </style>

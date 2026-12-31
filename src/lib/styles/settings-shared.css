@@ -197,7 +197,6 @@ label.visually-hidden {
   padding: 7px 10px;
   border: 1px solid var(--border-color);
   border-radius: var(--settings-control-radius);
-  outline: none;
   color: var(--text-primary);
   background: var(--input-bg);
   font: inherit;
@@ -337,7 +336,6 @@ label.visually-hidden {
   padding: 6px 28px 6px 10px;
   border: 1px solid var(--border-color);
   border-radius: var(--settings-control-radius, 6px);
-  outline: none;
   color: var(--text-primary);
   background-color: var(--input-bg);
   font-family: inherit;
@@ -480,7 +478,6 @@ label.visually-hidden {
   height: 4px;
   border-radius: 2px;
   background: var(--hover-bg);
-  outline: none;
   cursor: pointer;
 }
 
@@ -716,7 +713,6 @@ button {
   background: var(--input-bg);
   font-family: "Cascadia Code", Consolas, monospace;
   font-size: var(--settings-control-size);
-  outline: none;
   transition: border-color 120ms ease;
 }
 .dir-input-row input:focus {
@@ -819,7 +815,6 @@ button {
   padding: 0 10px;
   border: 1px solid var(--border-color);
   border-radius: var(--settings-control-radius);
-  outline: none;
   color: var(--text-primary);
   background: var(--input-bg);
   font-family: "Cascadia Code", Consolas, monospace;
@@ -1038,7 +1033,6 @@ button {
   font-family: var(--font-mono, ui-monospace, "SFMono-Regular", "Menlo", monospace);
   font-size: var(--settings-control-size, var(--font-size-secondary, 11px));
   line-height: 1.5;
-  outline: none;
   transition: border-color 120ms ease;
 }
 .entry-textarea::placeholder {
@@ -1060,7 +1054,6 @@ button {
   background: var(--input-bg);
   color: var(--text-primary);
   font-size: var(--settings-control-size, var(--font-size-secondary, 11px));
-  outline: none;
   transition: border-color 120ms ease;
 }
 .settings-text-input::placeholder {

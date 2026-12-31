@@ -106,7 +106,6 @@
     color: var(--text-primary);
     background: var(--input-bg);
     font-size: 12.5px;
-    outline: none;
   }
 
   .find-bar input::placeholder {

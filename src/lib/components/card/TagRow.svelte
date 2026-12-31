@@ -132,7 +132,6 @@
   }
 
   .tag-name-input:focus {
-    outline: none;
     border-color: var(--text-faint);
     background: var(--input-bg, var(--surface-bg));
   }

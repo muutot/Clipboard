@@ -206,7 +206,6 @@
     background: var(--input-bg);
     font-size: var(--font-size-cardTitle);
     font-weight: 600;
-    outline: none;
   }
 
   .tag-edit-name:focus {

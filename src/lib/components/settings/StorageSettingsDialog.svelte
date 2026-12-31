@@ -877,7 +877,6 @@
     min-width: 0;
     flex: 1;
     border: 0;
-    outline: 0;
     color: var(--text-primary);
     background: transparent;
     font: inherit;
@@ -941,7 +940,6 @@
   .settings-search-result:hover,
   .settings-search-result:focus-visible {
     border-color: var(--selection-color);
-    outline: none;
     background: color-mix(in srgb, var(--selection-color) 15%, transparent);
   }
 
@@ -988,7 +986,6 @@
     padding: 8px 10px;
     border: 1px solid var(--border-color);
     border-radius: var(--settings-control-radius);
-    outline: none;
     color: var(--text-primary);
     background: var(--input-bg);
     font:

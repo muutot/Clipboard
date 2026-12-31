@@ -352,13 +352,6 @@
     color: var(--selection-color);
   }
 
-  /* Group tabs use a roving tabindex, so the focused tab is always the active
-     one; its .active background already indicates state. Suppress the focus
-     outline so mouse-click and keyboard selection look identical (no ring). */
-  .filters button:focus-visible {
-    outline: none;
-  }
-
   /* Monochrome filter icons (`general.colorIcons` off) inherit the button
      color instead of fixed per-tab hues; colored mode resolves each icon's
      theme-aware palette color inside AppIcon. */
@@ -433,7 +426,6 @@
     flex: 1;
     min-width: 0;
     border: 0;
-    outline: 0;
     color: var(--text-primary);
     background: transparent;
     font-size: var(--font-size-small);

@@ -504,7 +504,6 @@
     min-width: 0;
     flex: 1;
     border: 0;
-    outline: 0;
     color: var(--text-primary);
     background: transparent;
     font: inherit;

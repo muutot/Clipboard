@@ -500,7 +500,6 @@
     background: var(--input-bg);
     color: var(--text-primary);
     font-size: var(--settings-control-size, var(--font-size-secondary, 11px));
-    outline: none;
   }
 
   .preset-name-input:focus {

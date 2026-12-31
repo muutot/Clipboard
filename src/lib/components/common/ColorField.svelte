@@ -85,7 +85,6 @@
 
   .color-text-input:focus {
     border-color: var(--text-faint);
-    outline: none;
   }
 
   .color-text-input:disabled {

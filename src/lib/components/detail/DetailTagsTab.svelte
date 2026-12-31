@@ -181,7 +181,6 @@
     min-width: 0;
     padding: 0;
     border: 0;
-    outline: none;
     color: var(--text-primary);
     background: transparent;
     font: inherit;

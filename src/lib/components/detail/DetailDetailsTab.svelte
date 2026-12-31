@@ -560,12 +560,8 @@
     background: color-mix(in srgb, var(--selection-color) 14%, transparent);
   }
 
-  /* Marker group chips: suppress the blue focus outline (no ring, consistent
-     with the group tabs). A non-active focused chip still gets a background
-     highlight so keyboard focus stays visible. */
-  .marker-filter-btn:focus-visible {
-    outline: none;
-  }
+  /* Marker group chips keep the global focus ring; a non-active focused chip
+     also gets a background highlight so keyboard focus stays clear. */
   .marker-filter-btn:not(.active):focus-visible {
     background: var(--hover-bg);
     color: var(--text-primary);

@@ -214,7 +214,7 @@ Do not use a parent scoped selector to style inside a child Svelte component. Pa
 - Number input: use textfield appearance and hide WebKit spin buttons.
 - Select: remove the native arrow only when the replacement affordance and theme behavior are deliberately handled; use settings control size/radius/colors.
 - Feedback: use `.settings-feedback` with `.success`; keep it dismissible by time and accessible through appropriate live/status semantics.
-- Buttons and inputs need visible focus. Never remove outline without a replacement.
+- Buttons, inputs, textareas, selects, links, `tabindex` elements and ARIA role controls (`button`/`tab`/`option`/`menuitem`/`switch`/`checkbox`/`combobox`) share the global `:focus-visible` ring in `src/app.css` (with a `forced-colors` variant). Never suppress it with component-level `outline: none`/`0`; components may add border/background focus state on top of the ring.
 
 ## Fixed layer order
 

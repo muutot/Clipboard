@@ -214,7 +214,6 @@
   .mapping-domain:focus,
   .mapping-keyword:focus,
   .mapping-name:focus {
-    outline: none;
     border-color: var(--text-faint);
   }
   .mapping-remove {

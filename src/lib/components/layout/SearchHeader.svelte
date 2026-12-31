@@ -243,7 +243,6 @@
     min-width: 0;
     padding: 2px 0 0px;
     border: 0;
-    outline: 0;
     color: var(--text-primary);
     background: transparent;
     font-size: clamp(17px, 3vw, 21px);

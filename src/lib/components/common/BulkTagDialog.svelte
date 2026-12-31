@@ -278,7 +278,6 @@
     color: var(--text-primary);
     background: var(--input-bg);
     font-size: var(--font-size-secondary);
-    outline: none;
   }
 
   input:focus {
