@@ -70,7 +70,7 @@ scrolling setting cards / panel-specific board
 feedback overlay when needed
 ```
 
-The breadcrumb and description use `--settings-description-size`; secondary section labels and card headings use `--settings-heading-size`. Do not add a second page title inside a child when the parent owns the header.
+The breadcrumb and description use `--settings-description-size`; secondary section labels and card headings use `--settings-heading-size`, derived from the interface base size (`base - 1px`) and deliberately independent of `--font-size-cardTitle` so the user's card-font setting cannot resize settings shell headings. Do not add a second page title inside a child when the parent owns the header. On short windows the sidebar keeps brand/search/footer fixed while `.settings-primary-nav` scrolls, and the secondary tab row wraps instead of clipping overflowing labels.
 
 The standalone settings window is undecorated, so its content header is also a window drag surface: `.settings-section-header` gets `data-tauri-drag-region="deep"` (blank space, breadcrumb, and description drag the window; Tauri's drag script still skips clickable children such as the secondary tabs, close button, and tag search). Apply it only when `standalone` is true, because the embedded modal shares this component and must not drag the main window from its header. The sidebar keeps its bare `data-tauri-drag-region`, which only responds to direct clicks on the aside.
 

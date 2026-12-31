@@ -580,7 +580,7 @@
 
   .settings-dialog {
     --settings-page-title-size: calc(var(--font-size-base, 14px) + 4px);
-    --settings-heading-size: var(--font-size-cardTitle, 13px);
+    --settings-heading-size: calc(var(--font-size-base, 14px) - 1px);
     --settings-description-size: var(--font-size-secondary, 11px);
     --settings-note-size: var(--font-size-tiny, 10px);
     --settings-control-size: var(--font-size-secondary, 11px);
@@ -616,6 +616,8 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+    min-height: 0;
+    overflow: hidden;
     padding: 16px 12px 13px;
     border-right: 1px solid var(--border-subtle);
     background: var(--surface-bg);
@@ -623,6 +625,7 @@
 
   .settings-brand {
     display: flex;
+    flex: 0 0 auto;
     align-items: center;
   }
 
@@ -660,7 +663,12 @@
 
   .settings-primary-nav {
     display: grid;
+    flex: 1 1 auto;
+    align-content: start;
     gap: 4px;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .settings-primary-nav button {
@@ -702,6 +710,7 @@
 
   .sidebar-foot {
     display: grid;
+    flex: 0 0 auto;
     gap: 5px;
     margin-top: auto;
     padding: 10px 6px 0;
@@ -786,8 +795,10 @@
 
   .settings-subnav {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
+    min-width: 0;
     padding: 7px 18px 0;
     background: var(--bg-settings);
   }
@@ -800,9 +811,10 @@
      keep its filter box on the same line as the tab buttons. */
   .settings-subnav-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 6px 12px;
     padding: 7px 0 0;
   }
 
@@ -892,6 +904,7 @@
 
   .settings-sidebar-search {
     display: block;
+    flex: 0 0 auto;
     margin: 0 0 12px;
   }
 

@@ -79,8 +79,8 @@
   }
 
   .search-field.sidebar {
-    gap: 8px;
-    padding: 0 9px;
+    gap: 6px;
+    padding: 0 7px;
     color: var(--text-muted);
     transition:
       border-color 100ms ease,
@@ -95,6 +95,7 @@
   .search-field.sidebar input {
     width: 100%;
     padding: 7px 0;
+    text-overflow: ellipsis;
   }
 
   .search-field.sidebar input::placeholder {
