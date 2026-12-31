@@ -101,42 +101,6 @@ const MAIN_WINDOW_MIN_HEIGHT: u32 = 500;
 
 const HISTORY_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Whether the saved settings ask for a backdrop the desktop must show through.
-///
-/// A translucent, effect-free backdrop without text dimming only works when the
-/// webview is allowed to composite straight onto the desktop, which means the
-/// window's softbuffer surface must stay unpainted (see the builder setup below).
-fn main_window_wants_desktop_transparency(general: &crate::config::GeneralConfig) -> bool {
-    general.window_effect == "off"
-        && !general.window_opacity_affects_text
-        && general.window_transparency < 100
-}
-
-/// Builds the creation-time window brush for a transparent main window.
-///
-/// `tauri-runtime-wry` fills the window's softbuffer surface with `(r, g, b,
-/// _)`, ignoring alpha, so this color paints the themed backdrop instead of the
-/// opaque black fallback while the window is still unpainted. wry only promotes
-/// the WebView2 default background to opaque for non-zero alpha, so the
-/// resulting `#rrggbb00` keeps the webview surface transparent.
-///
-/// This brush is deliberately NOT used when the saved backdrop is translucent:
-/// the same surface it paints would hide the desktop and make the opacity slider
-/// look dead. It exists to avoid a black first frame on an opaque backdrop.
-fn transparent_creation_brush(background: &str) -> Result<tauri::window::Color, String> {
-    let hex = background.trim().trim_start_matches('#');
-    let rgb = match hex.len() {
-        6 | 8 => &hex[..6],
-        3 => {
-            return transparent_creation_brush(
-                &hex.chars().flat_map(|c| [c, c]).collect::<String>(),
-            );
-        }
-        _ => return Err(format!("unsupported backdrop color: {background}")),
-    };
-    format!("#{rgb}00").parse()
-}
-
 /// Directory holding config, logs, the database and managed storage.
 /// Portable installs keep data next to the executable while that directory is
 /// writable; otherwise (AppImages, which mount read-only, system install
@@ -738,30 +702,22 @@ pub fn run() {
                 .then(|| config.general_settings().window_transparency);
             let startup_window_effect = config.general_settings().window_effect.clone();
             // The main window is always built transparent so the CSS backdrop
-            // alpha can composite over the desktop. Building it opaque whenever
-            // the *saved* backdrop was opaque looked safer, but WebView2's
-            // default background is fixed at controller creation and cannot be
-            // made transparent again (`set_background_color` promotes any
-            // non-zero alpha to 255), so a window created opaque stayed opaque
-            // for its whole life and `windowTransparency` only took effect after
-            // a restart recreated it.
-            //
-            // The first-frame flash is handled without going opaque:
-            // - `tauri-runtime-wry` fills the window's softbuffer surface from
-            //   the builder color with `(r, g, b, _)`, ignoring alpha, so an
-            //   `#rrggbb00` brush paints the theme color instead of the black
-            //   `unwrap_or(0)` fallback.
-            // - wry only forces alpha to 255 for non-zero values, so the same
-            //   `#rrggbb00` keeps the WebView2 surface genuinely transparent.
+            // alpha can composite over the desktop. It also gets no
+            // creation-time brush: `tauri-runtime-wry` creates a softbuffer
+            // surface for every transparent window and fills it from the builder
+            // color with `(r, g, b, _)`, discarding alpha (`unwrap_or(0)` paints
+            // black). That surface sits below the webview and defeats WebView2's
+            // per-pixel transparency, so seeding it whenever the *saved* backdrop
+            // is opaque makes a later opacity change (or effect toggle) look
+            // dead until a restart. The same holds for a native backdrop written
+            // after creation, and WebView2's default background cannot be made
+            // transparent again once promoted (`set_background_color` forces any
+            // non-zero alpha to 255). Accepting one white frame before the
+            // webview paints keeps the opacity slider live for the whole
+            // session.
             let general = config.general_settings();
-            // Clone before the store moves into the managed state. The color has
-            // to be applied while the webview is created: WebView2 only drops its
-            // initial white surface when the default background is set together
-            // with the controller, which is why the settings window (creation-time
-            // `backgroundColor`) never flashes and a later `setBackgroundColor`
-            // call from the page still does.
+            // Clone before the store moves into the managed state.
             let startup_general = general.clone();
-            let main_backdrop = general.theme_background(false).to_owned();
             app.manage(Mutex::new(config));
             if let Some(window_config) = app
                 .config()
@@ -771,46 +727,10 @@ pub fn run() {
                 .find(|window| window.label == "main")
                 .cloned()
             {
-                let mut builder =
+                let main_window =
                     tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?
-                        .transparent(true);
-                // A softbuffer surface is created for every transparent window and
-                // `tauri-runtime-wry`'s `draw_surface` fills the whole window with
-                // the builder colour, discarding alpha (`unwrap_or(0)` paints
-                // black). That surface sits *below* the webview and defeats
-                // WebView2's per-pixel transparency: the CSS backdrop then
-                // composites against this surface instead of the desktop, so a
-                // light backdrop is mathematically indistinguishable from an
-                // opaque one and the opacity slider looks dead.
-                //
-                // Seed the surface only when the saved backdrop is meant to be
-                // opaque. A translucent backdrop gets no brush at all, which
-                // costs one white frame before the webview paints but is the only
-                // way the CSS alpha can reach the desktop.
-                let wants_desktop_transparency =
-                    main_window_wants_desktop_transparency(&startup_general);
-                if !wants_desktop_transparency
-                    && let Ok(color) = transparent_creation_brush(&main_backdrop)
-                {
-                    builder = builder.background_color(color);
-                }
-                let main_window = builder.build()?;
-                // The window is hidden until hydration. Read the native GTK/OS
-                // preference before reveal; saved system palettes are only hints.
-                if !wants_desktop_transparency
-                    && startup_general.theme == "system"
-                    && let Ok(color) =
-                        transparent_creation_brush(startup_general.theme_background(
-                            matches!(main_window.theme(), Ok(tauri::Theme::Dark)),
-                        ))
-                {
-                    // Keep alpha at 0: an opaque value here would promote the
-                    // WebView2 default background to opaque and re-freeze the
-                    // transparency slider for this whole session.
-                    if let Err(error) = main_window.set_background_color(Some(color)) {
-                        crate::log_warn!("[window] failed to apply the system-theme backdrop: {error}");
-                    }
-                }
+                        .transparent(true)
+                        .build()?;
                 // Tao erases the whole client rectangle with the window
                 // background on show; without clipping the webview out of that
                 // erase, the content blinks behind the backdrop for a frame.

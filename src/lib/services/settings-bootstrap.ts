@@ -146,16 +146,13 @@ export function applyGeneralSettingsToDocument(settings: GeneralSettings): void 
 let lastNativeBackdrop: string | undefined;
 
 /**
- * Native backdrop colors are a creation-time concern for the main window.
- *
- * `lib.rs` builds that window opaque only when the *saved* backdrop is opaque,
- * because WebView2 drops its initial white surface only when the default
- * background is set together with the controller. Writing a native backdrop
- * from the page is therefore one-way: lowering `windowTransparency` afterwards
- * only changes the CSS shell, which then composites over the opaque WebView2
- * surface it just painted, so the slider looks dead until a restart recreates
- * the window. Keep the main window's native surfaces exactly as created and let
- * CSS own its translucency.
+ * The main window is always created transparent with no native backdrop so the
+ * CSS backdrop alpha can reach the desktop. Writing a native backdrop from the
+ * page is therefore one-way: WebView2 promotes any non-zero default
+ * background alpha to 255, so lowering `windowTransparency` afterwards only
+ * changes the CSS shell over the opaque surface it just painted and the slider
+ * looks dead until a restart recreates the window. Keep the main window's
+ * native surfaces untouched and let CSS own its translucency.
  *
  * The settings and float windows stay opaque for their whole lifetime, so they
  * can follow live theme changes here (the float panel is seeded by

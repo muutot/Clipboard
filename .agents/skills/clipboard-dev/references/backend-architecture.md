@@ -1058,9 +1058,10 @@ errors still fail atomically.
 
 GeneralConfig defaults the app theme to system, preserving explicit legacy choices.
 `theme_background(system_dark)` ignores saved palette hints in system mode and
-falls back to light when the preference is unavailable. The hidden opaque main
-window reads its native theme after creation and aligns both surfaces before
-reveal. Frontend media listeners own live app/code-theme changes and are released
+falls back to light when the preference is unavailable. The main window stays
+hidden until the frontend hydrates the resolved theme; it is always transparent
+with no native backdrop, so theme changes need no native surface alignment.
+Frontend media listeners own live app/code-theme changes and are released
 on teardown. Native GTK/OS delivery and visual first frames require the matching
 platform; focused config UTs verify temporary-file persistence and resolution.
 
