@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { resolveSettingsNavPath } from "./settings-navigation";
+import {
+  resolveSettingsNavPath,
+  SETTINGS_NAV_GROUP_DEFINITIONS,
+  SETTINGS_SECTIONS,
+} from "./settings-navigation";
 
 const t = (key: string) => key;
 
@@ -42,6 +46,10 @@ describe("resolveSettingsNavPath", () => {
       "storage.syncAdvancedTab",
     ]);
     expect(resolveSettingsNavPath(t, "sync_s3")).toEqual(["storage.syncTab", "storage.syncS3Tab"]);
+    expect(resolveSettingsNavPath(t, "capture_source")).toEqual([
+      "storage.captureTab",
+      "sourceMapping.tabLabel",
+    ]);
     expect(resolveSettingsNavPath(t, "capture_privacy")).toEqual([
       "storage.captureTab",
       "capture.sensitiveContentTitle",
@@ -63,6 +71,18 @@ describe("resolveSettingsNavPath", () => {
   it("collapses single-tab groups to the group label alone", () => {
     expect(resolveSettingsNavPath(t, "ocr")).toEqual(["OCR"]); // displayLabel
     expect(resolveSettingsNavPath(t, "about")).toEqual(["about.tabLabel"]);
+  });
+
+  it("registers every settings section as a tab of some navigation group", () => {
+    const targets = SETTINGS_NAV_GROUP_DEFINITIONS.flatMap((group) => group.tabs);
+    for (const section of SETTINGS_SECTIONS) {
+      expect(
+        targets.some((tab) => tab.section === section),
+        section,
+      ).toBe(true);
+      // The fallback path returns the raw section id, which is never a crumb.
+      expect(resolveSettingsNavPath(t, section).join("/"), section).not.toBe(section);
+    }
   });
 
   it("never returns a stale storage crumb for non-storage sections", () => {

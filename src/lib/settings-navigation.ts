@@ -149,6 +149,11 @@ export const SETTINGS_NAV_GROUP_DEFINITIONS: readonly SettingsNavGroupDefinition
         descriptionKey: "capture.description",
       },
       {
+        section: "capture_source",
+        labelKey: "sourceMapping.tabLabel",
+        descriptionKey: "sourceMapping.description",
+      },
+      {
         section: "capture_privacy",
         labelKey: "capture.sensitiveContentTitle",
         descriptionKey: "capture.sensitiveSectionDescription",
