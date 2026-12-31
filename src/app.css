@@ -16,9 +16,9 @@
   --placeholder-color: #aaaaaa;
   --border-subtle: #dddddd;
   --selection-color: #1a73e8;
-  --success-color: #388e3c;
-  --danger-color: #d32f2f;
-  --warning-color: #f9a825;
+  --success-color: #237233;
+  --danger-color: #bd2828;
+  --warning-color: #8a5300;
   --favorite-color: #f5c842;
   --scrollbar-color: #aaaaaa;
   font-family: var(
@@ -57,6 +57,12 @@
   --danger-solid: var(--danger-color);
   --selection-solid-hover: color-mix(in srgb, var(--selection-solid) 86%, #000000);
   --danger-solid-hover: color-mix(in srgb, var(--danger-solid) 86%, #000000);
+  /* Semantic text/icon ink. Light presets are tuned to pass AA directly; dark
+     palettes mix 25% white so tinted feedback surfaces stay legible. Borders,
+     fills and tint backgrounds keep the raw `--*-color` tokens. */
+  --success-text: var(--success-color);
+  --danger-text: var(--danger-color);
+  --warning-text: var(--warning-color);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -87,6 +93,9 @@
   :root:not([data-theme-scheme="light"]) {
     --selection-solid: color-mix(in srgb, var(--selection-color) 80%, #000000);
     --danger-solid: color-mix(in srgb, var(--danger-color) 82%, #000000);
+    --success-text: color-mix(in srgb, var(--success-color) 75%, #ffffff);
+    --danger-text: color-mix(in srgb, var(--danger-color) 75%, #ffffff);
+    --warning-text: color-mix(in srgb, var(--warning-color) 75%, #ffffff);
   }
 }
 
@@ -95,6 +104,9 @@
 :root[data-theme-scheme="dark"] {
   --selection-solid: color-mix(in srgb, var(--selection-color) 80%, #000000);
   --danger-solid: color-mix(in srgb, var(--danger-color) 82%, #000000);
+  --success-text: color-mix(in srgb, var(--success-color) 75%, #ffffff);
+  --danger-text: color-mix(in srgb, var(--danger-color) 75%, #ffffff);
+  --warning-text: color-mix(in srgb, var(--warning-color) 75%, #ffffff);
 }
 
 * {

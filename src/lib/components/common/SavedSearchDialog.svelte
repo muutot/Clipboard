@@ -234,6 +234,6 @@
     margin: 8px 0;
   }
   [role="alert"] {
-    color: var(--danger-color);
+    color: var(--danger-text);
   }
 </style>

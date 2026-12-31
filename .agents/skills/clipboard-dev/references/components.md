@@ -243,7 +243,7 @@ Contracts:
 - The overlay owns the whole keyboard while open: its container `onkeydowncapture` handles Escape (prevented and propagation-stopped so the route cannot also hide the window), ArrowLeft/ArrowRight step navigation, and Tab trapping through the shared `utils/keyboard/focus.ts::trapTabFocus`; Enter stays with the focused footer button. Independently, the route passes `hasOnboarding: onboardingOpen` into `resolveKeyAction`, which returns `none` for every key while it is set — keep the two guards in sync.
 - First-run visibility is desktop-only and reads the persisted flag in `onMount`; the root layout `load()` already awaited `generalSettings.initialize()`, so the store is hydrated and the default `false` cannot replay the guide on every launch. Browser preview never shows it.
 - Replay comes from the settings General panel's custom entry (`general.replay-onboarding`, `variant: "column"`), which emits the frontend-only `onboarding-replay-requested` event; the main route opens the overlay and shows/focuses its window because the settings window may cover or the main window may be hidden. Replay does not clear the completion flag.
-- Styles are component-scoped and use the semantic theme variables plus the UpdateDialog primary-button pattern (`--selection-color` fill, brightness hover); the backdrop is a literal translucency like `DetailPanel`'s. Do not add a second onboarding surface to the settings shell.
+- Styles are component-scoped and use the semantic theme variables plus the UpdateDialog primary-button pattern (`--selection-solid` fill, `--selection-solid-hover` hover); the backdrop is a literal translucency like `DetailPanel`'s. Do not add a second onboarding surface to the settings shell.
 
 ### `ContextMenu.svelte`
 

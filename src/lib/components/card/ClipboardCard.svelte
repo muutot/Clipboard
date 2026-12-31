@@ -1190,7 +1190,7 @@
     width: 16px;
     height: 16px;
     overflow: visible;
-    color: var(--warning-color);
+    color: var(--warning-text);
   }
 
   .source-icon {

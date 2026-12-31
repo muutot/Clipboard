@@ -206,7 +206,7 @@
 
   .actions button:hover,
   .actions button.active {
-    color: var(--warning-color);
+    color: var(--warning-text);
     background: var(--hover-bg);
   }
 

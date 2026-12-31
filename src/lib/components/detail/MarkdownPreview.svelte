@@ -143,7 +143,7 @@
   }
 
   :global(.markdown-body strong) {
-    color: var(--warning-color);
+    color: var(--warning-text);
     font-weight: 600;
   }
 

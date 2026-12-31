@@ -122,7 +122,7 @@
   }
 
   .tag-chip-remove:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     background: var(--hover-bg);
   }
 
@@ -148,7 +148,7 @@
   }
 
   .tag-chip.hover-reveal .tag-chip-remove:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     border-color: var(--danger-color);
     background: var(--surface-bg);
   }

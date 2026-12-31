@@ -217,7 +217,7 @@
   }
 
   .api-state.active {
-    color: color-mix(in srgb, var(--success-color) 75%, white);
+    color: var(--success-text);
   }
 
   .api-value-row {

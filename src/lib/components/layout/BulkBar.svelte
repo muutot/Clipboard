@@ -142,12 +142,12 @@
 
   .bulk-actions button.danger {
     border-color: color-mix(in srgb, var(--danger-color) 30%, transparent);
-    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    color: var(--danger-text);
   }
 
   .bulk-actions button.danger:hover {
     border-color: color-mix(in srgb, var(--danger-color) 50%, transparent);
     background: color-mix(in srgb, var(--danger-color) 10%, transparent);
-    color: color-mix(in srgb, var(--danger-color) 85%, white);
+    color: var(--danger-text);
   }
 </style>

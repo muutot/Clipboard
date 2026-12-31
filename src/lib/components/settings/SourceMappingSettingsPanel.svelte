@@ -229,7 +229,7 @@
     line-height: 1.4;
   }
   .mapping-remove:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     border-color: var(--border-color);
   }
   .mapping-actions {

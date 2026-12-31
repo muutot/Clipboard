@@ -453,7 +453,7 @@
   }
 
   .sort-remove-btn:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     border-color: var(--danger-color);
   }
 </style>

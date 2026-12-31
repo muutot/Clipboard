@@ -553,14 +553,14 @@ label.visually-hidden {
   padding: 8px 10px;
   border: 1px solid color-mix(in srgb, var(--danger-color) 35%, transparent);
   border-radius: var(--settings-feedback-radius, 7px);
-  color: color-mix(in srgb, var(--danger-color) 75%, white);
+  color: var(--danger-text);
   background: color-mix(in srgb, var(--danger-color) 12%, var(--surface-bg));
   font-size: var(--settings-feedback-size, var(--font-size-secondary, 11px));
 }
 
 .settings-feedback.success {
   border-color: color-mix(in srgb, var(--success-color) 35%, transparent);
-  color: color-mix(in srgb, var(--success-color) 75%, white);
+  color: var(--success-text);
   background: color-mix(in srgb, var(--success-color) 12%, var(--surface-bg));
 }
 
@@ -641,13 +641,13 @@ button {
   padding: 9px 10px;
   border: 1px solid color-mix(in srgb, var(--danger-color) 35%, transparent);
   border-radius: var(--settings-card-radius);
-  color: color-mix(in srgb, var(--danger-color) 75%, white);
+  color: var(--danger-text);
   background: color-mix(in srgb, var(--danger-color) 12%, var(--surface-bg));
   font-size: var(--settings-description-size);
 }
 .status-pill.available {
   border-color: color-mix(in srgb, var(--success-color) 35%, transparent);
-  color: color-mix(in srgb, var(--success-color) 75%, white);
+  color: var(--success-text);
   background: color-mix(in srgb, var(--success-color) 12%, var(--surface-bg));
 }
 .status-pill-label {
@@ -846,7 +846,7 @@ button {
   padding: 9px 10px;
   border: 1px solid color-mix(in srgb, var(--warning-color) 35%, transparent);
   border-radius: var(--settings-card-radius);
-  color: color-mix(in srgb, var(--warning-color) 75%, white);
+  color: var(--warning-text);
   background: color-mix(in srgb, var(--warning-color) 12%, var(--surface-bg));
   font-size: var(--settings-description-size);
   line-height: 1.45;
@@ -952,7 +952,7 @@ button {
   padding: 8px 10px;
   border: 1px solid color-mix(in srgb, var(--warning-color) 35%, transparent);
   border-radius: var(--settings-feedback-radius, 7px);
-  color: color-mix(in srgb, var(--warning-color) 75%, white);
+  color: var(--warning-text);
   background: color-mix(in srgb, var(--warning-color) 12%, var(--surface-bg));
   font-size: var(--settings-feedback-size, var(--font-size-secondary, 11px));
 }

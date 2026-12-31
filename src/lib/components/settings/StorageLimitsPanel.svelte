@@ -454,7 +454,7 @@
     padding: 6px 9px;
     border: 1px solid color-mix(in srgb, var(--danger-color) 35%, transparent);
     border-radius: var(--settings-control-radius);
-    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    color: var(--danger-text);
     background: color-mix(in srgb, var(--danger-color) 12%, var(--surface-bg));
     font: inherit;
     font-size: var(--settings-control-size);

@@ -293,14 +293,14 @@
     padding: 7px 10px;
     border: 1px solid color-mix(in srgb, var(--success-color) 35%, transparent);
     border-radius: var(--settings-control-radius);
-    color: color-mix(in srgb, var(--success-color) 75%, white);
+    color: var(--success-text);
     background: color-mix(in srgb, var(--success-color) 12%, var(--surface-bg));
     font-size: var(--settings-description-size);
   }
 
   .about-update-state--fail {
     border-color: color-mix(in srgb, var(--danger-color) 35%, transparent);
-    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    color: var(--danger-text);
     background: color-mix(in srgb, var(--danger-color) 12%, var(--surface-bg));
   }
 </style>

@@ -227,7 +227,7 @@
   }
 
   .menu-item.destructive {
-    color: var(--danger-color);
+    color: var(--danger-text);
   }
 
   .menu-item.destructive:hover {

@@ -217,7 +217,7 @@
   }
 
   .file-preview-error {
-    color: var(--danger-color);
+    color: var(--danger-text);
   }
 
   .file-content-preview {

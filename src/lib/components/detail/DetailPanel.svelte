@@ -925,7 +925,7 @@
   }
 
   .header-save-btn:hover {
-    color: var(--success-color);
+    color: var(--success-text);
     border-color: var(--success-color);
   }
 

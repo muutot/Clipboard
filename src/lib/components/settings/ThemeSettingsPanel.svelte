@@ -579,7 +579,7 @@
   }
 
   .preset-action-btn.danger:hover {
-    color: color-mix(in srgb, var(--danger-color) 80%, white);
+    color: var(--danger-text);
     border-color: color-mix(in srgb, var(--danger-color) 40%, transparent);
     background: color-mix(in srgb, var(--danger-color) 10%, transparent);
   }

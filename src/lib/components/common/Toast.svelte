@@ -127,10 +127,10 @@
   }
 
   .toast-success .toast-icon {
-    color: var(--success-color);
+    color: var(--success-text);
   }
   .toast-error .toast-icon {
-    color: var(--danger-color);
+    color: var(--danger-text);
   }
   .toast-info .toast-icon {
     color: var(--selection-color);

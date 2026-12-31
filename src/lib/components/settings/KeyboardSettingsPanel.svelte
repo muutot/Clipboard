@@ -608,7 +608,7 @@
   }
 
   .binding-chip-close:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     border-color: var(--danger-color);
     background: color-mix(in srgb, var(--danger-color) 12%, transparent);
   }

@@ -18,9 +18,9 @@
     "--placeholder-color": "#aaaaaa",
     "--border-subtle": "#dddddd",
     "--selection-color": "#1a73e8",
-    "--success-color": "#388e3c",
-    "--danger-color": "#d32f2f",
-    "--warning-color": "#f9a825",
+    "--success-color": "#237233",
+    "--danger-color": "#bd2828",
+    "--warning-color": "#8a5300",
     "--scrollbar-color": "#aaaaaa",
   };
   var dark = {

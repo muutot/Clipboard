@@ -204,9 +204,9 @@ export const LIGHT_THEME_COLORS: ThemeColors = {
   placeholderColor: "#aaaaaa",
   borderSubtle: "#dddddd",
   selectionColor: "#1a73e8",
-  successColor: "#388e3c",
-  dangerColor: "#d32f2f",
-  warningColor: "#f9a825",
+  successColor: "#237233",
+  dangerColor: "#bd2828",
+  warningColor: "#8a5300",
   scrollbarColor: "#aaaaaa",
 };
 

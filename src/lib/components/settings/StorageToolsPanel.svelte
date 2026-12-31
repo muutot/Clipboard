@@ -127,11 +127,11 @@
   }
 
   .repair-result span.ok {
-    color: color-mix(in srgb, var(--success-color) 75%, white);
+    color: var(--success-text);
   }
 
   .repair-result span.fail {
-    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    color: var(--danger-text);
   }
 
   .repair-result code {

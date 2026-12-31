@@ -374,7 +374,7 @@
   }
 
   .autotag-remove:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     border-color: var(--border-color);
   }
 

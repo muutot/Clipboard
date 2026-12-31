@@ -114,7 +114,7 @@
     height: 28px;
     border: 1px solid var(--border-color);
     border-radius: 6px;
-    color: var(--warning-color);
+    color: var(--warning-text);
     background: var(--input-bg);
   }
 

@@ -763,7 +763,7 @@
   }
 
   .ocr-failed-error {
-    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    color: var(--danger-text);
     font-size: var(--settings-description-size);
     overflow-wrap: anywhere;
   }

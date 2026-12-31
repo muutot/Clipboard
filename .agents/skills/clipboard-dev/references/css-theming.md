@@ -33,7 +33,7 @@ Preserve these characteristics unless the task explicitly requests a redesign:
 
 - Dense desktop utility layout with one continuous neutral surface, subtle borders, compact spacing, and restrained radii.
 - Neutral surfaces from the selected light/dark palette, with high-legibility primary text and progressively quieter secondary, muted, and faint text.
-- Red `--accent` for product/focus emphasis, blue `--selection-color` for selection/current state, and semantic success/danger/warning colors.
+- Blue `--accent` for product/focus emphasis, blue `--selection-color` for selection/current state, and semantic success/danger/warning colors for status ink (see the semantic text tokens below).
 - Large, lightweight, borderless search input at the top; compact icon/text filters and icon-only window actions below it.
 - History cards are transparent at rest, use `--hover-bg` on hover/focus, and mix selection color into the selected+checked state. Do not turn every row into a permanently elevated card.
 - Card content hierarchy: title — optional preview — source/time/actions metadata. Keep truncation, card-layout sizing (`card*`/`search*` settings), and virtual-scroll measurement aligned. Image previews are a transparent, border-only box (no inset scrim); the hover fullscreen chip uses a frosted `--surface-bg` mix, never a fixed dark overlay.
@@ -88,6 +88,8 @@ The current `ThemeColors` interface has 20 semantic values:
 Two static (non-theme-mapped) accent/scrim/shadow tokens live alongside in `app.css` `:root`: `--favorite-color` (favorite star/filter accent), `--modal-scrim` / `--modal-scrim-filter` (shared modal scrim consumed by the global `dialog::backdrop` rule and div-based overlays; full-screen shells keep stronger local scrims), and `--shadow-float` (elevated floating-surface shadow shared by dialogs, context menus, and the find bar).
 
 Filled controls with white labels (primary/danger buttons, checked checkbox, selected calendar day) use `--selection-solid` / `--danger-solid` and their `-hover` variants instead of `--selection-color` / `--danger-color` directly. They derive from the user's tokens: dark palettes (`:root[data-theme-scheme="dark"]`, set by `theme-init.js` and `applyThemeColors` from the resolved palette) deepen them with `color-mix(… 80%/82%, #000000)` so white text keeps AA contrast, and hover deepens the solid further — never use `filter: brightness()` on a filled white-text control, it lowers contrast.
+
+Semantic text and icon ink uses `--success-text` / `--danger-text` / `--warning-text`: light palettes resolve them to the (AA-tuned) `--*-color` presets, dark palettes mix 75% white so tinted feedback backgrounds stay legible. Use these for `color`; keep the raw `--success-color` / `--danger-color` / `--warning-color` tokens for borders, fills, dots, and tint backgrounds. Do not mix semantic colors with white in component CSS for text — that was unreadable in light mode (warning fell to 1.5:1). The light presets are `success #237233`, `danger #bd2828`, `warning #8a5300` and must stay aligned in `LIGHT_THEME_COLORS`, `app.css`, and `static/theme-init.js`.
 
 Use these variables for reusable surfaces, text, borders, controls, and status states. Derive translucency with `color-mix` instead of inventing parallel shades.
 

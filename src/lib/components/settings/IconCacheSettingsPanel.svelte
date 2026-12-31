@@ -424,7 +424,7 @@
 
   .icon-orphan-mark {
     flex-shrink: 0;
-    color: var(--danger-color);
+    color: var(--danger-text);
     font-weight: 600;
   }
 

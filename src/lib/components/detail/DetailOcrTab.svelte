@@ -267,7 +267,7 @@
   }
 
   .ocr-completed {
-    color: color-mix(in srgb, var(--success-color) 75%, white);
+    color: var(--success-text);
   }
 
   .ocr-completed .ocr-dot {
@@ -294,7 +294,7 @@
   }
 
   .ocr-pending {
-    color: color-mix(in srgb, var(--warning-color) 75%, white);
+    color: var(--warning-text);
   }
 
   .ocr-pending .ocr-dot {
@@ -329,12 +329,12 @@
   }
 
   .ocr-failed {
-    color: var(--danger-color);
+    color: var(--danger-text);
   }
 
   .ocr-failed small {
     max-width: 100%;
-    color: color-mix(in srgb, var(--danger-color) 65%, white);
+    color: var(--danger-text);
     text-align: center;
     overflow-wrap: anywhere;
   }

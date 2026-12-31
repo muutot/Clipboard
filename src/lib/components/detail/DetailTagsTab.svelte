@@ -145,7 +145,7 @@
   }
 
   .tag-remove:hover {
-    color: var(--danger-color);
+    color: var(--danger-text);
     background: var(--hover-bg);
   }
 

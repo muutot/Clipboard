@@ -486,19 +486,19 @@
 
   .ocr-badge.ocr-completed {
     border: 1px solid color-mix(in srgb, var(--success-color) 40%, transparent);
-    color: color-mix(in srgb, var(--success-color) 75%, white);
+    color: var(--success-text);
     background: color-mix(in srgb, var(--success-color) 12%, transparent);
   }
 
   .ocr-badge.ocr-pending {
     border: 1px solid color-mix(in srgb, var(--warning-color) 40%, transparent);
-    color: color-mix(in srgb, var(--warning-color) 75%, white);
+    color: var(--warning-text);
     background: color-mix(in srgb, var(--warning-color) 12%, transparent);
   }
 
   .ocr-badge.ocr-failed {
     border: 1px solid color-mix(in srgb, var(--danger-color) 40%, transparent);
-    color: color-mix(in srgb, var(--danger-color) 75%, white);
+    color: var(--danger-text);
     background: color-mix(in srgb, var(--danger-color) 12%, transparent);
   }
 
