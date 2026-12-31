@@ -87,6 +87,26 @@ it("clears the active preset when custom colors are edited manually", () => {
   expect(get(generalSettings).activePresetId).toBeUndefined();
 });
 
+it("keeps Escape in a preset name draft from reaching window listeners", () => {
+  generalSettings.merge({ theme: "custom", themeColors: { ...DARK_THEME_COLORS } });
+  flushSync();
+  target.querySelector<HTMLButtonElement>(".preset-add-row")!.click();
+  flushSync();
+  const input = target.querySelector<HTMLInputElement>(".preset-name-input")!;
+  const windowListener = vi.fn();
+  window.addEventListener("keydown", windowListener);
+  try {
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    flushSync();
+  } finally {
+    window.removeEventListener("keydown", windowListener);
+  }
+  expect(windowListener).not.toHaveBeenCalled();
+  expect(target.querySelector(".preset-name-input")).toBeNull();
+});
+
 it("starts custom editing from the currently displayed system palette", () => {
   media.matches = true;
   media.dispatchEvent(new Event("change"));

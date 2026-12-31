@@ -71,6 +71,57 @@ describe("StorageSettingsDialog standalone window", () => {
   });
 });
 
+describe("StorageSettingsDialog escape handling", () => {
+  async function mountDialog() {
+    const target = document.createElement("div");
+    document.body.append(target);
+    const onclose = vi.fn();
+    const app = mount(StorageSettingsDialog, {
+      target,
+      props: { open: true, onclose },
+    });
+    cleanups.push(async () => {
+      await unmount(app);
+      target.remove();
+    });
+    await settle();
+    return { target, onclose };
+  }
+
+  it("closes the window for Escape outside nested editors", async () => {
+    const { target, onclose } = await mountDialog();
+    const navButton = await waitFor(() =>
+      target.querySelector<HTMLButtonElement>(".settings-primary-nav button"),
+    );
+    navButton.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves Escape inside inputs and open dialogs to the nested layer", async () => {
+    const { target, onclose } = await mountDialog();
+    const input = await waitFor(() =>
+      target.querySelector<HTMLInputElement>("#settings-search-input"),
+    );
+    input.focus();
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    expect(onclose).not.toHaveBeenCalled();
+
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    const button = document.createElement("button");
+    dialog.append(button);
+    target.append(dialog);
+    button.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    expect(onclose).not.toHaveBeenCalled();
+  });
+});
+
 describe("StorageSettingsDialog tags section", () => {
   it("keeps the tag filter available while the tags group has secondary tabs", async () => {
     const target = document.createElement("div");

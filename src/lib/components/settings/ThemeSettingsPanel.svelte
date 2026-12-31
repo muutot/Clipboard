@@ -360,7 +360,12 @@
                 oninput={(e) => (editName = (e.target as HTMLInputElement).value)}
                 onkeydown={(e) => {
                   if (e.key === "Enter") commitRename();
-                  else if (e.key === "Escape") cancelRename();
+                  else if (e.key === "Escape") {
+                    // Cancel only the rename; never bubble to the settings
+                    // shell's window Escape handler.
+                    e.stopPropagation();
+                    cancelRename();
+                  }
                 }}
                 onblur={commitRename}
               />
@@ -407,7 +412,10 @@
               oninput={(e) => (newPresetName = (e.target as HTMLInputElement).value)}
               onkeydown={(e) => {
                 if (e.key === "Enter") saveNewPreset();
-                else if (e.key === "Escape") cancelAdd();
+                else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  cancelAdd();
+                }
               }}
               onblur={cancelAdd}
             />

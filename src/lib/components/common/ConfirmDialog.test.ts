@@ -1,5 +1,5 @@
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import ConfirmDialog from "./ConfirmDialog.svelte";
 import { confirmDialog, settleConfirm } from "#lib/services/ui/confirm.svelte.ts";
 import { t } from "#lib/i18n/index.ts";
@@ -91,6 +91,25 @@ describe("ConfirmDialog", () => {
     acceptButton(target).click();
     flushSync();
     await expect(fresh).resolves.toBe(true);
+  });
+
+  it("keeps Escape keydowns inside the dialog from reaching window listeners", async () => {
+    const target = mountHost();
+    const pending = confirmDialog({ title: "Title", message: "Body" });
+    flushSync();
+    const windowListener = vi.fn();
+    window.addEventListener("keydown", windowListener);
+    try {
+      acceptButton(target).dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    } finally {
+      window.removeEventListener("keydown", windowListener);
+    }
+    expect(windowListener).not.toHaveBeenCalled();
+    cancelButton(target).click();
+    flushSync();
+    await expect(pending).resolves.toBe(false);
   });
 
   it("cancels and removes a request when its owner aborts", async () => {

@@ -38,6 +38,7 @@
     onclick={handleBackdropClick}
     oncancel={handleCancel}
     onclose={handleClose}
+    onkeydown={(event) => event.stopPropagation()}
   >
     <div class="confirm-content">
       <div class="confirm-title">{request.title}</div>

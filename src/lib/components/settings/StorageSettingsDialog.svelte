@@ -293,11 +293,22 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (open && event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onclose();
+    if (!open || event.key !== "Escape" || event.defaultPrevented) return;
+    // Nested editors and modal dialogs own Escape. Closing the whole settings
+    // window from a rename draft, an open picker, or a confirmation prompt
+    // would lose the user's place (and the prompt's caller).
+    if (event.target instanceof Element) {
+      if (
+        event.target.closest(
+          "input, textarea, select, [contenteditable]:not([contenteditable='false'])",
+        )
+      )
+        return;
+      if (event.target.closest("dialog[open]")) return;
     }
+    event.preventDefault();
+    event.stopPropagation();
+    onclose();
   }
 </script>
 

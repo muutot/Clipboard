@@ -59,6 +59,9 @@
         (e.currentTarget as HTMLInputElement).blur();
       } else if (e.key === "Escape") {
         // Cancel the draft before reset so the following blur is a no-op.
+        // Keep the cancel keystroke inside the row so a host window's Escape
+        // handler (e.g. the settings shell) does not also close.
+        e.stopPropagation();
         (e.currentTarget as HTMLInputElement).value = tag.name;
         onreset();
       }

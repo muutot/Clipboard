@@ -133,6 +133,24 @@ it.each(["rename_tag", "delete_tag"] as const)(
   },
 );
 
+it("keeps Escape in a tag rename draft from reaching window listeners", async () => {
+  const windowListener = vi.fn();
+  window.addEventListener("keydown", windowListener);
+  try {
+    const input = host.querySelector<HTMLInputElement>(".tag-name-input")!;
+    input.value = "changed";
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    flushSync();
+  } finally {
+    window.removeEventListener("keydown", windowListener);
+  }
+  expect(windowListener).not.toHaveBeenCalled();
+  await settle();
+  expect(host.querySelector<HTMLInputElement>(".tag-name-input")?.value).toBe("alpha");
+});
+
 it("does not schedule late failure feedback after the panel is destroyed", async () => {
   let resolve!: (value: unknown) => void;
   vi.mocked(invoke).mockReturnValueOnce(new Promise((yes) => (resolve = yes)));
