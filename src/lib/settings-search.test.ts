@@ -1,6 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { get } from "svelte/store";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { SETTINGS_SEARCH_ITEM_TEMPLATES } from "./settings-search";
+import { locale, messages, resolvePath } from "./i18n/index.ts";
+import {
+  filterSettingsSearchItems,
+  resolveSettingsSearchItems,
+  SETTINGS_SEARCH_ITEM_TEMPLATES,
+} from "./settings-search";
+
+const translate = (key: string) => resolvePath(get(messages), key);
+const searchIds = (query: string): string[] =>
+  filterSettingsSearchItems(resolveSettingsSearchItems(translate), query).map((item) => item.id);
+
+afterEach(() => {
+  locale.set("en");
+});
 
 const sectionFor = (id: string): string | undefined =>
   SETTINGS_SEARCH_ITEM_TEMPLATES.find((item) => item.id === id)?.section;
@@ -48,5 +62,59 @@ describe("settings search section targets", () => {
     expect(statisticsTabFor("statistics.memory.process-group-private-working-set")).toBe("memory");
     expect(statisticsTabFor("statistics.memory.process-group-working-set")).toBe("memory");
     expect(statisticsTabFor("statistics.memory.process-details")).toBe("memory");
+  });
+});
+
+describe("sync settings search entries", () => {
+  it("routes every sync entry to the tab that renders it", () => {
+    for (const id of [
+      "sync.provider",
+      "sync.encryption",
+      "sync.auto-sync",
+      "sync.auto-interval",
+      "sync.now",
+    ]) {
+      expect(sectionFor(id), id).toBe("sync_cloud");
+    }
+    for (const id of [
+      "sync.resource-gc",
+      "sync.segment-max-entries",
+      "sync.max-image-bytes",
+      "sync.max-file-bytes",
+    ]) {
+      expect(sectionFor(id), id).toBe("sync_advanced");
+    }
+    for (const id of [
+      "sync.test-connection",
+      "sync.endpoint",
+      "sync.remote-path",
+      "sync.s3-region",
+      "sync.s3-bucket",
+      "sync.s3-access-key",
+      "sync.s3-secret-key",
+      "sync.rotate",
+    ]) {
+      expect(sectionFor(id), id).toBe("sync_s3");
+    }
+  });
+
+  it("finds sync fields by English title and aliases", () => {
+    locale.set("en");
+    expect(searchIds("bucket")).toContain("sync.s3-bucket");
+    expect(searchIds("endpoint")).toContain("sync.endpoint");
+    expect(searchIds("auto sync")).toContain("sync.auto-sync");
+    expect(searchIds("interval")).toContain("sync.auto-interval");
+    expect(searchIds("encryption")).toContain("sync.encryption");
+    expect(searchIds("segment")).toContain("sync.segment-max-entries");
+    expect(searchIds("rotate")).toContain("sync.rotate");
+    expect(searchIds("image bytes")).toContain("sync.max-image-bytes");
+  });
+
+  it("finds sync fields by Chinese aliases", () => {
+    locale.set("zh-CN");
+    expect(searchIds("存储桶")).toContain("sync.s3-bucket");
+    expect(searchIds("分段")).toContain("sync.segment-max-entries");
+    expect(searchIds("加密")).toContain("sync.encryption");
+    expect(searchIds("轮换")).toContain("sync.rotate");
   });
 });

@@ -298,6 +298,8 @@ backend until completion or explicit cancellation.
 
 Panels that render cards only after async/conditional data (e.g. keyboard config, statistics metrics, tags) are handled by a retry poll in `openResult`; keep the target card mounted while loading so it is locatable.
 
+The three Cloud tabs (`sync_cloud`, `sync_advanced`, `sync_s3`) are indexed in `settings-search.ts` through `sync.*` entries (`sync.provider`, `sync.encryption`, `sync.auto-sync`, `sync.auto-interval`, `sync.now`, `sync.resource-gc`, `sync.segment-max-entries`, `sync.max-image-bytes`, `sync.max-file-bytes`, `sync.test-connection`, `sync.endpoint`, `sync.remote-path`, `sync.s3-region`, `sync.s3-bucket`, `sync.s3-access-key`, `sync.s3-secret-key`, `sync.rotate`), each pointing at the tab that renders it. `SyncPanel` tags the matching cards via the entry components' `searchId` prop or `data-settings-search-id`; `SyncPanel.test.ts` locks the id set per tab and `settings-search.test.ts` locks section routing plus English/Chinese alias matching.
+
 Panels with internal sub-tabs drive the visible sub-tab from dialog-owned state so a search jump lands on the right one:
 `StatisticsSettingsPanel` receives `activeTab`, and `FontSizeSettingsPanel` receives `fontSection` plus
 `onselectfontsection`. The matching sub-tab travels on `SettingsSearchTarget` (`statisticsTab`, `fontSection`),

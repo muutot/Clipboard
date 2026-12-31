@@ -253,3 +253,45 @@ it("hides the rotation section while sync is off", async () => {
   await settle();
   expect(button("Rotate Sync Password")).toBeUndefined();
 });
+
+it("tags every sync card with the settings-search id it is indexed under", async () => {
+  const ids = () =>
+    [...target.querySelectorAll<HTMLElement>("[data-settings-search-id]")].map(
+      (element) => element.dataset.settingsSearchId,
+    );
+
+  bridge.getConfig.mockResolvedValue({ ...syncConfig, autoSync: true });
+  render("cloud");
+  await settle();
+  expect(ids()).toEqual([
+    "sync.provider",
+    "sync.encryption",
+    "sync.auto-sync",
+    "sync.auto-interval",
+    "sync.now",
+  ]);
+  await unmount(component);
+
+  render("advanced");
+  await settle();
+  expect(ids()).toEqual([
+    "sync.resource-gc",
+    "sync.segment-max-entries",
+    "sync.max-image-bytes",
+    "sync.max-file-bytes",
+  ]);
+  await unmount(component);
+
+  render("s3");
+  await settle();
+  expect(ids()).toEqual([
+    "sync.test-connection",
+    "sync.endpoint",
+    "sync.remote-path",
+    "sync.s3-region",
+    "sync.s3-bucket",
+    "sync.s3-access-key",
+    "sync.s3-secret-key",
+    "sync.rotate",
+  ]);
+});

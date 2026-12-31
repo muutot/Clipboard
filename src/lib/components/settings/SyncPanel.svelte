@@ -349,6 +349,7 @@
           void saveSyncConfig();
         },
       }}
+      searchId="sync.provider"
     />
 
     <TextEntry
@@ -365,6 +366,7 @@
         set: (v) => (syncEncryptPassword = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.encryption"
     />
 
     <ToggleEntry
@@ -377,6 +379,7 @@
         set: (v) => (syncAutoSync = v),
         onchange: () => void saveSyncConfig(),
       }}
+      searchId="sync.auto-sync"
     />
 
     {#if syncAutoSync}
@@ -393,10 +396,11 @@
           set: (v) => (syncAutoInterval = v),
           onblur: saveSyncConfig,
         }}
+        searchId="sync.auto-interval"
       />
     {/if}
 
-    <section class="setting-card">
+    <section class="setting-card" data-settings-search-id="sync.now">
       <div class="setting-heading">
         <span class="setting-icon"><AppIcon name="upload" size={17} /></span>
         <div class="sync-now-info">
@@ -447,6 +451,7 @@
           void saveSyncConfig();
         },
       }}
+      searchId="sync.resource-gc"
     />
 
     <p class="settings-platform-note">{_t("storage.syncResourceGcNote")}</p>
@@ -464,6 +469,7 @@
         set: (v) => (syncSegmentMaxEntries = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.segment-max-entries"
     />
 
     <SizeEntry
@@ -483,6 +489,7 @@
         setUnit: setSyncMaxImageUnit,
         onchange: saveSyncConfig,
       }}
+      searchId="sync.max-image-bytes"
     />
 
     <SizeEntry
@@ -502,9 +509,10 @@
         setUnit: setSyncMaxFileUnit,
         onchange: saveSyncConfig,
       }}
+      searchId="sync.max-file-bytes"
     />
   {:else if tab === "s3"}
-    <section class="setting-card setting-card-row">
+    <section class="setting-card setting-card-row" data-settings-search-id="sync.test-connection">
       <span class="setting-icon"><AppIcon name="link" size={17} /></span>
       <span class="setting-label">{_t("storage.syncTest")}</span>
       <button
@@ -528,6 +536,7 @@
         set: (v) => (syncEndpoint = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.endpoint"
     />
     <TextEntry
       config={{
@@ -540,6 +549,7 @@
         set: (v) => (syncRemotePath = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.remote-path"
     />
     <TextEntry
       config={{
@@ -552,6 +562,7 @@
         set: (v) => (syncS3Region = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.s3-region"
     />
     <TextEntry
       config={{
@@ -564,6 +575,7 @@
         set: (v) => (syncS3Bucket = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.s3-bucket"
     />
     <TextEntry
       config={{
@@ -575,6 +587,7 @@
         set: (v) => (syncS3AccessKey = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.s3-access-key"
     />
     <TextEntry
       config={{
@@ -588,9 +601,10 @@
         set: (v) => (syncS3SecretKey = v),
         onblur: saveSyncConfig,
       }}
+      searchId="sync.s3-secret-key"
     />
     {#if syncProvider === "s3"}
-      <section class="setting-card">
+      <section class="setting-card" data-settings-search-id="sync.rotate">
         {#snippet trailing()}
           <button
             type="button"
