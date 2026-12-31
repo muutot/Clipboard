@@ -57,7 +57,13 @@
         </button>
       {/if}
     </div>
-    <button type="button" class="bulk-deselect" onclick={ondeselect} title={_t("bulk.deselectAll")}>
+    <button
+      type="button"
+      class="bulk-deselect"
+      onclick={ondeselect}
+      title={_t("bulk.deselectAll")}
+      aria-label={_t("bulk.deselectAll")}
+    >
       <AppIcon name="x" size={14} strokeWidth={2.5} />
     </button>
   </div>
@@ -66,14 +72,16 @@
 <style>
   .bulk-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: 8px 12px;
     padding: 8px 14px;
     border-top: 1px solid var(--border-subtle);
     background: var(--input-bg);
   }
 
   .bulk-count {
+    flex: 0 0 auto;
     font-size: var(--font-size-small);
     color: var(--text-secondary);
     font-weight: 500;
@@ -81,6 +89,7 @@
 
   .bulk-deselect {
     display: inline-flex;
+    flex: 0 0 auto;
     align-items: center;
     margin-left: auto;
     padding: 4px 8px;
@@ -99,8 +108,11 @@
 
   .bulk-actions {
     display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+    min-width: 0;
   }
 
   .bulk-actions button {

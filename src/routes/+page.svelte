@@ -2702,23 +2702,19 @@
     background: color-mix(in srgb, var(--bg-app) var(--window-opacity-shell, 98.5%), transparent);
   }
 
-  .app-shell.split-detail {
-    grid-template-columns: minmax(0, 1fr) minmax(360px, 520px);
-  }
-
-  .app-shell.split-detail > .main-content {
-    grid-column: 1 / -1;
-  }
-
   .main-content {
     overflow: hidden;
     display: flex;
     flex-direction: column;
   }
 
+  /* Split detail: the list keeps a usable minimum width at the 730px window
+     minimum, the detail column scales up to 520px, and the list row and the
+     bulk bar row are explicit so the bar stays in column 1 below the list. */
   .main-content.split-detail {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(360px, 520px);
+    grid-template-columns: minmax(0, 1fr) clamp(360px, 42%, 520px);
+    grid-template-rows: minmax(0, 1fr) auto;
   }
 
   .main-content.split-detail > :global(*:last-child) {
