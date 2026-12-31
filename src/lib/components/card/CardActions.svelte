@@ -204,9 +204,15 @@
     cursor: pointer;
   }
 
-  .actions button:hover,
-  .actions button.active {
+  .actions button:hover {
     color: var(--warning-text);
+    background: var(--hover-bg);
+  }
+
+  /* The favorite star keeps its dedicated theme-aware accent (the built-in
+     colored star resolves the same value through AppIcon). */
+  .actions button.active {
+    color: var(--favorite-color);
     background: var(--hover-bg);
   }
 

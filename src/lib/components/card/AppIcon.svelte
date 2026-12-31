@@ -1,6 +1,7 @@
 <script lang="ts">
   import { generalSettings } from "#lib/services/settings.ts";
-  import { DEFAULT_ICON_COLORS, type IconName } from "#lib/types/clipboard.ts";
+  import { defaultIconColor, type IconName } from "#lib/types/clipboard.ts";
+  import { themeScheme } from "#lib/utils/settings/theme.ts";
 
   interface Props {
     name: IconName;
@@ -13,11 +14,9 @@
   let { name, size = 18, strokeWidth = 1.8, filled = false, mono = false }: Props = $props();
 
   const iconColor = $derived(
-    mono
+    mono || !$generalSettings.colorIcons
       ? "currentColor"
-      : $generalSettings.colorIcons
-        ? ($generalSettings.iconColors?.[name] ?? DEFAULT_ICON_COLORS[name])
-        : "currentColor",
+      : ($generalSettings.iconColors?.[name] ?? defaultIconColor(name, $themeScheme)),
   );
 </script>
 

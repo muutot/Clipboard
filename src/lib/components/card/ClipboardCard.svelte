@@ -950,7 +950,9 @@
 
   /* Paste-order badge for the multi-selection queue, in the card's top-left
      corner next to the select affordance so the order reads at a glance.
-     Uses the selection token like the checked card surface. */
+     Keeps the selection tint like the checked card surface, but the numeral
+     uses primary text: mixing the raw selection token with white was 2.4:1 in
+     light mode exactly where the order badge matters. */
   .card-order {
     position: absolute;
     z-index: 4;
@@ -964,7 +966,7 @@
     padding: 0 4px;
     border-radius: 999px;
     border: 1px solid color-mix(in srgb, var(--selection-color) 45%, transparent);
-    color: color-mix(in srgb, var(--selection-color) 80%, white);
+    color: var(--text-primary);
     background: color-mix(in srgb, var(--selection-color) 22%, var(--card-bg));
     font-size: var(--font-size-tiny);
     font-weight: 600;

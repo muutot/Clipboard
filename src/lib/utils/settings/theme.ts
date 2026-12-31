@@ -1,3 +1,4 @@
+import { writable } from "svelte/store";
 import type { ThemeColors, ThemeMode } from "#lib/types/clipboard.ts";
 import { DARK_THEME_COLORS, LIGHT_THEME_COLORS } from "#lib/types/clipboard.ts";
 import { resolveCodeTheme } from "#lib/utils/content/code-theme.ts";
@@ -29,6 +30,22 @@ export function watchSystemTheme(onChange: () => void): () => void {
   media.addEventListener("change", onChange);
   return () => media.removeEventListener("change", onChange);
 }
+
+export type ThemeScheme = "light" | "dark";
+
+function readThemeScheme(): ThemeScheme {
+  return typeof document !== "undefined" && document.documentElement.dataset.themeScheme === "dark"
+    ? "dark"
+    : "light";
+}
+
+/**
+ * Resolved scheme mirror for components that pick colors in TypeScript
+ * (AppIcon's built-in palette, the icon-color picker). `applyThemeColors`
+ * updates it on settings and system-theme changes; `static/theme-init.js`
+ * seeds the same `data-theme-scheme` attribute before the first paint.
+ */
+export const themeScheme = writable<ThemeScheme>(readThemeScheme());
 
 export const THEME_COLOR_CSS_VARS: Record<keyof ThemeColors, string> = {
   bg: "--bg-app",
@@ -85,5 +102,6 @@ export function applyThemeColors(colors?: ThemeColors, mode: ThemeMode = "custom
   const darkScheme = resolveCodeTheme("auto", resolveThemeMode(mode), c.bg) === "vs-dark";
   document.documentElement.style.colorScheme = darkScheme ? "dark" : "light";
   document.documentElement.dataset.themeScheme = darkScheme ? "dark" : "light";
+  themeScheme.set(darkScheme ? "dark" : "light");
   cacheThemeColors(c, mode);
 }

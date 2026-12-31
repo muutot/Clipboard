@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DARK_THEME_COLORS, LIGHT_THEME_COLORS } from "../src/lib/types/clipboard.ts";
+import {
+  DARK_THEME_COLORS,
+  DEFAULT_ICON_COLORS,
+  LIGHT_ICON_COLOR_OVERRIDES,
+  LIGHT_THEME_COLORS,
+  defaultIconColor,
+} from "../src/lib/types/clipboard.ts";
 import { THEME_COLOR_CSS_VARS } from "../src/lib/utils/settings/theme.ts";
 import { TAG_COLOR_PRESETS } from "../src/lib/data/tag-colors.ts";
 
@@ -21,6 +27,10 @@ const DARK_SEMANTIC_TEXT_MIX = 0.75;
 /** TagChip.svelte: 35% accent + 65% `--text-primary` ink on a 12% accent wash. */
 const TAG_CHIP_INK_MIX = 0.35;
 const TAG_CHIP_WASH_MIX = 0.12;
+/** ClipboardCard.svelte `.card-order`: 22% selection tint over `--card-bg`. */
+const CARD_ORDER_SELECTION_MIX = 0.22;
+/** Built-in icons that share the amber (favorite/warning-family) palette entry. */
+const AMBER_ICON_NAMES = ["star", "filter", "edit", "pause"];
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const appCss = readFileSync(join(root, "src", "app.css"), "utf8");
@@ -163,6 +173,86 @@ describe("tag chip preset accent readability", () => {
       return [`${accent} on ${background}`, ink, background];
     });
     expectAtLeast(pairs, 4.5);
+  });
+});
+
+function iconSurfaces(colors) {
+  return [
+    ["bg", colors.bg],
+    ["card", colors.cardBg],
+    ["surface", colors.surfaceBg],
+    ["input", colors.inputBg],
+    ["hover", colors.hoverBg],
+    ["status", colors.statusBarBg],
+  ];
+}
+
+describe("favorite and amber icon contrast", () => {
+  it("keeps the light amber icons at non-text AA on light surfaces", () => {
+    const pairs = AMBER_ICON_NAMES.flatMap((name) => {
+      const ink = LIGHT_ICON_COLOR_OVERRIDES[name];
+      expect(ink, name).toBeTruthy();
+      expect(defaultIconColor(name, "light")).toBe(ink);
+      return iconSurfaces(LIGHT_THEME_COLORS).map(([surface, bg]) => [
+        `light ${name} on ${surface}`,
+        ink,
+        bg,
+      ]);
+    });
+    expectAtLeast(pairs, 3);
+  });
+
+  it("keeps the dark amber icons at non-text AA on dark surfaces", () => {
+    const pairs = AMBER_ICON_NAMES.flatMap((name) => {
+      const ink = defaultIconColor(name, "dark");
+      expect(ink).toBe(DEFAULT_ICON_COLORS[name]);
+      return iconSurfaces(DARK_THEME_COLORS).map(([surface, bg]) => [
+        `dark ${name} on ${surface}`,
+        ink,
+        bg,
+      ]);
+    });
+    expectAtLeast(pairs, 3);
+  });
+
+  it("keeps the monochrome favorite state readable on the hover surface", () => {
+    expectAtLeast(
+      [
+        ["light favorite on hover", defaultIconColor("star", "light"), LIGHT_THEME_COLORS.hoverBg],
+        ["dark favorite on hover", defaultIconColor("star", "dark"), DARK_THEME_COLORS.hoverBg],
+      ],
+      3,
+    );
+  });
+
+  it("keeps the card-order numeral at AA on its selection-tinted badge", () => {
+    for (const [scheme, colors] of [
+      ["light", LIGHT_THEME_COLORS],
+      ["dark", DARK_THEME_COLORS],
+    ]) {
+      const badge = mix(colors.selectionColor, colors.cardBg, CARD_ORDER_SELECTION_MIX);
+      expect(
+        contrast(colors.textPrimary, badge),
+        `${scheme} card-order on ${badge}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("aligns --favorite-color with the built-in amber star in both schemes", () => {
+    const lightFavorite = appCss.match(
+      /:root\s*\{[^}]*?--favorite-color:\s*(#[0-9a-fA-F]{6})/i,
+    )?.[1];
+    expect(lightFavorite?.toLowerCase()).toBe(defaultIconColor("star", "light").toLowerCase());
+    const darkBlocks = [
+      appCss.match(/:root:not\(\[data-theme-scheme="light"\]\)\s*\{([^}]*)\}/)?.[1],
+      appCss.match(/:root\[data-theme-scheme="dark"\]\s*\{([^}]*)\}/)?.[1],
+    ];
+    for (const block of darkBlocks) {
+      expect(block).toBeTruthy();
+      expect(parseVars(block)["--favorite-color"]).toBe(
+        defaultIconColor("star", "dark").toLowerCase(),
+      );
+    }
   });
 });
 

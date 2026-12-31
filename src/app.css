@@ -19,7 +19,9 @@
   --success-color: #237233;
   --danger-color: #bd2828;
   --warning-color: #8a5300;
-  --favorite-color: #f5c842;
+  /* Follows the resolved scheme: light deepens the amber to stay ≥3:1 on
+     light surfaces; dark restores the bright token in the dark blocks below. */
+  --favorite-color: #9a6b00;
   --scrollbar-color: #aaaaaa;
   font-family: var(
     --font-ui-family,
@@ -96,6 +98,7 @@
     --success-text: color-mix(in srgb, var(--success-color) 75%, #ffffff);
     --danger-text: color-mix(in srgb, var(--danger-color) 75%, #ffffff);
     --warning-text: color-mix(in srgb, var(--warning-color) 75%, #ffffff);
+    --favorite-color: #e2c05d;
   }
 }
 
@@ -107,6 +110,7 @@
   --success-text: color-mix(in srgb, var(--success-color) 75%, #ffffff);
   --danger-text: color-mix(in srgb, var(--danger-color) 75%, #ffffff);
   --warning-text: color-mix(in srgb, var(--warning-color) 75%, #ffffff);
+  --favorite-color: #e2c05d;
 }
 
 * {

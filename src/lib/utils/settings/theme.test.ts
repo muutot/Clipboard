@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
 import { DARK_THEME_COLORS, LIGHT_THEME_COLORS } from "#lib/types/clipboard.ts";
 import {
   applyThemeColors,
   resolveThemeColors,
   THEME_CACHE_KEY,
   THEME_MODE_CACHE_KEY,
+  themeScheme,
   watchSystemTheme,
 } from "./theme";
 import { DEFAULT_GENERAL_SETTINGS } from "#lib/services/settings/defaults.ts";
@@ -132,6 +134,15 @@ describe("system theme defaults", () => {
     new Function(themeInit)();
     expect(document.documentElement.style.colorScheme).toBe("dark");
     expect(document.documentElement.dataset.themeScheme).toBe("dark");
+  });
+
+  it("keeps the themeScheme store in sync with the resolved scheme", () => {
+    applyThemeColors(LIGHT_THEME_COLORS, "light");
+    expect(get(themeScheme)).toBe("light");
+    applyThemeColors(DARK_THEME_COLORS, "dark");
+    expect(get(themeScheme)).toBe("dark");
+    applyThemeColors(LIGHT_THEME_COLORS, "light");
+    expect(get(themeScheme)).toBe("light");
   });
 
   it("uses system appearance despite corrupt or blocked prepaint storage", () => {

@@ -6,11 +6,12 @@
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import {
     ICON_NAMES,
-    DEFAULT_ICON_COLORS,
+    defaultIconColor,
     type IconColors,
     type IconName,
   } from "#lib/types/clipboard.ts";
   import { generalSettings } from "#lib/services/settings.ts";
+  import { themeScheme } from "#lib/utils/settings/theme.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -37,7 +38,7 @@
   const isReadonly = $derived(!s.colorIcons);
 
   function effectiveColor(name: IconName): string {
-    return currentColors[name] ?? DEFAULT_ICON_COLORS[name];
+    return currentColors[name] ?? defaultIconColor(name, $themeScheme);
   }
 
   function updateIconColor(name: IconName, value: string) {

@@ -326,6 +326,27 @@ export const DEFAULT_ICON_COLORS: Record<IconName, string> = {
   layers: "#4aa8ff",
 };
 
+/**
+ * Light-scheme overrides for built-in icon colors. The amber family (favorite
+ * star and the yellow warning-family icons) is tuned for dark surfaces; its
+ * dark-palette `#e2c05d` drops below 3:1 on light surfaces, so light resolves
+ * the deeper `#9a6b00` instead. The remaining families keep the shared hex
+ * until the color-icon palette is reviewed as a whole.
+ */
+export const LIGHT_ICON_COLOR_OVERRIDES: Partial<Record<IconName, string>> = {
+  star: "#9a6b00",
+  filter: "#9a6b00",
+  edit: "#9a6b00",
+  pause: "#9a6b00",
+};
+
+/** Built-in palette color for an icon under the resolved theme scheme. */
+export function defaultIconColor(name: IconName, scheme: "light" | "dark"): string {
+  return (
+    (scheme === "light" ? LIGHT_ICON_COLOR_OVERRIDES[name] : undefined) ?? DEFAULT_ICON_COLORS[name]
+  );
+}
+
 export type SearchSuggestionMode = "off" | "panel" | "inline";
 
 export type CardActionsDisplay = "hover" | "always";

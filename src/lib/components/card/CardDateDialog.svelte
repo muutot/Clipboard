@@ -65,7 +65,7 @@
 >
   {#if dateView}
     <div class="date-action-content">
-      <span class="date-action-icon"><AppIcon name="calendar" size={20} /></span>
+      <span class="date-action-icon"><AppIcon name="calendar" size={20} mono /></span>
       <div class="date-action-text">
         <time datetime={dateView.isoDate}>{dateView.formattedDate}</time>
         <span>{dateView.isoDate}</span>
