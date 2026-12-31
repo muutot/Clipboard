@@ -307,6 +307,19 @@
   {@render backdropWrap()}
 {/if}
 
+{#snippet tagSearchBox()}
+  <label class="settings-tag-search" aria-label={_t("tags.searchPlaceholder")}>
+    <AppIcon name="search" size={15} />
+    <input
+      type="search"
+      value={tagSearch}
+      placeholder={_t("tags.searchPlaceholder")}
+      aria-label={_t("tags.searchPlaceholder")}
+      oninput={(e) => (tagSearch = (e.currentTarget as HTMLInputElement).value)}
+    />
+  </label>
+{/snippet}
+
 {#snippet loadingSettingsPanel()}
   <div class="settings-state" role="status">{_t("storage.loadingSettingsPanel")}</div>
 {/snippet}
@@ -460,18 +473,23 @@
         </div>
       </div>
       {#if activeSettingsNavGroup && activeSettingsNavGroup.tabs.length > 1}
-        <nav class="settings-subnav" aria-label={activeSettingsNavGroup.ariaLabel}>
-          {#each activeSettingsNavGroup.tabs as tab (`${tab.section}:${tab.statisticsTab ?? ""}`)}
-            <button
-              type="button"
-              class:active={isSettingsNavTargetActive(tab)}
-              aria-current={isSettingsNavTargetActive(tab) ? "page" : undefined}
-              onclick={() => activateSettingsNavTarget(tab)}
-            >
-              {tab.label}
-            </button>
-          {/each}
-        </nav>
+        <div class="settings-subnav-row">
+          <nav class="settings-subnav" aria-label={activeSettingsNavGroup.ariaLabel}>
+            {#each activeSettingsNavGroup.tabs as tab (`${tab.section}:${tab.statisticsTab ?? ""}`)}
+              <button
+                type="button"
+                class:active={isSettingsNavTargetActive(tab)}
+                aria-current={isSettingsNavTargetActive(tab) ? "page" : undefined}
+                onclick={() => activateSettingsNavTarget(tab)}
+              >
+                {tab.label}
+              </button>
+            {/each}
+          </nav>
+          {#if activeSection === "tags"}
+            {@render tagSearchBox()}
+          {/if}
+        </div>
       {:else}
         <div
           class="settings-subnav settings-subnav--single"
@@ -480,16 +498,7 @@
         >
           <span class="settings-section-title">{settingsSectionTitle}</span>
           {#if activeSection === "tags"}
-            <label class="settings-tag-search" aria-label={_t("tags.searchPlaceholder")}>
-              <AppIcon name="search" size={15} />
-              <input
-                type="search"
-                value={tagSearch}
-                placeholder={_t("tags.searchPlaceholder")}
-                aria-label={_t("tags.searchPlaceholder")}
-                oninput={(e) => (tagSearch = (e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
+            {@render tagSearchBox()}
           {/if}
         </div>
       {/if}
@@ -774,6 +783,27 @@
 
   .settings-section-header .settings-subnav {
     padding: 7px 0 0;
+  }
+
+  /* Multi-tab header row: tabs stay on the left while the tags manage tab can
+     keep its filter box on the same line as the tab buttons. */
+  .settings-subnav-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 0 0;
+  }
+
+  .settings-subnav-row .settings-subnav {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0;
+  }
+
+  .settings-subnav-row .settings-tag-search {
+    flex: 0 1 260px;
+    min-width: 0;
   }
 
   .settings-subnav button {

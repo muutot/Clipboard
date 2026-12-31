@@ -6,6 +6,10 @@ import { t } from "#lib/i18n/index.ts";
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ label: "main" }),
 }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => () => {}),
+  emit: vi.fn(async () => {}),
+}));
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -64,6 +68,48 @@ describe("StorageSettingsDialog standalone window", () => {
     expect(
       modalTarget.querySelector(".settings-section-header")?.hasAttribute("data-tauri-drag-region"),
     ).toBe(false);
+  });
+});
+
+describe("StorageSettingsDialog tags section", () => {
+  it("keeps the tag filter available while the tags group has secondary tabs", async () => {
+    const target = document.createElement("div");
+    document.body.append(target);
+    const app = mount(StorageSettingsDialog, {
+      target,
+      props: { open: true, onclose: () => {} },
+    });
+    cleanups.push(async () => {
+      await unmount(app);
+      target.remove();
+    });
+    await settle();
+
+    const tagsNav = await waitFor(
+      () =>
+        [...target.querySelectorAll<HTMLButtonElement>(".settings-primary-nav button")].find(
+          (button) => button.textContent?.trim() === t("storage.tagsTab"),
+        ) ?? null,
+    );
+    tagsNav.click();
+    await settle();
+
+    const tabs = [...target.querySelectorAll<HTMLButtonElement>(".settings-subnav button")];
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
+      t("storage.tagsManageTab"),
+      t("tags.autoTagTitle"),
+    ]);
+    const search = target.querySelector<HTMLInputElement>(".settings-tag-search input");
+    expect(search).not.toBeNull();
+    search!.value = "alpha";
+    search!.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    expect(search!.value).toBe("alpha");
+
+    const rulesTab = tabs.find((tab) => tab.textContent?.trim() === t("tags.autoTagTitle"))!;
+    rulesTab.click();
+    await settle();
+    expect(target.querySelector(".settings-tag-search")).toBeNull();
   });
 });
 
