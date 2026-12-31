@@ -30,7 +30,7 @@ export function watchSystemTheme(onChange: () => void): () => void {
   return () => media.removeEventListener("change", onChange);
 }
 
-const COLOR_CSS_MAP: Record<keyof ThemeColors, string> = {
+export const THEME_COLOR_CSS_VARS: Record<keyof ThemeColors, string> = {
   bg: "--bg-app",
   settingsBg: "--bg-settings",
   accent: "--accent",
@@ -57,8 +57,8 @@ function cacheThemeColors(colors: ThemeColors, mode: ThemeMode): void {
   if (typeof window === "undefined") return;
   try {
     const vars: Record<string, string> = {};
-    for (const key of Object.keys(COLOR_CSS_MAP) as (keyof ThemeColors)[]) {
-      vars[COLOR_CSS_MAP[key]] = colors[key];
+    for (const key of Object.keys(THEME_COLOR_CSS_VARS) as (keyof ThemeColors)[]) {
+      vars[THEME_COLOR_CSS_VARS[key]] = colors[key];
     }
     window.localStorage.setItem(THEME_CACHE_KEY, JSON.stringify(vars));
     window.localStorage.setItem(THEME_MODE_CACHE_KEY, mode);
@@ -79,8 +79,8 @@ export function resolveThemeColors(colors?: ThemeColors, mode?: ThemeMode): Them
 export function applyThemeColors(colors?: ThemeColors, mode: ThemeMode = "custom") {
   const c = resolveThemeColors(colors, mode);
   const r = document.documentElement.style;
-  for (const key of Object.keys(COLOR_CSS_MAP) as (keyof ThemeColors)[]) {
-    r.setProperty(COLOR_CSS_MAP[key], c[key]);
+  for (const key of Object.keys(THEME_COLOR_CSS_VARS) as (keyof ThemeColors)[]) {
+    r.setProperty(THEME_COLOR_CSS_VARS[key], c[key]);
   }
   const darkScheme = resolveCodeTheme("auto", resolveThemeMode(mode), c.bg) === "vs-dark";
   document.documentElement.style.colorScheme = darkScheme ? "dark" : "light";

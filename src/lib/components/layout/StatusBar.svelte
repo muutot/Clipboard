@@ -31,7 +31,7 @@
     min-height: 34px;
     padding: 7px 14px;
     border-top: 1px solid var(--border-subtle);
-    color: var(--text-faint);
+    color: var(--text-muted);
     background: var(--statusbar-bg);
     font-size: var(--font-size-small);
     overflow: hidden;
@@ -46,7 +46,7 @@
 
   .result-count {
     flex: 0 0 auto;
-    color: var(--text-faint);
+    color: var(--text-muted);
     white-space: nowrap;
   }
 

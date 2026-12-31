@@ -41,7 +41,7 @@
     width: var(--checkbox-size, 15px);
     height: var(--checkbox-size, 15px);
     flex-shrink: 0;
-    border: 1.5px solid var(--text-faint);
+    border: 1.5px solid var(--text-muted);
     border-radius: 4px;
     color: transparent;
     background: transparent;

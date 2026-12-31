@@ -91,6 +91,8 @@ Filled controls with white labels (primary/danger buttons, checked checkbox, sel
 
 Semantic text and icon ink uses `--success-text` / `--danger-text` / `--warning-text`: light palettes resolve them to the (AA-tuned) `--*-color` presets, dark palettes mix 75% white so tinted feedback backgrounds stay legible. Use these for `color`; keep the raw `--success-color` / `--danger-color` / `--warning-color` tokens for borders, fills, dots, and tint backgrounds. Do not mix semantic colors with white in component CSS for text — that was unreadable in light mode (warning fell to 1.5:1). The light presets are `success #237233`, `danger #bd2828`, `warning #8a5300` and must stay aligned in `LIGHT_THEME_COLORS`, `app.css`, and `static/theme-init.js`.
 
+The low-emphasis text tokens are also AA on the surfaces they paint: light `textMuted #5c5c5c`, `textFaint #6b6b6b`, `placeholderColor #6b6b6b`; dark `textFaint #909090`, `placeholderColor #8a8a8a`. Use `--text-muted` (never `--text-faint`) for status-bar copy; `--text-faint` is for the lowest-emphasis text and icons only. `scripts/theme-contrast.test.mjs` locks these preset ratios and the alignment of `LIGHT_THEME_COLORS`/`DARK_THEME_COLORS` with `app.css` root defaults and `static/theme-init.js` — update all three sources together.
+
 Use these variables for reusable surfaces, text, borders, controls, and status states. Derive translucency with `color-mix` instead of inventing parallel shades.
 
 Literal colors are acceptable only for content-defined rendering where theme semantics are not the source of meaning, such as syntax token colors, media backdrops, forced-colors overrides, or intentionally fixed source/category tones. Those cases are niche and must be reviewed/documented rather than generalized.
