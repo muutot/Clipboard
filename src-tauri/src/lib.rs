@@ -878,8 +878,8 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let app_handle = app.handle().clone();
                 let window_to_hide = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
                         let close_to_tray = match app_handle.state::<Mutex<ConfigStore>>().lock() {
                             Ok(config) => config.close_to_tray(),
                             Err(_) => {
@@ -897,6 +897,19 @@ pub fn run() {
                             }
                         }
                     }
+                    tauri::WindowEvent::ThemeChanged(_) => {
+                        // System-following themes need the native material
+                        // re-applied so mica/acrylic and the caption follow the
+                        // new OS appearance while the window is alive.
+                        let general = match app_handle.state::<Mutex<ConfigStore>>().lock() {
+                            Ok(config) if config.general_settings().theme == "system" => {
+                                config.general_settings().clone()
+                            }
+                            _ => return,
+                        };
+                        apply_window_effect_to_main(&app_handle, &general.window_effect, &general);
+                    }
+                    _ => {}
                 });
             }
 
@@ -939,12 +952,13 @@ pub fn run() {
             if let Some(transparency) = startup_transparency {
                 apply_window_transparency_to_main(app.handle(), transparency);
             }
-            apply_window_effect_to_main(app.handle(), &startup_window_effect);
+            apply_window_effect_to_main(app.handle(), &startup_window_effect, &startup_general);
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_info,
+            get_window_effect_capabilities,
             get_os_locale,
             open_devtools,
             get_storage_status,

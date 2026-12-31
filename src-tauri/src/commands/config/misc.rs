@@ -20,6 +20,11 @@ pub fn get_runtime_info() -> RuntimeInfo {
     platform::runtime_info()
 }
 
+#[tauri::command]
+pub fn get_window_effect_capabilities() -> platform::WindowEffectCapabilities {
+    platform::window_effect_capabilities()
+}
+
 /// OS UI locale name for the `language: "system"` setting. The webview's
 /// `navigator.language` follows the Chromium accepted-language list, which on
 /// Windows can disagree with the OS display language, so the frontend prefers

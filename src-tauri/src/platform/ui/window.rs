@@ -213,23 +213,119 @@ pub fn apply_window_transparency(_window_handle: isize, _percent: u8) -> Result<
     Err("window transparency is not supported on this platform".to_owned())
 }
 
+/// Native backdrop effects the running OS can actually apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowEffectCapabilities {
+    pub acrylic: bool,
+    pub mica: bool,
+}
+
+#[cfg(target_os = "windows")]
+pub fn window_effect_capabilities() -> WindowEffectCapabilities {
+    // Mirrors window-vibrancy's own checks: SWCA acrylic starts at Windows 10
+    // 1809 (build 17763), mica needs Windows 11 (build 22000).
+    let build = windows_version::OsVersion::current().build;
+    WindowEffectCapabilities {
+        acrylic: build >= 17_763,
+        mica: build >= 22_000,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn window_effect_capabilities() -> WindowEffectCapabilities {
+    WindowEffectCapabilities {
+        acrylic: true,
+        mica: true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn window_effect_capabilities() -> WindowEffectCapabilities {
+    let supported = !crate::platform::Platform::detect().is_wayland();
+    WindowEffectCapabilities {
+        acrylic: supported,
+        mica: supported,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub fn window_effect_capabilities() -> WindowEffectCapabilities {
+    WindowEffectCapabilities {
+        acrylic: false,
+        mica: false,
+    }
+}
+
+/// Tint passed to Windows 10's SWCA acrylic. Windows 11's backdrop types
+/// ignore the tint and follow `DWMWA_USE_IMMERSIVE_DARK_MODE` instead.
+#[cfg(target_os = "windows")]
+fn acrylic_tint(is_dark: bool) -> (u8, u8, u8, u8) {
+    if is_dark {
+        (18, 18, 18, 125)
+    } else {
+        (243, 243, 243, 125)
+    }
+}
+
+/// Keeps the DWM dark-mode attribute in step with the app theme. `apply_mica`
+/// and `clear_mica`/`clear_acrylic` do not reset it on their own, and Windows 11
+/// acrylic uses it to pick the dark or light backdrop shade.
+#[cfg(target_os = "windows")]
+fn set_immersive_dark_mode<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    is_dark: bool,
+) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    if hwnd == 0 {
+        return Err("window handle is unavailable".to_owned());
+    }
+    let value: u32 = u32::from(is_dark);
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&value as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE) failed: {result:#x}"
+        ))
+    }
+}
+
 /// Applies a frosted glass effect to the window. Supported effects are
 /// `"acrylic"` (Windows 10+) and `"mica"` (Windows 11); any other value
-/// clears the active effect. Other platforms use their own adapters below.
+/// clears the active effect. `is_dark` is the resolved app theme so the native
+/// material and caption follow light and dark palettes instead of the system
+/// default. Other platforms use their own adapters below.
 #[cfg(target_os = "windows")]
 pub fn apply_window_effect<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     effect: &str,
+    is_dark: bool,
 ) -> Result<(), String> {
     match effect {
-        "acrylic" => window_vibrancy::apply_acrylic(window, Some((18, 18, 18, 125)))
-            .map_err(|error| error.to_string()),
+        "acrylic" => {
+            set_immersive_dark_mode(window, is_dark)?;
+            window_vibrancy::apply_acrylic(window, Some(acrylic_tint(is_dark)))
+                .map_err(|error| error.to_string())
+        }
         "mica" => {
-            window_vibrancy::apply_mica(window, Some(true)).map_err(|error| error.to_string())
+            window_vibrancy::apply_mica(window, Some(is_dark)).map_err(|error| error.to_string())
         }
         _ => {
             let _ = window_vibrancy::clear_acrylic(window);
             let _ = window_vibrancy::clear_mica(window);
+            // clear_* only sets DWMSBT_NONE; reset the dark attribute so a
+            // previous mica/acrylic selection does not leave a dark caption.
+            let _ = set_immersive_dark_mode(window, is_dark);
             Ok(())
         }
     }
@@ -239,6 +335,7 @@ pub fn apply_window_effect<R: Runtime>(
 pub fn apply_window_effect<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     effect: &str,
+    _is_dark: bool,
 ) -> Result<(), String> {
     use window_vibrancy::{NSVisualEffectMaterial, NSVisualEffectState};
     let material = match effect {
@@ -258,6 +355,7 @@ pub fn apply_window_effect<R: Runtime>(
 pub fn apply_window_effect<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     effect: &str,
+    _is_dark: bool,
 ) -> Result<(), String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let enabled = matches!(effect, "acrylic" | "mica");
@@ -280,6 +378,7 @@ pub fn apply_window_effect<R: Runtime>(
 pub fn apply_window_effect<R: Runtime>(
     _: &tauri::WebviewWindow<R>,
     effect: &str,
+    _is_dark: bool,
 ) -> Result<(), String> {
     if effect == "off" {
         Ok(())
@@ -296,5 +395,12 @@ mod opacity_tests {
         assert_eq!(super::native_opacity_percentage(75, false), 100);
         assert_eq!(super::native_opacity_percentage(0, true), 60);
         assert_eq!(super::native_opacity_percentage(255, true), 100);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn acrylic_tint_follows_the_theme() {
+        assert_eq!(super::acrylic_tint(true), (18, 18, 18, 125));
+        assert_eq!(super::acrylic_tint(false), (243, 243, 243, 125));
     }
 }

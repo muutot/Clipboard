@@ -1074,6 +1074,8 @@ const en: LocaleDefinition = {
     windowEffectOff: "Off",
     windowEffectAcrylic: "Acrylic",
     windowEffectMica: "Mica",
+    windowEffectUnsupportedNote:
+      "This glass effect is not supported on this device, so the window stays opaque.",
     launchAtStartup: "Launch at Startup",
     launchAtStartupDescription: "Start Clipboard automatically when you sign in",
     closeToTray: "Close to System Tray",

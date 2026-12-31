@@ -381,6 +381,19 @@ export type Language = "system" | "zh-CN" | "zh-TW" | "en";
 
 export type WindowEffect = "off" | "acrylic" | "mica";
 
+/** Native backdrop effects the running OS can apply (from `get_window_effect_capabilities`). */
+export interface WindowEffectCapabilities {
+  acrylic: boolean;
+  mica: boolean;
+}
+
+/** Result of the latest native material application (`window-effect-result` event). */
+export interface WindowEffectResult {
+  effect: WindowEffect;
+  applied: boolean;
+  error?: string | null;
+}
+
 /** Minimum severity written to the diagnostics log; lower levels are dropped. */
 export type LogLevel = "error" | "warn" | "info" | "debug";
 

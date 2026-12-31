@@ -58,7 +58,7 @@ export function createLazyPanelRegistry(host: LazyPanelHost): LazyPanelRegistry 
     {
       sections: ["general_window"],
       load: () => import("#lib/components/settings/GeneralWindowSettingsPanel.svelte"),
-      props: () => ({ onclose: host.onclose, showHeader: false }),
+      props: () => ({ onclose: host.onclose, showHeader: false, onfeedback: host.showFeedback }),
     },
     {
       sections: ["general_search"],

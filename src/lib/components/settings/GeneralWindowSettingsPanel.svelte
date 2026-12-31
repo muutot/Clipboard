@@ -1,8 +1,20 @@
 <script lang="ts">
+  import { listen } from "@tauri-apps/api/event";
+  import { onMount } from "svelte";
   import SettingEntry from "#lib/components/settings/SettingEntry.svelte";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
-  import type { FloatPanelPosition, WindowEffect } from "#lib/types/clipboard.ts";
+  import type {
+    FloatPanelPosition,
+    WindowEffect,
+    WindowEffectCapabilities,
+    WindowEffectResult,
+  } from "#lib/types/clipboard.ts";
   import { generalSettings } from "#lib/services/settings.ts";
+  import {
+    isWindowEffectSupported,
+    loadWindowEffectCapabilities,
+  } from "#lib/services/settings-bootstrap.ts";
+  import { isTauriRuntime } from "#lib/services/runtime.ts";
   import type { SettingEntryConfig } from "#lib/types/settings-entry.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
@@ -11,17 +23,47 @@
   interface Props {
     onclose: () => void;
     showHeader?: boolean;
+    onfeedback?: (message: string, success: boolean) => void;
   }
 
-  let { onclose, showHeader = true }: Props = $props();
+  let { onclose, showHeader = true, onfeedback }: Props = $props();
 
   let s = $state($generalSettings);
+  let windowEffectCapabilities = $state<WindowEffectCapabilities | null>(null);
 
   $effect(() => {
     const unsub = generalSettings.subscribe((v) => {
       s = v;
     });
     return unsub;
+  });
+
+  onMount(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void loadWindowEffectCapabilities()
+      .then((capabilities) => {
+        if (!disposed) windowEffectCapabilities = capabilities;
+      })
+      .catch(() => {});
+    void listen<WindowEffectResult>("window-effect-result", ({ payload }) => {
+      if (payload.effect === "off" || payload.applied) return;
+      windowEffectCapabilities = {
+        ...(windowEffectCapabilities ?? { acrylic: true, mica: true }),
+        [payload.effect]: false,
+      };
+      onfeedback?.(_t("general.windowEffectUnsupportedNote"), false);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   });
 
   const windowEntries: SettingEntryConfig[] = $derived([
@@ -39,12 +81,22 @@
       type: "select",
       icon: "sliders",
       label: _t("general.windowEffect"),
-      desc: _t("general.windowEffectDescription"),
+      desc: isWindowEffectSupported(s.windowEffect, windowEffectCapabilities)
+        ? _t("general.windowEffectDescription")
+        : _t("general.windowEffectUnsupportedNote"),
       get: () => s.windowEffect,
       options: [
         { value: "off", label: _t("general.windowEffectOff") },
-        { value: "acrylic", label: _t("general.windowEffectAcrylic") },
-        { value: "mica", label: _t("general.windowEffectMica") },
+        {
+          value: "acrylic",
+          label: _t("general.windowEffectAcrylic"),
+          disabled: !isWindowEffectSupported("acrylic", windowEffectCapabilities),
+        },
+        {
+          value: "mica",
+          label: _t("general.windowEffectMica"),
+          disabled: !isWindowEffectSupported("mica", windowEffectCapabilities),
+        },
       ],
       set: (v) => generalSettings.updateSetting("windowEffect", v as WindowEffect),
     },

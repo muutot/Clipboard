@@ -204,6 +204,37 @@ impl GeneralConfig {
                 "#f8f8f9"
             })
     }
+
+    /// Whether the configured theme resolves to a dark palette, matching the
+    /// frontend's `resolveThemeMode` + `isLightColor` rules. `system_dark`
+    /// supplies the current OS appearance for `"system"` and is ignored by the
+    /// explicit modes.
+    pub fn theme_is_dark(&self, system_dark: bool) -> bool {
+        match self.theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            "system" => system_dark,
+            "custom" => !is_light_color(self.theme_background(system_dark)),
+            _ => system_dark,
+        }
+    }
+}
+
+/// Mirrors the frontend `isLightColor` luminance threshold (0.55).
+fn is_light_color(hex: &str) -> bool {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() < 6 {
+        return false;
+    }
+    let channel = |range: std::ops::Range<usize>| {
+        u8::from_str_radix(hex.get(range)?, 16)
+            .ok()
+            .map(|value| f64::from(value) / 255.0)
+    };
+    match (channel(0..2), channel(2..4), channel(4..6)) {
+        (Some(r), Some(g), Some(b)) => 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.55,
+        _ => false,
+    }
 }
 
 /// How the Tantivy search index follows clipboard record changes.

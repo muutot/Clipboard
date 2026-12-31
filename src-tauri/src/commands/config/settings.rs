@@ -74,7 +74,7 @@ pub fn set_general_settings(
     if let Some(percent) = native_opacity_after_change(previous_opacity_affects_text, &saved) {
         apply_window_transparency_to_main(&app, percent);
     }
-    apply_window_effect_to_main(&app, &saved.window_effect);
+    apply_window_effect_to_main(&app, &saved.window_effect, &saved);
     // Keep side effects and broadcasts in the same order as persisted writes.
     drop(worker);
     Ok(saved)
@@ -489,15 +489,35 @@ pub fn apply_window_transparency_to_main(app: &tauri::AppHandle, percent: u8) {
     }
 }
 
-pub fn apply_window_effect_to_main(app: &tauri::AppHandle, effect: &str) {
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowEffectResult {
+    effect: String,
+    applied: bool,
+    error: Option<String>,
+}
+
+pub fn apply_window_effect_to_main(app: &tauri::AppHandle, effect: &str, config: &GeneralConfig) {
     let app_for_ui = app.clone();
     let effect = effect.to_owned();
+    let config = config.clone();
     if let Err(error) = app.run_on_main_thread(move || {
         let Some(window) = app_for_ui.get_webview_window("main") else {
             return;
         };
-        if let Err(error) = crate::platform::apply_window_effect(&window, &effect) {
+        let system_dark = matches!(window.theme(), Ok(tauri::Theme::Dark));
+        let is_dark = config.theme_is_dark(system_dark);
+        let outcome = crate::platform::apply_window_effect(&window, &effect, is_dark);
+        if let Err(error) = &outcome {
             crate::log_error!("[window] failed to apply window effect: {error}");
+        }
+        let result = WindowEffectResult {
+            effect: effect.clone(),
+            applied: outcome.is_ok(),
+            error: outcome.err(),
+        };
+        if let Err(error) = app_for_ui.emit("window-effect-result", result) {
+            crate::log_warn!("[window] failed to announce window effect status: {error}");
         }
     }) {
         crate::log_error!("[window] failed to schedule window effect: {error}");

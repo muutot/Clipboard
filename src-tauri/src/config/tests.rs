@@ -136,6 +136,25 @@ fn system_theme_default_preserves_explicit_persisted_choices() {
 }
 
 #[test]
+fn theme_is_dark_matches_the_resolved_palette() {
+    let config = |value: serde_json::Value| -> super::types::GeneralConfig {
+        serde_json::from_value(value).unwrap()
+    };
+    assert!(!config(json!({"theme": "light"})).theme_is_dark(true));
+    assert!(config(json!({"theme": "dark"})).theme_is_dark(false));
+    assert!(config(json!({"theme": "system"})).theme_is_dark(true));
+    assert!(!config(json!({"theme": "system"})).theme_is_dark(false));
+    // Custom palettes follow their background luminance, like the frontend.
+    assert!(
+        config(json!({"theme": "custom", "themeColors": {"bg": "#1b1b1b"}})).theme_is_dark(false)
+    );
+    assert!(
+        !config(json!({"theme": "custom", "themeColors": {"bg": "#f8f8f9"}})).theme_is_dark(true)
+    );
+    assert!(config(json!({"theme": "custom"})).theme_is_dark(false));
+}
+
+#[test]
 fn stale_config_save_cannot_remove_another_instances_privacy_changes() {
     let project = temporary_test_directory("stale-store-save");
     let mut first = ConfigStore::load(&project).unwrap();

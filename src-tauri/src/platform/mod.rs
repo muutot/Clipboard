@@ -54,9 +54,10 @@ pub use platform_info::{
 };
 pub use single_instance::{SingleInstanceError, SingleInstanceGuard};
 pub use ui::{
-    DiskSpace, SystemTray, WindowManager, apply_window_effect, apply_window_transparency,
-    disk_space, enable_child_clipping, hide_main_window, refresh_tray_recent_menu,
-    restore_main_window, show_main_window, window_transparency_alpha,
+    DiskSpace, SystemTray, WindowEffectCapabilities, WindowManager, apply_window_effect,
+    apply_window_transparency, disk_space, enable_child_clipping, hide_main_window,
+    refresh_tray_recent_menu, restore_main_window, show_main_window, window_effect_capabilities,
+    window_transparency_alpha,
 };
 pub use windows::ClipboardMonitor;
 

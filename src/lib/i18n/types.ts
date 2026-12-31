@@ -985,6 +985,7 @@ export interface LocaleDefinition {
     windowEffectOff: string;
     windowEffectAcrylic: string;
     windowEffectMica: string;
+    windowEffectUnsupportedNote: string;
     launchAtStartup: string;
     launchAtStartupDescription: string;
     closeToTray: string;

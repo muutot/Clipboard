@@ -1029,6 +1029,7 @@ const zhCN: LocaleDefinition = {
     windowEffectOff: "关闭",
     windowEffectAcrylic: "亚克力 (Acrylic)",
     windowEffectMica: "Mica 云母",
+    windowEffectUnsupportedNote: "当前设备不支持此毛玻璃效果，窗口将保持不透明。",
     launchAtStartup: "开机自启动",
     launchAtStartupDescription: "登录系统后自动启动 Clipboard",
     closeToTray: "关闭到系统托盘",

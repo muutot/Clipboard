@@ -7,12 +7,14 @@ import {
 } from "#lib/utils/settings/theme.ts";
 import { applyCustomCss } from "#lib/utils/settings/custom-css.ts";
 import { applyCodeTheme } from "#lib/utils/content/code-theme.ts";
-import { isTauriRuntime } from "#lib/services/runtime.ts";
+import { invokeTauri, isTauriRuntime } from "#lib/services/runtime.ts";
 import type {
   FontSizeSettings,
   GeneralSettings,
   UiFontFamily,
   WindowEffect,
+  WindowEffectCapabilities,
+  WindowEffectResult,
   ThemeColors,
 } from "#lib/types/clipboard.ts";
 
@@ -40,11 +42,60 @@ export function applyFontSizesToDocument(fontSizes: FontSizeSettings): void {
   root.style.setProperty("--font-size-cardPreview", `${fontSizes.cardPreview}px`);
 }
 
+let windowEffectCapabilities: WindowEffectCapabilities | null = null;
+
+/** Seeds the supported native effects; `null` keeps the optimistic default. */
+export function setWindowEffectCapabilities(capabilities: WindowEffectCapabilities | null): void {
+  windowEffectCapabilities = capabilities;
+}
+
+export function isWindowEffectSupported(
+  effect: WindowEffect,
+  capabilities: WindowEffectCapabilities | null = windowEffectCapabilities,
+): boolean {
+  if (effect === "off") return true;
+  if (!capabilities) return true;
+  return effect === "acrylic" ? capabilities.acrylic : capabilities.mica;
+}
+
+/** Reads platform material support once so CSS glass never outruns native blur. */
+export async function loadWindowEffectCapabilities(): Promise<WindowEffectCapabilities> {
+  const capabilities = await invokeTauri<WindowEffectCapabilities>(
+    "get_window_effect_capabilities",
+    undefined,
+    { acrylic: true, mica: true },
+  );
+  windowEffectCapabilities = capabilities;
+  return capabilities;
+}
+
+/**
+ * Applies the resolved native-application result to the document. The native
+ * side is authoritative: a failed apply removes the glass CSS so the shell does
+ * not turn 42% transparent without a backdrop behind it.
+ */
+export function applyWindowEffectResult(result: WindowEffectResult): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (result.effect === "off") {
+    delete root.dataset.windowEffect;
+    return;
+  }
+  if (!result.applied) {
+    delete root.dataset.windowEffect;
+    if (windowEffectCapabilities) {
+      windowEffectCapabilities = { ...windowEffectCapabilities, [result.effect]: false };
+    }
+    return;
+  }
+  root.dataset.windowEffect = result.effect;
+}
+
 export function applyWindowEffectToDocument(effect: WindowEffect): void {
   if (typeof document === "undefined") return;
   if (!isTauriRuntime()) return;
   if (getCurrentWindow().label !== "main") return;
-  if (effect === "off") {
+  if (effect === "off" || !isWindowEffectSupported(effect)) {
     delete document.documentElement.dataset.windowEffect;
   } else {
     document.documentElement.dataset.windowEffect = effect;

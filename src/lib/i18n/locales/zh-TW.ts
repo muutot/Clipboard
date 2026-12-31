@@ -1031,6 +1031,7 @@ const zhTW: LocaleDefinition = {
     windowEffectOff: "關閉",
     windowEffectAcrylic: "壓克力（Acrylic）",
     windowEffectMica: "Mica",
+    windowEffectUnsupportedNote: "目前裝置不支援此毛玻璃效果，視窗將保持不透明。",
     launchAtStartup: "開機自動啟動",
     launchAtStartupDescription: "登入系統後自動啟動 Clipboard",
     closeToTray: "關閉到系統匣",

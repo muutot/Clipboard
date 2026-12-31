@@ -829,6 +829,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "window-vibrancy",
  "windows-sys 0.61.2",
+ "windows-version",
  "x11rb 0.14.0",
  "zeroize",
  "zip",
