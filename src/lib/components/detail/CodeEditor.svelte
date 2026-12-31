@@ -649,7 +649,7 @@
   }
 
   .code-input.highlighted::selection {
-    background: color-mix(in srgb, var(--selection-color) 40%, transparent);
+    background: color-mix(in srgb, var(--selection-color) 42%, transparent);
     color: var(--code-fg);
   }
 

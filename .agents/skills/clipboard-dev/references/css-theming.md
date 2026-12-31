@@ -38,6 +38,7 @@ Preserve these characteristics unless the task explicitly requests a redesign:
 - History cards are transparent at rest, use `--hover-bg` on hover/focus, and mix selection color into the selected+checked state. Do not turn every row into a permanently elevated card.
 - Card content hierarchy: title — optional preview — source/time/actions metadata. Keep truncation, card-layout sizing (`card*`/`search*` settings), and virtual-scroll measurement aligned. Image previews are a transparent, border-only box (no inset scrim); the hover fullscreen chip uses a frosted `--surface-bg` mix, never a fixed dark overlay.
 - Status bar is a low-contrast footer separated by one subtle border; popovers/context surfaces are elevated with a border plus shadow.
+- Text selection is a 42% `--selection-color` wash with `--text-primary` ink (`::selection` in `app.css`, matching `CodeEditor`); code surfaces (`.code-content`, `.md-code`) keep `--code-fg` instead. Do not put white text on the translucent wash.
 - Motion is short and functional. Respect the global reduced-motion rule.
 
 Do not broadly restyle the main page as part of a settings task. Inspect it to borrow the language, not to make opportunistic changes.

@@ -150,9 +150,21 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
+/* Selection is a translucent `--selection-color` wash (matching the code
+   editor) so the underlying surface stays visible; the text keeps the theme's
+   primary ink, which stays legible in both palettes (white text on the light
+   wash measured about 1.9:1). */
 ::selection {
-  color: #ffffff;
-  background: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--selection-color) 42%, transparent);
+}
+
+/* Code surfaces follow their own code theme's foreground. */
+.code-content::selection,
+.code-content *::selection,
+.md-code::selection,
+.md-code *::selection {
+  color: var(--code-fg);
 }
 
 .sr-only {
