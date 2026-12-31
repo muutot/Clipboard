@@ -96,14 +96,17 @@
     border-color: var(--text-faint);
   }
 
+  /* Raw tag presets range from near-white to pale yellow, so the label mixes
+     35% accent with the theme ink while the border and wash keep the tag color
+     identity. Hover keeps the same readable ink. */
   .tag-chip[style*="--tag-accent"] {
     border-color: color-mix(in srgb, var(--tag-accent) 55%, transparent);
-    color: var(--tag-accent);
+    color: color-mix(in srgb, var(--tag-accent) 35%, var(--text-primary));
     background: color-mix(in srgb, var(--tag-accent) 12%, var(--surface-bg));
   }
 
   .tag-chip[style*="--tag-accent"]:hover {
-    color: var(--tag-accent);
+    color: color-mix(in srgb, var(--tag-accent) 35%, var(--text-primary));
     border-color: var(--tag-accent);
   }
 

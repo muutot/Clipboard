@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DARK_THEME_COLORS, LIGHT_THEME_COLORS } from "../src/lib/types/clipboard.ts";
 import { THEME_COLOR_CSS_VARS } from "../src/lib/utils/settings/theme.ts";
+import { TAG_COLOR_PRESETS } from "../src/lib/data/tag-colors.ts";
 
 /**
  * Preset palette contrast contract (WCAG 2.1 relative luminance). These are the
@@ -17,6 +18,9 @@ const DARK_SELECTION_SOLID_MIX = 0.8;
 const DARK_DANGER_SOLID_MIX = 0.82;
 const SOLID_HOVER_MIX = 0.86;
 const DARK_SEMANTIC_TEXT_MIX = 0.75;
+/** TagChip.svelte: 35% accent + 65% `--text-primary` ink on a 12% accent wash. */
+const TAG_CHIP_INK_MIX = 0.35;
+const TAG_CHIP_WASH_MIX = 0.12;
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const appCss = readFileSync(join(root, "src", "app.css"), "utf8");
@@ -145,6 +149,20 @@ describe("preset palette contrast", () => {
       ],
       4.5,
     );
+  });
+});
+
+describe("tag chip preset accent readability", () => {
+  it.each([
+    ["light", LIGHT_THEME_COLORS],
+    ["dark", DARK_THEME_COLORS],
+  ])("keeps every preset tag label at AA in the %s palette", (_name, colors) => {
+    const pairs = TAG_COLOR_PRESETS.map((accent) => {
+      const background = mix(accent, colors.surfaceBg, TAG_CHIP_WASH_MIX);
+      const ink = mix(accent, colors.textPrimary, TAG_CHIP_INK_MIX);
+      return [`${accent} on ${background}`, ink, background];
+    });
+    expectAtLeast(pairs, 4.5);
   });
 });
 
