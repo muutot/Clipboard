@@ -49,6 +49,14 @@
   --modal-scrim: rgba(0, 0, 0, 0.52);
   --modal-scrim-filter: blur(2px);
   --shadow-float: 0 8px 32px rgba(0, 0, 0, 0.5);
+  /* Solid fills carry white labels. In dark palettes the raw theme tokens are
+     too bright for white text (selection 3.2:1, danger 3.4:1), so filled
+     controls use a darkened copy of the token; hover deepens it further
+     instead of `filter: brightness()`. Both derive from the user's token. */
+  --selection-solid: var(--selection-color);
+  --danger-solid: var(--danger-color);
+  --selection-solid-hover: color-mix(in srgb, var(--selection-solid) 86%, #000000);
+  --danger-solid-hover: color-mix(in srgb, var(--danger-solid) 86%, #000000);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -75,6 +83,18 @@
     --warning-color: #e2c05d;
     --scrollbar-color: #858585;
   }
+
+  :root:not([data-theme-scheme="light"]) {
+    --selection-solid: color-mix(in srgb, var(--selection-color) 80%, #000000);
+    --danger-solid: color-mix(in srgb, var(--danger-color) 82%, #000000);
+  }
+}
+
+/* Applied by theme-init.js / applyThemeColors to the resolved palette, so an
+   explicit light theme on a dark system keeps the light solid tokens. */
+:root[data-theme-scheme="dark"] {
+  --selection-solid: color-mix(in srgb, var(--selection-color) 80%, #000000);
+  --danger-solid: color-mix(in srgb, var(--danger-color) 82%, #000000);
 }
 
 * {

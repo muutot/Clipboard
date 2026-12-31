@@ -123,18 +123,21 @@
   }
 
   .confirm-accept:hover {
-    color: #ffffff;
-    background: var(--border-color);
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--text-primary) 14%, var(--hover-bg));
+    border-color: var(--text-secondary);
   }
 
   .confirm-accept.danger {
     color: #ffffff;
-    background: var(--danger-color);
-    border-color: var(--danger-color);
+    background: var(--danger-solid);
+    border-color: var(--danger-solid);
   }
 
   .confirm-accept.danger:hover {
-    filter: brightness(1.08);
+    color: #ffffff;
+    background: var(--danger-solid-hover);
+    border-color: var(--danger-solid-hover);
   }
 
   .confirm-actions button:focus-visible {

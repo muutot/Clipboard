@@ -85,4 +85,5 @@
     mode === "dark" ||
     (mode === "custom" || !mode ? !lightBackground : mode === "system" && prefersDark);
   root.style.colorScheme = darkScheme ? "dark" : "light";
+  root.dataset.themeScheme = darkScheme ? "dark" : "light";
 })();

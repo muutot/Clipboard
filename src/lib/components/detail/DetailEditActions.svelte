@@ -64,9 +64,9 @@
   }
 
   .edit-actions button.edit-save:hover {
-    color: #fff;
-    background: var(--border-color);
-    border-color: var(--text-faint);
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--text-primary) 14%, var(--hover-bg));
+    border-color: var(--text-secondary);
   }
 
   .edit-actions button.edit-save-as-new {

@@ -339,13 +339,12 @@
 
   .primary {
     border-color: transparent;
-    background: var(--selection-color);
+    background: var(--selection-solid);
     color: white;
   }
 
   .primary:hover:not(:disabled) {
-    background: var(--selection-color);
+    background: var(--selection-solid-hover);
     color: white;
-    filter: brightness(1.08);
   }
 </style>

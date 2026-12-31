@@ -82,7 +82,8 @@ export function applyThemeColors(colors?: ThemeColors, mode: ThemeMode = "custom
   for (const key of Object.keys(COLOR_CSS_MAP) as (keyof ThemeColors)[]) {
     r.setProperty(COLOR_CSS_MAP[key], c[key]);
   }
-  document.documentElement.style.colorScheme =
-    resolveCodeTheme("auto", resolveThemeMode(mode), c.bg) === "vs-dark" ? "dark" : "light";
+  const darkScheme = resolveCodeTheme("auto", resolveThemeMode(mode), c.bg) === "vs-dark";
+  document.documentElement.style.colorScheme = darkScheme ? "dark" : "light";
+  document.documentElement.dataset.themeScheme = darkScheme ? "dark" : "light";
   cacheThemeColors(c, mode);
 }

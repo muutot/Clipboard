@@ -327,13 +327,14 @@
   }
 
   .onboarding-btn.primary {
-    border-color: var(--selection-color);
-    background: var(--selection-color);
+    border-color: var(--selection-solid);
+    background: var(--selection-solid);
     color: #ffffff;
   }
 
   .onboarding-btn.primary:hover {
-    filter: brightness(1.08);
+    border-color: var(--selection-solid-hover);
+    background: var(--selection-solid-hover);
     color: #ffffff;
   }
 </style>

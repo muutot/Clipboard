@@ -92,9 +92,11 @@ describe("system theme defaults", () => {
       applyGeneralSettingsToDocument(settings);
       expect(document.documentElement.style.getPropertyValue("--bg-app")).toBe(colors.bg);
       expect(document.documentElement.style.colorScheme).toBe(mode === "dark" ? "dark" : "light");
+      expect(document.documentElement.dataset.themeScheme).toBe(mode === "dark" ? "dark" : "light");
       document.documentElement.removeAttribute("style");
       new Function(themeInit)();
       expect(document.documentElement.style.getPropertyValue("--bg-app")).toBe(colors.bg);
+      expect(document.documentElement.dataset.themeScheme).toBe(mode === "dark" ? "dark" : "light");
     },
   );
 
@@ -125,9 +127,11 @@ describe("system theme defaults", () => {
       normalizeGeneralSettings({ theme: "custom", themeColors: DARK_THEME_COLORS }),
     );
     expect(document.documentElement.style.colorScheme).toBe("dark");
+    expect(document.documentElement.dataset.themeScheme).toBe("dark");
     document.documentElement.removeAttribute("style");
     new Function(themeInit)();
     expect(document.documentElement.style.colorScheme).toBe("dark");
+    expect(document.documentElement.dataset.themeScheme).toBe("dark");
   });
 
   it("uses system appearance despite corrupt or blocked prepaint storage", () => {

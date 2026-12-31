@@ -244,11 +244,12 @@
 
   .update-dialog-btn--primary {
     color: #fff;
-    border-color: var(--selection-color);
-    background: var(--selection-color);
+    border-color: var(--selection-solid);
+    background: var(--selection-solid);
   }
 
   .update-dialog-btn--primary:hover {
-    filter: brightness(1.08);
+    border-color: var(--selection-solid-hover);
+    background: var(--selection-solid-hover);
   }
 </style>

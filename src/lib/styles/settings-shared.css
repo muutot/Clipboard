@@ -906,14 +906,14 @@ button {
   margin-left: 0;
 }
 .restart-btn.danger {
-  border-color: var(--danger-color);
+  border-color: var(--danger-solid);
   color: #ffffff;
-  background: var(--danger-color);
+  background: var(--danger-solid);
 }
 .restart-btn.danger:hover {
   color: #ffffff;
-  border-color: color-mix(in srgb, var(--danger-color) 82%, black);
-  background: color-mix(in srgb, var(--danger-color) 82%, black);
+  border-color: var(--danger-solid-hover);
+  background: var(--danger-solid-hover);
 }
 
 /* --- Transfer import/export --- */

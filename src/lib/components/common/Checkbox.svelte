@@ -52,8 +52,8 @@
   }
 
   input:checked + .check-mark {
-    border-color: var(--selection-color);
-    background: var(--selection-color);
+    border-color: var(--selection-solid);
+    background: var(--selection-solid);
     color: #fff;
   }
 

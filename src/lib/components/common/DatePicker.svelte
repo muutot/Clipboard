@@ -362,10 +362,14 @@
     border: 1px solid var(--border-color);
   }
 
-  .date-grid button.selected,
+  .date-grid button.selected {
+    color: #fff;
+    background: var(--selection-solid);
+  }
+
   .date-grid button.selected:hover {
     color: #fff;
-    background: var(--selection-color);
+    background: var(--selection-solid-hover);
   }
 
   .date-picker-footer {

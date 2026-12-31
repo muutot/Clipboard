@@ -87,6 +87,8 @@ The current `ThemeColors` interface has 20 semantic values:
 
 Two static (non-theme-mapped) accent/scrim/shadow tokens live alongside in `app.css` `:root`: `--favorite-color` (favorite star/filter accent), `--modal-scrim` / `--modal-scrim-filter` (shared modal scrim consumed by the global `dialog::backdrop` rule and div-based overlays; full-screen shells keep stronger local scrims), and `--shadow-float` (elevated floating-surface shadow shared by dialogs, context menus, and the find bar).
 
+Filled controls with white labels (primary/danger buttons, checked checkbox, selected calendar day) use `--selection-solid` / `--danger-solid` and their `-hover` variants instead of `--selection-color` / `--danger-color` directly. They derive from the user's tokens: dark palettes (`:root[data-theme-scheme="dark"]`, set by `theme-init.js` and `applyThemeColors` from the resolved palette) deepen them with `color-mix(… 80%/82%, #000000)` so white text keeps AA contrast, and hover deepens the solid further — never use `filter: brightness()` on a filled white-text control, it lowers contrast.
+
 Use these variables for reusable surfaces, text, borders, controls, and status states. Derive translucency with `color-mix` instead of inventing parallel shades.
 
 Literal colors are acceptable only for content-defined rendering where theme semantics are not the source of meaning, such as syntax token colors, media backdrops, forced-colors overrides, or intentionally fixed source/category tones. Those cases are niche and must be reviewed/documented rather than generalized.

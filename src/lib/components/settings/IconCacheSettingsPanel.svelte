@@ -634,12 +634,18 @@
 
   .icon-replace-confirm-btn {
     color: #fff;
-    background: var(--selection-color);
-    border-color: var(--selection-color);
+    background: var(--selection-solid);
+    border-color: var(--selection-solid);
   }
 
-  .icon-replace-footer button:hover:not(:disabled) {
-    filter: brightness(1.08);
+  .icon-replace-confirm-btn:hover:not(:disabled) {
+    background: var(--selection-solid-hover);
+    border-color: var(--selection-solid-hover);
+  }
+
+  .icon-replace-file-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--hover-bg);
   }
 
   .icon-replace-footer button:disabled {
