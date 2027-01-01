@@ -137,6 +137,10 @@ export interface LocaleDefinition {
     openSettings: string;
     dismiss: string;
   };
+  hotkeyNotice: {
+    openSettings: string;
+    dismiss: string;
+  };
   filter: {
     all: string;
     text: string;
@@ -747,6 +751,10 @@ export interface LocaleDefinition {
     systemBadge: string;
     bindingDisabled: string;
     registrationConflict: string;
+    registrationRolledBack: string;
+    registrationRolledBackUnbound: string;
+    registrationDefaultRestored: string;
+    registrationDisabled: string;
     pressKey: string;
     copyItemDesc: string;
     deleteItemDesc: string;
@@ -832,6 +840,13 @@ export interface LocaleDefinition {
     openUrl: string;
     callPhone: string;
     copyColor: string;
+    quickActionEmail: string;
+    quickActionPhone: string;
+    quickActionUrl: string;
+    quickActionDate: string;
+    quickActionColor: string;
+    quickActionAmount: string;
+    quickActionIp: string;
     contextMenu: string;
     closeViewer: string;
     dragWindow: string;

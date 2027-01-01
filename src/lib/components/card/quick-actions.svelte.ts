@@ -11,6 +11,7 @@ import {
 } from "#lib/services/clipboard.ts";
 import { isTauriRuntime } from "#lib/services/runtime.ts";
 import { detectQuickActions, parseIsoDate, quickActionKind } from "#lib/utils/content/patterns.ts";
+import { quickActionLabel } from "#lib/utils/content/quick-action-label.ts";
 
 export interface QuickActionsDeps {
   /** Read inside the reset effect so a recycled card clears its actions. */
@@ -95,7 +96,7 @@ export function createQuickActionsController(deps: QuickActionsDeps): QuickActio
         dateStyle: "full",
         timeZone: "UTC",
       }).format(date),
-      label: action.label,
+      label: quickActionLabel(action),
     };
   }
 

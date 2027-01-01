@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { COLOR_RE, detectQuickActions, extractColors, quickActionKind } from "./patterns";
+import {
+  COLOR_RE,
+  detectQuickActions,
+  extractColors,
+  quickActionKind,
+  quickActionLabelKind,
+} from "./patterns";
 import type { QuickAction } from "#lib/services/clipboard.ts";
 
 function action(overrides: Partial<QuickAction> & { payload: string }): QuickAction {
@@ -15,6 +21,42 @@ describe("COLOR_RE", () => {
     ]);
     // A 7-digit run is not a color and must not be truncated into one.
     expect([..."#abcdefg".matchAll(COLOR_RE)]).toEqual([]);
+  });
+});
+
+describe("quickActionLabelKind", () => {
+  it("prefers the backend label kind", () => {
+    expect(quickActionLabelKind(action({ payload: "anything", labelKind: "amount" }))).toBe(
+      "amount",
+    );
+    expect(quickActionLabelKind(action({ payload: "anything", labelKind: "ip" }))).toBe("ip");
+  });
+
+  it("classifies open and date actions from their type or scheme", () => {
+    expect(quickActionLabelKind(action({ payload: "mailto:a@b.com" }))).toBe("email");
+    expect(quickActionLabelKind(action({ payload: "tel:+123" }))).toBe("phone");
+    expect(quickActionLabelKind(action({ payload: "https://example.com" }))).toBe("url");
+    expect(quickActionLabelKind(action({ payload: "2026-09-11", actionType: "viewDate" }))).toBe(
+      "date",
+    );
+  });
+
+  it("splits copy actions into color, ip, and amount buckets", () => {
+    for (const payload of [
+      "#ff0000",
+      "#f00",
+      "#ff000080",
+      "rgb(255, 0, 0)",
+      "hsla(0, 0%, 0%, 1)",
+    ]) {
+      expect(quickActionLabelKind(action({ payload, actionType: "copy" }))).toBe("color");
+    }
+    for (const payload of ["192.168.1.1", "2001:db8:85a3:0000:0000:8a2e:0370:7334"]) {
+      expect(quickActionLabelKind(action({ payload, actionType: "copy" }))).toBe("ip");
+    }
+    expect(quickActionLabelKind(action({ payload: "$1,234.56", actionType: "copy" }))).toBe(
+      "amount",
+    );
   });
 });
 

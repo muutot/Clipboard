@@ -146,6 +146,10 @@ const zhCN: LocaleDefinition = {
     openSettings: "打开设置",
     dismiss: "关闭采集提示",
   },
+  hotkeyNotice: {
+    openSettings: "快捷键设置",
+    dismiss: "关闭快捷键提示",
+  },
   filter: {
     all: "全部",
     text: "文本",
@@ -787,6 +791,13 @@ const zhCN: LocaleDefinition = {
     systemBadge: "系统",
     bindingDisabled: "未绑定",
     registrationConflict: "「{action}」注册失败：该快捷键可能已被其他应用占用",
+    registrationRolledBack:
+      "「{action}」注册失败：该快捷键可能已被其他应用占用，已恢复为上一可用绑定：{shortcuts}",
+    registrationRolledBackUnbound:
+      "「{action}」注册失败：该快捷键可能已被其他应用占用，已恢复为之前的未绑定状态",
+    registrationDefaultRestored:
+      "「{action}」注册失败：该快捷键可能已被其他应用占用，已恢复为默认绑定：{shortcuts}",
+    registrationDisabled: "「{action}」注册失败：该快捷键可能已被其他应用占用，已停用该绑定",
     pressKey: "按下快捷键…",
     copyItemDesc: "复制当前选中的条目到剪贴板",
     deleteItemDesc: "删除当前选中的条目",
@@ -877,6 +888,13 @@ const zhCN: LocaleDefinition = {
     openUrl: "打开链接",
     callPhone: "拨打电话",
     copyColor: "复制颜色",
+    quickActionEmail: "发送邮件至 {value}",
+    quickActionPhone: "拨打 {value}",
+    quickActionUrl: "打开 {value}",
+    quickActionDate: "查看日期 {value}",
+    quickActionColor: "复制颜色 {value}",
+    quickActionAmount: "复制金额 {value}",
+    quickActionIp: "复制 IP {value}",
     contextMenu: "上下文菜单",
     closeViewer: "关闭",
     dragWindow: "拖拽窗口",

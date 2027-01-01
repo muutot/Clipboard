@@ -152,6 +152,10 @@ const en: LocaleDefinition = {
     openSettings: "Settings",
     dismiss: "Dismiss capture notice",
   },
+  hotkeyNotice: {
+    openSettings: "Shortcut Settings",
+    dismiss: "Dismiss shortcut notice",
+  },
   filter: {
     all: "All",
     text: "Text",
@@ -828,6 +832,14 @@ const en: LocaleDefinition = {
     bindingDisabled: "Not bound",
     registrationConflict:
       '"{action}" failed to register — another app may already own this shortcut',
+    registrationRolledBack:
+      '"{action}" failed to register — another app may already own this shortcut. Restored previous binding: {shortcuts}',
+    registrationRolledBackUnbound:
+      '"{action}" failed to register — another app may already own this shortcut. Restored the previous unbound state.',
+    registrationDefaultRestored:
+      '"{action}" failed to register — another app may already own this shortcut. Restored default binding: {shortcuts}',
+    registrationDisabled:
+      '"{action}" failed to register — another app may already own this shortcut. The binding was disabled.',
     pressKey: "Press shortcut…",
     copyItemDesc: "Copy the selected item to clipboard",
     deleteItemDesc: "Delete the selected item",
@@ -923,6 +935,13 @@ const en: LocaleDefinition = {
     openUrl: "Open URL",
     callPhone: "Call phone",
     copyColor: "Copy color",
+    quickActionEmail: "Send email to {value}",
+    quickActionPhone: "Call {value}",
+    quickActionUrl: "Open {value}",
+    quickActionDate: "View date {value}",
+    quickActionColor: "Copy color {value}",
+    quickActionAmount: "Copy amount {value}",
+    quickActionIp: "Copy IP {value}",
     contextMenu: "Context menu",
     closeViewer: "Close",
     dragWindow: "Drag window",

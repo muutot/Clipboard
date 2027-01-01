@@ -1,11 +1,28 @@
 use crate::content::ContentMarkers;
 
+/// Stable action category used by the frontend to pick a localized label.
+/// `label` stays the English compatibility label; `display_value` carries the
+/// original matched text (for example phone formatting and the untruncated URL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuickActionLabelKind {
+    Email,
+    Phone,
+    Url,
+    Date,
+    Color,
+    Amount,
+    Ip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickAction {
     pub label: String,
     pub action_type: String,
     pub payload: String,
+    pub label_kind: QuickActionLabelKind,
+    pub display_value: String,
 }
 
 pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
@@ -16,6 +33,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("Send email to {}", email),
             action_type: "open".to_owned(),
             payload: format!("mailto:{}", email),
+            label_kind: QuickActionLabelKind::Email,
+            display_value: email.clone(),
         });
     }
 
@@ -28,6 +47,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("Call {}", phone),
             action_type: "open".to_owned(),
             payload: format!("tel:{}", cleaned),
+            label_kind: QuickActionLabelKind::Phone,
+            display_value: phone.clone(),
         });
     }
 
@@ -36,6 +57,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("Open {}", truncate(url, 40)),
             action_type: "open".to_owned(),
             payload: url.clone(),
+            label_kind: QuickActionLabelKind::Url,
+            display_value: url.clone(),
         });
     }
 
@@ -44,6 +67,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("View date {}", date),
             action_type: "viewDate".to_owned(),
             payload: date.clone(),
+            label_kind: QuickActionLabelKind::Date,
+            display_value: date.clone(),
         });
     }
 
@@ -52,6 +77,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("Copy color {}", color),
             action_type: "copy".to_owned(),
             payload: color.clone(),
+            label_kind: QuickActionLabelKind::Color,
+            display_value: color.clone(),
         });
     }
 
@@ -60,6 +87,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("Copy amount {}", currency),
             action_type: "copy".to_owned(),
             payload: currency.clone(),
+            label_kind: QuickActionLabelKind::Amount,
+            display_value: currency.clone(),
         });
     }
 
@@ -68,6 +97,8 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             label: format!("Copy IP {}", ip),
             action_type: "copy".to_owned(),
             payload: ip.clone(),
+            label_kind: QuickActionLabelKind::Ip,
+            display_value: ip.clone(),
         });
     }
 
@@ -98,6 +129,16 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].action_type, "open");
         assert_eq!(actions[0].payload, "mailto:user@example.com");
+        assert_eq!(actions[0].label_kind, QuickActionLabelKind::Email);
+        assert_eq!(actions[0].display_value, "user@example.com");
+    }
+
+    #[test]
+    fn serializes_label_metadata_in_camel_case() {
+        let actions = detect_actions(&detect_markers("contact user@example.com"));
+        let json = serde_json::to_value(&actions[0]).unwrap();
+        assert_eq!(json["labelKind"], "email");
+        assert_eq!(json["displayValue"], "user@example.com");
     }
 
     #[test]
@@ -105,11 +146,12 @@ mod tests {
         let markers = detect_markers("call 138-1234-5678");
         let actions = detect_actions(&markers);
         assert!(!actions.is_empty());
-        assert!(
-            actions
-                .iter()
-                .any(|a| a.action_type == "open" && a.payload.starts_with("tel:"))
-        );
+        let phone = actions
+            .iter()
+            .find(|a| a.action_type == "open" && a.payload.starts_with("tel:"))
+            .expect("phone action");
+        assert_eq!(phone.label_kind, QuickActionLabelKind::Phone);
+        assert_eq!(phone.display_value, "138-1234-5678");
     }
 
     #[test]
@@ -118,6 +160,8 @@ mod tests {
         let actions = detect_actions(&markers);
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].payload, "https://example.com/page");
+        assert_eq!(actions[0].label_kind, QuickActionLabelKind::Url);
+        assert_eq!(actions[0].display_value, "https://example.com/page");
     }
 
     #[test]
@@ -127,6 +171,8 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].action_type, "copy");
         assert_eq!(actions[0].payload, "#ff4655");
+        assert_eq!(actions[0].label_kind, QuickActionLabelKind::Color);
+        assert_eq!(actions[0].display_value, "#ff4655");
     }
 
     #[test]
@@ -138,6 +184,8 @@ mod tests {
         assert_eq!(actions[0].label, "View date 2024-01-15");
         assert_eq!(actions[0].action_type, "viewDate");
         assert_eq!(actions[0].payload, "2024-01-15");
+        assert_eq!(actions[0].label_kind, QuickActionLabelKind::Date);
+        assert_eq!(actions[0].display_value, "2024-01-15");
     }
 
     #[test]
@@ -183,10 +231,10 @@ mod tests {
             let actions = detect_actions(&detect_markers(&format!("amount: {amount}")));
             let amounts: Vec<_> = actions
                 .iter()
-                .filter(|action| action.label.starts_with("Copy amount "))
-                .map(|action| action.payload.as_str())
+                .filter(|action| action.label_kind == QuickActionLabelKind::Amount)
+                .map(|action| (action.payload.as_str(), action.display_value.as_str()))
                 .collect();
-            assert_eq!(amounts, vec![amount], "{amount}");
+            assert_eq!(amounts, vec![(amount, amount)], "{amount}");
         }
     }
 
@@ -197,6 +245,17 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].action_type, "copy");
         assert_eq!(actions[0].payload, "192.168.1.1");
+        assert_eq!(actions[0].label_kind, QuickActionLabelKind::Ip);
+        assert_eq!(actions[0].display_value, "192.168.1.1");
+    }
+
+    #[test]
+    fn css_color_actions_use_the_color_label_kind() {
+        let actions = detect_actions(&detect_markers("background: rgb(255, 70, 85)"));
+        assert!(actions.iter().any(|action| {
+            action.label_kind == QuickActionLabelKind::Color
+                && action.display_value == "rgb(255, 70, 85)"
+        }));
     }
 
     #[test]

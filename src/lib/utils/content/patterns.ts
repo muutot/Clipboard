@@ -1,4 +1,4 @@
-import type { QuickAction } from "#lib/services/clipboard.ts";
+import type { QuickAction, QuickActionLabelKind } from "#lib/services/clipboard.ts";
 
 export const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
 export const URL_RE = /https?:\/\/[^\s)\u3000-\u303F\uFF00-\uFFEF]+/g;
@@ -123,6 +123,8 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
         actionType: "open",
         payload: `mailto:${email[0]}`,
         kind: "email",
+        labelKind: "email",
+        displayValue: email[0],
       });
 
     const phone = text.match(/(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{4,}/);
@@ -132,6 +134,8 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
         actionType: "open",
         payload: `tel:${phone[0].replace(/[^+\d]/g, "")}`,
         kind: "phone",
+        labelKind: "phone",
+        displayValue: phone[0],
       });
 
     const url = text.match(URL_RE)?.[0];
@@ -142,6 +146,8 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
         actionType: "open",
         payload: normalized,
         kind: "url",
+        labelKind: "url",
+        displayValue: normalized,
       });
     }
 
@@ -152,6 +158,8 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
         actionType: "copy",
         payload: color,
         kind: "color",
+        labelKind: "color",
+        displayValue: color,
       });
 
     const date = findFirstDate(text);
@@ -161,6 +169,8 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
         actionType: "viewDate",
         payload: date,
         kind: "date",
+        labelKind: "date",
+        displayValue: date,
       });
 
     return actions;
@@ -182,32 +192,73 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
       actionType: "open" as const,
       payload: `mailto:${v}`,
       kind: "email" as const,
+      labelKind: "email" as const,
+      displayValue: v,
     })),
     ...extractPhones(text).map((v) => ({
       label: `Call ${v}`,
       actionType: "open" as const,
       payload: `tel:${v.replace(/[^+\d]/g, "")}`,
       kind: "phone" as const,
+      labelKind: "phone" as const,
+      displayValue: v,
     })),
     ...extractUrls(text).map((v) => ({
       label: `Open ${v}`,
       actionType: "open" as const,
       payload: v,
       kind: "url" as const,
+      labelKind: "url" as const,
+      displayValue: v,
     })),
     ...extractDates(text).map((v) => ({
       label: `View date ${v}`,
       actionType: "viewDate" as const,
       payload: v,
       kind: "date" as const,
+      labelKind: "date" as const,
+      displayValue: v,
     })),
     ...extractColors(text).map((v) => ({
       label: `Copy color ${v}`,
       actionType: "copy" as const,
       payload: v,
       kind: "color" as const,
+      labelKind: "color" as const,
+      displayValue: v,
     })),
   ]);
+}
+
+const QUICK_ACTION_HEX_COLOR_RE =
+  /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const QUICK_ACTION_CSS_COLOR_RE = /^(?:rgba?|hsla?)\(/i;
+const QUICK_ACTION_IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const QUICK_ACTION_IPV6_RE = /^(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$/;
+
+/**
+ * Classifies the translated label bucket for an action. Current backend
+ * actions carry `labelKind`; older/fallback actions are split by payload the
+ * same way the detector emits them: colors (HEX/RGB/HSL), IP addresses, else
+ * amounts.
+ */
+export function quickActionLabelKind(action: QuickAction): QuickActionLabelKind {
+  if (action.labelKind) return action.labelKind;
+  if (action.kind && action.kind !== "copy") return action.kind;
+  if (action.actionType === "viewDate") return "date";
+  if (action.payload.startsWith("mailto:")) return "email";
+  if (action.payload.startsWith("tel:")) return "phone";
+  if (action.actionType === "open") return "url";
+  if (
+    QUICK_ACTION_HEX_COLOR_RE.test(action.payload) ||
+    QUICK_ACTION_CSS_COLOR_RE.test(action.payload)
+  ) {
+    return "color";
+  }
+  if (QUICK_ACTION_IPV4_RE.test(action.payload) || QUICK_ACTION_IPV6_RE.test(action.payload)) {
+    return "ip";
+  }
+  return "amount";
 }
 
 /**

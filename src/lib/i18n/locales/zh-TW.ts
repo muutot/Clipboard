@@ -147,6 +147,10 @@ const zhTW: LocaleDefinition = {
     openSettings: "開啟設定",
     dismiss: "關閉擷取提示",
   },
+  hotkeyNotice: {
+    openSettings: "快速鍵設定",
+    dismiss: "關閉快速鍵提示",
+  },
   filter: {
     all: "全部",
     text: "文字",
@@ -789,6 +793,13 @@ const zhTW: LocaleDefinition = {
     systemBadge: "系統",
     bindingDisabled: "未綁定",
     registrationConflict: "「{action}」註冊失敗：該快速鍵可能已被其他應用程式佔用",
+    registrationRolledBack:
+      "「{action}」註冊失敗：該快速鍵可能已被其他應用程式佔用，已恢復為上一可用綁定：{shortcuts}",
+    registrationRolledBackUnbound:
+      "「{action}」註冊失敗：該快速鍵可能已被其他應用程式佔用，已恢復為之前的未綁定狀態",
+    registrationDefaultRestored:
+      "「{action}」註冊失敗：該快速鍵可能已被其他應用程式佔用，已恢復為預設綁定：{shortcuts}",
+    registrationDisabled: "「{action}」註冊失敗：該快速鍵可能已被其他應用程式佔用，已停用該綁定",
     pressKey: "按下快速鍵…",
     copyItemDesc: "複製目前選取的項目到剪貼簿",
     deleteItemDesc: "刪除目前選取的項目",
@@ -879,6 +890,13 @@ const zhTW: LocaleDefinition = {
     openUrl: "開啟連結",
     callPhone: "撥打電話",
     copyColor: "複製顏色",
+    quickActionEmail: "傳送電子郵件至 {value}",
+    quickActionPhone: "撥打 {value}",
+    quickActionUrl: "開啟 {value}",
+    quickActionDate: "檢視日期 {value}",
+    quickActionColor: "複製顏色 {value}",
+    quickActionAmount: "複製金額 {value}",
+    quickActionIp: "複製 IP {value}",
     contextMenu: "右鍵選單",
     closeViewer: "關閉",
     dragWindow: "拖曳視窗",

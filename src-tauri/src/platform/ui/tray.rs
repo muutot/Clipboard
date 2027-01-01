@@ -23,6 +23,146 @@ use crate::{CaptureState, SelfTriggerState};
 
 use super::window::show_main_window;
 
+/// UI locale used for native tray labels. Mirrors the frontend
+/// `localeFromName` rule so `language: "system"` resolves identically in the
+/// tray and the WebView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayLocale {
+    En,
+    ZhCn,
+    ZhTw,
+}
+
+impl TrayLocale {
+    fn from_language(language: &str, os_locale: Option<&str>) -> Self {
+        match language {
+            "zh-CN" => Self::ZhCn,
+            "zh-TW" => Self::ZhTw,
+            "en" => Self::En,
+            "system" => Self::from_locale_name(os_locale),
+            _ => Self::En,
+        }
+    }
+
+    fn from_locale_name(name: Option<&str>) -> Self {
+        let Some(name) = name else {
+            return Self::En;
+        };
+        let normalized = name.trim().to_lowercase().replace('_', "-");
+        if !normalized.starts_with("zh") {
+            return Self::En;
+        }
+        let traditional = normalized
+            .split('-')
+            .any(|part| matches!(part, "tw" | "hk" | "mo" | "hant"));
+        if traditional { Self::ZhTw } else { Self::ZhCn }
+    }
+}
+
+/// Native tray strings live in Rust because the tray menu and its warning
+/// dialog must work while the main WebView is hidden.
+#[derive(Debug, Clone, Copy)]
+struct TrayStrings {
+    show: &'static str,
+    settings: &'static str,
+    float: &'static str,
+    recording: &'static str,
+    recording_paused: &'static str,
+    recording_paused_until: &'static str,
+    recording_paused_timed: &'static str,
+    timed_pause: &'static str,
+    pause_for: &'static str,
+    skip_next: &'static str,
+    recent: &'static str,
+    recent_empty: &'static str,
+    restart: &'static str,
+    quit: &'static str,
+    pause_warning_paused: &'static str,
+    pause_warning_resumed: &'static str,
+}
+
+impl TrayStrings {
+    const fn for_locale(locale: TrayLocale) -> Self {
+        match locale {
+            TrayLocale::En => Self {
+                show: "Show Main Window",
+                settings: "Open Settings",
+                float: "Float Panel",
+                recording: "Clipboard Recording",
+                recording_paused: "Clipboard Recording (Paused)",
+                recording_paused_until: "Clipboard Recording (Paused until {clock})",
+                recording_paused_timed: "Clipboard Recording (Paused, timed)",
+                timed_pause: "Timed Pause",
+                pause_for: "Pause for {minutes} minutes",
+                skip_next: "Skip next copy",
+                recent: "Recent Copies",
+                recent_empty: "No copyable text yet",
+                restart: "Restart App",
+                quit: "Quit",
+                pause_warning_paused: "Clipboard recording is paused for this session, but the pause could not be saved. Recording may resume after a restart. Check write access to the configuration directory and make sure the pause is saved before restarting.",
+                pause_warning_resumed: "Clipboard recording has resumed for this session, but the change could not be saved. Recording may be paused again after a restart. Check write access to the configuration directory.",
+            },
+            TrayLocale::ZhCn => Self {
+                show: "显示主窗口",
+                settings: "打开设置",
+                float: "悬浮窗口",
+                recording: "剪切板记录",
+                recording_paused: "剪切板记录（已暂停）",
+                recording_paused_until: "剪切板记录（已暂停至 {clock}）",
+                recording_paused_timed: "剪切板记录（已暂停，定时）",
+                timed_pause: "定时暂停",
+                pause_for: "暂停 {minutes} 分钟",
+                skip_next: "忽略下一次复制",
+                recent: "最近复制",
+                recent_empty: "暂无可复制的文本记录",
+                restart: "重启应用",
+                quit: "退出",
+                pause_warning_paused: "本次运行已暂停剪贴板记录，但无法保存此状态。重启后可能恢复记录。请修复配置目录的写入权限，并在重启前确认暂停状态已保存。",
+                pause_warning_resumed: "本次运行已恢复剪贴板记录，但无法保存此状态。重启后可能仍处于暂停状态。请检查配置目录的写入权限。",
+            },
+            TrayLocale::ZhTw => Self {
+                show: "顯示主視窗",
+                settings: "開啟設定",
+                float: "浮動視窗",
+                recording: "剪貼簿記錄",
+                recording_paused: "剪貼簿記錄（已暫停）",
+                recording_paused_until: "剪貼簿記錄（已暫停至 {clock}）",
+                recording_paused_timed: "剪貼簿記錄（已暫停，定時）",
+                timed_pause: "定時暫停",
+                pause_for: "暫停 {minutes} 分鐘",
+                skip_next: "忽略下一次複製",
+                recent: "最近複製",
+                recent_empty: "暫無可複製的文字記錄",
+                restart: "重新啟動應用程式",
+                quit: "結束",
+                pause_warning_paused: "本次執行已暫停剪貼簿記錄，但無法儲存此狀態。重新啟動後可能恢復記錄。請修復設定目錄的寫入權限，並在重新啟動前確認暫停狀態已儲存。",
+                pause_warning_resumed: "本次執行已恢復剪貼簿記錄，但無法儲存此狀態。重新啟動後可能仍處於暫停狀態。請檢查設定目錄的寫入權限。",
+            },
+        }
+    }
+}
+
+fn tray_locale_for_app<R: Runtime>(app: &AppHandle<R>) -> TrayLocale {
+    let language = app
+        .try_state::<Mutex<ConfigStore>>()
+        .and_then(|state| {
+            state
+                .lock()
+                .ok()
+                .map(|config| config.general_settings().language.clone())
+        })
+        .unwrap_or_else(|| "system".to_owned());
+    TrayLocale::from_language(&language, crate::platform::os_locale_name().as_deref())
+}
+
+fn tray_locale_for_config(config: Option<&Mutex<ConfigStore>>) -> TrayLocale {
+    let language = config
+        .and_then(|config| config.lock().ok())
+        .map(|config| config.general_settings().language.clone())
+        .unwrap_or_else(|| "system".to_owned());
+    TrayLocale::from_language(&language, crate::platform::os_locale_name().as_deref())
+}
+
 pub struct SystemTray;
 
 impl SystemTray {
@@ -72,6 +212,13 @@ impl SystemTray {
             refresh_tray_recent_menu(&app_for_refresh);
         });
 
+        // Language changes arrive through the general settings save broadcast;
+        // rebuild so the native labels follow the new UI language immediately.
+        let app_for_settings_refresh = app.clone();
+        app.listen("general-settings-changed", move |_event| {
+            refresh_tray_recent_menu(&app_for_settings_refresh);
+        });
+
         builder
             .build(app)
             .map_err(|error| format!("failed to create the system tray icon: {error}"))?;
@@ -85,21 +232,27 @@ impl SystemTray {
         app: &AppHandle<R>,
         recent: &[(String, String)],
     ) -> Result<Menu<R>, String> {
+        let strings = TrayStrings::for_locale(tray_locale_for_app(app));
         let show_item =
-            MenuItem::with_id(app, Self::SHOW_MENU_ID, "显示主窗口", true, None::<&str>)
+            MenuItem::with_id(app, Self::SHOW_MENU_ID, strings.show, true, None::<&str>)
                 .map_err(|error| format!("failed to create the tray show item: {error}"))?;
-        let settings_item =
-            MenuItem::with_id(app, Self::SETTINGS_MENU_ID, "打开设置", true, None::<&str>)
-                .map_err(|error| format!("failed to create the tray settings item: {error}"))?;
+        let settings_item = MenuItem::with_id(
+            app,
+            Self::SETTINGS_MENU_ID,
+            strings.settings,
+            true,
+            None::<&str>,
+        )
+        .map_err(|error| format!("failed to create the tray settings item: {error}"))?;
         let float_item =
-            MenuItem::with_id(app, Self::FLOAT_MENU_ID, "悬浮窗口", true, None::<&str>)
+            MenuItem::with_id(app, Self::FLOAT_MENU_ID, strings.float, true, None::<&str>)
                 .map_err(|error| format!("failed to create the tray float item: {error}"))?;
         let pause_snapshot = app
             .try_state::<CaptureState>()
             .map(|capture| capture.pause_snapshot())
             .unwrap_or_default();
         let recording_enabled = !pause_snapshot.paused;
-        let pause_label = tray_pause_label(pause_snapshot);
+        let pause_label = tray_pause_label(pause_snapshot, &strings);
         let pause_item = CheckMenuItem::with_id(
             app,
             Self::PAUSE_MENU_ID,
@@ -109,22 +262,28 @@ impl SystemTray {
             None::<&str>,
         )
         .map_err(|error| format!("failed to create the tray pause item: {error}"))?;
-        let timed_pause_submenu = Self::build_timed_pause_submenu(app)?;
+        let timed_pause_submenu = Self::build_timed_pause_submenu(app, &strings)?;
         let skip_next_item = CheckMenuItem::with_id(
             app,
             Self::SKIP_NEXT_MENU_ID,
-            "忽略下一次复制",
+            strings.skip_next,
             true,
             pause_snapshot.skip_next_capture,
             None::<&str>,
         )
         .map_err(|error| format!("failed to create the tray skip-next item: {error}"))?;
-        let restart_item =
-            MenuItem::with_id(app, Self::RESTART_MENU_ID, "重启应用", true, None::<&str>)
-                .map_err(|error| format!("failed to create the tray restart item: {error}"))?;
-        let quit_item = MenuItem::with_id(app, Self::QUIT_MENU_ID, "退出", true, None::<&str>)
-            .map_err(|error| format!("failed to create the tray quit item: {error}"))?;
-        let recent_submenu = Self::build_recent_submenu(app, recent)?;
+        let restart_item = MenuItem::with_id(
+            app,
+            Self::RESTART_MENU_ID,
+            strings.restart,
+            true,
+            None::<&str>,
+        )
+        .map_err(|error| format!("failed to create the tray restart item: {error}"))?;
+        let quit_item =
+            MenuItem::with_id(app, Self::QUIT_MENU_ID, strings.quit, true, None::<&str>)
+                .map_err(|error| format!("failed to create the tray quit item: {error}"))?;
+        let recent_submenu = Self::build_recent_submenu(app, recent, &strings)?;
         Menu::with_items(
             app,
             &[
@@ -142,14 +301,18 @@ impl SystemTray {
         .map_err(|error| format!("failed to create the tray menu: {error}"))
     }
 
-    fn build_timed_pause_submenu<R: Runtime>(app: &AppHandle<R>) -> Result<Submenu<R>, String> {
-        let submenu = Submenu::with_id(app, Self::TIMED_PAUSE_SUBMENU_ID, "定时暂停", true)
-            .map_err(|error| format!("failed to create the timed-pause submenu: {error}"))?;
+    fn build_timed_pause_submenu<R: Runtime>(
+        app: &AppHandle<R>,
+        strings: &TrayStrings,
+    ) -> Result<Submenu<R>, String> {
+        let submenu =
+            Submenu::with_id(app, Self::TIMED_PAUSE_SUBMENU_ID, strings.timed_pause, true)
+                .map_err(|error| format!("failed to create the timed-pause submenu: {error}"))?;
         for minutes in TIMED_PAUSE_MINUTES {
             let item = MenuItem::with_id(
                 app,
                 format!("{}{minutes}", Self::TIMED_PAUSE_PREFIX),
-                format!("暂停 {minutes} 分钟"),
+                strings.pause_for.replace("{minutes}", &minutes.to_string()),
                 true,
                 None::<&str>,
             )
@@ -161,19 +324,20 @@ impl SystemTray {
         Ok(submenu)
     }
 
-    /// "最近复制" submenu: up to [`TRAY_RECENT_COUNT`] text/link entries, or
-    /// a single disabled placeholder when history is empty.
+    /// "Recent copies" submenu: up to [`TRAY_RECENT_COUNT`] text/link entries,
+    /// or a single disabled placeholder when history is empty.
     fn build_recent_submenu<R: Runtime>(
         app: &AppHandle<R>,
         recent: &[(String, String)],
+        strings: &TrayStrings,
     ) -> Result<Submenu<R>, String> {
-        let submenu = Submenu::with_id(app, Self::RECENT_SUBMENU_ID, "最近复制", true)
+        let submenu = Submenu::with_id(app, Self::RECENT_SUBMENU_ID, strings.recent, true)
             .map_err(|error| format!("failed to create the tray recent submenu: {error}"))?;
         if recent.is_empty() {
             let placeholder = MenuItem::with_id(
                 app,
                 Self::RECENT_EMPTY_ID,
-                "暂无可复制的文本记录",
+                strings.recent_empty,
                 false,
                 None::<&str>,
             )
@@ -393,20 +557,11 @@ fn finish_tray_pause<R: Runtime>(
     refresh_tray_recent_menu(app);
     if let Some(error) = outcome.persistence_error {
         crate::log_error!("[tray] failed to persist the pause state: {error}");
-        let language = config
-            .and_then(|config| config.lock().ok())
-            .map(|config| config.general_settings().language.clone())
-            .unwrap_or_else(|| "system".to_owned());
-        let chinese = if language == "system" {
-            crate::platform::os_locale_name()
-                .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("zh"))
-        } else {
-            language == "zh-CN" || language == "zh-TW"
-        };
+        let locale = tray_locale_for_config(config);
         // A native, non-blocking warning remains visible when the main
         // WebView is hidden. No runtime/config lock is held.
         app.dialog()
-            .message(pause_persistence_warning(outcome.paused, chinese))
+            .message(pause_persistence_warning(outcome.paused, locale))
             .title("Clipboard")
             .kind(MessageDialogKind::Warning)
             .show(|_| {});
@@ -421,17 +576,17 @@ fn timed_pause_minutes_from_menu_id(id: &str) -> Option<u32> {
     TIMED_PAUSE_MINUTES.contains(&minutes).then_some(minutes)
 }
 
-fn tray_pause_label(snapshot: PauseSnapshot) -> String {
+fn tray_pause_label(snapshot: PauseSnapshot, strings: &TrayStrings) -> String {
     if !snapshot.paused {
-        return "剪切板记录".to_owned();
+        return strings.recording.to_owned();
     }
     if let Some(until_ms) = snapshot.pause_until_ms {
         if let Some(clock) = format_local_clock(until_ms) {
-            return format!("剪切板记录（已暂停至 {clock}）");
+            return strings.recording_paused_until.replace("{clock}", &clock);
         }
-        return "剪切板记录（已暂停，定时）".to_owned();
+        return strings.recording_paused_timed.to_owned();
     }
-    "剪切板记录（已暂停）".to_owned()
+    strings.recording_paused.to_owned()
 }
 
 fn format_local_clock(epoch_ms: u64) -> Option<String> {
@@ -443,21 +598,13 @@ fn format_local_clock(epoch_ms: u64) -> Option<String> {
 }
 
 // Native tray feedback is localized in Rust because it must work without a
-// visible WebView; keep both languages and restart semantics aligned.
-fn pause_persistence_warning(paused: bool, chinese: bool) -> &'static str {
-    match (paused, chinese) {
-        (true, true) => {
-            "本次运行已暂停剪贴板记录，但无法保存此状态。重启后可能恢复记录。请修复配置目录的写入权限，并在重启前确认暂停状态已保存。"
-        }
-        (false, true) => {
-            "本次运行已恢复剪贴板记录，但无法保存此状态。重启后可能仍处于暂停状态。请检查配置目录的写入权限。"
-        }
-        (true, false) => {
-            "Clipboard recording is paused for this session, but the pause could not be saved. Recording may resume after a restart. Check write access to the configuration directory and make sure the pause is saved before restarting."
-        }
-        (false, false) => {
-            "Clipboard recording has resumed for this session, but the change could not be saved. Recording may be paused again after a restart. Check write access to the configuration directory."
-        }
+// visible WebView; keep all three locales and restart semantics aligned.
+fn pause_persistence_warning(paused: bool, locale: TrayLocale) -> &'static str {
+    let strings = TrayStrings::for_locale(locale);
+    if paused {
+        strings.pause_warning_paused
+    } else {
+        strings.pause_warning_resumed
     }
 }
 
@@ -766,7 +913,7 @@ mod tests {
             assert_eq!(privacy.lock().unwrap().is_paused(), !before);
             assert_eq!(capture.is_paused(), !before);
             assert_eq!(config.lock().unwrap().privacy_paused(), before);
-            assert!(pause_persistence_warning(outcome.paused, false).contains("restart"));
+            assert!(pause_persistence_warning(outcome.paused, TrayLocale::En).contains("restart"));
 
             std::fs::rename(root.join("saved-conf"), root.join("conf")).unwrap();
             assert_eq!(ConfigStore::load(&root).unwrap().privacy_paused(), before);
@@ -843,13 +990,20 @@ mod tests {
 
     #[test]
     fn tray_pause_label_reflects_active_indefinite_and_timed_states() {
-        assert_eq!(tray_pause_label(PauseSnapshot::default()), "剪切板记录");
+        let zh_cn = TrayStrings::for_locale(TrayLocale::ZhCn);
         assert_eq!(
-            tray_pause_label(PauseSnapshot {
-                paused: true,
-                pause_until_ms: None,
-                skip_next_capture: false,
-            }),
+            tray_pause_label(PauseSnapshot::default(), &zh_cn),
+            "剪切板记录"
+        );
+        assert_eq!(
+            tray_pause_label(
+                PauseSnapshot {
+                    paused: true,
+                    pause_until_ms: None,
+                    skip_next_capture: false,
+                },
+                &zh_cn
+            ),
             "剪切板记录（已暂停）"
         );
         let until = 1_800_000_000_000;
@@ -857,13 +1011,121 @@ mod tests {
         assert_eq!(clock.len(), 5);
         assert!(clock.contains(':'));
         assert_eq!(
-            tray_pause_label(PauseSnapshot {
-                paused: true,
-                pause_until_ms: Some(until),
-                skip_next_capture: false,
-            }),
+            tray_pause_label(
+                PauseSnapshot {
+                    paused: true,
+                    pause_until_ms: Some(until),
+                    skip_next_capture: false,
+                },
+                &zh_cn
+            ),
             format!("剪切板记录（已暂停至 {clock}）")
         );
+    }
+
+    #[test]
+    fn tray_locale_follows_explicit_language_and_os_locale() {
+        assert_eq!(
+            TrayLocale::from_language("en", Some("zh-CN")),
+            TrayLocale::En
+        );
+        assert_eq!(
+            TrayLocale::from_language("zh-CN", Some("en-US")),
+            TrayLocale::ZhCn
+        );
+        assert_eq!(
+            TrayLocale::from_language("zh-TW", Some("zh-CN")),
+            TrayLocale::ZhTw
+        );
+        assert_eq!(
+            TrayLocale::from_language("system", Some("zh-HK")),
+            TrayLocale::ZhTw
+        );
+        assert_eq!(
+            TrayLocale::from_language("system", Some("zh_Hant_TW")),
+            TrayLocale::ZhTw
+        );
+        assert_eq!(
+            TrayLocale::from_language("system", Some("zh-Hans-CN")),
+            TrayLocale::ZhCn
+        );
+        assert_eq!(
+            TrayLocale::from_language("system", Some("zh_CN.UTF-8")),
+            TrayLocale::ZhCn
+        );
+        assert_eq!(
+            TrayLocale::from_language("system", Some("en-US")),
+            TrayLocale::En
+        );
+        assert_eq!(TrayLocale::from_language("system", None), TrayLocale::En);
+        assert_eq!(
+            TrayLocale::from_language("fr", Some("zh-CN")),
+            TrayLocale::En
+        );
+    }
+
+    #[test]
+    fn tray_strings_and_pause_warnings_cover_all_three_locales() {
+        let en = TrayStrings::for_locale(TrayLocale::En);
+        let zh_cn = TrayStrings::for_locale(TrayLocale::ZhCn);
+        let zh_tw = TrayStrings::for_locale(TrayLocale::ZhTw);
+        for (strings, show, settings, float, skip_next, recent, restart, quit) in [
+            (
+                en,
+                "Show Main Window",
+                "Open Settings",
+                "Float Panel",
+                "Skip next copy",
+                "Recent Copies",
+                "Restart App",
+                "Quit",
+            ),
+            (
+                zh_cn,
+                "显示主窗口",
+                "打开设置",
+                "悬浮窗口",
+                "忽略下一次复制",
+                "最近复制",
+                "重启应用",
+                "退出",
+            ),
+            (
+                zh_tw,
+                "顯示主視窗",
+                "開啟設定",
+                "浮動視窗",
+                "忽略下一次複製",
+                "最近複製",
+                "重新啟動應用程式",
+                "結束",
+            ),
+        ] {
+            assert_eq!(strings.show, show);
+            assert_eq!(strings.settings, settings);
+            assert_eq!(strings.float, float);
+            assert_eq!(strings.skip_next, skip_next);
+            assert_eq!(strings.recent, recent);
+            assert_eq!(strings.restart, restart);
+            assert_eq!(strings.quit, quit);
+            assert!(strings.pause_for.contains("{minutes}"));
+            assert!(strings.recording_paused_until.contains("{clock}"));
+        }
+        assert_eq!(
+            en.pause_for.replace("{minutes}", "15"),
+            "Pause for 15 minutes"
+        );
+        assert_eq!(zh_cn.pause_for.replace("{minutes}", "15"), "暂停 15 分钟");
+        assert_eq!(zh_tw.pause_for.replace("{minutes}", "15"), "暫停 15 分鐘");
+        assert_eq!(en.recent_empty, "No copyable text yet");
+        assert_eq!(zh_cn.recent_empty, "暂无可复制的文本记录");
+        assert_eq!(zh_tw.recent_empty, "暫無可複製的文字記錄");
+        assert!(pause_persistence_warning(true, TrayLocale::En).contains("restart"));
+        assert!(pause_persistence_warning(false, TrayLocale::En).contains("resumed"));
+        assert!(pause_persistence_warning(true, TrayLocale::ZhCn).contains("重启"));
+        assert!(pause_persistence_warning(false, TrayLocale::ZhCn).contains("恢复"));
+        assert!(pause_persistence_warning(true, TrayLocale::ZhTw).contains("重新啟動"));
+        assert!(pause_persistence_warning(false, TrayLocale::ZhTw).contains("恢復"));
     }
 
     #[test]

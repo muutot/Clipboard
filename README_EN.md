@@ -122,7 +122,7 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 - 5 independent font-size sliders (body / secondary / micro / card title / card preview) with pixel-level control
 - Performance panel (startup time, search latency, memory)
 - Custom data / storage directories, database repair, search index rebuild
-- Frosted-glass window effect, version checks, bilingual UI (follows the OS language)
+- Frosted-glass window effect, version checks, trilingual UI (English, Simplified Chinese, Traditional Chinese; follows the OS language)
 
 ### 🔌 Extensibility
 

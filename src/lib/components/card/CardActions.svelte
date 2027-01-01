@@ -4,6 +4,7 @@
   import type { QuickAction } from "#lib/services/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { quickActionKind } from "#lib/utils/content/patterns.ts";
+  import { quickActionLabel } from "#lib/utils/content/quick-action-label.ts";
 
   interface Props {
     item: ClipboardItem;
@@ -37,10 +38,11 @@
 
 <div class="actions" aria-label={_t("card.itemActions")}>
   {#each contentActions as action (`${action.actionType}:${action.payload}`)}
+    {@const label = quickActionLabel(action, $messages)}
     <button
       type="button"
-      title={action.label}
-      aria-label={action.label}
+      title={label}
+      aria-label={label}
       aria-haspopup={action.actionType === "viewDate" ? "dialog" : undefined}
       aria-expanded={action.actionType === "viewDate" ? dateViewIso === action.payload : undefined}
       onclick={(event) => onquickaction(event, action)}
