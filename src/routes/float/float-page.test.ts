@@ -15,6 +15,7 @@ const bridge = vi.hoisted(() => ({
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
   listen: vi.fn(),
   load: vi.fn(),
+  search: vi.fn(),
   favorite: vi.fn(),
   softDelete: vi.fn(),
   hardDelete: vi.fn(),
@@ -55,12 +56,16 @@ vi.mock("#lib/services/settings.ts", async () => {
       floatPanelLeftClick: "favorite",
       floatPanelRightClick: "none",
       floatPanelMiddleClick: "none",
+      searchDebounceMs: 0,
+      searchPageSizeLimit: 500,
+      searchSortRules: [],
     }),
   };
 });
 vi.mock("#lib/services/clipboard.ts", async (original) => ({
   ...(await original<object>()),
   loadClipboardHistory: bridge.load,
+  searchClipboardHistory: bridge.search,
   persistFavorite: bridge.favorite,
   persistDelete: bridge.softDelete,
   persistHardDelete: bridge.hardDelete,
@@ -91,6 +96,7 @@ beforeEach(() => {
     return () => bridge.listeners.delete(name);
   });
   bridge.load.mockReset().mockResolvedValue([item("a", true)]);
+  bridge.search.mockReset().mockResolvedValue({ items: [], totalCount: 0, truncated: false });
   bridge.favorite.mockReset().mockResolvedValue(true);
   bridge.softDelete.mockReset().mockResolvedValue(true);
   bridge.hardDelete.mockReset().mockResolvedValue(true);
@@ -448,5 +454,118 @@ describe("float history reconciliation", () => {
     completeOldPage([item("a")]);
     await settle();
     expect(page.rows()).toHaveLength(0);
+  });
+});
+
+async function flushSearch() {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await settle();
+}
+
+async function typeIntoSearch(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+describe("float search and keyboard navigation", () => {
+  it("searches with the backend after debounce and replaces history rows", async () => {
+    bridge.search.mockResolvedValue({
+      items: [item("found")],
+      totalCount: 1,
+      truncated: false,
+    });
+    const page = await render();
+    const input = page.target.querySelector<HTMLInputElement>(".float-search input")!;
+    await typeIntoSearch(input, "alpha");
+    await flushSearch();
+    expect(bridge.search).toHaveBeenCalledWith("alpha", 100, 0, [], {});
+    expect(page.rows().map((row) => row.title)).toEqual(["found"]);
+  });
+
+  it("holds IME composition text out of search until compositionend", async () => {
+    bridge.search.mockResolvedValue({
+      items: [item("中文")],
+      totalCount: 1,
+      truncated: false,
+    });
+    const page = await render();
+    const input = page.target.querySelector<HTMLInputElement>(".float-search input")!;
+    input.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    await typeIntoSearch(input, "zhong");
+    await flushSearch();
+    expect(bridge.search).not.toHaveBeenCalled();
+    input.value = "中文";
+    input.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    await flushSearch();
+    expect(bridge.search).toHaveBeenCalledWith("中文", 100, 0, [], {});
+    expect(page.rows().map((row) => row.title)).toEqual(["中文"]);
+  });
+
+  it("navigates results with arrows, Home, End, Enter, and 1-9 quick paste", async () => {
+    bridge.load.mockResolvedValue([item("a"), item("b"), item("c")]);
+    const hide = vi.fn(async () => {});
+    const page = await render();
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({ hide } as never);
+    expect(page.rows()[0].querySelector("kbd")?.textContent?.trim()).toBe("1");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    flushSync();
+    expect(page.rows()[1].classList.contains("selected")).toBe(true);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(bridge.paste).toHaveBeenLastCalledWith(expect.objectContaining({ id: "b" }), "auto");
+    expect(hide).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+    expect(bridge.paste).toHaveBeenLastCalledWith(expect.objectContaining({ id: "c" }), "auto");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    flushSync();
+    expect(page.rows()[0].classList.contains("selected")).toBe(true);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true }));
+    await settle();
+    expect(bridge.paste).toHaveBeenLastCalledWith(expect.objectContaining({ id: "b" }), "auto");
+  });
+
+  it("loads the next search page and appends its rows", async () => {
+    bridge.search
+      .mockResolvedValueOnce({
+        items: [item("a"), item("b")],
+        totalCount: 3,
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        items: [item("c")],
+        totalCount: 3,
+        truncated: false,
+      });
+    const page = await render();
+    const input = page.target.querySelector<HTMLInputElement>(".float-search input")!;
+    await typeIntoSearch(input, "x");
+    await flushSearch();
+    expect(page.rows().map((row) => row.title)).toEqual(["a", "b"]);
+    const more = page.target.querySelector<HTMLButtonElement>(".float-load-more")!;
+    expect(more).not.toBeNull();
+    more.click();
+    await flushSearch();
+    expect(bridge.search).toHaveBeenLastCalledWith("x", 100, 2, [], {});
+    expect(page.rows().map((row) => row.title)).toEqual(["a", "b", "c"]);
+    expect(page.target.querySelector(".float-load-more")).toBeNull();
+  });
+
+  it("loads the next history page with the active filter", async () => {
+    const firstPage = Array.from({ length: 100 }, (_, index) => item(`row-${index}`, true));
+    bridge.load.mockReset().mockResolvedValue(firstPage);
+    const page = await render();
+    await page.favorites();
+    expect(page.rows()).toHaveLength(100);
+    bridge.load.mockResolvedValueOnce([item("next", true)]);
+    const more = page.target.querySelector<HTMLButtonElement>(".float-load-more")!;
+    expect(more).not.toBeNull();
+    more.click();
+    await flushSearch();
+    expect(bridge.load).toHaveBeenLastCalledWith(100, 100, { favorite: true });
+    expect(page.rows()).toHaveLength(101);
   });
 });

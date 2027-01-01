@@ -179,6 +179,8 @@ export interface LocaleDefinition {
     all: string;
     favorites: string;
     empty: string;
+    searchPlaceholder: string;
+    loadMore: string;
     close: string;
     openFailed: string;
     detailFailed: string;

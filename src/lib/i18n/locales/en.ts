@@ -193,6 +193,8 @@ const en: LocaleDefinition = {
     all: "All",
     favorites: "Favorites",
     empty: "No records yet",
+    searchPlaceholder: "Search clipboard...",
+    loadMore: "Load more",
     close: "Close float panel",
     openFailed: "Could not open the float panel",
     detailFailed: "Could not open record details",

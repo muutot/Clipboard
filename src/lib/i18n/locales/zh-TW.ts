@@ -189,6 +189,8 @@ const zhTW: LocaleDefinition = {
     all: "全部",
     favorites: "收藏",
     empty: "尚無記錄",
+    searchPlaceholder: "搜尋剪貼簿…",
+    loadMore: "載入更多",
     close: "關閉浮動視窗",
     openFailed: "浮動視窗開啟失敗",
     detailFailed: "記錄詳細資料開啟失敗",

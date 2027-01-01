@@ -18,6 +18,7 @@
     persistDelete,
     persistFavorite,
     persistHardDelete,
+    searchClipboardHistory,
   } from "#lib/services/clipboard.ts";
   import { getDisplayTitle } from "#lib/utils/content/display-text.ts";
   import { generalSettings } from "#lib/services/settings.ts";
@@ -28,9 +29,12 @@
     ClipboardItem,
     ClipboardItemsChangedPayload,
     FloatPanelClickAction,
+    HistoryFilterArgs,
   } from "#lib/types/clipboard.ts";
   import {
+    appendItems,
     applyItemPatches,
+    closeSearchResults,
     createItemStore,
     removeItems,
     replaceViewItems,
@@ -48,55 +52,218 @@
   $effect(() => generalSettings.subscribe((v) => applyGeneralSettingsToDocument(v)));
 
   type FloatFilter = "all" | "favorite";
+  const PAGE_SIZE = 100;
+  const MAX_SEARCH_RESULTS_FALLBACK = 500;
 
   let filter = $state<FloatFilter>("all");
+  let query = $state("");
+  let searchFocused = $state(false);
+  let composing = $state(false);
+  let activeIndex = $state(0);
+  let searchInput = $state<HTMLInputElement>();
   // The panel is a second window, so it cannot share the main route's store
   // instance — but it uses the same one so its mutations go through the same
   // funnel, and `clipboard-items-changed` keeps the two copies from drifting.
   const itemStore = createItemStoreView(createItemStore());
-  const items = $derived(
+  const historyItems = $derived(
     itemStore.history.filter((item) => !item.deleted && (filter !== "favorite" || item.favorite)),
   );
+  const searching = $derived(query.trim().length > 0);
+  const items = $derived(searching ? (itemStore.indexed ?? []) : historyItems);
+  const selectedIndex = $derived(Math.min(activeIndex, Math.max(0, items.length - 1)));
   let loading = $state(true);
+  let historyHasMore = $state(false);
+  let historyLoadingMore = $state(false);
+  let historyOffset = 0;
+  let searchPending = $state(false);
+  let searchLoadingMore = $state(false);
+  let searchHasMore = $state(false);
+  let searchOffset = 0;
+  const hasMore = $derived(searching ? searchHasMore : historyHasMore);
+  const loadingMore = $derived(searching ? searchLoadingMore : historyLoadingMore);
   const copyingIds = new SvelteSet<string>();
   /** Guards against a stale response overwriting a newer filter's list. */
   let loadRequestId = 0;
+  let searchRequestId = 0;
+  let searchTimer: number | undefined;
+
+  function historyFilterArgs(): HistoryFilterArgs {
+    return filter === "favorite" ? { favorite: true } : {};
+  }
 
   function setItems(next: ClipboardItem[]) {
     itemStore.current = replaceViewItems(itemStore.current, next, "history");
   }
 
-  async function load() {
+  function clearSearchTimer() {
+    if (searchTimer === undefined) return;
+    window.clearTimeout(searchTimer);
+    searchTimer = undefined;
+  }
+
+  async function loadHistoryPage(append: boolean) {
     if (!isTauriRuntime()) {
       loading = false;
       return;
     }
-    const request = ++loadRequestId;
+    const request = append ? loadRequestId : ++loadRequestId;
+    const offset = append ? historyOffset : 0;
     // Stale-while-revalidate: keep the current list visible while it
     // refreshes (every focus triggers a reload) and only show the
     // placeholder on the very first load of an empty panel.
-    if (items.length === 0) loading = true;
+    if (!append && historyItems.length === 0) loading = true;
+    if (!append) {
+      historyLoadingMore = false;
+    }
     try {
-      const args = filter === "favorite" ? { favorite: true } : {};
-      const result = (await loadClipboardHistory(100, 0, args)) ?? [];
-      if (request === loadRequestId) setItems(result);
+      const result = (await loadClipboardHistory(PAGE_SIZE, offset, historyFilterArgs())) ?? [];
+      if (request !== loadRequestId) return;
+      if (append) {
+        itemStore.current = appendItems(itemStore.current, result, "history");
+      } else {
+        setItems(result);
+      }
+      historyOffset = offset + result.length;
+      historyHasMore = result.length === PAGE_SIZE;
     } catch (error) {
       console.error("Unable to load float history", error);
-      if (request === loadRequestId) setItems([]);
+      if (request === loadRequestId && !append) {
+        setItems([]);
+        historyOffset = 0;
+        historyHasMore = false;
+      }
     } finally {
-      if (request === loadRequestId) loading = false;
+      if (append) {
+        historyLoadingMore = false;
+      } else if (request === loadRequestId) {
+        loading = false;
+      }
     }
+  }
+
+  async function load() {
+    await loadHistoryPage(false);
+  }
+
+  async function loadSearchPage(term: string, offset: number, append: boolean, request: number) {
+    try {
+      const page = await searchClipboardHistory(
+        term,
+        PAGE_SIZE,
+        offset,
+        $generalSettings.searchSortRules,
+        historyFilterArgs(),
+      );
+      if (request !== searchRequestId || query.trim() !== term) return;
+      const next = page?.items ?? [];
+      if (append) {
+        itemStore.current = appendItems(itemStore.current, next, "indexed");
+      } else {
+        itemStore.current = replaceViewItems(itemStore.current, next, "indexed");
+      }
+      searchOffset = offset + next.length;
+      const max = $generalSettings.searchPageSizeLimit ?? MAX_SEARCH_RESULTS_FALLBACK;
+      const total = page?.totalCount ?? 0;
+      searchHasMore = next.length > 0 && searchOffset < Math.min(total, max);
+    } catch (error) {
+      console.error("Unable to search float history", error);
+      if (request === searchRequestId && !append) {
+        itemStore.current = replaceViewItems(itemStore.current, [], "indexed");
+        searchOffset = 0;
+        searchHasMore = false;
+      }
+    } finally {
+      if (request === searchRequestId) {
+        searchPending = false;
+        searchLoadingMore = false;
+      }
+    }
+  }
+
+  function applyQuery() {
+    clearSearchTimer();
+    activeIndex = 0;
+    const term = query.trim();
+    if (!term) {
+      searchRequestId += 1;
+      searchPending = false;
+      searchLoadingMore = false;
+      searchHasMore = false;
+      searchOffset = 0;
+      itemStore.current = closeSearchResults(itemStore.current);
+      void load();
+      return;
+    }
+    loadRequestId += 1;
+    loading = false;
+    const request = ++searchRequestId;
+    searchPending = true;
+    searchLoadingMore = false;
+    searchHasMore = false;
+    searchOffset = 0;
+    itemStore.current = replaceViewItems(itemStore.current, [], "indexed");
+    const debounceMs = Math.max(0, $generalSettings.searchDebounceMs ?? 300);
+    searchTimer = window.setTimeout(() => {
+      searchTimer = undefined;
+      if (request !== searchRequestId) return;
+      void loadSearchPage(term, 0, false, request);
+    }, debounceMs);
+  }
+
+  function reloadCurrent() {
+    const term = query.trim();
+    if (!term) {
+      void load();
+      return;
+    }
+    clearSearchTimer();
+    const request = ++searchRequestId;
+    searchPending = true;
+    searchLoadingMore = false;
+    searchHasMore = false;
+    searchOffset = 0;
+    void loadSearchPage(term, 0, false, request);
   }
 
   function switchFilter(next: FloatFilter) {
     if (filter === next) return;
     filter = next;
+    activeIndex = 0;
+    if (query.trim()) {
+      clearSearchTimer();
+      const term = query.trim();
+      const request = ++searchRequestId;
+      searchPending = true;
+      searchLoadingMore = false;
+      searchHasMore = false;
+      searchOffset = 0;
+      itemStore.current = replaceViewItems(itemStore.current, [], "indexed");
+      void loadSearchPage(term, 0, false, request);
+      return;
+    }
     // Drop the old filter's rows instead of showing them stale-while-
     // revalidate: a click during the reload would otherwise copy an entry
     // from the previous filter. (Focus-triggered reloads keep SWR in
     // `load()`; only explicit filter switches clear.)
+    historyHasMore = false;
+    historyOffset = 0;
+    historyLoadingMore = false;
     setItems([]);
     void load();
+  }
+
+  async function loadMore() {
+    if (searching) {
+      if (searchPending || searchLoadingMore || !searchHasMore) return;
+      const term = query.trim();
+      const request = searchRequestId;
+      searchLoadingMore = true;
+      await loadSearchPage(term, searchOffset, true, request);
+      return;
+    }
+    if (loading || historyLoadingMore || !historyHasMore) return;
+    historyLoadingMore = true;
+    await loadHistoryPage(true);
   }
 
   async function copy(id: string) {
@@ -113,6 +280,25 @@
     }
   }
 
+  async function pasteItem(id: string) {
+    const item = items.find((i) => i.id === id);
+    if (!item || copyingIds.has(id)) return;
+    copyingIds.add(id);
+    try {
+      // pasteClipboardItem already stages the clipboard content and
+      // restores the previous app with a single toast; copying first
+      // would write the clipboard twice and pop a second toast.
+      const outcome = await pasteClipboardItem(item, "auto");
+      // Copy-and-paste is the panel's quick action: once the content was
+      // delivered (or staged for pasting in browser preview), get the panel
+      // out of the way so the target window is unobstructed. A failed
+      // attempt keeps it open so the user can retry without reopening.
+      if (outcome !== "failed") await hideFloatPanel();
+    } finally {
+      copyingIds.delete(id);
+    }
+  }
+
   async function runClickAction(id: string, action: FloatPanelClickAction) {
     const item = items.find((i) => i.id === id);
     if (!item || action === "none") return;
@@ -121,21 +307,7 @@
       return;
     }
     if (action === "copyPaste") {
-      if (copyingIds.has(id)) return;
-      copyingIds.add(id);
-      try {
-        // pasteClipboardItem already stages the clipboard content and
-        // restores the previous app with a single toast; copying first
-        // would write the clipboard twice and pop a second toast.
-        const outcome = await pasteClipboardItem(item, "auto");
-        // Copy-and-paste is the panel's quick action: once the content was
-        // delivered (or staged for pasting in browser preview), get the panel
-        // out of the way so the target window is unobstructed. A failed
-        // attempt keeps it open so the user can retry without reopening.
-        if (outcome !== "failed") await hideFloatPanel();
-      } finally {
-        copyingIds.delete(id);
-      }
+      await pasteItem(id);
       return;
     }
     if (action === "favorite") {
@@ -208,17 +380,69 @@
     let disposed = false;
     void load();
     const reload = () => {
-      if (!disposed) void load();
+      if (!disposed) reloadCurrent();
     };
-    // The panel has no editable surfaces, selection modes, or other Escape
-    // consumers, so Escape simply hides it. Hide (not close): the surface
-    // survives and the next toggle re-shows instantly, mirroring the
-    // backend's hide-based toggle. The main window's Escape path differs
-    // because it must yield to bulk selection and tag filters; this panel
-    // has none.
+    const isEditableTarget = (target: EventTarget | null) =>
+      target instanceof HTMLElement &&
+      (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      void hideFloatPanel();
+      if (event.defaultPrevented) return;
+      // Let the IME consume keys while composing; Enter confirms the
+      // candidate and Escape cancels the composition instead of hiding.
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        void hideFloatPanel();
+        return;
+      }
+      if (
+        event.key === "ArrowDown" ||
+        event.key === "ArrowUp" ||
+        event.key === "Home" ||
+        event.key === "End"
+      ) {
+        if (items.length === 0) return;
+        event.preventDefault();
+        if (event.key === "ArrowDown") {
+          if (selectedIndex < items.length - 1) activeIndex = selectedIndex + 1;
+          else if (hasMore && !loadingMore) void loadMore();
+        } else if (event.key === "ArrowUp") {
+          activeIndex = Math.max(0, selectedIndex - 1);
+        } else if (event.key === "Home") {
+          activeIndex = 0;
+        } else {
+          activeIndex = items.length - 1;
+        }
+        return;
+      }
+      if (event.key === "Enter") {
+        const target = event.target;
+        if (
+          target instanceof HTMLElement &&
+          target.closest("button") &&
+          !target.closest(".float-row")
+        ) {
+          return;
+        }
+        if (items.length === 0) return;
+        event.preventDefault();
+        const selected = items[selectedIndex];
+        if (selected) void pasteItem(selected.id);
+        return;
+      }
+      if (
+        !searching &&
+        !isEditableTarget(event.target) &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        event.key >= "1" &&
+        event.key <= "9"
+      ) {
+        const selected = items[Number(event.key) - 1];
+        if (!selected) return;
+        event.preventDefault();
+        void pasteItem(selected.id);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     let unlistenAdded: (() => void) | undefined;
@@ -310,6 +534,8 @@
     return () => {
       disposed = true;
       loadRequestId += 1;
+      searchRequestId += 1;
+      clearSearchTimer();
       endHeaderDrag();
       window.removeEventListener("keydown", onKeyDown);
       unlistenAdded?.();
@@ -541,21 +767,72 @@
     </button>
   </header>
 
+  <div class="float-search">
+    <AppIcon name="search" size={14} />
+    <input
+      bind:this={searchInput}
+      type="text"
+      value={query}
+      placeholder={_t("float.searchPlaceholder")}
+      aria-label={_t("float.searchPlaceholder")}
+      autocomplete="off"
+      spellcheck="false"
+      oninput={(event) => {
+        if (composing) return;
+        query = event.currentTarget.value;
+        applyQuery();
+      }}
+      oncompositionstart={() => {
+        composing = true;
+      }}
+      oncompositionend={(event) => {
+        composing = false;
+        query = event.currentTarget.value;
+        applyQuery();
+      }}
+      onfocus={() => (searchFocused = true)}
+      onblur={() => (searchFocused = false)}
+    />
+    {#if query}
+      <button
+        type="button"
+        class="float-search-clear"
+        aria-label={_t("app.clearSearch")}
+        onclick={() => {
+          query = "";
+          applyQuery();
+          searchInput?.focus();
+        }}
+      >
+        ×
+      </button>
+    {/if}
+  </div>
+
   <main class="float-list" aria-label={_t("float.title")}>
-    {#if loading}
+    {#if loading || (searching && searchPending && items.length === 0)}
       <p class="float-empty">{_t("status.searching")}</p>
     {:else if items.length === 0}
       <div class="float-empty">
-        <span class="float-empty-icon"><AppIcon name="clipboard" size={22} /></span>
-        <strong>{_t("float.empty")}</strong>
+        <span class="float-empty-icon">
+          <AppIcon name={searching ? "search" : "clipboard"} size={22} />
+        </span>
+        {#if searching}
+          <strong>{_t("app.noMatchRecords")}</strong>
+          <span class="float-empty-hint">{_t("app.noMatchRecordsHint")}</span>
+        {:else}
+          <strong>{_t("float.empty")}</strong>
+        {/if}
       </div>
     {:else}
-      {#each items as item (item.id)}
+      {#each items as item, index (item.id)}
         <button
           type="button"
           class="float-row"
+          class:selected={index === selectedIndex}
           title={rowTitle(item)}
           disabled={copyingIds.has(item.id)}
+          onmouseenter={() => (activeIndex = index)}
           onclick={(event) => handleRowClick(item.id, event)}
           oncontextmenu={(event) => {
             event.preventDefault();
@@ -570,11 +847,24 @@
         >
           <AppIcon name={item.kind} size={14} />
           <span class="float-row-title">{rowTitle(item)}</span>
+          {#if !searching && !searchFocused && index < 9}
+            <kbd class="float-row-index">{index + 1}</kbd>
+          {/if}
           {#if item.favorite}
             <AppIcon name="star" size={12} filled={true} />
           {/if}
         </button>
       {/each}
+      {#if hasMore}
+        <button
+          type="button"
+          class="float-load-more"
+          disabled={loadingMore || searchPending}
+          onclick={() => void loadMore()}
+        >
+          {loadingMore ? _t("status.searching") : _t("float.loadMore")}
+        </button>
+      {/if}
     {/if}
   </main>
 </div>
@@ -651,6 +941,56 @@
     background: var(--hover-bg);
   }
 
+  .float-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 6px 8px 2px;
+    padding: 0 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    background: var(--input-bg);
+    color: var(--text-muted);
+  }
+
+  .float-search:focus-within {
+    border-color: var(--accent);
+  }
+
+  .float-search input {
+    flex: 1;
+    min-width: 0;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    outline: none;
+    color: var(--text-primary);
+    background: transparent;
+    font-size: var(--font-size-small);
+  }
+
+  .float-search input::placeholder {
+    color: var(--placeholder-color);
+    opacity: 1;
+  }
+
+  .float-search-clear {
+    flex: 0 0 auto;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 4px;
+    color: var(--text-muted);
+    background: transparent;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+  }
+
+  .float-search-clear:hover {
+    color: var(--text-primary);
+    background: var(--hover-bg);
+  }
+
   .float-list {
     flex: 1;
     overflow-y: auto;
@@ -676,6 +1016,11 @@
     font-size: var(--font-size-cardTitle);
   }
 
+  .float-empty-hint {
+    max-width: 260px;
+    color: var(--text-faint);
+  }
+
   .float-row {
     display: flex;
     align-items: center;
@@ -691,7 +1036,8 @@
     font-size: var(--font-size-small);
   }
 
-  .float-row:hover:not(:disabled) {
+  .float-row:hover:not(:disabled),
+  .float-row.selected:not(:disabled) {
     color: var(--text-primary);
     background: var(--hover-bg);
   }
@@ -707,5 +1053,40 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .float-row-index {
+    flex: 0 0 auto;
+    min-width: 16px;
+    padding: 0 4px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    color: var(--text-muted);
+    font-size: var(--font-size-tiny);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+  }
+
+  .float-load-more {
+    display: block;
+    width: calc(100% - 8px);
+    margin: 4px 4px 2px;
+    padding: 5px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    background: transparent;
+    cursor: pointer;
+    font-size: var(--font-size-small);
+  }
+
+  .float-load-more:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--hover-bg);
+  }
+
+  .float-load-more:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 </style>
