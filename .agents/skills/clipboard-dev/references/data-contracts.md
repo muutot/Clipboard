@@ -356,6 +356,25 @@ the previous complete config if persistence fails. `KeyboardManager` updates the
 runtime matcher only after a successful store operation; failed edits cannot
 appear in `get_keyboard_config` or be committed by a later unrelated action save.
 
+After a global hotkey fails to register on Windows, `refresh_hotkey_registrations`
+calls `keyboard::registration::reconcile_registration` and persists the effective
+config through `KeyboardManager::restore_config` (`KeyboardConfigStore::replace_config`
+validates, replaces and saves). A refused runtime change rolls back to the
+previous config and re-applies it; if the rollback also fails, or at startup
+(attempted == persisted), each refused action falls back to the bundled default
+(when non-empty, different and valid) or to an explicit empty binding list
+(disabled). The effective config is what `get_keyboard_config` returns and what
+`keyboard-config-changed` broadcasts. The process-wide `HotkeyRegistrationStatus`
+holds the current failures for `get_hotkey_registration_failures` /
+`dismiss_hotkey_registration_failures`; every global-action rebuild replaces it
+with that rebuild's failures, a successful global-action rebuild clears it, and
+window-action saves leave it untouched. Dismissal clears it and emits
+`hotkey-registration-cleared`. Failure payloads are
+`HotkeyRegistrationFailure` (`{action, error, fallback?, restoredShortcuts?}`,
+camelCase, `fallback` one of `previous|default|disabled`); `error` is diagnostic
+only — UI text comes from localized `keyboard.registration*` messages keyed by
+`fallback` and `restoredShortcuts`.
+
 `KeyboardConfigStore` records a SHA-256 revision of the loaded/saved bytes.
 Creation, quarantine, missing-default merges and saves hold `keyboard.json.lock`
 exclusively across Clipboard instances. Saving stale bytes rejects before
@@ -638,6 +657,8 @@ a successfully committed operation can win a late cancellation race.
 | `clipboard-history-invalidated` | destructive storage-kind operation; file import (`import_from_file`); v1 remote apply (`sync_now`)                                                                                                                                                                                                    | main route removes IDs and resets affected pagination/search state; settings window refreshes storage stats                                            |
 | `general-settings-changed`      | authoritative config save                                                                                                                                                                                                                                                                             | settings stores in other WebviewWindows; tray menu rebuilds for language changes                                                                       |
 | `keyboard-config-changed`       | successful `configure_keyboard_shortcuts`, `delete_keyboard_action` or `reset_keyboard_config` (full `KeyboardConfig` payload)                                                                                                                                                                        | main route replaces its binding table (toolbar tab hints, keydown decision table) without waiting for window focus                                     |
+| `hotkey-registration-failed`    | hotkey refresh/startup reconciliation or non-Windows `native_hotkeys.rs`; emitted once per deduped `HotkeyRegistrationFailure` (`{action, error, fallback?, restoredShortcuts?}`) and replaces/upserts into `HotkeyRegistrationStatus`                                                                | main route and settings panel upsert the persistent hotkey notice; never cleared by `keyboard-config-changed`                                          |
+| `hotkey-registration-cleared`   | `dismiss_hotkey_registration_failures` or a later rebuild with no failures (null payload)                                                                                                                                                                                                             | main route and settings panel clear the persistent hotkey notice                                                                                       |
 | `source-mapping-rules-changed`  | successful `set_source_mapping_rules` persistence (null payload)                                                                                                                                                                                                                                      | source-mapping caches in every window re-read the latest rules                                                                                         |
 | `settings-font-changed`         | font panel                                                                                                                                                                                                                                                                                            | main route live font/display synchronization                                                                                                           |
 | `window-effect-result`          | main-thread `apply_window_effect_to_main` (settings save, startup, system-theme change)                                                                                                                                                                                                               | settings window disables the failed effect and surfaces feedback, frontend removes the glass CSS attribute                                             |
@@ -708,14 +729,23 @@ so a command that has not been converted keeps working. Both the copy path and
 the file-paste path map the tag onto `toast.copySourceMissing`; every other
 rejection still shows `toast.copyFailed` / `toast.filePasteFailed`.
 
-`configure_keyboard_shortcuts` rejects with `KeyboardConfigCommandError`:
+`configure_keyboard_shortcuts`, `delete_keyboard_action` and `reset_keyboard_config`
+reject with `KeyboardConfigCommandError`:
 `{kind: "shortcut-conflict", shortcut, firstAction, secondAction}` for a duplicate
-chord, or `{kind: "failed", message}` for other failures. Conflict fields come from
-`StorageError::ShortcutConflict`, never from parsing its English Display text.
-`services/keyboard.ts::isKeyboardShortcutConflict` validates that payload; the
-settings panel translates the sentence and registry action labels in the current
-UI locale. Unknown custom action identifiers remain literal. Other save failures
-show localized retry feedback and retain the diagnostic in the console.
+chord, `{kind: "registration-failed", config, failures}` when the OS refused a
+global hotkey (the config is the effective rolled-back/fallback config and
+`failures` are `HotkeyRegistrationFailure`s), or `{kind: "failed", message}` for
+other failures. Conflict fields come from `StorageError::ShortcutConflict`, never
+from parsing its English Display text. `services/keyboard.ts` validates those
+payloads (`isKeyboardShortcutConflict`, `isKeyboardRegistrationFailure`,
+`parseKeyboardRegistrationFailure`); the settings panel translates the sentence
+and registry action labels in the current UI locale and applies the effective
+config from a `registration-failed` rejection. Unknown custom action identifiers
+remain literal. Other save failures show localized retry feedback and retain the
+diagnostic in the console. `get_hotkey_registration_failures` returns the current
+`HotkeyRegistrationFailure[]` snapshot (also used by the main route on mount to
+pick up startup failures) and `dismiss_hotkey_registration_failures` clears it
+and emits `hotkey-registration-cleared`.
 
 Event payloads also use camelCase where Rust structs are serialized. Register listeners before fetching state when an update could occur during hydration, and always retain/unregister the returned unlisten function. Producers must not swallow `app.emit` failures silently: log them with `crate::log_event!` (or push a command warning) so a missed UI refresh is diagnosable; do not reintroduce bare `let _ = app.emit(...)` in library code.
 

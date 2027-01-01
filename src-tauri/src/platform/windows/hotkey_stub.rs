@@ -6,7 +6,7 @@ use std::thread;
 
 use tauri::Emitter as _;
 
-use crate::keyboard::{Modifier, global_action_ids};
+use crate::keyboard::{HotkeyRegistrationFailure, Modifier, global_action_ids};
 #[cfg_attr(all(test, target_os = "windows"), allow(unused_imports))]
 pub use crate::platform::hotkey_common::{
     FIRST_HOTKEY_ID, FLOAT_HOTKEY_ID_BASE, HotkeyRegistration, assign_hotkey_ids,
@@ -145,7 +145,7 @@ impl HotkeyManager {
         if let Some(index) = global_action_ids().position(|id| id == action) {
             self.global_chords[index] = bindings;
         }
-        self.restart_combined_thread();
+        let _ = self.restart_combined_thread();
     }
 
     pub fn start_with_window(&mut self, modifiers: u32, vk: u32, window: tauri::WebviewWindow) {
@@ -168,7 +168,7 @@ impl HotkeyManager {
         }
         self.toggle_doubles = double_modifiers;
         self.window = Some(window.clone());
-        self.restart_combined_thread();
+        let _ = self.restart_combined_thread();
     }
 
     pub fn set_float_hotkeys(&mut self, bindings: Vec<(u32, u32)>, app: tauri::AppHandle) {
@@ -177,25 +177,27 @@ impl HotkeyManager {
             *slot = bindings;
         }
         self.app = Some(app);
-        self.restart_combined_thread();
+        let _ = self.restart_combined_thread();
     }
 
     /// Starts the shared loop from a full registry-ordered chord plan in one
     /// rebuild. Mirrors `windows/hotkey`; the native loop supplies OS events, but
-    /// plan handling stays identical.
+    /// plan handling stays identical. Native async registration reports
+    /// failures through `hotkey-registration-failed`, so no synchronous
+    /// failures are returned here.
     pub fn start_with_plan(
         &mut self,
         chords: Vec<Vec<(u32, u32)>>,
         double_modifiers: Vec<Modifier>,
         window: tauri::WebviewWindow,
         app: tauri::AppHandle,
-    ) {
+    ) -> Vec<HotkeyRegistrationFailure> {
         self.global_chords = chords;
         self.ensure_chord_slots();
         self.toggle_doubles = double_modifiers;
         self.window = Some(window);
         self.app = Some(app);
-        self.restart_combined_thread();
+        self.restart_combined_thread()
     }
 
     /// Applies a full registry-ordered chord plan plus the app handle in one
@@ -206,18 +208,18 @@ impl HotkeyManager {
         chords: Vec<Vec<(u32, u32)>>,
         double_modifiers: Vec<Modifier>,
         app: tauri::AppHandle,
-    ) {
+    ) -> Vec<HotkeyRegistrationFailure> {
         self.global_chords = chords;
         self.ensure_chord_slots();
         self.toggle_doubles = double_modifiers;
         self.app = Some(app);
-        self.restart_combined_thread();
+        self.restart_combined_thread()
     }
 
-    fn restart_combined_thread(&mut self) {
+    fn restart_combined_thread(&mut self) -> Vec<HotkeyRegistrationFailure> {
         self.stop();
         let Some(window) = self.window.clone() else {
-            return;
+            return Vec::new();
         };
         let (tracking_tx, tracking_rx) = mpsc::channel();
         let tracked = Arc::clone(&self.quick_paste_target);
@@ -236,7 +238,7 @@ impl HotkeyManager {
         let slices: Vec<&[(u32, u32)]> = self.global_chords.iter().map(Vec::as_slice).collect();
         let plan = plan_registrations(&slices);
         if plan.is_empty() && self.toggle_doubles.is_empty() {
-            return;
+            return Vec::new();
         }
         let registrations: Vec<HotkeyRegistration> = plan
             .iter()
@@ -336,6 +338,7 @@ impl HotkeyManager {
         }));
 
         self.handle = Some(handle);
+        Vec::new()
     }
 
     pub fn restart_with_hotkeys(

@@ -3,8 +3,6 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use tauri::Emitter as _;
-
 use crate::keyboard::{Modifier, global_action_ids};
 use crate::platform::hotkey_common::action_index_for_hotkey_id;
 use crate::platform::windows::{register_global_hotkey, unregister_global_hotkey};
@@ -24,48 +22,80 @@ pub(super) fn spawn_hotkey_thread_with_registrations(
     registrations: Vec<HotkeyRegistration>,
     double_modifiers: Vec<Modifier>,
     tx: mpsc::Sender<HotkeyAction>,
-    app: Option<tauri::AppHandle>,
     paste_target: Arc<QuickPasteTarget>,
-) -> thread::JoinHandle<()> {
+) -> (thread::JoinHandle<()>, Vec<HotkeyRegistrationFailure>) {
     set_hotkey_sender(&tx);
     // Readiness handshake: the message window must exist before this returns,
     // otherwise a subsequent stop()+join can post WM_QUIT to a not-yet-known
     // hwnd and block forever joining a thread stuck in GetMessageW. At
     // startup the float registration restarts the loop immediately after the
     // toggle registration, which hit exactly that race and froze the app.
-    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    // The handshake also carries every chord the OS refused so the caller can
+    // roll back to the previous working bindings in the same command.
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<HotkeyRegistrationFailure>, String>>();
     let handle = thread::spawn(move || {
-        let result = hotkey_message_loop(
-            &registrations,
-            &double_modifiers,
-            ready_tx,
-            app,
-            paste_target,
-        );
+        let result = hotkey_message_loop(&registrations, &double_modifiers, ready_tx, paste_target);
         clear_hotkey_state();
         if let Err(error) = result {
             crate::log_error!("[hotkey] message loop exited with error: {error}");
         }
         drop(tx);
     });
-    if ready_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .is_err()
-    {
-        crate::log_warn!("[hotkey] message loop did not signal readiness; a later stop may block");
+    let failures = match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(failures)) => failures,
+        Ok(Err(error)) => {
+            crate::log_error!("[hotkey] message loop failed before registration: {error}");
+            Vec::new()
+        }
+        Err(_) => {
+            crate::log_warn!(
+                "[hotkey] message loop did not signal readiness; a later stop may block"
+            );
+            Vec::new()
+        }
+    };
+    (handle, failures)
+}
+
+/// Registers every planned chord and returns the ids that succeeded plus one
+/// failure per chord the OS refused. A single occupied chord (another app
+/// already owns that shortcut) must not take down every other action sharing
+/// this loop: skip that chord, keep serving the rest, and report it so the
+/// caller can roll back or fall back. `register` is injected so partial
+/// failure handling is testable without occupying real OS hotkeys.
+pub(super) fn register_planned_hotkeys(
+    hwnd: isize,
+    registrations: &[HotkeyRegistration],
+    mut register: impl FnMut(isize, i32, u32, u32) -> Result<(), String>,
+) -> (Vec<i32>, Vec<HotkeyRegistrationFailure>) {
+    let mut registered_ids = Vec::with_capacity(registrations.len());
+    let mut failures = Vec::new();
+    for (id, modifiers, vk) in registrations {
+        if let Err(error) = register(hwnd, *id, *modifiers, *vk) {
+            let action = action_index_for_hotkey_id(*id)
+                .and_then(|index| global_action_ids().nth(index))
+                .unwrap_or("unknown");
+            crate::log_error!(
+                "[hotkey] failed to register {action} chord (hotkey id {id}): {error}"
+            );
+            failures.push(HotkeyRegistrationFailure::new(action, error));
+            continue;
+        }
+        registered_ids.push(*id);
     }
-    handle
+    (registered_ids, failures)
 }
 
 fn hotkey_message_loop(
     registrations: &[HotkeyRegistration],
     double_modifiers: &[Modifier],
-    ready: mpsc::Sender<()>,
-    app: Option<tauri::AppHandle>,
+    ready: mpsc::Sender<Result<Vec<HotkeyRegistrationFailure>, String>>,
     paste_target: Arc<QuickPasteTarget>,
 ) -> Result<(), String> {
     if registrations.is_empty() && double_modifiers.is_empty() {
-        return Err("no supported hotkey bindings were provided".to_owned());
+        let error = "no supported hotkey bindings were provided".to_owned();
+        let _ = ready.send(Err(error.clone()));
+        return Err(error);
     }
     set_foreground_paste_target(&paste_target);
 
@@ -152,8 +182,9 @@ fn hotkey_message_loop(
 
         let atom = RegisterClassExW(&wc);
         if atom == 0 && GetLastError() != 1410 {
-            let _ = ready.send(());
-            return Err("RegisterClassExW failed".to_string());
+            let error = "RegisterClassExW failed".to_string();
+            let _ = ready.send(Err(error.clone()));
+            return Err(error);
         }
 
         let hwnd = CreateWindowExW(
@@ -171,45 +202,22 @@ fn hotkey_message_loop(
             std::ptr::null(),
         );
         if hwnd == 0 {
-            let _ = ready.send(());
-            return Err("CreateWindowExW failed".to_string());
+            let error = "CreateWindowExW failed".to_string();
+            let _ = ready.send(Err(error.clone()));
+            return Err(error);
         }
 
         set_hotkey_hwnd(hwnd);
+        let (registered_ids, failures) =
+            register_planned_hotkeys(hwnd, registrations, |hwnd, id, modifiers, vk| {
+                register_global_hotkey(hwnd, id, modifiers, vk)
+            });
         // The stop path posts WM_QUIT to this hwnd, so signal readiness only
-        // once it is published.
-        let _ = ready.send(());
-
-        let mut registered_ids = Vec::with_capacity(registrations.len());
-        for (id, modifiers, vk) in registrations {
-            if let Err(error) = register_global_hotkey(hwnd, *id, *modifiers, *vk) {
-                // A single occupied chord (another app already owns that
-                // shortcut) must not take down every other action sharing
-                // this loop: skip that chord and keep serving the rest.
-                let action = action_index_for_hotkey_id(*id)
-                    .and_then(|index| global_action_ids().nth(index))
-                    .unwrap_or("unknown");
-                crate::log_error!(
-                    "[hotkey] failed to register {action} chord (hotkey id {id}): {error}"
-                );
-                // Tell the settings UI the chord is not actually live —
-                // without this the panel keeps showing it as an active
-                // binding while the OS silently drops every press.
-                if let Some(app) = app.as_ref()
-                    && let Err(error) = app.emit(
-                        "hotkey-registration-failed",
-                        HotkeyRegistrationFailure {
-                            action,
-                            error: error.clone(),
-                        },
-                    )
-                {
-                    crate::log_error!("[hotkey] failed to emit registration-failed: {error}");
-                }
-                continue;
-            }
-            registered_ids.push(*id);
-        }
+        // once it is published. The registration outcome travels with the
+        // handshake so the caller can reconcile refused chords before the
+        // command returns. The loop keeps running for the chords that did
+        // register until the caller stops and rebuilds it.
+        let _ = ready.send(Ok(failures));
 
         // A bare double-modifier tap cannot be expressed with RegisterHotKey,
         // so it is detected with a low-level keyboard hook on this same

@@ -3,9 +3,22 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Panel from "./KeyboardSettingsPanel.svelte";
 import { locale } from "#lib/i18n/index.ts";
 
-const bridge = vi.hoisted(() => ({ get: vi.fn(), configure: vi.fn(), reset: vi.fn() }));
+const bridge = vi.hoisted(() => ({
+  get: vi.fn(),
+  configure: vi.fn(),
+  reset: vi.fn(),
+  getFailures: vi.fn(),
+}));
+const eventBridge = vi.hoisted(() => ({
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+}));
 const runtimeBridge = vi.hoisted(() => ({ getRuntimeInfo: vi.fn() }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, callback: (event: { payload: unknown }) => void) => {
+    eventBridge.listeners.set(name, callback);
+    return () => eventBridge.listeners.delete(name);
+  }),
+}));
 vi.mock("#lib/services/runtime.ts", () => ({
   isTauriRuntime: () => true,
   getRuntimeInfo: runtimeBridge.getRuntimeInfo,
@@ -15,6 +28,7 @@ vi.mock("#lib/services/keyboard.ts", async (importOriginal) => ({
   getKeyboardConfig: bridge.get,
   configureKeyboardShortcuts: bridge.configure,
   resetKeyboardConfig: bridge.reset,
+  getHotkeyRegistrationFailures: bridge.getFailures,
 }));
 
 const conflict = {
@@ -40,6 +54,12 @@ function allCard() {
     /切换到全部|Switch to All/.test(card.querySelector("strong")?.textContent ?? ""),
   )!;
 }
+function cardFor(label: RegExp) {
+  return [...target.querySelectorAll<HTMLElement>(".setting-card")].find((card) =>
+    label.test(card.querySelector("strong")?.textContent ?? ""),
+  )!;
+}
+const emit = (name: string, payload: unknown) => eventBridge.listeners.get(name)?.({ payload });
 async function record(key = "5", modifiers: KeyboardEventInit = { altKey: true }) {
   allCard().querySelector<HTMLButtonElement>(".binding-add")!.click();
   window.dispatchEvent(new KeyboardEvent("keydown", { key, ...modifiers }));
@@ -47,10 +67,13 @@ async function record(key = "5", modifiers: KeyboardEventInit = { altKey: true }
 }
 beforeEach(() => {
   locale.set("zh-CN");
+  eventBridge.listeners.clear();
   bridge.get.mockReset().mockResolvedValue({
     shortcuts: { switchFilter1: ["Alt+1"], switchFilter5: ["Alt+5"] },
   });
   bridge.configure.mockReset().mockRejectedValue(conflict);
+  bridge.reset.mockReset();
+  bridge.getFailures.mockReset().mockResolvedValue([]);
   runtimeBridge.getRuntimeInfo.mockReset().mockResolvedValue({
     capabilities: { globalShortcut: true, quickPaste: true },
   });
@@ -167,4 +190,110 @@ it.each([
 it("omits the quick-paste note when the backend supports it", async () => {
   await open("item");
   expect(target.querySelector(".settings-platform-note")).toBeNull();
+});
+
+it("restores the previous binding and shows the persistent notice when a global chord is refused", async () => {
+  bridge.get.mockResolvedValue({
+    shortcuts: { toggleWindow: ["Alt+C"], toggleFloatPanel: ["Alt+V"] },
+  });
+  bridge.configure.mockRejectedValue({
+    kind: "registration-failed",
+    config: { shortcuts: { toggleWindow: ["Alt+C"], toggleFloatPanel: ["Alt+V"] } },
+    failures: [
+      {
+        action: "toggleWindow",
+        error: "RegisterHotKey failed for id=1",
+        fallback: "previous",
+        restoredShortcuts: ["Alt+C"],
+      },
+    ],
+  });
+  await open("system");
+  const card = cardFor(/唤起或隐藏主窗口/);
+  card.querySelector<HTMLButtonElement>(".binding-add")!.click();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", altKey: true }));
+  await settle();
+
+  expect(bridge.configure).toHaveBeenCalledWith("toggleWindow", ["Alt+C", "Alt+Space"]);
+  expect(target.querySelector(".settings-feedback")?.textContent).toBe(
+    "「唤起或隐藏主窗口」注册失败：该快捷键可能已被其他应用占用，已恢复为上一可用绑定：Alt+C",
+  );
+  expect(card.querySelector("kbd")?.textContent).toBe("Alt+C");
+  expect(card.querySelectorAll("kbd")).toHaveLength(1);
+});
+
+it("replaces bindings with the fallback config when resetting global shortcuts is refused", async () => {
+  bridge.get.mockResolvedValue({
+    shortcuts: { toggleWindow: ["Alt+Space"], toggleFloatPanel: ["Alt+V"] },
+  });
+  bridge.reset.mockRejectedValue({
+    kind: "registration-failed",
+    config: { shortcuts: { toggleWindow: ["Alt+C"], toggleFloatPanel: ["Alt+V"] } },
+    failures: [
+      {
+        action: "toggleWindow",
+        error: "RegisterHotKey failed for id=1",
+        fallback: "previous",
+        restoredShortcuts: ["Alt+C"],
+      },
+    ],
+  });
+  await open("system");
+  target.querySelectorAll<HTMLButtonElement>(".config-bar-btn")[1].click();
+  await settle();
+
+  expect(cardFor(/唤起或隐藏主窗口/).querySelector("kbd")?.textContent).toBe("Alt+C");
+  expect(target.querySelector(".settings-feedback")?.textContent).toContain(
+    "已恢复为上一可用绑定：Alt+C",
+  );
+});
+
+it("shows startup registration failures fetched on mount and clears them on the cleared event", async () => {
+  bridge.getFailures.mockResolvedValue([
+    {
+      action: "toggleFloatPanel",
+      error: "RegisterHotKey failed for id=1",
+      fallback: "disabled",
+      restoredShortcuts: [],
+    },
+  ]);
+  await open("system");
+
+  expect(target.querySelector(".settings-feedback")?.textContent).toBe(
+    "「唤起或隐藏悬浮窗口」注册失败：该快捷键可能已被其他应用占用，已停用该绑定",
+  );
+
+  emit("hotkey-registration-cleared", null);
+  await settle();
+  expect(target.querySelector(".settings-feedback")).toBeNull();
+});
+
+it("keeps a failure event received during the startup fetch over the stale response", async () => {
+  let resolveFailures!: (value: unknown[]) => void;
+  bridge.getFailures.mockReturnValue(
+    new Promise((resolve) => {
+      resolveFailures = resolve;
+    }),
+  );
+  await open("system");
+  emit("hotkey-registration-failed", {
+    action: "toggleWindow",
+    error: "RegisterHotKey failed for id=1",
+    fallback: "previous",
+    restoredShortcuts: ["Alt+C"],
+  });
+  await settle();
+  resolveFailures([
+    {
+      action: "toggleWindow",
+      error: "RegisterHotKey failed for id=1",
+      fallback: "disabled",
+      restoredShortcuts: [],
+    },
+  ]);
+  await settle();
+
+  expect(target.querySelector(".settings-feedback")?.textContent).toContain(
+    "已恢复为上一可用绑定：Alt+C",
+  );
 });

@@ -37,17 +37,18 @@ event forward (anything else)     event with the action id payload
 
 ## Backend ownership
 
-| Module                            | Responsibility                                                                                                                                                                                                                                                       |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `keyboard/actions.rs`             | **The** global-action registry: `GLOBAL_HOTKEY_ACTIONS` (`toggleWindow` with `allow_double_tap`, `toggleFloatPanel` without), `is_global_action`, `global_action_ids`, per-action `action_bindings` (skips invalid chords so one bad binding never breaks the plan). |
-| `keyboard/config.rs`              | `conf/keyboard.json` schema, canonical normalization, cross-action conflict rejection on the resolved OS chord identity, unsupported-key rejection on save, durable atomic save, corrupt-file quarantine.                                                            |
-| `keyboard/matcher.rs`             | In-memory chord + double-tap matcher (used by tests and non-OS paths).                                                                                                                                                                                               |
-| `keyboard/manager.rs`             | Config store + matcher composition; no OS code.                                                                                                                                                                                                                      |
-| `platform/hotkey_common.rs`       | Shared pure logic for both OS backends: per-action id ranges (`action_id_base` / `action_index_for_hotkey_id`, stride 1000, legacy `1..` / `1000..` layout preserved), `plan_registrations`, Win32 key mapping, binding conversion.                                  |
-| `platform/windows/hotkey/`        | Real `RegisterHotKey` message loop + low-level double-modifier hook + quick-paste tracking; split into `message_loop.rs`, `double_tap.rs`, `paste_target.rs`, `manager.rs`. A refused chord is logged and emitted as a `hotkey-registration-failed` event.           |
-| `platform/windows/hotkey_stub.rs` | Non-Windows manager: native_hotkeys / wayland_hotkeys registration, joined dispatch thread, UI work posted to main.                                                                                                                                                  |
-| `lib.rs`                          | `resolve_global_hotkey_plan` (registry → chords/doubles) + `refresh_hotkey_registrations` (single rebuild) + startup wiring with bundled-default toggle fallback.                                                                                                    |
-| `commands/config/misc.rs`         | `get/configure/delete/reset_keyboard_config`; configure/delete refresh the OS loop only when `is_global_action(&action)`. Every successful save/delete/reset then emits `keyboard-config-changed` with the full config.                                              |
+| Module                            | Responsibility                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `keyboard/actions.rs`             | **The** global-action registry: `GLOBAL_HOTKEY_ACTIONS` (`toggleWindow` with `allow_double_tap`, `toggleFloatPanel` without), `is_global_action`, `global_action_ids`, per-action `action_bindings` (skips invalid chords so one bad binding never breaks the plan).                                                                                                                                                                                            |
+| `keyboard/config.rs`              | `conf/keyboard.json` schema, canonical normalization, cross-action conflict rejection on the resolved OS chord identity, unsupported-key rejection on save, durable atomic save, corrupt-file quarantine.                                                                                                                                                                                                                                                       |
+| `keyboard/matcher.rs`             | In-memory chord + double-tap matcher (used by tests and non-OS paths).                                                                                                                                                                                                                                                                                                                                                                                          |
+| `keyboard/manager.rs`             | Config store + matcher composition; no OS code. `restore_config` replaces and persists the active config after a registration rollback and rebuilds the matcher.                                                                                                                                                                                                                                                                                                |
+| `keyboard/registration.rs`        | Shared registration-failure contract: `HotkeyRegistrationFailure` payload (action, error, optional `fallback` + `restoredShortcuts`), `reconcile_registration` (runtime rollback to the previous config, then bundled-default or explicit-disabled fallback; startup default/disabled fallback), and the process-wide `HotkeyRegistrationStatus` snapshot served to windows that mount later.                                                                   |
+| `platform/hotkey_common.rs`       | Shared pure logic for both OS backends: per-action id ranges (`action_id_base` / `action_index_for_hotkey_id`, stride 1000, legacy `1..` / `1000..` layout preserved), `plan_registrations`, Win32 key mapping, binding conversion.                                                                                                                                                                                                                             |
+| `platform/windows/hotkey/`        | Real `RegisterHotKey` message loop + low-level double-modifier hook + quick-paste tracking; split into `message_loop.rs`, `double_tap.rs`, `paste_target.rs`, `manager.rs`. The readiness handshake returns refused chords as `HotkeyRegistrationFailure`s while keeping every other chord registered.                                                                                                                                                          |
+| `platform/windows/hotkey_stub.rs` | Non-Windows manager: native_hotkeys / wayland_hotkeys registration, joined dispatch thread, UI work posted to main. Mirrors the failure-returning signatures (returns empty vectors; non-Windows reports failures asynchronously).                                                                                                                                                                                                                              |
+| `lib.rs`                          | `resolve_global_hotkey_plan` (registry → chords/doubles) + `refresh_hotkey_registrations` (single rebuild, calls `reconcile_registration` to roll back a refused runtime change or fall back to default/disabled at startup and persists the effective config) + startup wiring with bundled-default toggle fallback; publishes failures to `HotkeyRegistrationStatus` and emits events.                                                                        |
+| `commands/config/misc.rs`         | `get/configure/delete/reset_keyboard_config`; configure/delete refresh the OS loop only when `is_global_action(&action)`. A refused registration returns a `registration-failed` command error carrying the effective (rolled-back) config + failures after emitting `hotkey-registration-failed`; every successful save/delete/reset emits `keyboard-config-changed`. Also owns `get_hotkey_registration_failures` and `dismiss_hotkey_registration_failures`. |
 
 `HotkeyManager` stores chords per registry action (`global_chords` parallel to
 `global_action_ids()` order) plus the toggle-only `toggle_doubles`. Its
@@ -71,15 +72,17 @@ action id — listeners need no manager changes.
 
 ## Frontend ownership
 
-| Module                                                     | Responsibility                                                                                                                                                                                                                                   |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/lib/keyboard-registry.ts`                             | **The** frontend registry: every action's id, scope (`global` must mirror the backend order 1:1), category, icon, i18n keys, and settings-search id. `GLOBAL_ACTION_IDS`, `isGlobalAction`, `actionsByCategory`.                                 |
-| `src/lib/utils/keyboard/shortcut-bindings.ts`              | `resolveAllBindings` (every registry action), `resolveGlobalBindings` (global only), plus the legacy per-group resolvers (filter position, navigation, single action). Rule everywhere: absent → canonical default, explicitly empty → disabled. |
-| <br />                                                     | <br />                                                                                                                                                                                                                                           |
-| `src/lib/utils/keyboard/keyboard.ts`                       | Target guards (`isEditableKeyboardTarget`, `isActivatableKeyboardTarget`), `findItemElement`, and `shortcutMatchesEvent` (exact modifier set, canonical format).                                                                                 |
-| `src/lib/utils/keyboard/keyboard-actions.ts`               | Pure `resolveKeyAction` decision table (branch order is load-bearing; unit-tested), ending in the type-to-search fallback.                                                                                                                       |
-| `src/routes/+page.svelte`                                  | `executeKeyAction` handler switch; loads `keyboardShortcuts` on mount and window focus, and applies `keyboard-config-changed` broadcasts.                                                                                                        |
-| `src/lib/components/settings/KeyboardSettingsPanel.svelte` | Renders cards from `HOTKEY_ACTIONS` (no per-action markup); recording, add/remove binding, reset. Listens for `hotkey-registration-failed` to show occupied-chord conflicts.                                                                     |
+| Module                                                     | Responsibility                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/lib/keyboard-registry.ts`                             | **The** frontend registry: every action's id, scope (`global` must mirror the backend order 1:1), category, icon, i18n keys, and settings-search id. `GLOBAL_ACTION_IDS`, `isGlobalAction`, `actionsByCategory`.                                                                                        |
+| `src/lib/utils/keyboard/shortcut-bindings.ts`              | `resolveAllBindings` (every registry action), `resolveGlobalBindings` (global only), plus the legacy per-group resolvers (filter position, navigation, single action). Rule everywhere: absent → canonical default, explicitly empty → disabled.                                                        |
+| <br />                                                     | <br />                                                                                                                                                                                                                                                                                                  |
+| `src/lib/utils/keyboard/keyboard.ts`                       | Target guards (`isEditableKeyboardTarget`, `isActivatableKeyboardTarget`), `findItemElement`, and `shortcutMatchesEvent` (exact modifier set, canonical format).                                                                                                                                        |
+| `src/lib/utils/keyboard/keyboard-actions.ts`               | Pure `resolveKeyAction` decision table (branch order is load-bearing; unit-tested), ending in the type-to-search fallback.                                                                                                                                                                              |
+| `src/routes/+page.svelte`                                  | `executeKeyAction` handler switch; loads `keyboardShortcuts` on mount and window focus, applies `keyboard-config-changed` broadcasts, and renders the persistent `HotkeyNotice` strip (startup fetch + `hotkey-registration-failed`/`hotkey-registration-cleared` events) stacked with `CaptureNotice`. |
+| `src/lib/services/hotkey-notice.ts`                        | Event-name constants, `HotkeyRegistrationFailure` parsing, upsert/dedupe, action label lookup and localized notice messages (rolled back to previous binding, default restored, disabled, plain conflict).                                                                                              |
+| `src/lib/components/common/HotkeyNotice.svelte`            | Persistent warning strip: one message per refused action, settings button (opens the `keyboard_system` section) and dismiss button (clears the backend status).                                                                                                                                         |
+| `src/lib/components/settings/KeyboardSettingsPanel.svelte` | Renders cards from `HOTKEY_ACTIONS` (no per-action markup); recording, add/remove binding, reset. Applies the effective config from a `registration-failed` rejection, listens for registration events, fetches the current failures on mount and shows them in its single feedback element.            |
 
 ## Add a shortcut
 
@@ -109,6 +112,34 @@ Window-only (main window focused):
   the chord and both action ids. `KeyboardSettingsPanel` localizes that sentence
   and the registry labels; never display or parse the backend's English error
   prose as conflict feedback. Other failures retain localized retry feedback.
+
+- Registration failures (Windows, synchronous): the message-loop readiness
+  handshake returns the refused chords as `HotkeyRegistrationFailure`s and the
+  rest of the plan stays registered. `reconcile_registration` then:
+  - for a runtime change (`attempted != previous`), persists and re-applies the
+    previous config (rollback) and returns it as the effective config; if that
+    rollback itself has failures, the failure list carries both the refused
+    actions and the previous binding's actions;
+  - for startup or an unusable rollback, falls back per refused action to the
+    bundled default binding (only when it differs, is non-empty and validates)
+    or to an explicit empty list (disabled), persists the effective config and
+    reports the outcome (`fallback: "previous" | "default" | "disabled"` plus
+    `restoredShortcuts`);
+  - if persisting the rollback fails, the attempted config is kept and the raw
+    failure is reported.
+    `configure_keyboard_shortcuts`/`delete_keyboard_action`/`reset_keyboard_config`
+    return the effective config + failures as the `registration-failed` command
+    error, update `HotkeyRegistrationStatus`, and emit
+    `hotkey-registration-failed`; `+page.svelte` and `KeyboardSettingsPanel`
+    listen for it, fetch `get_hotkey_registration_failures` on mount (so startup
+    failures survive a window that mounts later), and show the persistent
+    `HotkeyNotice`/panel feedback until a later successful global-action rebuild or
+    `dismiss_hotkey_registration_failures` clears `HotkeyRegistrationStatus` and
+    emits `hotkey-registration-cleared` (window-action saves leave the notice
+    untouched). The notice is never cleared by `keyboard-config-changed`. Non-Windows `native_hotkeys.rs` reports failures
+    asynchronously into the same status/event contract (no rollback there).
+    Startup fallback runs the same reconciliation for persisted configs that
+    cannot be registered after a restart.
 
 - Each window keeps its own copy of the config, and the main window only
   re-reads it on focus — hovering a toolbar tab while the settings window owns
@@ -147,11 +178,14 @@ Window-only (main window focused):
   rebuild tears down the previous message window so re-registration never
   leaks hotkeys. Startup and refresh both go through a single plan apply
   (`start_with_plan` / `apply_global_plan`), never one restart per action.
-- Readiness handshake: the loop thread signals after publishing its hwnd;
-  `stop()+join` before that point cannot block forever.
+- Readiness handshake: the loop thread signals after publishing its hwnd with
+  the refused-chord list (or an early setup error); `stop()+join` before that
+  point cannot block forever.
 - Per-action fault isolation: invalid chords are skipped per action; a
   `RegisterHotKey` failure for one binding must not silently drop the rest
-  (log the failing chord with its action id).
+  (log the failing chord with its action id and return a
+  `HotkeyRegistrationFailure`). Rollback/fallback runs only after a failed
+  apply, so a fully successful apply leaves the requested config untouched.
 - Config semantics are load-bearing: absent action → canonical default,
   explicitly empty → disabled, conflict across actions → reject with
   `ShortcutConflict`. Never merge keyboard config into `conf.json`.
@@ -297,9 +331,15 @@ Window-only (main window focused):
 
 ## Verification
 
-- `cargo test --lib keyboard` — config/parse/matcher/registry rules.
-- `cargo test --lib hotkey` — id ranges, routing (`Forward` for new
-  actions), conversion, double-tap tracker, quick-paste target.
+- `cargo test --lib keyboard` — config/parse/matcher/registry rules and
+  `keyboard::registration` rollback/fallback/status contracts.
+- `cargo test --lib platform::windows::hotkey::tests` — id ranges, routing
+  (`Forward` for new actions), conversion, double-tap tracker, quick-paste
+  target, and refused-chord reporting.
+- `npx vitest run src/lib/services/hotkey-notice.test.ts
+src/lib/components/common/HotkeyNotice.test.ts
+src/routes/main-hotkey-notice.test.ts` — failure payload parsing, notice
+  rendering, rollback/open-settings/dismiss flows.
 - `npx vitest run src/lib/keyboard-registry.test.ts
 src/lib/utils/keyboard/shortcut-bindings.test.ts
 src/lib/utils/keyboard/keyboard-actions.test.ts` — registry/defaults parity,

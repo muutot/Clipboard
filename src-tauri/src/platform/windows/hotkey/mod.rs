@@ -9,6 +9,7 @@
 //! | `manager.rs`      | `HotkeyManager`: per-action chord plan, loop rebuild, dispatch thread      |
 //! | `tests.rs`        | Unit tests for routing, the tracker, the target, and the input layout      |
 
+pub use crate::keyboard::HotkeyRegistrationFailure;
 use crate::platform::hotkey_common::action_index_for_hotkey_id;
 pub use crate::platform::hotkey_common::{
     FIRST_HOTKEY_ID, FLOAT_HOTKEY_ID_BASE, HotkeyRegistration, assign_hotkey_ids,
@@ -53,13 +54,4 @@ pub fn action_for_hotkey_id(id: i32) -> HotkeyAction {
         Some(1) => HotkeyAction::ToggleFloat,
         Some(index) => HotkeyAction::Forward(index),
     }
-}
-
-/// Chord registration failure forwarded to the frontend so the keyboard
-/// settings panel can surface a conflict (another app already owns the
-/// shortcut) instead of silently showing the binding as active.
-#[derive(serde::Serialize, Clone)]
-pub struct HotkeyRegistrationFailure<'a> {
-    pub action: &'a str,
-    pub error: String,
 }

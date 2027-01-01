@@ -8,11 +8,21 @@
   import EntryHeading from "#lib/components/settings/settings-entries/EntryHeading.svelte";
   import {
     configureKeyboardShortcuts,
+    getHotkeyRegistrationFailures,
     getKeyboardConfig,
     isKeyboardShortcutConflict,
+    parseKeyboardRegistrationFailure,
     resetKeyboardConfig,
     type KeyboardConfig,
   } from "#lib/services/keyboard.ts";
+  import {
+    HOTKEY_REGISTRATION_CLEARED_EVENT,
+    HOTKEY_REGISTRATION_FAILED_EVENT,
+    hotkeyRegistrationMessage,
+    parseHotkeyRegistrationFailure,
+    upsertHotkeyRegistrationFailure,
+    type HotkeyRegistrationFailure,
+  } from "#lib/services/hotkey-notice.ts";
   import { defaultShortcutsFor } from "#lib/keyboard-defaults.ts";
   import { getRuntimeInfo, isTauriRuntime } from "#lib/services/runtime.ts";
   import {
@@ -46,11 +56,26 @@
   // Registration conflicts need longer on screen than a save confirmation:
   // the message names an action and a reason the user has to read and act on.
   const conflictFeedback = createFeedback(10000);
+  // Refused OS registrations stay visible until the backend reports a clean
+  // re-registration or the user dismisses the notice, matching the main
+  // window strip; a save confirmation never hides them.
+  let registrationFailures = $state<HotkeyRegistrationFailure[]>([]);
+  let registrationFailuresRevision = 0;
   let unlistenRegistrationFailure: (() => void) | undefined;
+  let unlistenRegistrationCleared: (() => void) | undefined;
   let recordingAction = $state("");
   let recordingTimer: ReturnType<typeof setTimeout> | undefined;
   let configRequestId = 0;
   let componentDestroyed = false;
+  const registrationNotice = $derived(
+    registrationFailures.map((failure) => hotkeyRegistrationMessage(failure, _t)).join(" "),
+  );
+  const feedbackMessage = $derived(
+    [registrationNotice, conflictFeedback.message, feedback.message].filter(Boolean).join(" "),
+  );
+  const feedbackSuccess = $derived(
+    registrationFailures.length === 0 && !conflictFeedback.message && feedback.success,
+  );
   // Optimistic defaults: assume native backends work so the notes only appear
   // once the backend has said otherwise. Capabilities are stable for the
   // process lifetime, so there is no flash of a wrong notice the way an
@@ -150,22 +175,36 @@
   onMount(() => {
     void loadConfig();
     void loadPlatformSupport();
-    // The backend skips chords the OS refuses (another app owns the
-    // shortcut) and reports each one here; without this listener the chip
-    // keeps looking active while every press is silently dropped.
-    interface RegistrationFailure {
-      action: string;
-      error: string;
-    }
-    listen<RegistrationFailure>("hotkey-registration-failed", (event) => {
-      const { action } = event.payload;
-      const known = SYSTEM_ACTIONS.find((a) => a.id === action);
-      const label = known ? actionLabel(known) : action;
-      conflictFeedback.show(_t("keyboard.registrationConflict", { action: label }), false);
+    // The backend rolls back or falls back when the OS refuses a chord and
+    // reports the outcome here; keep showing it until it reports a clean
+    // registration or the user dismisses the main-window notice.
+    listen<unknown>(HOTKEY_REGISTRATION_FAILED_EVENT, (event) => {
+      const failure = parseHotkeyRegistrationFailure(event.payload);
+      if (!failure) return;
+      registrationFailuresRevision += 1;
+      registrationFailures = upsertHotkeyRegistrationFailure(registrationFailures, failure);
+      conflictFeedback.clear();
     }).then((unlisten) => {
       if (componentDestroyed) unlisten();
       else unlistenRegistrationFailure = unlisten;
     });
+    listen(HOTKEY_REGISTRATION_CLEARED_EVENT, () => {
+      registrationFailuresRevision += 1;
+      registrationFailures = [];
+    }).then((unlisten) => {
+      if (componentDestroyed) unlisten();
+      else unlistenRegistrationCleared = unlisten;
+    });
+    // Startup registration failures are emitted before this panel mounts; the
+    // backend keeps the unresolved set so this read still shows them. A
+    // failure or cleared event received while this read is in flight is newer.
+    const revision = registrationFailuresRevision;
+    void getHotkeyRegistrationFailures()
+      .then((failures) => {
+        if (componentDestroyed || revision !== registrationFailuresRevision) return;
+        if (failures.length > 0) registrationFailures = failures;
+      })
+      .catch((error) => console.warn("Unable to load hotkey registration failures", error));
   });
 
   $effect(() => {
@@ -209,16 +248,29 @@
     }
   }
 
+  /** Replaces optimistic bindings with the backend's rolled-back/fallback
+   * config and shows the persistent failure notice. Returns whether `error`
+   * was a structured registration failure. */
+  function applyRegistrationFailure(error: unknown): boolean {
+    const registrationError = parseKeyboardRegistrationFailure(error);
+    if (!registrationError) return false;
+    config = registrationError.config;
+    registrationFailuresRevision += 1;
+    registrationFailures = registrationError.failures;
+    conflictFeedback.clear();
+    return true;
+  }
+
   function handleResetConfig(): Promise<void> {
     return enqueueBindingOperation(async () => {
       try {
         const resetConfig = await resetKeyboardConfig();
         if (componentDestroyed) return;
         config = resetConfig;
+        conflictFeedback.clear();
       } catch (error) {
-        if (!componentDestroyed) {
-          feedback.show(error instanceof Error ? error.message : String(error), false);
-        }
+        if (componentDestroyed || applyRegistrationFailure(error)) return;
+        feedback.show(error instanceof Error ? error.message : String(error), false);
       }
     });
   }
@@ -245,11 +297,12 @@
       );
       if (componentDestroyed || !config) return;
       config = { ...config, shortcuts: { ...config.shortcuts, [action]: normalized } };
+      conflictFeedback.clear();
     } catch (error) {
-      if (!componentDestroyed) {
-        console.warn("Unable to save keyboard bindings", error);
-        feedback.show(bindingErrorMessage(error), false);
-      }
+      if (componentDestroyed) return;
+      if (applyRegistrationFailure(error)) return;
+      console.warn("Unable to save keyboard bindings", error);
+      feedback.show(bindingErrorMessage(error), false);
     }
   }
 
@@ -324,6 +377,7 @@
     feedback.dispose();
     conflictFeedback.dispose();
     unlistenRegistrationFailure?.();
+    unlistenRegistrationCleared?.();
     if (recordingTimer !== undefined) clearTimeout(recordingTimer);
     // Match the capture flag from startRecording: without `true` the removal
     // is a no-op, the listener survives the component, keeps swallowing every
@@ -451,12 +505,8 @@
   <div class="settings-state">{feedback.message || _t("keyboard.keyboardUnavailable")}</div>
 {/if}
 
-{#if feedback.message && config}
-  <div class:success={feedback.success} class="settings-feedback">{feedback.message}</div>
-{/if}
-
-{#if conflictFeedback.message && config}
-  <div class="settings-feedback">{conflictFeedback.message}</div>
+{#if feedbackMessage && config}
+  <div class:success={feedbackSuccess} class="settings-feedback">{feedbackMessage}</div>
 {/if}
 
 <style>

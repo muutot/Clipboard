@@ -64,7 +64,11 @@ use cli::LocalApiServer;
 use commands::clipboard::SearchResultCache;
 use config::{ConfigStore, SearchIndexSyncMode};
 use content::{ThumbnailWorker, self_trigger};
-use keyboard::{GLOBAL_HOTKEY_ACTIONS, KeyboardConfig, KeyboardManager};
+use keyboard::{
+    GLOBAL_HOTKEY_ACTIONS, HOTKEY_REGISTRATION_CLEARED_EVENT, HOTKEY_REGISTRATION_FAILED_EVENT,
+    HotkeyRegistrationFailure, HotkeyRegistrationStatus, KeyboardConfig, KeyboardManager,
+    dedupe_registration_failures, reconcile_registration,
+};
 use ocr::{
     NoopOcrEngine, OCR_IDLE_RELEASE_NEVER, OcrEngine, OcrWorkerManager, PpOcrEngine,
     TesseractOcrEngine, WindowsOcrEngine,
@@ -327,28 +331,118 @@ fn resolve_global_hotkey_plan(
     (chords, double_modifiers)
 }
 
+/// Why a global hotkey refresh did not leave every chord registered.
+pub(crate) enum HotkeyRefreshError {
+    /// The OS still refused at least one chord after rollback/fallback. The
+    /// effective configuration is already persisted and applied.
+    Registration(Vec<HotkeyRegistrationFailure>),
+    /// A managed-state lock was poisoned.
+    Unavailable(String),
+}
+
+/// Applies one keyboard config's global plan and returns the chords the OS
+/// refused during this rebuild. An empty plan stops the loop without spawning
+/// a registration thread.
+fn apply_global_hotkey_plan(
+    manager: &mut HotkeyManager,
+    config: &KeyboardConfig,
+    app: &tauri::AppHandle,
+) -> Vec<HotkeyRegistrationFailure> {
+    let (chords, double_modifiers) = resolve_global_hotkey_plan(config);
+    if chords.iter().all(Vec::is_empty) && double_modifiers.is_empty() {
+        manager.stop();
+        Vec::new()
+    } else {
+        manager.apply_global_plan(chords, double_modifiers, app.clone())
+    }
+}
+
+/// Records unresolved registration failures in managed state and broadcasts
+/// them so every open window can show the persistent notice. Replaces the
+/// previous set because every rebuild re-registers the whole global plan.
+pub(crate) fn publish_hotkey_registration_failures(
+    app: &tauri::AppHandle,
+    failures: &[HotkeyRegistrationFailure],
+) {
+    if let Some(status) = app.try_state::<HotkeyRegistrationStatus>() {
+        status.replace(failures);
+    }
+    for failure in dedupe_registration_failures(failures.to_vec()) {
+        if let Err(error) = app.emit(HOTKEY_REGISTRATION_FAILED_EVENT, failure) {
+            crate::log_warn!("[hotkey] failed to emit registration failure: {error}");
+        }
+    }
+}
+
+/// Clears the unresolved-failure notice after a successful refresh or an
+/// explicit dismissal. Returns whether any failure was recorded.
+pub(crate) fn clear_hotkey_registration_notice(
+    app: &tauri::AppHandle,
+    status: &HotkeyRegistrationStatus,
+) -> bool {
+    let had_failures = status.clear();
+    if had_failures && let Err(error) = app.emit(HOTKEY_REGISTRATION_CLEARED_EVENT, ()) {
+        crate::log_warn!("[hotkey] failed to emit registration cleared: {error}");
+    }
+    had_failures
+}
+
+/// Clears the notice after a keyboard command re-registered every chord.
+pub(crate) fn resolve_hotkey_registration_notice(app: &tauri::AppHandle) {
+    if let Some(status) = app.try_state::<HotkeyRegistrationStatus>() {
+        clear_hotkey_registration_notice(app, &status);
+    }
+}
+
 /// Re-registers OS hotkeys for every global action from the current keyboard
-/// config in a single rebuild. Also fixes a latent gap where deleting a
-/// binding left a stale registration until restart.
+/// config in a single rebuild. A runtime change whose chords the OS refuses
+/// rolls back to `previous_config`; when that also fails (or there is no
+/// previous working config, as at startup) failed actions fall back to their
+/// bundled default and finally to disabled. The effective config is persisted
+/// before this returns, so a restart never repeats a refused binding.
 pub(crate) fn refresh_hotkey_registrations(
     keyboard: &Mutex<KeyboardManager>,
     hotkey_manager: &Mutex<HotkeyManager>,
     app: &tauri::AppHandle,
-) -> Result<(), String> {
-    let config = keyboard
-        .lock()
-        .map_err(|_| "keyboard configuration lock is poisoned".to_owned())?
-        .config();
-    let (chords, double_modifiers) = resolve_global_hotkey_plan(&config);
-    let mut manager = hotkey_manager
-        .lock()
-        .map_err(|_| "hotkey manager lock is poisoned".to_owned())?;
-    if chords.iter().all(Vec::is_empty) && double_modifiers.is_empty() {
-        manager.stop();
-    } else {
-        manager.apply_global_plan(chords, double_modifiers, app.clone());
+    previous_config: &KeyboardConfig,
+) -> Result<(), HotkeyRefreshError> {
+    let mut keyboard = keyboard.lock().map_err(|_| {
+        HotkeyRefreshError::Unavailable("keyboard configuration lock is poisoned".to_owned())
+    })?;
+    let mut manager = hotkey_manager.lock().map_err(|_| {
+        HotkeyRefreshError::Unavailable("hotkey manager lock is poisoned".to_owned())
+    })?;
+    let attempted = keyboard.config();
+    let initial_failures = apply_global_hotkey_plan(&mut manager, &attempted, app);
+    let outcome = reconcile_registration(
+        &attempted,
+        previous_config,
+        initial_failures,
+        |config| apply_global_hotkey_plan(&mut manager, config, app),
+        |config| {
+            keyboard
+                .restore_config(config.clone())
+                .map_err(|error| error.to_string())
+        },
+    );
+    if let Some(error) = &outcome.persistence_error {
+        crate::log_error!("[hotkey] failed to persist the registration fallback: {error}");
     }
-    Ok(())
+    if outcome.config_changed {
+        crate::log_warn!(
+            "[hotkey] registration failed; applied {} configuration",
+            if outcome.failures.is_empty() {
+                "a working fallback"
+            } else {
+                "a partial fallback"
+            }
+        );
+    }
+    if outcome.failures.is_empty() {
+        Ok(())
+    } else {
+        Err(HotkeyRefreshError::Registration(outcome.failures))
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -396,7 +490,7 @@ pub fn run() {
                 })?;
                 app.manage(guard);
             }
-            let keyboard = KeyboardManager::load(&project_directory)?;
+            let mut keyboard = KeyboardManager::load(&project_directory)?;
             let paths = StoragePaths::initialize_with_resource_directories(
                 project_directory.clone(),
                 config.storage_directory().map(PathBuf::from),
@@ -864,8 +958,9 @@ pub fn run() {
             // chord list simply registers nothing for that action.
             #[allow(unused_mut)]
             let mut hotkey_manager = HotkeyManager::new();
+            let mut startup_registration_failures: Vec<HotkeyRegistrationFailure> = Vec::new();
             if let Some(window) = app.get_webview_window("main") {
-                let kb_config = keyboard.config();
+                let mut kb_config = keyboard.config();
                 let (mut chords, double_modifiers) = resolve_global_hotkey_plan(&kb_config);
                 if chords.iter().all(Vec::is_empty) && double_modifiers.is_empty() {
                     // No usable binding in config: fall back to the canonical
@@ -881,19 +976,52 @@ pub fn run() {
                         if let Some(slot) = chords.first_mut() {
                             *slot = fallback_toggle;
                         }
+                        if let Some(action) = keyboard::global_action_ids().next()
+                            && let Some(bindings) = bundled.shortcuts.get(action)
+                        {
+                            kb_config.shortcuts.insert(action.to_owned(), bindings.clone());
+                        }
                     }
                 }
                 if !cfg!(target_os = "windows") || chords.iter().any(|list| !list.is_empty()) || !double_modifiers.is_empty() {
-                    hotkey_manager.start_with_plan(
+                    let app_handle = app.handle().clone();
+                    let initial_failures = hotkey_manager.start_with_plan(
                         chords,
                         double_modifiers,
                         window.clone(),
-                        app.handle().clone(),
+                        app_handle.clone(),
                     );
+                    if !initial_failures.is_empty() {
+                        // Startup has no previous working binding to roll back
+                        // to: failed actions fall back to the bundled default
+                        // and finally to disabled, persisted before the window
+                        // loads so a restart does not repeat the refusal.
+                        let outcome = reconcile_registration(
+                            &kb_config,
+                            &kb_config,
+                            initial_failures,
+                            |config| {
+                                apply_global_hotkey_plan(&mut hotkey_manager, config, &app_handle)
+                            },
+                            |config| {
+                                keyboard.restore_config(config.clone()).map_err(|error| error.to_string())
+                            },
+                        );
+                        if let Some(error) = &outcome.persistence_error {
+                            crate::log_error!(
+                                "[hotkey] failed to persist the startup registration fallback: {error}"
+                            );
+                        }
+                        startup_registration_failures = outcome.failures;
+                    }
                 }
             }
+            app.manage(HotkeyRegistrationStatus::default());
             app.manage(Mutex::new(keyboard));
             app.manage(Mutex::new(hotkey_manager));
+            if !startup_registration_failures.is_empty() {
+                publish_hotkey_registration_failures(app.handle(), &startup_registration_failures);
+            }
 
             if let Some(transparency) = startup_transparency {
                 apply_window_transparency_to_main(app.handle(), transparency);
@@ -939,6 +1067,8 @@ pub fn run() {
             configure_keyboard_shortcuts,
             delete_keyboard_action,
             reset_keyboard_config,
+            get_hotkey_registration_failures,
+            dismiss_hotkey_registration_failures,
             paste_to_previous_application,
             begin_paste_batch,
             validate_paste_batch,

@@ -6,7 +6,10 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::CaptureState;
 use crate::config::ConfigStore;
-use crate::keyboard::{KeyboardConfig, KeyboardManager, is_global_action};
+use crate::keyboard::{
+    HotkeyRegistrationFailure, HotkeyRegistrationStatus, KeyboardConfig, KeyboardManager,
+    is_global_action,
+};
 use crate::platform::windows::hotkey::HotkeyManager;
 use crate::platform::{self, ClipboardMonitor, RuntimeInfo};
 use crate::privacy::{PauseSnapshot, PrivacyManager, now_epoch_ms};
@@ -539,6 +542,14 @@ pub enum KeyboardConfigCommandError {
         first_action: String,
         second_action: String,
     },
+    /// The OS refused one or more global chords and the backend rolled back
+    /// or fell back. `config` is the effective configuration now on disk and
+    /// applied, so the settings panel can replace its optimistic bindings.
+    #[serde(rename_all = "camelCase")]
+    RegistrationFailed {
+        config: KeyboardConfig,
+        failures: Vec<HotkeyRegistrationFailure>,
+    },
     Failed {
         message: String,
     },
@@ -577,13 +588,54 @@ impl From<String> for KeyboardConfigCommandError {
 /// directly instead of issuing another read.
 fn announce_keyboard_config_changed(
     app: &tauri::AppHandle,
-    keyboard: &tauri::State<'_, Mutex<KeyboardManager>>,
-) -> Result<KeyboardConfig, String> {
-    let config = lock_state(keyboard, "keyboard configuration lock is poisoned")?.config();
+    keyboard: &Mutex<KeyboardManager>,
+) -> Result<KeyboardConfig, KeyboardConfigCommandError> {
+    let config = lock_state(&keyboard, "keyboard configuration lock is poisoned")?.config();
     if let Err(error) = app.emit("keyboard-config-changed", &config) {
         crate::log_warn!("[keyboard] failed to emit keyboard-config-changed: {error}");
     }
     Ok(config)
+}
+
+/// Re-registers global hotkeys after a keyboard change and maps the backend
+/// outcome onto the structured command error. A refused chord leaves the
+/// reconciled (rolled back or fallen back) config effective: the broadcast and
+/// failure notice carry it before the command returns the error.
+fn refresh_global_hotkeys_or_error(
+    app: &tauri::AppHandle,
+    keyboard: &tauri::State<'_, Mutex<KeyboardManager>>,
+    hotkey_manager: &tauri::State<'_, Mutex<HotkeyManager>>,
+    previous_config: &KeyboardConfig,
+) -> Result<(), KeyboardConfigCommandError> {
+    match crate::refresh_hotkey_registrations(keyboard, hotkey_manager, app, previous_config) {
+        Ok(()) => {
+            crate::resolve_hotkey_registration_notice(app);
+            Ok(())
+        }
+        Err(crate::HotkeyRefreshError::Registration(failures)) => {
+            let config = announce_keyboard_config_changed(app, keyboard)?;
+            crate::publish_hotkey_registration_failures(app, &failures);
+            Err(KeyboardConfigCommandError::RegistrationFailed { config, failures })
+        }
+        Err(crate::HotkeyRefreshError::Unavailable(message)) => {
+            Err(KeyboardConfigCommandError::Failed { message })
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_hotkey_registration_failures(
+    status: tauri::State<'_, HotkeyRegistrationStatus>,
+) -> Vec<HotkeyRegistrationFailure> {
+    status.snapshot()
+}
+
+#[tauri::command]
+pub fn dismiss_hotkey_registration_failures(
+    app: tauri::AppHandle,
+    status: tauri::State<'_, HotkeyRegistrationStatus>,
+) {
+    crate::clear_hotkey_registration_notice(&app, &status);
 }
 
 #[tauri::command]
@@ -594,12 +646,17 @@ pub fn configure_keyboard_shortcuts(
     action: String,
     shortcuts: Vec<String>,
 ) -> Result<Vec<String>, KeyboardConfigCommandError> {
-    let normalized = lock_state(&keyboard, "keyboard configuration lock is poisoned")?
-        .set_action_shortcuts(action.clone(), shortcuts)
-        .map_err(KeyboardConfigCommandError::from)?;
+    let (previous_config, normalized) = {
+        let mut km = lock_state(&keyboard, "keyboard configuration lock is poisoned")?;
+        let previous = km.config();
+        let normalized = km
+            .set_action_shortcuts(action.clone(), shortcuts)
+            .map_err(KeyboardConfigCommandError::from)?;
+        (previous, normalized)
+    };
 
     if is_global_action(&action) {
-        crate::refresh_hotkey_registrations(&keyboard, &hotkey_manager, &app)?;
+        refresh_global_hotkeys_or_error(&app, &keyboard, &hotkey_manager, &previous_config)?;
     }
     announce_keyboard_config_changed(&app, &keyboard)?;
 
@@ -612,15 +669,19 @@ pub fn delete_keyboard_action(
     keyboard: tauri::State<'_, Mutex<KeyboardManager>>,
     hotkey_manager: tauri::State<'_, Mutex<HotkeyManager>>,
     action: String,
-) -> Result<(), String> {
-    lock_state(&keyboard, "keyboard configuration lock is poisoned")?
-        .delete_action(action.clone())
-        .map_err(|error| error.to_string())?;
+) -> Result<(), KeyboardConfigCommandError> {
+    let previous_config = {
+        let mut km = lock_state(&keyboard, "keyboard configuration lock is poisoned")?;
+        let previous = km.config();
+        km.delete_action(action.clone())
+            .map_err(KeyboardConfigCommandError::from)?;
+        previous
+    };
     // Deleting a global binding must unregister it immediately instead of
     // leaving a stale OS hotkey until restart. The registry check keeps this
     // working for future global actions without edits here.
     if is_global_action(&action) {
-        crate::refresh_hotkey_registrations(&keyboard, &hotkey_manager, &app)?;
+        refresh_global_hotkeys_or_error(&app, &keyboard, &hotkey_manager, &previous_config)?;
     }
     announce_keyboard_config_changed(&app, &keyboard)?;
     Ok(())
@@ -631,12 +692,15 @@ pub fn reset_keyboard_config(
     app: tauri::AppHandle,
     keyboard: tauri::State<'_, Mutex<KeyboardManager>>,
     hotkey_manager: tauri::State<'_, Mutex<HotkeyManager>>,
-) -> Result<KeyboardConfig, String> {
-    {
+) -> Result<KeyboardConfig, KeyboardConfigCommandError> {
+    let previous_config = {
         let mut km = lock_state(&keyboard, "keyboard configuration lock is poisoned")?;
-        km.reset_to_defaults().map_err(|error| error.to_string())?;
-    }
-    crate::refresh_hotkey_registrations(&keyboard, &hotkey_manager, &app)?;
+        let previous = km.config();
+        km.reset_to_defaults()
+            .map_err(KeyboardConfigCommandError::from)?;
+        previous
+    };
+    refresh_global_hotkeys_or_error(&app, &keyboard, &hotkey_manager, &previous_config)?;
     announce_keyboard_config_changed(&app, &keyboard)
 }
 
@@ -848,6 +912,43 @@ mod tests {
         assert_eq!(
             serde_json::to_value(error).unwrap(),
             serde_json::json!({"kind": "failed", "message": "keyboard lock is poisoned"})
+        );
+    }
+
+    #[test]
+    fn keyboard_registration_failures_serialize_with_the_effective_config() {
+        use std::collections::BTreeMap;
+
+        let config = crate::keyboard::KeyboardConfig::from_shortcuts(BTreeMap::from([(
+            "toggleWindow".to_owned(),
+            vec!["Alt+C".to_owned()],
+        )]));
+        let failure = crate::keyboard::HotkeyRegistrationFailure::new(
+            "toggleWindow",
+            "RegisterHotKey failed for id=1",
+        )
+        .with_outcome(
+            crate::keyboard::HotkeyRegistrationFallback::Previous,
+            vec!["Alt+C".into()],
+        );
+        let error = super::KeyboardConfigCommandError::RegistrationFailed {
+            config,
+            failures: vec![failure],
+        };
+        let payload = serde_json::to_value(error).unwrap();
+        assert_eq!(payload["kind"], "registration-failed");
+        assert_eq!(
+            payload["config"]["shortcuts"]["toggleWindow"],
+            serde_json::json!(["Alt+C"])
+        );
+        assert_eq!(
+            payload["failures"][0],
+            serde_json::json!({
+                "action": "toggleWindow",
+                "error": "RegisterHotKey failed for id=1",
+                "fallback": "previous",
+                "restoredShortcuts": ["Alt+C"],
+            })
         );
     }
 

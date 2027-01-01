@@ -1,14 +1,15 @@
 //! macOS/X11 global chords and sampled modifier taps.
-use crate::keyboard::{DEFAULT_DOUBLE_TAP_INTERVAL_MS, Modifier};
+use crate::keyboard::{DEFAULT_DOUBLE_TAP_INTERVAL_MS, HotkeyRegistrationFailure, Modifier};
 use global_hotkey::hotkey::HotKey;
 
 pub fn report_registration_failure(app: &tauri::AppHandle, action: &str, error: &str) {
-    use tauri::Emitter;
+    use tauri::{Emitter as _, Manager as _};
     crate::log_warn!("[hotkey] {action}: {error}");
-    if let Err(error) = app.emit(
-        "hotkey-registration-failed",
-        serde_json::json!({"action": action, "error": error}),
-    ) {
+    let failure = HotkeyRegistrationFailure::new(action, error);
+    if let Some(status) = app.try_state::<crate::keyboard::HotkeyRegistrationStatus>() {
+        status.upsert(failure.clone());
+    }
+    if let Err(error) = app.emit(crate::keyboard::HOTKEY_REGISTRATION_FAILED_EVENT, failure) {
         crate::log_warn!("[hotkey] failed to report registration failure: {error}");
     }
 }

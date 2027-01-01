@@ -22,7 +22,7 @@ const KEYBOARD_CONFIG_FILE_NAME: &str = "keyboard.json";
 /// fails loudly here instead of registering wrong global hotkeys.
 const KEYBOARD_DEFAULTS_JSON: &str = include_str!("../../../keyboard-defaults.json");
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct KeyboardConfig {
     pub shortcuts: BTreeMap<String, Vec<String>>,
@@ -184,6 +184,18 @@ impl KeyboardConfigStore {
 
     pub fn reset_to_defaults(&mut self) -> Result<(), StorageError> {
         self.replace_and_save(KeyboardConfig::default())
+    }
+
+    /// Replaces the whole configuration after validation. Used to roll back a
+    /// rejected runtime binding change or to persist a startup fallback; the
+    /// previous config stays in memory and on disk when validation or saving
+    /// fails.
+    pub(crate) fn replace_config(
+        &mut self,
+        mut updated: KeyboardConfig,
+    ) -> Result<(), StorageError> {
+        normalize_and_validate(&mut updated)?;
+        self.replace_and_save(updated)
     }
 
     fn replace_and_save(&mut self, updated: KeyboardConfig) -> Result<(), StorageError> {
@@ -398,7 +410,7 @@ fn merge_missing_default_actions(mut config: KeyboardConfig) -> (KeyboardConfig,
     (config, merged)
 }
 
-fn normalize_and_validate(config: &mut KeyboardConfig) -> Result<(), StorageError> {
+pub(crate) fn normalize_and_validate(config: &mut KeyboardConfig) -> Result<(), StorageError> {
     let mut owners = HashMap::<String, String>::new();
 
     for (action, shortcuts) in &mut config.shortcuts {

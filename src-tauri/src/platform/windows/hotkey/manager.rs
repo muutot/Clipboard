@@ -12,7 +12,7 @@ use super::message_loop::{
     spawn_hotkey_thread_with_registrations, stop_hotkey_thread, wait_for_hotkey_hwnd_or_exit,
 };
 use super::paste_target::{QuickPasteHandle, QuickPasteTarget, foreground_window_handle};
-use super::{HotkeyAction, HotkeyRegistration};
+use super::{HotkeyAction, HotkeyRegistration, HotkeyRegistrationFailure};
 
 pub struct HotkeyManager {
     handle: Option<thread::JoinHandle<()>>,
@@ -61,7 +61,7 @@ impl HotkeyManager {
         if let Some(index) = global_action_ids().position(|id| id == action) {
             self.global_chords[index] = bindings;
         }
-        self.restart_combined_thread();
+        let _ = self.restart_combined_thread();
     }
 
     pub fn start_with_window(&mut self, modifiers: u32, vk: u32, window: tauri::WebviewWindow) {
@@ -84,7 +84,7 @@ impl HotkeyManager {
         }
         self.toggle_doubles = double_modifiers;
         self.window = Some(window.clone());
-        self.restart_combined_thread();
+        let _ = self.restart_combined_thread();
     }
 
     /// Registers float-panel chord bindings on the same shared message loop.
@@ -97,56 +97,59 @@ impl HotkeyManager {
             *slot = bindings;
         }
         self.app = Some(app);
-        self.restart_combined_thread();
+        let _ = self.restart_combined_thread();
     }
 
     /// Starts the shared loop from a full registry-ordered chord plan in one
     /// rebuild. Used once at startup so every global action registers
-    /// together instead of restarting the loop per action.
+    /// together instead of restarting the loop per action. Returns every
+    /// chord the OS refused so the caller can roll back or fall back.
     pub fn start_with_plan(
         &mut self,
         chords: Vec<Vec<(u32, u32)>>,
         double_modifiers: Vec<Modifier>,
         window: tauri::WebviewWindow,
         app: tauri::AppHandle,
-    ) {
+    ) -> Vec<HotkeyRegistrationFailure> {
         self.global_chords = chords;
         self.ensure_chord_slots();
         self.toggle_doubles = double_modifiers;
         self.window = Some(window);
         self.app = Some(app);
-        self.restart_combined_thread();
+        self.restart_combined_thread()
     }
 
     /// Applies a full registry-ordered chord plan plus the app handle in one
     /// rebuild. Used by `refresh_hotkey_registrations` after any keyboard
-    /// config change; without a window the loop stays stopped.
+    /// config change; without a window the loop stays stopped. Returns every
+    /// chord the OS refused so the caller can roll back or fall back.
     pub fn apply_global_plan(
         &mut self,
         chords: Vec<Vec<(u32, u32)>>,
         double_modifiers: Vec<Modifier>,
         app: tauri::AppHandle,
-    ) {
+    ) -> Vec<HotkeyRegistrationFailure> {
         self.global_chords = chords;
         self.ensure_chord_slots();
         self.toggle_doubles = double_modifiers;
         self.app = Some(app);
-        self.restart_combined_thread();
+        self.restart_combined_thread()
     }
 
     /// (Re)builds the single hotkey thread from every registry action's
     /// stored chords. Stopping first tears down the previous message window,
-    /// so re-registration never leaks hotkeys.
-    fn restart_combined_thread(&mut self) {
+    /// so re-registration never leaks hotkeys. Returns the chords the OS
+    /// refused during this rebuild (empty when nothing needed registering).
+    fn restart_combined_thread(&mut self) -> Vec<HotkeyRegistrationFailure> {
         self.stop();
         let Some(window) = self.window.clone() else {
-            return;
+            return Vec::new();
         };
         self.ensure_chord_slots();
         let slices: Vec<&[(u32, u32)]> = self.global_chords.iter().map(Vec::as_slice).collect();
         let plan = plan_registrations(&slices);
         if plan.is_empty() && self.toggle_doubles.is_empty() {
-            return;
+            return Vec::new();
         }
         let registrations: Vec<HotkeyRegistration> = plan
             .iter()
@@ -159,11 +162,10 @@ impl HotkeyManager {
             })
             .collect();
         let (tx, rx) = mpsc::channel::<HotkeyAction>();
-        let handle = spawn_hotkey_thread_with_registrations(
+        let (handle, failures) = spawn_hotkey_thread_with_registrations(
             registrations,
             self.toggle_doubles.clone(),
             tx,
-            self.app.clone(),
             Arc::clone(&self.quick_paste_target),
         );
         let quick_paste_target = Arc::clone(&self.quick_paste_target);
@@ -249,6 +251,7 @@ impl HotkeyManager {
 
         self.handle = Some(handle);
         self.dispatch_handle = Some(dispatch_handle);
+        failures
     }
 
     pub fn restart_with_hotkeys(

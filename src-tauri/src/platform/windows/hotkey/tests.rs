@@ -112,6 +112,69 @@ fn hotkey_ids_route_to_their_action() {
     assert_eq!(action_for_hotkey_id(-3), HotkeyAction::ToggleMain);
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn planned_registration_keeps_other_chords_when_one_is_refused() {
+    use super::message_loop::register_planned_hotkeys;
+
+    let registrations = [
+        (FIRST_HOTKEY_ID, 0x0007, 0x7B),
+        (FLOAT_HOTKEY_ID_BASE, 0x0007, 0x7A),
+    ];
+    let (registered, failures) =
+        register_planned_hotkeys(42, &registrations, |_hwnd, id, _modifiers, _vk| {
+            if id == FIRST_HOTKEY_ID {
+                Err("RegisterHotKey failed for id=1".into())
+            } else {
+                Ok(())
+            }
+        });
+
+    assert_eq!(registered, vec![FLOAT_HOTKEY_ID_BASE]);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].action, "toggleWindow");
+    assert_eq!(failures[0].error, "RegisterHotKey failed for id=1");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn message_loop_reports_a_refused_chord_and_keeps_the_rest_running() {
+    use std::sync::mpsc;
+
+    use super::message_loop::spawn_hotkey_thread_with_registrations;
+    use super::stop_hotkey_thread;
+    use crate::platform::windows::{register_global_hotkey, unregister_global_hotkey};
+
+    const OCCUPIED_ID: i32 = 9001;
+    const MODIFIERS: u32 = 0x0007; // Ctrl+Alt+Shift
+    const OCCUPIED_VK: u32 = 0x87; // F24
+    const FREE_VK: u32 = 0x86; // F23
+    // Hold the chord in this process (hwnd = 0) so the loop's registration
+    // for toggleWindow is refused exactly as when another app owns it.
+    if register_global_hotkey(0, OCCUPIED_ID, MODIFIERS, OCCUPIED_VK).is_err() {
+        // A machine-wide chord is unavailable; the injected test above covers
+        // the refusal path without depending on OS state.
+        return;
+    }
+    let (tx, _rx) = mpsc::channel();
+    let (handle, failures) = spawn_hotkey_thread_with_registrations(
+        vec![
+            (FIRST_HOTKEY_ID, MODIFIERS, OCCUPIED_VK),
+            (FLOAT_HOTKEY_ID_BASE, MODIFIERS, FREE_VK),
+        ],
+        Vec::new(),
+        tx,
+        Arc::new(QuickPasteTarget::default()),
+    );
+    stop_hotkey_thread();
+    let _ = handle.join();
+    let _ = unregister_global_hotkey(0, OCCUPIED_ID);
+
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].action, "toggleWindow");
+    assert!(failures[0].error.contains("RegisterHotKey failed"));
+}
+
 #[test]
 fn tracker_fires_on_a_clean_double_tap() {
     let mut tracker = DoubleModifierTracker::new([Modifier::Shift]);

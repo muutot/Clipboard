@@ -46,6 +46,16 @@ impl KeyboardManager {
         Ok(())
     }
 
+    /// Restores a complete, previously valid configuration (for example after
+    /// the OS refused a freshly saved global chord). Validation and persistence
+    /// happen before the in-memory config and matcher change, so a failed
+    /// restore leaves the active bindings untouched.
+    pub fn restore_config(&mut self, config: KeyboardConfig) -> Result<(), StorageError> {
+        self.store.replace_config(config)?;
+        self.matcher = ShortcutMatcher::from_config(self.store.config())?;
+        Ok(())
+    }
+
     pub fn match_chord(
         &self,
         modifiers: impl IntoIterator<Item = Modifier>,
@@ -233,6 +243,48 @@ mod tests {
     #[test]
     fn failed_binding_reset_keeps_config_matcher_and_later_saves_consistent() {
         verify_failed_mutation(KeyboardManager::reset_to_defaults);
+    }
+
+    #[test]
+    fn restore_config_persists_and_replaces_the_active_matcher() {
+        let project = temporary_directory();
+        let mut manager = KeyboardManager::load(&project).unwrap();
+        let original = manager.config();
+        manager
+            .set_action_shortcuts("toggleWindow".into(), vec!["Alt+Space".into()])
+            .unwrap();
+
+        manager.restore_config(original.clone()).unwrap();
+
+        assert_eq!(manager.config(), original);
+        assert_eq!(manager.match_chord([Modifier::Alt], "C"), &["toggleWindow"]);
+        assert!(manager.match_chord([Modifier::Alt], "Space").is_empty());
+        let reopened = KeyboardManager::load(&project).unwrap();
+        assert_eq!(reopened.config(), original);
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn restore_config_rejects_invalid_config_without_changing_state() {
+        let project = temporary_directory();
+        let mut manager = KeyboardManager::load(&project).unwrap();
+        let before = manager.config();
+        let mut invalid = before.clone();
+        invalid
+            .shortcuts
+            .insert("toggleFloatPanel".into(), vec!["Alt+C".into()]);
+
+        let result = manager.restore_config(invalid);
+
+        assert!(result.is_err());
+        assert_eq!(manager.config(), before);
+        assert_eq!(manager.match_chord([Modifier::Alt], "C"), &["toggleWindow"]);
+        assert_eq!(
+            manager.match_chord([Modifier::Alt], "V"),
+            &["toggleFloatPanel"]
+        );
+        assert_eq!(KeyboardManager::load(&project).unwrap().config(), before);
+        fs::remove_dir_all(project).unwrap();
     }
 
     fn temporary_directory() -> std::path::PathBuf {

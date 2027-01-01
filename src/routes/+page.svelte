@@ -24,6 +24,7 @@
   import { createSearchAutoClear } from "#lib/utils/search/search-auto-clear.ts";
   import Toast from "#lib/components/common/Toast.svelte";
   import CaptureNotice from "#lib/components/common/CaptureNotice.svelte";
+  import HotkeyNotice from "#lib/components/common/HotkeyNotice.svelte";
   import { demoClipboardItems } from "#lib/data/demo-items.ts";
   import {
     persistDelete,
@@ -54,7 +55,20 @@
   import { showToast } from "#lib/services/toast.ts";
   import { confirmDialog } from "#lib/services/ui/confirm.svelte.ts";
   import { onContextMenuOpenChanged } from "#lib/services/context-menu.ts";
-  import { getKeyboardConfig, type KeyboardConfig } from "#lib/services/keyboard.ts";
+  import {
+    dismissHotkeyRegistrationFailures,
+    getHotkeyRegistrationFailures,
+    getKeyboardConfig,
+    type KeyboardConfig,
+  } from "#lib/services/keyboard.ts";
+  import {
+    HOTKEY_REGISTRATION_CLEARED_EVENT,
+    HOTKEY_REGISTRATION_FAILED_EVENT,
+    hotkeyNoticeSettingsSection,
+    parseHotkeyRegistrationFailure,
+    upsertHotkeyRegistrationFailure,
+    type HotkeyRegistrationFailure,
+  } from "#lib/services/hotkey-notice.ts";
   import { defaultShortcutsFor } from "#lib/keyboard-defaults.ts";
   import type { ClipboardFilter, ClipboardItem } from "#lib/types/clipboard.ts";
   import type { IconName, TextEditResult } from "#lib/types/clipboard.ts";
@@ -303,6 +317,8 @@
   let runtimeLabel = $state(_t("app.browserPreview"));
   let statusMessage = $state(_t("app.activateHint"));
   let captureNotice = $state<CaptureNoticePayload | null>(null);
+  let hotkeyFailures = $state<HotkeyRegistrationFailure[]>([]);
+  let hotkeyFailuresRevision = 0;
   let privacyPause = $state<PrivacyPauseState>({
     paused: false,
     pauseUntilMs: null,
@@ -1023,6 +1039,32 @@
       if (payload) captureNotice = payload;
     });
 
+    const unlistenHotkeyFailure = listen<unknown>(HOTKEY_REGISTRATION_FAILED_EVENT, (event) => {
+      const failure = parseHotkeyRegistrationFailure(event.payload);
+      if (!failure) return;
+      hotkeyFailuresRevision += 1;
+      hotkeyFailures = upsertHotkeyRegistrationFailure(hotkeyFailures, failure);
+    });
+
+    const unlistenHotkeyCleared = listen(HOTKEY_REGISTRATION_CLEARED_EVENT, () => {
+      hotkeyFailuresRevision += 1;
+      hotkeyFailures = [];
+    });
+
+    // Startup registration failures are emitted before this WebView attaches;
+    // the backend keeps the unresolved set so this read still shows the
+    // notice. Subscribe first so an event received during the read wins.
+    void unlistenHotkeyFailure
+      .then(() => {
+        if (disposed) return;
+        const revision = hotkeyFailuresRevision;
+        return getHotkeyRegistrationFailures().then((failures) => {
+          if (disposed || revision !== hotkeyFailuresRevision || failures.length === 0) return;
+          hotkeyFailures = failures;
+        });
+      })
+      .catch((error) => console.error("Unable to load hotkey registration failures", error));
+
     const unlistenPrivacyPause = listen<unknown>(PRIVACY_PAUSE_CHANGED_EVENT, (event) => {
       const state = parsePrivacyPauseState(event.payload);
       if (!state) return;
@@ -1224,6 +1266,8 @@
       void unlistenItemsChanged.then((fn) => fn()).catch(() => {});
       void unlistenSearchIndex.then((fn) => fn()).catch(() => {});
       void unlistenCaptureNotice.then((fn) => fn()).catch(() => {});
+      void unlistenHotkeyFailure.then((fn) => fn()).catch(() => {});
+      void unlistenHotkeyCleared.then((fn) => fn()).catch(() => {});
       void unlistenPrivacyPause.then((fn) => fn()).catch(() => {});
       void unlistenTrayOpenSettings.then((fn) => fn()).catch(() => {});
       void unlistenOpenDetail.then((fn) => fn()).catch(() => {});
@@ -1433,6 +1477,20 @@
   function openCaptureNoticeSettings() {
     if (!captureNotice) return;
     void openSettingsWindow(captureNoticeSettingsSection(captureNotice.reason));
+  }
+
+  function openHotkeyNoticeSettings() {
+    const failure = hotkeyFailures[0];
+    if (!failure) return;
+    void openSettingsWindow(hotkeyNoticeSettingsSection(failure.action));
+  }
+
+  function dismissHotkeyNotice() {
+    hotkeyFailuresRevision += 1;
+    hotkeyFailures = [];
+    void dismissHotkeyRegistrationFailures().catch((error) =>
+      console.warn("Unable to dismiss hotkey registration notice", error),
+    );
   }
 
   function openRecordingSettings() {
@@ -2514,6 +2572,7 @@
   class="app-shell"
   class:split-detail={detailDisplayMode === "split" && detailItem != null}
   class:has-capture-notice={captureNotice != null}
+  class:has-hotkey-notice={hotkeyFailures.length > 0}
   bind:this={appShellEl}
 >
   <SearchHeader
@@ -2570,13 +2629,24 @@
     onrecordingstatus={openRecordingSettings}
   />
 
-  {#if captureNotice}
-    <CaptureNotice
-      reason={captureNotice.reason}
-      sensitiveKind={captureNotice.sensitiveKind}
-      onsettings={openCaptureNoticeSettings}
-      onclose={() => (captureNotice = null)}
-    />
+  {#if captureNotice || hotkeyFailures.length > 0}
+    <div class="notice-stack">
+      {#if captureNotice}
+        <CaptureNotice
+          reason={captureNotice.reason}
+          sensitiveKind={captureNotice.sensitiveKind}
+          onsettings={openCaptureNoticeSettings}
+          onclose={() => (captureNotice = null)}
+        />
+      {/if}
+      {#if hotkeyFailures.length > 0}
+        <HotkeyNotice
+          failures={hotkeyFailures}
+          onsettings={openHotkeyNoticeSettings}
+          onclose={dismissHotkeyNotice}
+        />
+      {/if}
+    </div>
   {/if}
 
   <div
@@ -2774,8 +2844,15 @@
     background: color-mix(in srgb, var(--bg-app) var(--window-opacity-shell, 98.5%), transparent);
   }
 
-  .app-shell.has-capture-notice {
+  .app-shell.has-capture-notice,
+  .app-shell.has-hotkey-notice {
     grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  }
+
+  .notice-stack {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
 
   .main-content {
