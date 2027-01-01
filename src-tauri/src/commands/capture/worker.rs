@@ -10,7 +10,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::commands::signal::{stop_signal_requested, wait_for_stop};
 
 use super::capture_text::{prepare_capture_text, text_capture_metadata};
-use super::files::{captured_file_metadata, store_captured_file_references};
+use super::files::{
+    captured_file_metadata, image_file_preview_source, store_captured_file_references,
+};
 use super::helpers::{
     apply_capture_auto_tags, foreground_app_name, normalize_platform_image_to_png,
     should_skip_self_triggered_hash, should_skip_self_triggered_text,
@@ -447,6 +449,7 @@ pub(crate) fn run_capture_loop(
                             capture_state.max_file_copy_size_bytes(),
                         );
                         let stored_file = &stored_files[0];
+                        let preview_source = image_file_preview_source(&stored_files);
 
                         let item = ClipboardItem {
                             id: format!("file_{}", file_hash),
@@ -456,7 +459,9 @@ pub(crate) fn run_capture_loop(
                             html_content: None,
                             rtf_content: None,
                             resource_path: Some(stored_file.storage_path.clone()),
-                            preview_path: None,
+                            preview_path: preview_source
+                                .as_ref()
+                                .map(|_| stored_file.storage_path.clone()),
                             content_hash: file_hash,
                             source_app: source_app.clone(),
                             icon_path: icon_path.clone(),
@@ -474,6 +479,9 @@ pub(crate) fn run_capture_loop(
                             Ok(saved) => {
                                 consecutive_errors = 0;
                                 capture_notices.reset();
+                                if let Some(preview_source) = preview_source {
+                                    thumbnail_queue.enqueue(saved.id.clone(), preview_source);
+                                }
                                 finish_saved_capture(
                                     &database,
                                     &capture_state,
@@ -520,6 +528,7 @@ pub(crate) fn run_capture_loop(
                             .map(|file| file.storage_path.clone())
                             .collect::<Vec<_>>();
                         let paths_json = serde_json::to_string(&stored_paths).unwrap_or_default();
+                        let preview_source = image_file_preview_source(&stored_files);
 
                         let item = ClipboardItem {
                             id: format!("files_{}", group_hash),
@@ -529,7 +538,9 @@ pub(crate) fn run_capture_loop(
                             html_content: None,
                             rtf_content: None,
                             resource_path: Some(stored_files[0].storage_path.clone()),
-                            preview_path: None,
+                            preview_path: preview_source
+                                .as_ref()
+                                .map(|_| stored_files[0].storage_path.clone()),
                             content_hash: group_hash,
                             source_app: source_app.clone(),
                             icon_path: icon_path.clone(),
@@ -547,6 +558,9 @@ pub(crate) fn run_capture_loop(
                             Ok(saved) => {
                                 consecutive_errors = 0;
                                 capture_notices.reset();
+                                if let Some(preview_source) = preview_source {
+                                    thumbnail_queue.enqueue(saved.id.clone(), preview_source);
+                                }
                                 finish_saved_capture(
                                     &database,
                                     &capture_state,

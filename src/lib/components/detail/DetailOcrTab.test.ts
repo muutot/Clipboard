@@ -242,3 +242,36 @@ it("shows an unknown failed reason verbatim and refreshes after engine changes",
     ),
   );
 });
+
+it("offers on-demand OCR for supported image file entries", async () => {
+  bridge.desktop = true;
+  bridge.invoke.mockImplementation(async (command) => {
+    if (command === "get_ocr_status") return { usableEngine: true };
+    if (command === "regenerate_clipboard_item_ocr") return true;
+    return null;
+  });
+  await remount({
+    ...noOcrItem,
+    id: "photo-file",
+    kind: "file",
+    title: "photo.png",
+    fileName: "photo.png",
+    mimeType: "image/png",
+    resourcePath: "/files/photo.png",
+    fileMeta: [{ name: "photo.png", size: 10, sizeBytes: 10, mimeType: "image/png" }],
+  });
+  await settle();
+  const regenerate = [...target.querySelectorAll<HTMLButtonElement>("button")].find(
+    (button) => button.textContent?.trim() === t("detail.regenerate"),
+  );
+  expect(regenerate).toBeDefined();
+  regenerate!.click();
+  await settle();
+  expect(bridge.invoke).toHaveBeenCalledWith("regenerate_clipboard_item_ocr", {
+    id: "photo-file",
+  });
+  expect(update).toHaveBeenCalledWith(
+    "photo-file",
+    expect.objectContaining({ ocrStatus: "pending" }),
+  );
+});

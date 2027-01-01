@@ -292,6 +292,20 @@ describe("DetailPanel OCR tab applicability", () => {
     const target = mountPanel(item({ kind: "image" }));
     expect(tabLabels(target)).toContain(t("detail.ocr"));
   });
+
+  it("shows the OCR tab for supported image file records", () => {
+    const target = mountPanel(
+      item({
+        kind: "file",
+        title: "photo.png",
+        fileName: "photo.png",
+        mimeType: "image/png",
+        resourcePath: "/files/photo.png",
+        fileMeta: [{ name: "photo.png", size: 1, sizeBytes: 1, mimeType: "image/png" }],
+      }),
+    );
+    expect(tabLabels(target)).toContain(t("detail.ocr"));
+  });
 });
 
 describe("DetailPanel tab switching", () => {

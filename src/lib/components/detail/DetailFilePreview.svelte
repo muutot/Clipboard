@@ -5,13 +5,21 @@
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { formatBytes, assetUrl } from "#lib/utils/content/format.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
-  import { FILE_PREVIEW_LIMIT, loadFilePreview } from "#lib/utils/content/file-preview.ts";
+  import {
+    FILE_PREVIEW_LIMIT,
+    imageFilePreviewSrc,
+    isImageFilePreview,
+    loadFilePreview,
+  } from "#lib/utils/content/file-preview.ts";
 
   interface Props {
     item: ClipboardItem;
+    onimagefullscreen?: (id: string) => void;
   }
 
-  let { item }: Props = $props();
+  let { item, onimagefullscreen }: Props = $props();
+  const imageFileSrc = $derived(imageFilePreviewSrc(item));
+  const imageFileUrl = $derived(imageFileSrc ? assetUrl(imageFileSrc) : undefined);
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -115,6 +123,7 @@
       !target ||
       target.kind !== "file" ||
       (target.fileMeta?.length ?? 0) !== 1 ||
+      isImageFilePreview(target) ||
       !isTextFile(target)
     ) {
       filePreviewState = target?.kind === "file" ? "unavailable" : "idle";
@@ -144,7 +153,30 @@
 </script>
 
 <div class="file-full-preview">
-  {#if item.fileMeta && item.fileMeta.length > 1}
+  {#if imageFileSrc}
+    <div class="file-image-preview">
+      {#if imageFileUrl}
+        <img src={imageFileUrl} alt={item.fileName ?? item.title} />
+        <button
+          type="button"
+          class="image-fullscreen-btn"
+          onclick={(e) => {
+            e.stopPropagation();
+            onimagefullscreen?.(item.id);
+          }}
+          aria-label={_t("detail.fullscreenPreview")}
+        >
+          <AppIcon name="maximize" size={16} strokeWidth={2} />
+        </button>
+      {:else}
+        <AppIcon name="image" size={48} strokeWidth={1.5} />
+      {/if}
+    </div>
+    <strong>{item.fileName ?? item.title}</strong>
+    {#if item.sizeBytes}
+      <span class="file-tree-size">{formatBytes(item.sizeBytes)}</span>
+    {/if}
+  {:else if item.fileMeta && item.fileMeta.length > 1}
     <div class="file-tree">
       {#each item.fileMeta as file, i}
         <div class="file-tree-item">
@@ -207,6 +239,52 @@
   .file-full-preview span {
     color: var(--text-muted);
     font-size: var(--font-size-secondary);
+  }
+
+  .file-image-preview {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+  }
+
+  .file-image-preview img {
+    display: block;
+    max-width: 100%;
+    max-height: 400px;
+    object-fit: contain;
+    border-radius: 6px;
+  }
+
+  .file-full-preview:hover .image-fullscreen-btn {
+    opacity: 1;
+  }
+
+  .image-fullscreen-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--card-bg) 85%, transparent);
+    backdrop-filter: blur(4px);
+    cursor: pointer;
+    opacity: 0;
+    transition:
+      opacity 150ms ease,
+      background 150ms ease;
+  }
+
+  .image-fullscreen-btn:hover {
+    background: var(--card-bg);
   }
 
   .file-preview-state {

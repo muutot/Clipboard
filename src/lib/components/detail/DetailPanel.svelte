@@ -31,6 +31,7 @@
   import { isTauriRuntime } from "#lib/services/runtime.ts";
   import { parseCodeLanguage } from "#lib/services/clipboard/mapping.ts";
   import { getDisplayTitle } from "#lib/utils/content/display-text.ts";
+  import { isImageFilePreview } from "#lib/utils/content/file-preview.ts";
   import FindBar from "#lib/components/detail/FindBar.svelte";
   import {
     setCurrentMatch,
@@ -361,14 +362,16 @@
   // poll — an IPC-speed busy poll. A `$derived` only invalidates downstream
   // when the value itself changes.
   const polledItemId = $derived(item?.id ?? null);
-  const polledItemKind = $derived(item?.kind ?? null);
+  const polledSupportsOcr = $derived(
+    item ? item.kind === "image" || isImageFilePreview(item) : false,
+  );
   const polledOcrStatus = $derived(item?.ocrStatus);
 
   $effect(() => {
     const itemId = polledItemId;
-    const itemKind = polledItemKind;
+    const supportsOcr = polledSupportsOcr;
     const status = polledOcrStatus;
-    if (itemKind !== "image" || !itemId || !isTauriRuntime()) return;
+    if (!supportsOcr || !itemId || !isTauriRuntime()) return;
     if (status === "completed" || status === "failed" || status === "none") return;
 
     let disposed = false;
@@ -648,7 +651,7 @@
       >
         {_t("detail.tags")}
       </button>
-      {#if item.kind === "image"}
+      {#if item.kind === "image" || isImageFilePreview(item)}
         <button
           class:active={activeTab === "ocr"}
           type="button"
@@ -772,7 +775,7 @@
           {#if item.kind === "image"}
             <DetailImagePreview {item} {onimagefullscreen} query={searchQuery} />
           {:else if item.kind === "file"}
-            <DetailFilePreview {item} />
+            <DetailFilePreview {item} {onimagefullscreen} />
           {:else if isCode && !isMarkdown}
             {#if editing}
               <CodeEditor
@@ -845,7 +848,7 @@
         <DetailDetailsTab {item} kindLabel={getKindLabel(item.kind)} />
       {:else if activeTab === "tags"}
         <DetailTagsTab {item} {tagColors} {onsavetags} />
-      {:else if activeTab === "ocr" && item.kind === "image"}
+      {:else if activeTab === "ocr" && (item.kind === "image" || isImageFilePreview(item))}
         <DetailOcrTab {item} {onocrupdate} query={searchQuery} />
       {/if}
     </div>

@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { SEARCH_MATCH_HEIGHT, estimateCardHeight, type CardEstimateInputs } from "./card-height";
+import {
+  IMAGE_FILE_TITLE_HEIGHT,
+  SEARCH_MATCH_HEIGHT,
+  estimateCardHeight,
+  type CardEstimateInputs,
+} from "./card-height";
 import { itemHeight } from "./virtual-scroll";
 
 const baseInputs: CardEstimateInputs = {
@@ -22,6 +27,36 @@ describe("estimateCardHeight", () => {
     // formula: imageHeight + top + bottom +4 + (meta?14:0) +10 + gap
     expect(estimateCardHeight(item, inputs, false)).toBe(120 + 6 + 6 + 4 + 14 + 10 + 5);
     expect(estimateCardHeight(item, inputs, true)).toBe(120 + 6 + 6 + 4 + 0 + 10 + 5);
+  });
+
+  it("uses the image formula plus the filename row for image file entries", () => {
+    const inputs: CardEstimateInputs = { ...baseInputs, imageHeight: 120 };
+    const imageFile = {
+      kind: "file",
+      title: "photo.png",
+      textContent: null,
+      mimeType: "image/png",
+      resourcePath: "/managed/photo.png",
+    };
+    expect(estimateCardHeight(imageFile, inputs, false)).toBe(
+      120 + 6 + 6 + 4 + 14 + 10 + IMAGE_FILE_TITLE_HEIGHT + 5,
+    );
+    expect(estimateCardHeight(imageFile, inputs, true)).toBe(
+      120 + 6 + 6 + 4 + 0 + 10 + IMAGE_FILE_TITLE_HEIGHT + 5,
+    );
+    // Unsupported image formats keep the generic file card height.
+    expect(estimateCardHeight({ ...imageFile, mimeType: "image/tiff" }, inputs, false)).toBe(
+      itemHeight({
+        kind: "file",
+        imageHeight: inputs.imageHeight,
+        textHeight: inputs.textHeight,
+        tallTextHeight: inputs.tallTextHeight,
+        cardGap: inputs.cardGap,
+        cardPaddingTop: inputs.cardPaddingTop,
+        cardPaddingBottom: inputs.cardPaddingBottom,
+        showPreview: inputs.showSecondaryText,
+      }),
+    );
   });
 
   it("delegates non-text/link kinds to itemHeight", () => {

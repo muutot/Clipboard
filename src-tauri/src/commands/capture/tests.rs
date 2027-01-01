@@ -1,3 +1,4 @@
+use super::files::image_file_preview_source;
 use super::{
     CapturedFileReference, captured_file_metadata, foreground_app_name,
     normalize_platform_image_to_png, read_managed_image, register_image_self_trigger,
@@ -333,6 +334,60 @@ fn store_captured_file_references_copies_small_files_into_storage() {
     assert_eq!(degraded[0].original_name, "gone.txt");
     assert_eq!(degraded[0].size_bytes, 0);
     assert!(degraded[0].content_hash.is_none());
+
+    fs::remove_dir_all(&source_dir).unwrap();
+    fs::remove_dir_all(&storage_dir).unwrap();
+}
+
+#[test]
+fn image_file_preview_source_only_targets_supported_raster_files() {
+    let source_dir = temp_dir("image-file-src");
+    let storage_dir = temp_dir("image-file-store");
+    let png_path = source_dir.join("photo.png");
+    image::RgbImage::new(8, 6).save(&png_path).unwrap();
+    let text_path = source_dir.join("notes.txt");
+    fs::write(&text_path, b"hello").unwrap();
+    // An extensionless file whose bytes are still a PNG is detected by header.
+    let sniffed_path = source_dir.join("snapshot");
+    fs::copy(&png_path, &sniffed_path).unwrap();
+
+    let stored = store_captured_file_references(
+        &[
+            png_path.to_string_lossy().into_owned(),
+            text_path.to_string_lossy().into_owned(),
+            sniffed_path.to_string_lossy().into_owned(),
+        ],
+        &storage_dir,
+        1024 * 1024,
+    );
+    assert_eq!(stored[0].mime_type, "image/png");
+    assert_eq!(stored[2].mime_type, "image/png");
+    assert_eq!(
+        image_file_preview_source(std::slice::from_ref(&stored[0])),
+        Some(PathBuf::from(&stored[0].storage_path))
+    );
+    assert_eq!(
+        image_file_preview_source(std::slice::from_ref(&stored[1])),
+        None
+    );
+    assert_eq!(
+        image_file_preview_source(std::slice::from_ref(&stored[2])),
+        Some(PathBuf::from(&stored[2].storage_path))
+    );
+    // Multi-file batches preview only their primary (first) file.
+    assert_eq!(
+        image_file_preview_source(&[stored[0].clone(), stored[1].clone()]),
+        Some(PathBuf::from(&stored[0].storage_path))
+    );
+    assert_eq!(
+        image_file_preview_source(&[stored[1].clone(), stored[0].clone()]),
+        None
+    );
+    assert_eq!(image_file_preview_source(&[]), None);
+    // Unsupported image formats do not queue a thumbnail job.
+    let mut tiff = stored[0].clone();
+    tiff.mime_type = "image/tiff".to_owned();
+    assert_eq!(image_file_preview_source(&[tiff]), None);
 
     fs::remove_dir_all(&source_dir).unwrap();
     fs::remove_dir_all(&storage_dir).unwrap();

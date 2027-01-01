@@ -5,6 +5,7 @@
   import { ocrBlockMatches, selectedOcrText } from "#lib/utils/content/ocr-blocks.ts";
   import { ocrFailureKey, ocrFailureReason } from "#lib/utils/content/ocr-failure.ts";
   import { assetUrl } from "#lib/utils/content/format.ts";
+  import { isImageFilePreview } from "#lib/utils/content/file-preview.ts";
   import { showToast } from "#lib/services/toast.ts";
   import type { ClipboardItem, OcrItemRecord, OcrTextBlock } from "#lib/types/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
@@ -35,8 +36,9 @@
   let ocrUsable = $state<boolean | null>(null);
   let openingOcrSettings = $state(false);
   let selected = $state<Set<number>>(new Set());
+  const supportsOcr = $derived(item.kind === "image" || isImageFilePreview(item));
   const showOcrToolbar = $derived(
-    item.kind === "image" &&
+    supportsOcr &&
       ((item.ocrStatus === "completed" && Boolean(item.ocrText)) ||
         (item.ocrStatus !== "failed" && ocrUsable !== false)),
   );
@@ -89,7 +91,7 @@
 
   $effect(() => {
     const targetId = item.id;
-    if (item.kind !== "image") {
+    if (!supportsOcr) {
       ocrUsable = null;
       return;
     }
@@ -142,7 +144,7 @@
   }
 
   async function regenerateOcr() {
-    if (item.kind !== "image" || regeneratingOcr) return;
+    if (!supportsOcr || regeneratingOcr) return;
 
     const targetId = item.id;
     regeneratingOcr = true;
@@ -233,7 +235,7 @@
       </div>
     </div>
   {/if}
-  {#if item.kind === "image" && ocrFeedback}
+  {#if supportsOcr && ocrFeedback}
     <div class="ocr-feedback">{ocrFeedback}</div>
   {/if}
   {#if item.ocrStatus === "completed" && item.ocrText}

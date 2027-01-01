@@ -19,5 +19,7 @@ pub use resource_metadata::{
     mime_type_from_bytes, modified_at_ms,
 };
 pub use self_trigger::{DedupResult, SelfTriggerGuard};
-pub use thumbnail::{ThumbnailGenerator, ThumbnailInfo, ThumbnailQueue, ThumbnailWorker};
+pub use thumbnail::{
+    ThumbnailGenerator, ThumbnailInfo, ThumbnailQueue, ThumbnailWorker, supports_thumbnail_mime,
+};
 pub use transform::{TextTransform, TransformOperation, clean_paste};

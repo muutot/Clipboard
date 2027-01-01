@@ -750,3 +750,30 @@ describe("float search and keyboard navigation", () => {
     expect(page.target.querySelector(".float-preview")).toBeNull();
   });
 });
+
+describe("float image file previews", () => {
+  it("renders thumbnails and the Space preview for image file entries", async () => {
+    const fileItem: ClipboardItem = {
+      ...item("file-img"),
+      kind: "file",
+      title: "photo.png",
+      preview: "photo.png",
+      mimeType: "image/png",
+      previewPath: "config/previews/file-thumb.jpg",
+      resourcePath: "config/files/photo.png",
+      fileMeta: [{ name: "photo.png", size: 10, sizeBytes: 10, mimeType: "image/png" }],
+    };
+    bridge.load.mockResolvedValue([fileItem, item("txt")]);
+    const page = await render();
+    const thumb = page.rows()[0].querySelector<HTMLImageElement>("img.float-row-thumb");
+    expect(thumb?.getAttribute("src")).toBe("asset://config/previews/file-thumb.jpg");
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    flushSync();
+    const preview = page.target.querySelector<HTMLElement>(".float-preview")!;
+    expect(
+      preview.querySelector<HTMLImageElement>(".float-preview-image")?.getAttribute("src"),
+    ).toBe("asset://config/previews/file-thumb.jpg");
+    expect(preview.querySelector(".float-preview-text")).toBeNull();
+  });
+});

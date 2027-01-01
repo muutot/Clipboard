@@ -25,6 +25,8 @@
   import { getDisplayRemainingLines, getDisplayTitle } from "#lib/utils/content/display-text.ts";
   import { splitHighlightSegments } from "#lib/utils/search/highlight-terms.ts";
   import { trimTrailingBlankLines } from "#lib/utils/layout/virtual-scroll.ts";
+  import { IMAGE_FILE_TITLE_HEIGHT } from "#lib/utils/layout/card-height.ts";
+  import { imageFilePreviewSrc, isImageFilePreview } from "#lib/utils/content/file-preview.ts";
   import { assetUrl as baseAssetUrl } from "#lib/utils/content/format.ts";
   import { convertFileSrc, invoke } from "@tauri-apps/api/core";
   import { iconsDir } from "#lib/services/paths.ts";
@@ -308,6 +310,8 @@
   const secondaryPreviewText = $derived(
     trimTrailingBlankLines(item.textContent) || trimTrailingBlankLines(item.preview),
   );
+  const fileImageSrc = $derived(imageFilePreviewSrc(item));
+  const fileImageUrl = $derived(fileImageSrc ? assetUrl(fileImageSrc) : undefined);
   const canEdit = $derived(
     (item.kind === "text" ||
       item.kind === "link" ||
@@ -524,7 +528,7 @@
       ...(item.kind === "image" || item.kind === "file"
         ? [{ id: "copyPath", label: _t("card.copyPath"), icon: "link" as IconName }]
         : []),
-      ...(item.kind === "image"
+      ...(item.kind === "image" || isImageFilePreview(item)
         ? [{ id: "copyOcrText", label: _t("card.copyOcrText"), icon: "scan" as IconName }]
         : []),
       ...(item.kind === "text" || item.kind === "link"
@@ -740,7 +744,15 @@
   style:--cbr={`${cardBorderRadius}px`}
   style:--max-text-lines={`${showSecondaryText ? maxTextLines : 1}`}
   style:--image-preview-height={cardHeight
-    ? `${Math.max(24, cardHeight - cardPaddingTop - cardPaddingBottom - 4 - (hideMetaRow ? 0 : 24))}px`
+    ? `${Math.max(
+        24,
+        cardHeight -
+          cardPaddingTop -
+          cardPaddingBottom -
+          4 -
+          (hideMetaRow ? 0 : 24) -
+          (fileImageSrc ? IMAGE_FILE_TITLE_HEIGHT : 0),
+      )}px`
     : undefined}
   style:height={editing ? "auto" : cardHeight ? `${cardHeight}px` : undefined}
   tabindex="-1"
@@ -801,7 +813,24 @@
           </div>
         {/if}
       {:else if item.kind === "file"}
-        <div class="file-title">
+        {#if fileImageSrc}
+          <div class="image-preview file-image-preview">
+            {#if fileImageUrl}
+              <img src={fileImageUrl} alt={item.fileName ?? item.title} />
+              <button
+                type="button"
+                class="image-fullscreen-btn"
+                onclick={handleImageFullscreenClick}
+                aria-label={_t("general.imageFullscreenButton")}
+              >
+                <AppIcon name="maximize" size={14} strokeWidth={2} />
+              </button>
+            {:else}
+              <AppIcon name="image" size={28} strokeWidth={1.5} />
+            {/if}
+          </div>
+        {/if}
+        <div class="file-title" class:file-image-title={!!fileImageSrc}>
           <span class="file-icon"><AppIcon name="file" size={15} /></span>
           {#if item.fileMeta && item.fileMeta.length > 1}
             <span>
@@ -1141,6 +1170,12 @@
     font-size: var(--font-size-cardTitle, 13px);
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  .file-image-title {
+    height: 18px;
+    margin-top: 4px;
+    line-height: 18px;
   }
 
   .file-name {

@@ -23,6 +23,38 @@ const OCR_COLUMNS: &str = "
     error_message
 ";
 
+/// Manual OCR regeneration accepts clipboard images and supported raster image
+/// file entries. Automatic enqueue paths (`enqueue_ocr`,
+/// `enqueue_missing_ocr`, `requeue_unavailable_engine_ocr`) stay image-kind
+/// only, so file entries run OCR only when the user explicitly requests it.
+const OCR_REGENERATE_ELIGIBLE_ITEM: &str = "(
+    kind = 'image'
+    OR (
+        kind = 'file'
+        AND (
+            LOWER(COALESCE(
+                CASE WHEN json_valid(metadata_json)
+                     THEN json_extract(metadata_json, '$.files[0].mimeType')
+                END,
+                ''
+            )) IN ('image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp')
+            OR LOWER(COALESCE(
+                CASE WHEN json_valid(metadata_json)
+                     THEN json_extract(metadata_json, '$.files[0].extension')
+                END,
+                ''
+            )) IN ('png', 'jpg', 'jpeg', 'jpe', 'gif', 'webp', 'bmp')
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.png'
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.jpg'
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.jpeg'
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.jpe'
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.gif'
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.webp'
+            OR LOWER(COALESCE(resource_path, '')) LIKE '%.bmp'
+        )
+    )
+)";
+
 impl OcrRepository for Database {
     fn enqueue_ocr(&self, item_id: &str) -> Result<bool, StorageError> {
         self.with_connection(|connection| {
@@ -233,14 +265,13 @@ impl OcrRepository for Database {
         self.with_connection(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let lookup_sql = format!(
+                "SELECT content_hash
+                 FROM clipboard_items
+                 WHERE id = ?1 AND resource_path IS NOT NULL AND {OCR_REGENERATE_ELIGIBLE_ITEM}"
+            );
             let image_hash = transaction
-                .query_row(
-                    "SELECT content_hash
-                     FROM clipboard_items
-                     WHERE id = ?1 AND kind = 'image' AND resource_path IS NOT NULL",
-                    [item_id],
-                    |row| row.get::<_, String>(0),
-                )
+                .query_row(&lookup_sql, [item_id], |row| row.get::<_, String>(0))
                 .optional()?;
 
             let Some(image_hash) = image_hash else {
@@ -277,7 +308,7 @@ impl OcrRepository for Database {
                  WHERE image_hash = ?1",
                 params![image_hash, now.saturating_add(1)],
             )?;
-            transaction.execute(
+            let insert_sql = format!(
                 "INSERT INTO ocr_results (
                     item_id,
                     status,
@@ -293,7 +324,7 @@ impl OcrRepository for Database {
                  )
                  SELECT id, 'pending', '', '', NULL, '', '[]', content_hash, ?2, NULL, NULL
                  FROM clipboard_items
-                 WHERE id = ?1 AND kind = 'image' AND resource_path IS NOT NULL
+                 WHERE id = ?1 AND resource_path IS NOT NULL AND {OCR_REGENERATE_ELIGIBLE_ITEM}
                  ON CONFLICT(item_id) DO UPDATE SET
                     status = 'pending',
                     engine = '',
@@ -304,9 +335,9 @@ impl OcrRepository for Database {
                     image_hash = excluded.image_hash,
                     created_at_ms = excluded.created_at_ms,
                     completed_at_ms = NULL,
-                    error_message = NULL",
-                params![item_id, now],
-            )?;
+                    error_message = NULL"
+            );
+            transaction.execute(&insert_sql, params![item_id, now])?;
             transaction.commit()?;
             Ok(true)
         })

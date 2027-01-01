@@ -45,8 +45,8 @@ async function settle() {
     flushSync();
   }
 }
-function render() {
-  const store = writable(item);
+function render(initial: ClipboardItem = item) {
+  const store = writable(initial);
   const state = fromStore(store);
   const target = document.createElement("div");
   document.body.append(target);
@@ -149,4 +149,23 @@ it("cancels a pending body read when the preview is aborted", async () => {
   controller.abort();
   await rejected;
   expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("renders an image preview for image file entries without fetching text", async () => {
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  const page = render({
+    ...item,
+    title: "photo.png",
+    mimeType: "image/png",
+    resourcePath: "/fixture/photo.png",
+    previewPath: "/previews/photo.jpg",
+    fileMeta: [{ name: "photo.png", size: 4, sizeBytes: 4, mimeType: "image/png" }],
+  });
+  await settle();
+  const image = page.target.querySelector<HTMLImageElement>(".file-image-preview img");
+  expect(image?.getAttribute("src")).toBe("/previews/photo.jpg");
+  expect(page.target.textContent).toContain("photo.png");
+  expect(page.target.querySelector(".image-fullscreen-btn")).not.toBeNull();
+  expect(fetcher).not.toHaveBeenCalled();
 });

@@ -23,6 +23,7 @@
   } from "#lib/services/clipboard.ts";
   import { getDisplayTitle } from "#lib/utils/content/display-text.ts";
   import { assetUrl } from "#lib/utils/content/format.ts";
+  import { imageFilePreviewSrc, isImageFilePreview } from "#lib/utils/content/file-preview.ts";
   import { splitHighlightSegments } from "#lib/utils/search/highlight-terms.ts";
   import { generalSettings } from "#lib/services/settings.ts";
   import { applyGeneralSettingsToDocument } from "#lib/services/settings-bootstrap.ts";
@@ -79,7 +80,9 @@
   const selectedIndex = $derived(Math.min(activeIndex, Math.max(0, items.length - 1)));
   const previewItem = $derived(previewOpen ? (items[selectedIndex] ?? null) : null);
   const previewImageUrl = $derived(
-    previewItem && previewItem.kind === "image" ? imageUrl(previewItem) : undefined,
+    previewItem && (previewItem.kind === "image" || isImageFilePreview(previewItem))
+      ? imageUrl(previewItem)
+      : undefined,
   );
   let loading = $state(true);
   let historyHasMore = $state(false);
@@ -423,6 +426,10 @@
   }
 
   function imageUrl(item: ClipboardItem): string | undefined {
+    if (item.kind === "file") {
+      const src = imageFilePreviewSrc(item);
+      return src ? assetUrl(src) : undefined;
+    }
     return assetUrl(item.previewPath || item.resourcePath);
   }
 
@@ -962,7 +969,8 @@
       </div>
     {:else}
       {#each items as item, index (item.id)}
-        {@const thumb = item.kind === "image" ? imageUrl(item) : undefined}
+        {@const thumb =
+          item.kind === "image" || isImageFilePreview(item) ? imageUrl(item) : undefined}
         <button
           type="button"
           class="float-row"
@@ -1051,7 +1059,7 @@
             ×
           </button>
         </header>
-        {#if previewItem.kind === "image"}
+        {#if previewItem.kind === "image" || isImageFilePreview(previewItem)}
           {#if previewImageUrl && !brokenImages.has(previewImageUrl)}
             <img
               class="float-preview-image"

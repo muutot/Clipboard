@@ -15,6 +15,23 @@ use serde::Serialize;
 
 use crate::storage::{Database, StorageError};
 
+/// Raster formats the local thumbnail generator can decode with the `image`
+/// crate. File captures use this to decide whether a record gets an initial
+/// preview and a thumbnail job; SVG, TIFF, ICO, HEIF and AVIF files stay on
+/// their generic file preview instead of queueing a job that cannot succeed.
+pub fn supports_thumbnail_mime(mime_type: &str) -> bool {
+    let mime = mime_type.split(';').next().unwrap_or_default().trim();
+    [
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+    ]
+    .iter()
+    .any(|supported| mime.eq_ignore_ascii_case(supported))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThumbnailInfo {
@@ -311,6 +328,36 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_support_matches_the_decodable_raster_formats() {
+        for supported in [
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+            "image/bmp",
+            "IMAGE/PNG",
+            "image/jpeg; charset=binary",
+        ] {
+            assert!(super::supports_thumbnail_mime(supported), "{supported}");
+        }
+        for unsupported in [
+            "image/svg+xml",
+            "image/tiff",
+            "image/x-icon",
+            "image/heif",
+            "image/avif",
+            "text/plain",
+            "application/pdf",
+            "",
+        ] {
+            assert!(
+                !super::supports_thumbnail_mime(unsupported),
+                "{unsupported}"
+            );
+        }
+    }
+
+    #[test]
     fn generator_caps_preview_width_and_writes_the_file() {
         let dir = temporary_dir("generator");
         let source = write_png(&dir, 800, 40);
@@ -340,6 +387,38 @@ mod tests {
             let stored = database.get_item("img").unwrap().unwrap();
             if stored.preview_path.as_deref() != Some(source.display().to_string().as_str()) {
                 assert!(stored.preview_path.unwrap().ends_with(".jpg"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "thumbnail was never generated");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        worker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_updates_the_preview_path_for_an_image_file_record() {
+        let dir = temporary_dir("file-worker");
+        let source = write_png(&dir, 120, 80);
+        let database = Arc::new(Database::open(dir.join("db.sqlite")).unwrap());
+        let mut item = image_item("file-image", &source);
+        item.kind = ClipboardKind::File;
+        item.title = "photo.png".to_owned();
+        database.save_item(&item).unwrap();
+
+        let mut worker =
+            ThumbnailWorker::start(dir.join("previews"), Arc::clone(&database)).unwrap();
+        worker
+            .queue()
+            .enqueue("file-image".to_owned(), source.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stored = database.get_item("file-image").unwrap().unwrap();
+            if stored.preview_path.as_deref() != Some(source.display().to_string().as_str()) {
+                assert!(stored.preview_path.unwrap().ends_with(".jpg"));
+                assert_eq!(stored.kind, ClipboardKind::File);
                 break;
             }
             assert!(Instant::now() < deadline, "thumbnail was never generated");

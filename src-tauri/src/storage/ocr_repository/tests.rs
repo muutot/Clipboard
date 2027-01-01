@@ -522,3 +522,56 @@ fn failed_transition_is_a_noop_for_pending_and_completed_tasks() {
         OcrStatus::Completed
     );
 }
+
+#[test]
+fn manual_regeneration_accepts_supported_image_files_but_not_other_files() {
+    let database = Database::open_in_memory().unwrap();
+    let mut photo = image_item("photo", "photo-hash");
+    photo.kind = ClipboardKind::File;
+    photo.title = "photo.png".to_owned();
+    photo.resource_path = Some("files/photo-hash.png".to_owned());
+    photo.preview_path = None;
+    photo.metadata_json = Some(
+        r#"{"schemaVersion":2,"files":[{"name":"photo.png","extension":"png","mimeType":"image/png","storagePath":"files/photo-hash.png"}]}"#
+            .to_owned(),
+    );
+    database.save_item(&photo).unwrap();
+    let mut document = image_item("document", "doc-hash");
+    document.kind = ClipboardKind::File;
+    document.title = "notes.txt".to_owned();
+    document.resource_path = Some("files/doc-hash.txt".to_owned());
+    document.preview_path = None;
+    document.metadata_json = Some(
+        r#"{"schemaVersion":2,"files":[{"name":"notes.txt","extension":"txt","mimeType":"text/plain","storagePath":"files/doc-hash.txt"}]}"#
+            .to_owned(),
+    );
+    database.save_item(&document).unwrap();
+
+    assert!(database.regenerate_ocr("photo").unwrap());
+    assert_eq!(
+        database.get_ocr_result("photo").unwrap().unwrap().status,
+        OcrStatus::Pending
+    );
+    assert_eq!(database.claim_next_ocr().unwrap().unwrap().item_id, "photo");
+    assert!(!database.regenerate_ocr("document").unwrap());
+    assert!(database.get_ocr_result("document").unwrap().is_none());
+}
+
+#[test]
+fn automatic_missing_ocr_enqueue_stays_image_only() {
+    let database = Database::open_in_memory().unwrap();
+    let mut photo = image_item("photo", "photo-hash");
+    photo.kind = ClipboardKind::File;
+    photo.title = "photo.png".to_owned();
+    photo.resource_path = Some("files/photo-hash.png".to_owned());
+    photo.preview_path = None;
+    photo.metadata_json = Some(
+        r#"{"schemaVersion":2,"files":[{"name":"photo.png","extension":"png","mimeType":"image/png","storagePath":"files/photo-hash.png"}]}"#
+            .to_owned(),
+    );
+    database.save_item(&photo).unwrap();
+
+    assert_eq!(database.enqueue_missing_ocr().unwrap(), 0);
+    assert!(!database.enqueue_ocr("photo").unwrap());
+    assert!(database.get_ocr_result("photo").unwrap().is_none());
+}

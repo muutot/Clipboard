@@ -11,6 +11,7 @@ import {
   trimTrailingBlankLines,
 } from "#lib/utils/layout/virtual-scroll.ts";
 import { getDisplayRemainingLines } from "#lib/utils/content/display-text.ts";
+import { isImageFilePreview } from "#lib/utils/content/file-preview.ts";
 
 export interface CardEstimateInputs {
   imageHeight: number;
@@ -32,10 +33,29 @@ interface EstimateCandidate {
   title: string;
   customTitle?: boolean;
   searchMatch?: unknown;
+  mimeType?: string | null;
+  fileName?: string | null;
+  previewPath?: string | null;
+  resourcePath?: string | null;
+  resourceMetadata?: {
+    extension?: string | null;
+    mimeType?: string | null;
+    storagePath?: string | null;
+  } | null;
+  fileMeta?:
+    | readonly {
+        name?: string | null;
+        extension?: string | null;
+        mimeType?: string | null;
+      }[]
+    | null;
 }
 
 /** One compact hit-excerpt row: `margin-top: 4px` plus a fixed 17px line box. */
 export const SEARCH_MATCH_HEIGHT = 21;
+
+/** Fixed filename row under an image-file thumbnail: 18px line + 4px gap. */
+export const IMAGE_FILE_TITLE_HEIGHT = 22;
 
 export function estimateCardHeight(
   item: EstimateCandidate,
@@ -57,7 +77,7 @@ export function estimateCardHeight(
 
   const searchMatchHeight = item.searchMatch ? SEARCH_MATCH_HEIGHT : 0;
 
-  if (item.kind === "image") {
+  if (item.kind === "image" || (item.kind === "file" && isImageFilePreview(item))) {
     return (
       imageHeight +
       cardPaddingTop +
@@ -65,6 +85,7 @@ export function estimateCardHeight(
       4 +
       (metaHidden ? 0 : 14) +
       10 +
+      (item.kind === "file" ? IMAGE_FILE_TITLE_HEIGHT : 0) +
       searchMatchHeight +
       cardGap
     );

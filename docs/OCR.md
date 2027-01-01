@@ -108,7 +108,7 @@ error_message
   进程崩溃时的中断由启动时 `requeue_interrupted_ocr` 把 `processing` 复位为 `pending` 覆盖。
   之所以不把失败行重新入队：`claim_next_ocr` 按 `created_at_ms` 排序，重新入队会让同一行在下一个轮询周期立刻被再次领取，
   其他待识别图片被迫等完整段退避。
-- **手动**：详情面板「重新识别」调用 `regenerate_clipboard_item_ocr`，次数不受限，并同时作废同哈希的其他记录以便重算。
+- **手动**：详情面板「重新识别」调用 `regenerate_clipboard_item_ocr`，次数不受限，并同时作废同哈希的其他记录以便重算。该入口也接受受支持的栅格图片类文件条目（PNG / JPEG / GIF / WebP / BMP，按 metadata 的 `files[0].mimeType`/扩展名或 `resource_path` 扩展名校验）；文件条目不会自动入队 OCR，`enqueue_ocr`（捕获）、`enqueue_missing_ocr`（启动/切换引擎）和 `requeue_unavailable_engine_ocr` 仍只处理 `kind = 'image'`。
 - **失败列表与批量重试**：设置 → OCR 的「识别失败任务」卡片通过 `list_failed_ocr` 展示失败图片标题与最后一次错误（按任务创建时间倒序，默认最多 50 条、后端上限 200 条）；单个「重试」或「全部重试」调用 `retry_failed_ocr`，在单个事务内把命中的 `failed` 行重置为 `pending` 并清空错误与完成时间，不影响 `pending` / `processing` / `completed` 行。「全部重试」使用 `ids: null`，覆盖未显示在截断列表中的失败任务。
 - 预算耗尽后才把最后一次的错误信息落为 `failed`，因此失败原因始终是最后一次尝试的真实原因。
 

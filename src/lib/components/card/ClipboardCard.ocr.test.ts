@@ -171,7 +171,7 @@ describe("ClipboardCard copy OCR text", () => {
     expect(bridge.toast).toHaveBeenCalledWith(t("toast.copySuccess"), "success");
   });
 
-  it("only offers the OCR action on image cards", () => {
+  it("only offers the OCR action on image and image file cards", () => {
     render(imageItem());
     expect(hoverActionButton(t("card.copyOcrText"))).toBeDefined();
     openContextMenu();
@@ -294,6 +294,34 @@ describe("ClipboardCard copy OCR text", () => {
     hoverActionButton(t("card.copyOcrText"))!.click();
     await settle();
     expect(bridge.toast).toHaveBeenCalledWith(t("toast.copyFailed"), "error");
+  });
+
+  it("offers the OCR action on supported image file cards", async () => {
+    bridge.invoke.mockResolvedValue({
+      fullText: "Photo text",
+      blocks: [],
+      status: "completed",
+      errorMessage: null,
+    });
+    render(
+      imageItem({
+        id: "photo-file",
+        kind: "file",
+        title: "photo.png",
+        mimeType: "image/png",
+        resourcePath: "/files/photo.png",
+        previewPath: "/previews/photo.jpg",
+        fileMeta: [{ name: "photo.png", size: 10, sizeBytes: 10, mimeType: "image/png" }],
+      }),
+    );
+
+    expect(hoverActionButton(t("card.copyOcrText"))).toBeDefined();
+    openContextMenu();
+    expect(contextMenuLabels()).toContain(t("card.copyOcrText"));
+    clickContextAction(t("card.copyOcrText"));
+    await settle();
+    expect(bridge.invoke).toHaveBeenCalledWith("get_clipboard_item_ocr", { id: "photo-file" });
+    expect(bridge.write).toHaveBeenCalledWith("Photo text");
   });
 
   it("does not invoke the backend outside the desktop runtime", async () => {

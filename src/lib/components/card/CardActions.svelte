@@ -5,6 +5,7 @@
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { quickActionKind } from "#lib/utils/content/patterns.ts";
   import { quickActionLabel } from "#lib/utils/content/quick-action-label.ts";
+  import { isImageFilePreview } from "#lib/utils/content/file-preview.ts";
 
   interface Props {
     item: ClipboardItem;
@@ -90,7 +91,7 @@
       <AppIcon name="link" size={16} />
     </button>
   {/if}
-  {#if item.kind === "image"}
+  {#if item.kind === "image" || isImageFilePreview(item)}
     <button
       type="button"
       title={_t("card.copyOcrText")}

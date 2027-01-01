@@ -11,7 +11,7 @@ use tauri::{Emitter, Manager};
 
 use crate::commands::lock::lock_state;
 use crate::config::{ConfigStore, SyncConfig, SyncProvider};
-use crate::content::ThumbnailWorker;
+use crate::content::{ThumbnailWorker, mime_type_for_path, supports_thumbnail_mime};
 use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::storage::{ClipboardRepository, Database, StoragePaths};
 use crate::sync::{self, v1};
@@ -834,13 +834,27 @@ fn materialize_clipboard_item_blocking(
     })?;
 
     if changed
-        && updated.kind == ClipboardKind::Image
-        && let Some(resource_path) = updated.resource_path.as_deref()
+        && let Some(thumbnail_source) =
+            thumbnail_source_for_item(updated.kind, updated.resource_path.as_deref())
         && let Ok(worker) = thumbnail_worker.lock()
     {
-        worker.enqueue(id.to_string(), PathBuf::from(resource_path));
+        worker.enqueue(id.to_string(), thumbnail_source);
     }
     Ok(updated)
+}
+
+/// Materialized images always get a thumbnail job; file records only when the
+/// materialized primary resource is a supported raster image.
+fn thumbnail_source_for_item(kind: ClipboardKind, resource_path: Option<&str>) -> Option<PathBuf> {
+    let resource_path = resource_path?;
+    let supported = match kind {
+        ClipboardKind::Image => true,
+        ClipboardKind::File => {
+            supports_thumbnail_mime(&mime_type_for_path(Path::new(resource_path)))
+        }
+        _ => false,
+    };
+    supported.then(|| PathBuf::from(resource_path))
 }
 
 fn resource_destination(
@@ -3158,5 +3172,32 @@ mod tests {
         assert_eq!(store.gets.load(Ordering::Relaxed), 1);
         drop(database);
         fs::remove_dir_all(&paths.project).unwrap();
+    }
+    #[test]
+    fn thumbnail_source_covers_images_and_supported_image_files_only() {
+        assert_eq!(
+            thumbnail_source_for_item(ClipboardKind::Image, Some("images/shot.bin")),
+            Some(PathBuf::from("images/shot.bin"))
+        );
+        assert_eq!(
+            thumbnail_source_for_item(ClipboardKind::File, Some("files/photo.png")),
+            Some(PathBuf::from("files/photo.png"))
+        );
+        assert_eq!(
+            thumbnail_source_for_item(ClipboardKind::File, Some("files/photo.JPEG")),
+            Some(PathBuf::from("files/photo.JPEG"))
+        );
+        for unsupported in ["files/vector.svg", "files/scan.tiff", "files/notes.txt"] {
+            assert_eq!(
+                thumbnail_source_for_item(ClipboardKind::File, Some(unsupported)),
+                None,
+                "{unsupported}"
+            );
+        }
+        assert_eq!(
+            thumbnail_source_for_item(ClipboardKind::Text, Some("images/photo.png")),
+            None
+        );
+        assert_eq!(thumbnail_source_for_item(ClipboardKind::Image, None), None);
     }
 }

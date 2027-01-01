@@ -1,10 +1,10 @@
 //! Captured file references and the JSON metadata block written with them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::content::{
     FileStore, RESOURCE_METADATA_SCHEMA_VERSION, created_at_ms, extension_for_path,
-    mime_type_for_path, modified_at_ms,
+    mime_type_for_path, modified_at_ms, supports_thumbnail_mime,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,15 @@ pub fn store_captured_file_references(
             }
         })
         .collect()
+}
+
+/// Storage path of the primary captured file when it is a raster image the
+/// thumbnail generator can decode. Capture stores this as the initial preview
+/// path and queues local thumbnail generation; OCR is never auto-enqueued for
+/// file entries.
+pub(crate) fn image_file_preview_source(files: &[CapturedFileReference]) -> Option<PathBuf> {
+    let primary = files.first()?;
+    supports_thumbnail_mime(&primary.mime_type).then(|| PathBuf::from(&primary.storage_path))
 }
 
 #[derive(serde::Serialize)]
