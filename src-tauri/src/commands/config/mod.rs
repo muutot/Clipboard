@@ -1,6 +1,8 @@
 pub mod misc;
 mod paste_batch;
+mod paste_error;
 pub use paste_batch::{begin_paste_batch, end_paste_batch, validate_paste_batch};
+pub use paste_error::PasteDeliveryError;
 mod privacy_auto_clear;
 pub mod settings;
 pub mod storage;

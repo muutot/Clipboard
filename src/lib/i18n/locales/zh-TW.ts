@@ -969,6 +969,11 @@ const zhTW: LocaleDefinition = {
     itemCleaned: "該記錄已超過保留期限或歷史筆數上限，已被自動清理",
     pasteFailed: "貼上失敗",
     pasteRestoreFailedCopied: "無法還原至原應用程式，已改為複製",
+    pasteElevatedTargetCopied:
+      "上一個視窗以系統管理員身分執行，Windows 封鎖了快速貼上；內容已複製到剪貼簿，請手動貼上，或讓本應用程式與目標視窗以相同權限執行。",
+    pasteFocusLostCopied:
+      "無法確認上一個視窗已重新取得焦點（視窗可能已關閉或被切換），未執行貼上；內容已複製到剪貼簿。",
+    pasteModifierHeldCopied: "修飾鍵尚未放開，未執行貼上；內容已複製到剪貼簿。",
     pasteAccessibilityPermissionCopied:
       "快速貼上需要輔助使用權限，已改為複製。請在系統設定 → 隱私權與安全性 → 輔助使用中允許存取。",
     pasteUnsupportedCopied: "目前桌面環境不支援快速貼上，已改為複製。",

@@ -841,8 +841,36 @@ async function cleanTextIfEnabled(text: string): Promise<string> {
   }
 }
 
+function pasteFailureMessage(error: unknown): string {
+  if (typeof error === "object" && error !== null && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 function pasteFailureToastKey(error: unknown): string {
-  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  // The backend returns { kind, message } so the localized explanation is
+  // chosen without exposing diagnostic prose or the target application name.
+  const kind =
+    typeof error === "object" && error !== null && "kind" in error
+      ? (error as { kind?: unknown }).kind
+      : undefined;
+  switch (kind) {
+    case "elevated-target":
+      return "toast.pasteElevatedTargetCopied";
+    case "focus-lost":
+      return "toast.pasteFocusLostCopied";
+    case "modifier-held":
+      return "toast.pasteModifierHeldCopied";
+    case "accessibility-permission":
+      return "toast.pasteAccessibilityPermissionCopied";
+    case "unsupported":
+      return "toast.pasteUnsupportedCopied";
+  }
+
+  // Legacy/adapter error strings keep their previous classification.
+  const message = pasteFailureMessage(error).toLowerCase();
   if (message.includes("accessibility permission")) {
     return "toast.pasteAccessibilityPermissionCopied";
   }
@@ -852,6 +880,29 @@ function pasteFailureToastKey(error: unknown): string {
     message.includes("quick paste is not supported")
   ) {
     return "toast.pasteUnsupportedCopied";
+  }
+  if (
+    message.includes("uipi") ||
+    message.includes("running as administrator") ||
+    message.includes("higher integrity") ||
+    message.includes("higher-integrity") ||
+    message.includes("windows error 5)")
+  ) {
+    return "toast.pasteElevatedTargetCopied";
+  }
+  if (message.includes("release keys") || message.includes("release modifier")) {
+    return "toast.pasteModifierHeldCopied";
+  }
+  if (
+    message.includes("foreground activation failed") ||
+    message.includes("failed to restore the previous foreground window") ||
+    message.includes("paste target lost focus") ||
+    message.includes("owner changed") ||
+    message.includes("no longer available") ||
+    message.includes("no owning process") ||
+    message.includes("did not regain focus")
+  ) {
+    return "toast.pasteFocusLostCopied";
   }
   return "toast.pasteRestoreFailedCopied";
 }

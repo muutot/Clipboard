@@ -31,6 +31,7 @@ pub use message_loop::{
 };
 pub use paste_target::{
     QuickPasteHandle, focus_quick_paste_target, is_external_paste_target, restore_window_and_paste,
+    target_is_elevated,
 };
 
 /// OS hotkey action selected by the fired registration id.

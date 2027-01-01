@@ -82,10 +82,19 @@ fallback. A successful OS write with unavailable target/browser preview is `copi
 a refused restore (no target) also reports the copy-success toast and `copied`;
 hydration or write errors are `failed`. When the OS write succeeded but restoring
 the previous application itself fails (focus/hide/injection error), the single-item
-path falls back to `copied` with an info toast naming known platform blockers:
-Accessibility permission failures use `pasteAccessibilityPermissionCopied`, and
-Wayland/unsupported-backend errors use `pasteUnsupportedCopied`; other restore errors
-use `pasteRestoreFailedCopied`. If `paste_to_previous_application` returns `false`,
+path falls back to `copied` with an info toast. `paste_to_previous_application`
+rejects with a tagged `PasteDeliveryError` (`{ kind, message }`, kebab-case kinds
+`elevated-target`, `focus-lost`, `modifier-held`, `accessibility-permission`,
+`unsupported`, or `failed`). `pasteFailureToastKey` maps those kinds to
+`pasteElevatedTargetCopied` (Windows UIPI/administrator target),
+`pasteFocusLostCopied` (focus verification failed; the previous window closed,
+was switched, or never regained focus), `pasteModifierHeldCopied`,
+`pasteAccessibilityPermissionCopied`, and `pasteUnsupportedCopied`; `failed`,
+unknown kinds, and legacy platform strings fall back to
+`pasteRestoreFailedCopied` (legacy strings still recognize accessibility,
+unsupported desktop, UIPI, modifier-held, and focus phrases). Toasts show only
+localized explanation text — never the raw backend message or the target
+application name. If `paste_to_previous_application` returns `false`,
 `isQuickPasteUnsupported()` reads `RuntimeInfo.capabilities.quickPaste` so an
 unsupported desktop reports `pasteUnsupportedCopied` instead of pretending a target
 was merely missing; supported platforms keep the mode-specific copy toast. The

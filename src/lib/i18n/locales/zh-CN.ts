@@ -967,6 +967,11 @@ const zhCN: LocaleDefinition = {
     itemCleaned: "该记录已超过保留期限或历史条数上限，已被自动清理",
     pasteFailed: "粘贴失败",
     pasteRestoreFailedCopied: "恢复原应用失败，已回退为复制",
+    pasteElevatedTargetCopied:
+      "上一个窗口以管理员身份运行，Windows 阻止了快速粘贴；内容已复制到剪贴板，请手动粘贴，或让本应用与目标窗口以相同权限运行。",
+    pasteFocusLostCopied:
+      "无法确认上一个窗口已重新获得焦点（窗口可能已关闭或被切换），未执行粘贴；内容已复制到剪贴板。",
+    pasteModifierHeldCopied: "修饰键尚未松开，未执行粘贴；内容已复制到剪贴板。",
     pasteAccessibilityPermissionCopied:
       "快速粘贴需要辅助功能权限，已复制到剪贴板。请在系统设置 → 隐私与安全性 → 辅助功能中允许访问。",
     pasteUnsupportedCopied: "当前桌面环境不支持快速粘贴，已复制到剪贴板。",

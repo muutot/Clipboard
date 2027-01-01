@@ -917,6 +917,9 @@ export interface LocaleDefinition {
     itemCleaned: string;
     pasteFailed: string;
     pasteRestoreFailedCopied: string;
+    pasteElevatedTargetCopied: string;
+    pasteFocusLostCopied: string;
+    pasteModifierHeldCopied: string;
     pasteAccessibilityPermissionCopied: string;
     pasteUnsupportedCopied: string;
     pasteUnsupportedFailed: string;

@@ -16,8 +16,8 @@ use crate::privacy::{PauseSnapshot, PrivacyManager, now_epoch_ms};
 use crate::storage::{ClipboardRepository, Database};
 
 use super::{
-    ApplicationFilterSettings, DiscoveredApplication, PrivacyPauseState, PrivacySettings,
-    PrivacyStatus,
+    ApplicationFilterSettings, DiscoveredApplication, PasteDeliveryError, PrivacyPauseState,
+    PrivacySettings, PrivacyStatus,
 };
 use crate::commands::lock::lock_state;
 
@@ -704,12 +704,28 @@ pub fn reset_keyboard_config(
     announce_keyboard_config_changed(&app, &keyboard)
 }
 
+#[cfg(target_os = "windows")]
+fn classify_paste_failure(
+    target: platform::windows::hotkey::QuickPasteHandle,
+    error: String,
+) -> PasteDeliveryError {
+    let failure = PasteDeliveryError::from(error);
+    if matches!(
+        &failure,
+        PasteDeliveryError::FocusLost(_) | PasteDeliveryError::Failed(_)
+    ) && platform::windows::hotkey::target_is_elevated(target)
+    {
+        return PasteDeliveryError::elevated_target(failure.to_string());
+    }
+    failure
+}
+
 #[tauri::command]
 pub async fn paste_to_previous_application(
     app: tauri::AppHandle,
     batch_token: Option<String>,
     hotkey_manager: tauri::State<'_, Mutex<HotkeyManager>>,
-) -> Result<bool, String> {
+) -> Result<bool, PasteDeliveryError> {
     let target = if let Some(token) = &batch_token {
         Some(super::paste_batch::acquire(token)?)
     } else {
@@ -746,7 +762,10 @@ pub async fn paste_to_previous_application(
         if let Some(token) = &batch_token {
             super::paste_batch::finish(token, false);
         }
-        return Err(format!("foreground activation failed: {error}"));
+        return Err(classify_paste_failure(
+            target,
+            format!("foreground activation failed: {error}"),
+        ));
     }
 
     let main_window = app.get_webview_window("main");
@@ -759,7 +778,7 @@ pub async fn paste_to_previous_application(
         if let Some(token) = &batch_token {
             super::paste_batch::finish(token, false);
         }
-        return Err(error.to_string());
+        return Err(PasteDeliveryError::failed(error.to_string()));
     }
 
     // The paste sequence sleeps and injects input; run it on the blocking
@@ -767,29 +786,38 @@ pub async fn paste_to_previous_application(
     // with it every other window operation) for the whole duration.
     let paste_window = main_window.clone();
     let check_token = batch_token.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        thread::sleep(Duration::from_millis(40));
-        if check_token
-            .as_deref()
-            .is_some_and(|token| !super::paste_batch::active(token))
-        {
-            crate::dbg_log("paste_to_previous_application: batch cancelled before injection");
-            return Err("paste batch was cancelled".into());
-        }
-        if let Err(error) = platform::windows::hotkey::restore_window_and_paste(target) {
-            crate::log_warn!("[paste] delivery failed: {error}");
-            crate::dbg_log(&format!("paste_to_previous_application: error={error}"));
-            if let Some(window) = &paste_window {
-                let _ = platform::restore_main_window(window);
+    let result: Result<bool, PasteDeliveryError> =
+        tauri::async_runtime::spawn_blocking(move || -> Result<bool, PasteDeliveryError> {
+            thread::sleep(Duration::from_millis(40));
+            if check_token
+                .as_deref()
+                .is_some_and(|token| !super::paste_batch::active(token))
+            {
+                crate::dbg_log("paste_to_previous_application: batch cancelled before injection");
+                return Err(PasteDeliveryError::failed("paste batch was cancelled"));
             }
-            return Err(error);
-        }
-        crate::dbg_log("paste_to_previous_application: OK");
-        Ok(true)
-    })
-    .await
-    .map_err(|error| format!("paste_to_previous_application task failed: {error}"))
-    .and_then(|result| result);
+            if let Err(error) = platform::windows::hotkey::restore_window_and_paste(target) {
+                crate::log_warn!("[paste] delivery failed: {error}");
+                crate::dbg_log(&format!("paste_to_previous_application: error={error}"));
+                if let Some(window) = &paste_window {
+                    let _ = platform::restore_main_window(window);
+                }
+                #[cfg(target_os = "windows")]
+                let failure = classify_paste_failure(target, error);
+                #[cfg(not(target_os = "windows"))]
+                let failure = PasteDeliveryError::from(error);
+                return Err(failure);
+            }
+            crate::dbg_log("paste_to_previous_application: OK");
+            Ok(true)
+        })
+        .await
+        .map_err(|error| {
+            PasteDeliveryError::failed(format!(
+                "paste_to_previous_application task failed: {error}"
+            ))
+        })
+        .and_then(|result| result);
     if let Some(token) = &batch_token {
         super::paste_batch::finish(token, result == Ok(true));
     }

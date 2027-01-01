@@ -9,7 +9,7 @@ use super::double_tap::DoubleModifierTracker;
 use super::paste_target::{
     EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, QuickPasteHandle, QuickPasteTarget,
     clear_foreground_paste_target, foreground_hook_proc, is_external_paste_target,
-    set_foreground_paste_target,
+    set_foreground_paste_target, target_is_elevated,
 };
 use super::{FIRST_HOTKEY_ID, FLOAT_HOTKEY_ID_BASE, HotkeyAction, action_for_hotkey_id};
 
@@ -69,6 +69,19 @@ fn quick_paste_target_ignores_invalid_window_handle() {
     target.remember(0);
 
     assert_eq!(target.take(), None);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn elevated_target_probe_is_false_for_invalid_or_same_process_targets() {
+    assert!(!target_is_elevated(QuickPasteHandle {
+        window_handle: 100,
+        process_id: 0,
+    }));
+    assert!(!target_is_elevated(QuickPasteHandle {
+        window_handle: 100,
+        process_id: std::process::id(),
+    }));
 }
 
 #[test]

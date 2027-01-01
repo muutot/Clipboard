@@ -1017,6 +1017,12 @@ const en: LocaleDefinition = {
     pasteFailed: "Paste failed",
     pasteRestoreFailedCopied:
       "Could not restore the previous application; the content was copied instead",
+    pasteElevatedTargetCopied:
+      "The previous window is running as administrator, so Windows blocked the paste; the content was copied instead. Paste manually, or run both apps at the same privilege level.",
+    pasteFocusLostCopied:
+      "Could not confirm the previous window regained focus (it may have closed or lost focus), so nothing was pasted; the content was copied instead.",
+    pasteModifierHeldCopied:
+      "Modifier keys were still held, so nothing was pasted; the content was copied instead.",
     pasteAccessibilityPermissionCopied:
       "Accessibility permission is required for quick paste; copied instead. Allow access in System Settings → Privacy & Security → Accessibility.",
     pasteUnsupportedCopied: "Quick paste is not supported on this desktop; copied instead.",

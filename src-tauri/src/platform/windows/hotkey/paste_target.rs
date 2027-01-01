@@ -244,6 +244,93 @@ pub fn restore_window_and_paste(_target: QuickPasteHandle) -> Result<(), String>
     Err("quick paste is only implemented on Windows".to_owned())
 }
 
+/// Whether the target process is elevated while this process is not.
+///
+/// Windows UIPI blocks synthesized input from a lower integrity level into an
+/// elevated window. Querying only on the failure path keeps normal pastes off
+/// the token/syscall path; a query failure simply reports `false` and the
+/// caller falls back to the focus/delivery reason.
+#[cfg(target_os = "windows")]
+pub fn target_is_elevated(target: QuickPasteHandle) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+
+    fn process_elevation(process: isize) -> Option<bool> {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION: u32 = 20;
+
+        #[repr(C)]
+        struct TokenElevation {
+            token_is_elevated: u32,
+        }
+
+        unsafe extern "system" {
+            fn OpenProcessToken(
+                process_handle: isize,
+                desired_access: u32,
+                token_handle: *mut isize,
+            ) -> i32;
+            fn GetTokenInformation(
+                token_handle: isize,
+                token_information_class: u32,
+                token_information: *mut std::ffi::c_void,
+                token_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+
+        let mut token = 0isize;
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION,
+                (&mut elevation as *mut TokenElevation).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut returned,
+            )
+        } != 0;
+        unsafe {
+            CloseHandle(token);
+        }
+        ok.then_some(elevation.token_is_elevated != 0)
+    }
+
+    if target.process_id == 0 {
+        return false;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target.process_id) };
+    if process == 0 {
+        return false;
+    }
+    let target_elevated = process_elevation(process);
+    unsafe {
+        CloseHandle(process);
+    }
+    let current_elevated = process_elevation(unsafe { GetCurrentProcess() });
+    matches!(
+        (target_elevated, current_elevated),
+        (Some(true), Some(false))
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn target_is_elevated(_target: QuickPasteHandle) -> bool {
+    false
+}
+
 #[cfg(target_os = "windows")]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -365,9 +452,15 @@ fn send_ctrl_v(target: QuickPasteHandle) -> Result<(), String> {
         )
     };
     if sent != inputs.len() as u32 {
+        let error = unsafe { GetLastError() };
+        if error == 5 {
+            return Err(
+                "Windows blocked the paste input because the target window may be running as administrator (UIPI); Windows error 5"
+                    .to_owned(),
+            );
+        }
         return Err(format!(
-            "failed to send Ctrl+V input (Windows error {})",
-            unsafe { GetLastError() }
+            "failed to send Ctrl+V input (Windows error {error})"
         ));
     }
 

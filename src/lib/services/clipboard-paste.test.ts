@@ -166,6 +166,60 @@ describe("paste outcomes", () => {
     expect(await pasteClipboardItem(item, "plain")).toBe("copied");
     expect(bridge.toast).toHaveBeenCalledWith(t(key), "info");
   });
+  it.each([
+    [
+      { kind: "elevated-target", message: "UIPI blocked SendInput" },
+      "toast.pasteElevatedTargetCopied",
+    ],
+    [
+      { kind: "focus-lost", message: "failed to restore the previous foreground window" },
+      "toast.pasteFocusLostCopied",
+    ],
+    [
+      { kind: "modifier-held", message: "release keys before pasting" },
+      "toast.pasteModifierHeldCopied",
+    ],
+  ])("explains typed paste delivery rejection (%j)", async (failure, key) => {
+    bridge.cleaning = false;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "paste_to_previous_application") throw failure;
+      return true;
+    });
+    expect(await pasteClipboardItem(item, "plain")).toBe("copied");
+    expect(bridge.toast).toHaveBeenCalledWith(t(key), "info");
+  });
+  it("keeps target application details out of paste failure toasts", async () => {
+    bridge.cleaning = false;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "paste_to_previous_application") {
+        throw {
+          kind: "elevated-target",
+          message: "target application SecretTarget.exe is elevated",
+        };
+      }
+      return true;
+    });
+    expect(await pasteClipboardItem(item, "plain")).toBe("copied");
+    const shown = bridge.toast.mock.calls[0]?.[0] as string;
+    expect(shown).toBe(t("toast.pasteElevatedTargetCopied"));
+    expect(shown).not.toContain("SecretTarget");
+  });
+  it.each([
+    [
+      "foreground activation failed: failed to restore the previous foreground window",
+      "toast.pasteFocusLostCopied",
+    ],
+    ["failed to send Ctrl+V input (Windows error 5)", "toast.pasteElevatedTargetCopied"],
+    ["release modifier keys before pasting", "toast.pasteModifierHeldCopied"],
+  ])("classifies legacy paste failure strings (%s)", async (message, key) => {
+    bridge.cleaning = false;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "paste_to_previous_application") throw new Error(message);
+      return true;
+    });
+    expect(await pasteClipboardItem(item, "plain")).toBe("copied");
+    expect(bridge.toast).toHaveBeenCalledWith(t(key), "info");
+  });
   it("reports unsupported quick paste when the backend has no target on that platform", async () => {
     bridge.cleaning = false;
     bridge.invoke.mockImplementation(async (command: string) => {
