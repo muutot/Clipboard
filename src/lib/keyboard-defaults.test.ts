@@ -8,7 +8,7 @@ describe("keyboard defaults (single source: keyboard-defaults.json)", () => {
   });
 
   it("pins the remaining canonical defaults", () => {
-    expect(defaultShortcutsFor("copyItem")).toEqual(["Ctrl+C", "Enter"]);
+    expect(defaultShortcutsFor("copyItem")).toEqual(["Ctrl+C"]);
     expect(defaultShortcutsFor("deleteItem")).toEqual(["Ctrl+D"]);
     expect(defaultShortcutsFor("favoriteItem")).toEqual(["Ctrl+G"]);
     expect(defaultShortcutsFor("addTag")).toEqual(["Ctrl+T"]);
@@ -22,7 +22,7 @@ describe("keyboard defaults (single source: keyboard-defaults.json)", () => {
     expect(defaultShortcutsFor("openDetail")).toEqual(["Space", "Ctrl+E"]);
     expect(defaultShortcutsFor("downloadItem")).toEqual(["Ctrl+S"]);
     expect(defaultShortcutsFor("selectAll")).toEqual(["Ctrl+A"]);
-    expect(defaultShortcutsFor("quickPaste")).toEqual([]);
+    expect(defaultShortcutsFor("quickPaste")).toEqual(["Enter"]);
     expect(defaultShortcutsFor("quickCopy1")).toEqual(["Ctrl+1"]);
     expect(defaultShortcutsFor("quickCopy9")).toEqual(["Ctrl+9"]);
     expect(defaultShortcutsFor("hideWindow")).toEqual(["Escape"]);

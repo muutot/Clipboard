@@ -43,6 +43,7 @@ export type KeyAction =
   | { type: "find-in-detail"; prevent: boolean }
   | { type: "save-item"; id: string; prevent: boolean }
   | { type: "toggle-float"; prevent: boolean }
+  | { type: "bulk-paste"; prevent: boolean }
   | { type: "quick-paste"; id: string; prevent: boolean };
 
 export interface KeyActionItem {
@@ -94,7 +95,8 @@ export interface KeyActionContext {
    * disables). Rebinding away from Escape fires on the custom chord; Escape
    * itself only hides while it is still one of the bound chords. */
   hideWindowBindings: string[];
-  /** Bindings for the quick-paste action (unbound by default). */
+  /** Bindings for the quick-paste action (canonical default Enter, empty
+   * disables). */
   quickPasteBindings: string[];
   /** Bindings for the clear-selection action (canonical default Backspace,
    * empty disables). Previously Backspace was hardcoded here, so rebinding
@@ -232,14 +234,23 @@ export function resolveKeyAction(event: KeyboardEvent, ctx: KeyActionContext): K
   }
 
   // Quick paste targets the selected entry (healed to the first visible one
-  // like the item shortcuts below), mirroring the copy/paste flows.
+  // like the item shortcuts below), mirroring the copy/paste flows. The
+  // default binding is Enter, so a plain chord must never hijack Enter inside
+  // an editable field (typing, IME commit) or on a native activatable control
+  // (button, link, menu item): those fall through to the branches below and
+  // keep their native behavior. Modifier chords (a custom Ctrl+Q, say) still
+  // work from a field, matching toggle-float and focus-search.
   if (ctx.quickPasteBindings.some((binding) => shortcutMatchesEvent(binding, event))) {
-    let item = ctx.filteredItems.find((i) => i.id === ctx.selectedId);
-    if (!item && ctx.filteredItems.length > 0) {
-      item = ctx.filteredItems[0];
+    const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
+    if (hasModifier || (!editableTarget && !isActivatableKeyboardTarget(event.target))) {
+      if (ctx.selectedCount > 0) return { type: "bulk-paste", prevent: true };
+      let item = ctx.filteredItems.find((i) => i.id === ctx.selectedId);
+      if (!item && ctx.filteredItems.length > 0) {
+        item = ctx.filteredItems[0];
+      }
+      if (item) return { type: "quick-paste", id: item.id, prevent: true };
+      return { type: "none", prevent: false };
     }
-    if (item) return { type: "quick-paste", id: item.id, prevent: true };
-    return { type: "none", prevent: false };
   }
 
   const switchEditableTarget = !editableTarget || ctx.isSearchInput;
@@ -290,10 +301,12 @@ export function resolveKeyAction(event: KeyboardEvent, ctx: KeyActionContext): K
     if (editableTarget || isActivatableKeyboardTarget(event.target)) {
       return { type: "none", prevent: false };
     }
-    // Enter activates through the copyItem binding (the default config binds
-    // Enter to copyItem): removing that chord in settings now disables the
-    // behavior instead of being silently ignored, and multi-selections take
-    // the copyItem bulk semantics instead of copying only the anchor item.
+    // With the shipped defaults Enter already resolved to quick-paste above.
+    // This branch keeps a config that explicitly binds Enter to copyItem (or
+    // clears quickPaste while keeping Enter on copyItem) working: removing
+    // that chord in settings disables the behavior instead of being silently
+    // ignored, and multi-selections take the copyItem bulk semantics instead
+    // of copying only the anchor item.
     if (!matchesAny(ctx.itemBindings.copyItem)) {
       return { type: "none", prevent: false };
     }

@@ -660,7 +660,7 @@ const zhTW: LocaleDefinition = {
     shortcutConfigTitle: "獨立快速鍵設定",
     shortcutConfigDesc: "一般設定與快速鍵分開儲存於不同檔案，切換資料目錄時皆不會移轉。",
     toggleWindow: "顯示或隱藏主視窗",
-    quickPaste: "快速複製目前項目",
+    quickPaste: "快速貼上目前項目",
     copyItem: "複製項目",
     deleteItem: "刪除項目",
     favoriteItem: "收藏項目",

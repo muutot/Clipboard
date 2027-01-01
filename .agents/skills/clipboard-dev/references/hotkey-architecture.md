@@ -238,12 +238,26 @@ Window-only (main window focused):
   `isItemActionShortcut` punch-through letter set therefore excludes `f` (it
   would re-hijack Ctrl+F inside editable surfaces) and includes `g` for the
   new favorite default.
+- `quickPaste` (default `Enter`) pastes the selected entry to the previous
+  window; `copyItem` is `Ctrl+C` only. The plain Enter chord is guarded like a
+  typing key: inside editable targets (search box, detail editor, dialogs) and
+  on native activatable controls (`isActivatableKeyboardTarget`) the branch
+  falls through so Enter keeps its native and IME-commit behavior; only a
+  custom chord carrying Ctrl/Alt/⌘ still fires from a field. A multi-selection
+  resolves to `bulk-paste` (the route runs the single-payload bulk paste)
+  instead of pasting only the anchor row. A config that explicitly keeps Enter
+  on `copyItem` (with `quickPaste` cleared) still resolves through the
+  Enter/copyItem fallback branch below the editable guards.
 - Legacy default migrations run inside `load_and_validate` **before** the
   default backfill: `migrate_legacy_favorite_default` rewrites a favoriteItem
   still equal to the old Ctrl+F default to Ctrl+G (only when Ctrl+G is not
   taken by another action) so `merge_missing_default_actions` can then
   backfill the new `findInDetail` action; a customized favorite binding is
   left untouched and findInDetail stays unbound.
+  `migrate_legacy_enter_paste_default` rewrites a `copyItem` still equal to the
+  old `Ctrl+C, Enter` default (with `quickPaste` absent or empty and Enter not
+  owned by another action) to `copyItem: [Ctrl+C]`, `quickPaste: [Enter]`;
+  customized copy or quickPaste bindings stay untouched.
 - Type-to-search is the final `resolveKeyAction` fallback (`focus-search-type`):
   a printable single character typed outside every editable surface focuses the
   search box and appends the character. Because it sits after all bound chords

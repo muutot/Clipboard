@@ -260,36 +260,84 @@ describe("resolveKeyAction — search and quick copy", () => {
     ).toBe("toggle-float");
   });
 
-  it("quick-pastes the selected item on its binding, unbound by default", () => {
-    expect(resolveKeyAction(keyEvent({ key: "q", ctrlKey: true }), ctx()).type).toBe("none");
-    expect(
-      resolveKeyAction(
-        keyEvent({ key: "q", ctrlKey: true }),
-        ctx({ quickPasteBindings: ["Ctrl+Q"] }),
-      ),
-    ).toEqual({
+  it("quick-pastes the selected item on Enter by default", () => {
+    expect(resolveKeyAction(keyEvent({ key: "Enter" }), ctx())).toEqual({
       type: "quick-paste",
       id: "a",
       prevent: true,
     });
     // A selection that no longer matches the filter heals to the first
     // visible entry instead of silently no-opping.
-    expect(
-      resolveKeyAction(
-        keyEvent({ key: "q", ctrlKey: true }),
-        ctx({ quickPasteBindings: ["Ctrl+Q"], selectedId: "zzz" }),
-      ),
-    ).toEqual({
+    expect(resolveKeyAction(keyEvent({ key: "Enter" }), ctx({ selectedId: "zzz" }))).toEqual({
       type: "quick-paste",
       id: "a",
       prevent: true,
     });
     expect(
+      resolveKeyAction(keyEvent({ key: "Enter" }), ctx({ filteredItems: [], selectedId: "" })),
+    ).toEqual({ type: "none", prevent: false });
+    // Clearing the binding in settings disables Enter instead of keeping it
+    // hardcoded active.
+    expect(resolveKeyAction(keyEvent({ key: "Enter" }), ctx({ quickPasteBindings: [] }))).toEqual({
+      type: "none",
+      prevent: false,
+    });
+  });
+
+  it("pastes the whole selection when several rows are selected", () => {
+    expect(resolveKeyAction(keyEvent({ key: "Enter" }), ctx({ selectedCount: 2 }))).toEqual({
+      type: "bulk-paste",
+      prevent: true,
+    });
+  });
+
+  it("keeps plain Enter native in editable and activatable targets", () => {
+    // The default Enter binding must never hijack typing/IME commit in the
+    // search box, the detail editor, or native control activation.
+    const input = targetOn("input");
+    const onInput = Object.defineProperty(keyEvent({ key: "Enter" }), "target", { value: input });
+    expect(resolveKeyAction(onInput, ctx({ isSearchInput: true }))).toEqual({
+      type: "none",
+      prevent: false,
+    });
+    const editor = targetOn("div", { contenteditable: "true" });
+    const onEditor = Object.defineProperty(keyEvent({ key: "Enter" }), "target", {
+      value: editor,
+    });
+    expect(resolveKeyAction(onEditor, ctx({ detailEditor: true }))).toEqual({
+      type: "none",
+      prevent: false,
+    });
+    const button = targetOn("button");
+    const onButton = Object.defineProperty(keyEvent({ key: "Enter" }), "target", {
+      value: button,
+    });
+    expect(resolveKeyAction(onButton, ctx())).toEqual({ type: "none", prevent: false });
+    input.remove();
+    editor.remove();
+    button.remove();
+  });
+
+  it("still honors custom quick-paste chords, including modifier chords from a field", () => {
+    expect(
       resolveKeyAction(
         keyEvent({ key: "q", ctrlKey: true }),
-        ctx({ quickPasteBindings: ["Ctrl+Q"], filteredItems: [] }),
-      ).type,
-    ).toBe("none");
+        ctx({ quickPasteBindings: ["Ctrl+Q"] }),
+      ),
+    ).toEqual({ type: "quick-paste", id: "a", prevent: true });
+    const input = targetOn("input");
+    const onInput = Object.defineProperty(keyEvent({ key: "q", ctrlKey: true }), "target", {
+      value: input,
+    });
+    expect(resolveKeyAction(onInput, ctx({ quickPasteBindings: ["Ctrl+Q"] }))).toEqual({
+      type: "quick-paste",
+      id: "a",
+      prevent: true,
+    });
+    // A bare custom chord must not steal typing from a field.
+    const onBareInput = Object.defineProperty(keyEvent({ key: "q" }), "target", { value: input });
+    expect(resolveKeyAction(onBareInput, ctx({ quickPasteBindings: ["Q"] })).type).toBe("none");
+    input.remove();
   });
 });
 
@@ -411,10 +459,10 @@ describe("resolveKeyAction — filters and movement", () => {
 });
 
 describe("resolveKeyAction — Enter, Space, Backspace, select-all", () => {
-  it("activates the copyItem binding from plain surfaces only", () => {
+  it("routes Enter to quick paste from plain surfaces only", () => {
     const div = targetOn("div");
     const onDiv = Object.defineProperty(keyEvent({ key: "Enter" }), "target", { value: div });
-    expect(resolveKeyAction(onDiv, ctx()).type).toBe("copy-item");
+    expect(resolveKeyAction(onDiv, ctx())).toEqual({ type: "quick-paste", id: "a", prevent: true });
     const button = targetOn("button");
     const onButton = Object.defineProperty(keyEvent({ key: "Enter" }), "target", {
       value: button,
@@ -424,24 +472,33 @@ describe("resolveKeyAction — Enter, Space, Backspace, select-all", () => {
     const onOption = Object.defineProperty(keyEvent({ key: "Enter" }), "target", {
       value: option,
     });
-    expect(resolveKeyAction(onOption, ctx()).type).toBe("copy-item");
+    expect(resolveKeyAction(onOption, ctx())).toEqual({
+      type: "quick-paste",
+      id: "a",
+      prevent: true,
+    });
     div.remove();
     button.remove();
     option.remove();
   });
 
-  it("routes Enter through the copyItem semantics (disable and bulk)", () => {
-    // Removing the Enter chord from copyItem in settings disables Enter.
-    const disabled = ctx();
-    disabled.itemBindings = { ...disabled.itemBindings, copyItem: ["Ctrl+C"] };
-    expect(resolveKeyAction(keyEvent({ key: "Enter" }), disabled).type).toBe("none");
-    // With a multi-selection Enter follows the copyItem bulk semantics
-    // instead of copying only the anchor item.
-    expect(resolveKeyAction(keyEvent({ key: "Enter" }), ctx({ selectedCount: 2 })).type).toBe(
+  it("keeps an explicit Enter copyItem binding when quickPaste does not claim Enter", () => {
+    const legacy = ctx({ quickPasteBindings: [] });
+    legacy.itemBindings = { ...legacy.itemBindings, copyItem: ["Ctrl+C", "Enter"] };
+    expect(resolveKeyAction(keyEvent({ key: "Enter" }), legacy)).toEqual({
+      type: "copy-item",
+      id: "a",
+      prevent: true,
+    });
+    expect(resolveKeyAction(keyEvent({ key: "Enter" }), { ...legacy, selectedCount: 2 }).type).toBe(
       "bulk-copy",
     );
-    // No selection: Enter stays inert instead of copying a healed entry.
-    expect(resolveKeyAction(keyEvent({ key: "Enter" }), ctx({ selectedId: "" })).type).toBe("none");
+    // Ctrl+C remains the copy binding regardless of Enter's assignment.
+    expect(resolveKeyAction(keyEvent({ key: "c", ctrlKey: true }), ctx())).toEqual({
+      type: "copy-item",
+      id: "a",
+      prevent: true,
+    });
   });
 
   it("routes Space through the openDetail binding (disable contract)", () => {

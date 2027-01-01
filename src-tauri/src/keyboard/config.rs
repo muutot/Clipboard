@@ -108,10 +108,11 @@ impl KeyboardConfigStore {
         // action with that chord. Running the merge first would see `Ctrl+F`
         // still owned, skip the backfill, and leave `findInDetail` unbound.
         let mut config = loaded;
-        let migrated = migrate_legacy_favorite_default(&mut config);
+        let migrated_favorite = migrate_legacy_favorite_default(&mut config);
+        let migrated_enter_paste = migrate_legacy_enter_paste_default(&mut config);
         let (mut config, merged) = merge_missing_default_actions(config);
         normalize_and_validate(&mut config)?;
-        Ok((config, migrated || merged))
+        Ok((config, migrated_favorite || migrated_enter_paste || merged))
     }
 
     fn quarantine_corrupt(
@@ -304,6 +305,58 @@ fn migrate_legacy_favorite_default(config: &mut KeyboardConfig) -> bool {
         .shortcuts
         .insert("favoriteItem".to_owned(), vec![NEW_FAVORITE.to_owned()]);
     true
+}
+
+/// One-time default migration: `Enter` shipped on `copyItem` while
+/// `quickPaste` was unbound; the new defaults bind `Enter` to `quickPaste`
+/// so Enter pastes the selected entry. A config that still carries exactly
+/// the old defaults (`copyItem` = `["Ctrl+C", "Enter"]`, `quickPaste` absent
+/// or empty) moves to the new split. Any other value on either action is a
+/// deliberate customization and stays untouched.
+fn migrate_legacy_enter_paste_default(config: &mut KeyboardConfig) -> bool {
+    const NEW_COPY: &str = "Ctrl+C";
+    const ENTER: &str = "Enter";
+
+    let Some(copy_chords) = config
+        .shortcuts
+        .get("copyItem")
+        .and_then(|chords| canonical_chords(chords))
+    else {
+        return false;
+    };
+    let mut legacy_copy = copy_chords;
+    legacy_copy.sort();
+    legacy_copy.dedup();
+    if legacy_copy != [NEW_COPY, ENTER] {
+        return false;
+    }
+
+    let quick_paste_is_default = config
+        .shortcuts
+        .get("quickPaste")
+        .is_none_or(|chords| chords.is_empty());
+    if !quick_paste_is_default {
+        return false;
+    }
+
+    config
+        .shortcuts
+        .insert("copyItem".to_owned(), vec![NEW_COPY.to_owned()]);
+    config
+        .shortcuts
+        .insert("quickPaste".to_owned(), vec![ENTER.to_owned()]);
+    true
+}
+
+fn canonical_chords(chords: &[String]) -> Option<Vec<String>> {
+    chords
+        .iter()
+        .map(|shortcut| {
+            ShortcutBinding::from_str(shortcut)
+                .ok()
+                .map(|binding| binding.canonical())
+        })
+        .collect()
 }
 
 /// Backfills bundled defaults for actions that are absent from a loaded
@@ -535,14 +588,14 @@ mod tests {
         assert_eq!(store.path(), project.join("conf/keyboard.json"));
         assert_eq!(saved["shortcuts"]["toggleWindow"], json!(["Alt+C"]));
         assert_eq!(saved["shortcuts"]["toggleFloatPanel"], json!(["Alt+V"]));
-        assert_eq!(saved["shortcuts"]["copyItem"], json!(["Ctrl+C", "Enter"]));
+        assert_eq!(saved["shortcuts"]["copyItem"], json!(["Ctrl+C"]));
         assert_eq!(saved["shortcuts"]["deleteItem"], json!(["Ctrl+D"]));
         assert_eq!(saved["shortcuts"]["favoriteItem"], json!(["Ctrl+G"]));
         assert_eq!(saved["shortcuts"]["findInDetail"], json!(["Ctrl+F"]));
         assert_eq!(saved["shortcuts"]["addTag"], json!(["Ctrl+T"]));
         assert_eq!(saved["shortcuts"]["openDetail"], json!(["Space", "Ctrl+E"]));
         assert_eq!(saved["shortcuts"]["selectAll"], json!(["Ctrl+A"]));
-        assert_eq!(saved["shortcuts"]["quickPaste"], json!([]));
+        assert_eq!(saved["shortcuts"]["quickPaste"], json!(["Enter"]));
         assert_eq!(saved["shortcuts"]["quickCopy1"], json!(["Ctrl+1"]));
         assert_eq!(saved["shortcuts"]["quickCopy9"], json!(["Ctrl+9"]));
         assert_eq!(saved["shortcuts"]["hideWindow"], json!(["Escape"]));
@@ -781,6 +834,65 @@ mod tests {
 
         assert_eq!(store.config().shortcuts["favoriteItem"], vec!["Ctrl+F"]);
         assert!(!store.config().shortcuts.contains_key("findInDetail"));
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn migrates_the_legacy_enter_copy_default_to_quick_paste() {
+        for quick_paste in [Some(json!([])), None] {
+            let project = temporary_directory("migrate-enter-paste");
+            let config_directory = project.join("conf");
+            fs::create_dir_all(&config_directory).unwrap();
+            // A pre-quickPaste-default file: Enter still ships on copyItem and
+            // quickPaste is empty (or absent in an even older file).
+            let mut shortcuts = serde_json::Map::new();
+            shortcuts.insert("copyItem".to_owned(), json!(["Ctrl+C", "Enter"]));
+            if let Some(quick_paste) = quick_paste.clone() {
+                shortcuts.insert("quickPaste".to_owned(), quick_paste);
+            }
+            fs::write(
+                config_directory.join("keyboard.json"),
+                serde_json::to_vec_pretty(&json!({ "shortcuts": shortcuts })).unwrap(),
+            )
+            .unwrap();
+
+            let store = KeyboardConfigStore::load(&project).unwrap();
+
+            assert_eq!(store.config().shortcuts["copyItem"], vec!["Ctrl+C"]);
+            assert_eq!(store.config().shortcuts["quickPaste"], vec!["Enter"]);
+            let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+            assert_eq!(saved["shortcuts"]["copyItem"], json!(["Ctrl+C"]));
+            assert_eq!(saved["shortcuts"]["quickPaste"], json!(["Enter"]));
+            fs::remove_dir_all(project).unwrap();
+        }
+    }
+
+    #[test]
+    fn keeps_customized_enter_or_quick_paste_bindings_untouched() {
+        let project = temporary_directory("migrate-enter-paste-custom");
+        let config_directory = project.join("conf");
+        fs::create_dir_all(&config_directory).unwrap();
+        // The user added F2 to copyItem: a deliberate customization, not the
+        // exact old default. quickPaste stays explicitly empty.
+        fs::write(
+            config_directory.join("keyboard.json"),
+            serde_json::to_vec_pretty(&json!({
+                "shortcuts": {
+                    "copyItem": ["Ctrl+C", "Enter", "F2"],
+                    "quickPaste": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = KeyboardConfigStore::load(&project).unwrap();
+
+        assert_eq!(
+            store.config().shortcuts["copyItem"],
+            vec!["Ctrl+C", "Enter", "F2"]
+        );
+        assert_eq!(store.config().shortcuts["quickPaste"], Vec::<String>::new());
         fs::remove_dir_all(project).unwrap();
     }
 

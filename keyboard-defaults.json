@@ -2,7 +2,7 @@
   "shortcuts": {
     "toggleWindow": ["Alt+C"],
     "toggleFloatPanel": ["Alt+V"],
-    "copyItem": ["Ctrl+C", "Enter"],
+    "copyItem": ["Ctrl+C"],
     "deleteItem": ["Ctrl+D"],
     "favoriteItem": ["Ctrl+G"],
     "findInDetail": ["Ctrl+F"],
@@ -22,7 +22,7 @@
     "openDetail": ["Space", "Ctrl+E"],
     "downloadItem": ["Ctrl+S"],
     "selectAll": ["Ctrl+A"],
-    "quickPaste": [],
+    "quickPaste": ["Enter"],
     "quickCopy1": ["Ctrl+1"],
     "quickCopy2": ["Ctrl+2"],
     "quickCopy3": ["Ctrl+3"],

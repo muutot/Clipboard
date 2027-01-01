@@ -82,9 +82,9 @@ describe("resolveAllBindings", () => {
     const bindings = resolveAllBindings({});
     expect(bindings.toggleWindow).toEqual(["Alt+C"]);
     expect(bindings.toggleFloatPanel).toEqual(["Alt+V"]);
-    expect(bindings.copyItem).toEqual(["Ctrl+C", "Enter"]);
+    expect(bindings.copyItem).toEqual(["Ctrl+C"]);
     expect(bindings.quickCopy9).toEqual(["Ctrl+9"]);
-    expect(bindings.quickPaste).toEqual([]);
+    expect(bindings.quickPaste).toEqual(["Enter"]);
   });
 
   it("honors overrides and per-action disables", () => {

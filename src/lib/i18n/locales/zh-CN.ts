@@ -658,7 +658,7 @@ const zhCN: LocaleDefinition = {
     shortcutConfigTitle: "独立快捷键配置",
     shortcutConfigDesc: "常规设置与快捷键分文件保存，切换数据目录时都不会迁移。",
     toggleWindow: "唤起或隐藏主窗口",
-    quickPaste: "快速复制当前条目",
+    quickPaste: "快速粘贴当前条目",
     copyItem: "复制条目",
     deleteItem: "删除条目",
     favoriteItem: "收藏条目",

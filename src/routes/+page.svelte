@@ -2246,6 +2246,9 @@
       case "toggle-float":
         void toggleFloatPanel();
         break;
+      case "bulk-paste":
+        void bulkPasteAll();
+        break;
       case "quick-paste": {
         const item = findLoadedItem(action.id);
         if (item) {
