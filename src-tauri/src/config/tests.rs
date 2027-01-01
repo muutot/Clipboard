@@ -896,6 +896,43 @@ fn persists_privacy_settings() {
 }
 
 #[test]
+fn persists_timed_privacy_pause_and_normalizes_expired_deadlines() {
+    let project = temporary_test_directory("privacy-timed");
+    let mut store = ConfigStore::load(&project).unwrap();
+    assert_eq!(store.privacy_pause_until_ms(), None);
+
+    let deadline = 1_800_000_000_000;
+    store.set_privacy_pause(true, Some(deadline)).unwrap();
+    assert!(store.privacy_paused());
+    assert_eq!(store.privacy_pause_until_ms(), Some(deadline));
+    let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(saved["privacy"]["pauseUntilMs"], deadline);
+
+    // An active deadline survives startup normalization without a rewrite.
+    assert!(!store.normalize_privacy_pause(deadline - 1).unwrap());
+    assert_eq!(store.privacy_pause_until_ms(), Some(deadline));
+
+    // An expired deadline resumes capture and clears both persisted fields.
+    assert!(store.normalize_privacy_pause(deadline).unwrap());
+    assert!(!store.privacy_paused());
+    assert_eq!(store.privacy_pause_until_ms(), None);
+    let reloaded = ConfigStore::load(&project).unwrap();
+    assert!(!reloaded.privacy_paused());
+    assert_eq!(reloaded.privacy_pause_until_ms(), None);
+    let saved: Value = serde_json::from_slice(&fs::read(reloaded.path()).unwrap()).unwrap();
+    assert_eq!(saved["privacy"]["paused"], false);
+    assert_eq!(saved["privacy"]["pauseUntilMs"], Value::Null);
+
+    // A resumed state cannot retain a deadline, and an indefinite pause clears it.
+    store.set_privacy_pause(false, Some(deadline)).unwrap();
+    assert_eq!(store.privacy_pause_until_ms(), None);
+    store.set_privacy_pause(true, Some(deadline)).unwrap();
+    store.set_privacy_paused(true).unwrap();
+    assert_eq!(store.privacy_pause_until_ms(), None);
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
 fn persists_privacy_flags_and_sensitive_patterns() {
     let project = temporary_test_directory("privacy-patterns");
     let mut store = ConfigStore::load(&project).unwrap();

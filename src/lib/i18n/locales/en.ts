@@ -134,6 +134,7 @@ const en: LocaleDefinition = {
   },
   captureNotice: {
     paused: "Capture is paused, so new clipboard content is not saved.",
+    skippedOnce: "This copy was skipped once and was not saved.",
     ignoredApp: "This app is on the ignored list, so this copy was not saved.",
     sensitiveContent: "This copy matched a sensitive-content rule and was not saved.",
     sensitiveCardNumber: "This copy looks like a card number and was not saved.",
@@ -869,6 +870,15 @@ const en: LocaleDefinition = {
     paused: "Paused",
     resumed: "Clipboard recording resumed",
     active: "Recording",
+    pauseMinutes: "{minutes} min",
+    pauseForMinutes: "Pause recording for {minutes} minutes",
+    pausedFor: "Recording paused for {minutes} minutes",
+    pausedUntil: "Paused until {time}",
+    pausedCountdown: "Paused · {time}",
+    skipNextCapture: "Skip next copy",
+    skipNextCaptureArmed: "Next copy will be skipped",
+    cancelSkipNextCapture: "Cancel skip next",
+    skipNextCaptureCleared: "Skip next copy canceled",
   },
   actions: {
     close: "Close settings",

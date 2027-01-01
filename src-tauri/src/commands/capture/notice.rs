@@ -21,6 +21,7 @@ pub(crate) const CAPTURE_NOTICE_EVENT: &str = "capture-notice";
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CaptureNoticeReason {
     Paused,
+    SkippedOnce,
     IgnoredApp,
     SensitiveContent,
     ClipboardUnstable,
@@ -161,6 +162,7 @@ mod tests {
     fn payload_serializes_reason_and_optional_sensitive_kind_in_camel_case() {
         let cases = [
             (CaptureNoticeReason::Paused, "paused"),
+            (CaptureNoticeReason::SkippedOnce, "skippedOnce"),
             (CaptureNoticeReason::IgnoredApp, "ignoredApp"),
             (CaptureNoticeReason::SensitiveContent, "sensitiveContent"),
             (CaptureNoticeReason::ClipboardUnstable, "clipboardUnstable"),

@@ -129,6 +129,7 @@ const zhCN: LocaleDefinition = {
   },
   captureNotice: {
     paused: "采集已暂停，新的剪贴板内容不会保存。",
+    skippedOnce: "已按设置忽略本次复制，未保存。",
     ignoredApp: "当前应用在忽略列表中，本次复制未保存。",
     sensitiveContent: "内容命中敏感信息规则，本次复制未保存。",
     sensitiveCardNumber: "内容疑似银行卡号，本次复制未保存。",
@@ -828,6 +829,15 @@ const zhCN: LocaleDefinition = {
     paused: "已暂停",
     resumed: "已恢复剪贴板记录",
     active: "正在记录",
+    pauseMinutes: "{minutes} 分钟",
+    pauseForMinutes: "暂停记录 {minutes} 分钟",
+    pausedFor: "已暂停记录 {minutes} 分钟",
+    pausedUntil: "已暂停至 {time}",
+    pausedCountdown: "已暂停 · {time}",
+    skipNextCapture: "忽略下一次复制",
+    skipNextCaptureArmed: "下一次复制将被忽略",
+    cancelSkipNextCapture: "取消忽略下一次复制",
+    skipNextCaptureCleared: "已取消忽略下一次复制",
   },
   actions: {
     close: "关闭设置",

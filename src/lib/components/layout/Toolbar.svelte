@@ -21,6 +21,12 @@
     label: string;
   }
 
+  export interface ToolbarRecordingStatus {
+    label: string;
+    title?: string;
+    tone: "paused" | "skipNext";
+  }
+
   interface Props {
     filters: ToolbarFilter[];
     activeFilter: ClipboardFilter;
@@ -34,6 +40,8 @@
     ondatefilter: (id: string) => void;
     onsettings: () => void;
     onsavedsearches?: () => void;
+    recordingStatus?: ToolbarRecordingStatus | null;
+    onrecordingstatus?: () => void;
   }
 
   let {
@@ -49,6 +57,8 @@
     ondatefilter,
     onsettings,
     onsavedsearches,
+    recordingStatus = null,
+    onrecordingstatus,
   }: Props = $props();
 
   let sourceAppDropdownOpen = $state(false);
@@ -139,6 +149,20 @@
   </div>
 
   <div class="toolbar-right">
+    {#if recordingStatus}
+      <button
+        type="button"
+        class="recording-status"
+        class:paused={recordingStatus.tone === "paused"}
+        class:skip-next={recordingStatus.tone === "skipNext"}
+        aria-label={recordingStatus.title ?? recordingStatus.label}
+        title={recordingStatus.title ?? recordingStatus.label}
+        onclick={onrecordingstatus}
+      >
+        <AppIcon name={recordingStatus.tone === "paused" ? "pause" : "filter"} size={14} />
+        <span>{recordingStatus.label}</span>
+      </button>
+    {/if}
     <div class="filter-dropdowns">
       <!-- Source app filter -->
       <div class="dropdown-wrapper">
@@ -309,6 +333,48 @@
     gap: 8px;
     margin-left: auto;
     flex: 0 0 auto;
+  }
+
+  .recording-status {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 5px;
+    max-width: 180px;
+    height: 29px;
+    padding: 0 9px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    background: transparent;
+    cursor: pointer;
+    font-size: var(--font-size-small);
+    white-space: nowrap;
+    transition:
+      color 100ms ease,
+      border-color 100ms ease,
+      background 100ms ease;
+  }
+
+  .recording-status span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .recording-status:hover {
+    color: var(--text-primary);
+    background: var(--hover-bg);
+  }
+
+  .recording-status.paused {
+    border-color: color-mix(in srgb, var(--warning-color) 35%, var(--border-subtle));
+    color: var(--warning-text);
+    background: color-mix(in srgb, var(--warning-color) 10%, transparent);
+  }
+
+  .recording-status.paused:hover {
+    background: color-mix(in srgb, var(--warning-color) 16%, transparent);
   }
 
   .filters {

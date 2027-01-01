@@ -11,7 +11,7 @@ use crate::privacy::PrivacyManager;
 /// Capture policy shared by every clipboard ingestion path.
 #[derive(Clone)]
 pub struct CaptureState {
-    pub paused: Arc<AtomicBool>,
+    pub(crate) pause: Arc<crate::privacy::PauseControl>,
     pub(crate) max_file_copy_size_bytes: Arc<AtomicU64>,
     pub(crate) max_text_capture_bytes: Arc<AtomicU64>,
     pub(crate) ignored_apps: Arc<Mutex<Vec<String>>>,
@@ -53,7 +53,7 @@ impl CaptureState {
     ) -> Self {
         let sensitive_patterns = privacy.sensitive_patterns.clone();
         Self {
-            paused: Arc::new(AtomicBool::new(privacy.is_paused())),
+            pause: privacy.pause_control(),
             max_file_copy_size_bytes: Arc::new(AtomicU64::new(max_file_copy_size_bytes)),
             max_text_capture_bytes: Arc::new(AtomicU64::new(max_text_capture_bytes)),
             ignored_apps: Arc::new(Mutex::new(normalize_app_list(&ignored_apps))),
@@ -68,11 +68,23 @@ impl CaptureState {
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        self.pause.set_paused_raw(paused);
     }
 
     pub(crate) fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
+        self.pause.is_paused()
+    }
+
+    pub(crate) fn pause_snapshot(&self) -> crate::privacy::PauseSnapshot {
+        self.pause.snapshot()
+    }
+
+    pub(crate) fn set_skip_next_capture(&self, armed: bool) -> crate::privacy::PauseSnapshot {
+        self.pause.set_skip_next_capture(armed)
+    }
+
+    pub(crate) fn take_skip_next_capture(&self) -> bool {
+        self.pause.take_skip_next_capture()
     }
 
     /// Swaps the sensitive-content regex list at runtime. The capture thread
@@ -425,5 +437,25 @@ mod tests {
             None
         );
         assert!(!state.should_skip(Some("Notepad"), Some("ordinary note")));
+    }
+
+    #[test]
+    fn capture_state_shares_pause_and_consumes_skip_next_once() {
+        let mut manager = PrivacyManager::new();
+        let state = CaptureState::new(&manager, vec![], 0, 100_000);
+
+        manager.pause_until(12_345);
+        assert!(state.is_paused());
+        assert_eq!(state.pause_snapshot().pause_until_ms, Some(12_345));
+
+        manager.set_skip_next_capture(true);
+        assert!(state.pause_snapshot().skip_next_capture);
+        assert!(state.take_skip_next_capture());
+        assert!(!state.take_skip_next_capture());
+        assert!(!manager.pause_snapshot().skip_next_capture);
+
+        manager.resume_pause();
+        assert!(!state.is_paused());
+        assert_eq!(state.pause_snapshot().pause_until_ms, None);
     }
 }

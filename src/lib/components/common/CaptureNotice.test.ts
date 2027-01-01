@@ -65,6 +65,14 @@ describe("CaptureNotice", () => {
     );
   });
 
+  it("renders the one-time skip notice", () => {
+    render("skippedOnce");
+
+    expect(target.querySelector(".capture-notice-message")?.textContent).toBe(
+      "This copy was skipped once and was not saved.",
+    );
+  });
+
   it("uses the active locale", () => {
     locale.set("zh-CN");
     render("ignoredApp");

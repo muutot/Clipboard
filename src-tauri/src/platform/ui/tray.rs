@@ -10,10 +10,14 @@ use tauri::{
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::commands::clipboard::{SearchResultCache, broadcast_item_usage, record_item_usage};
+use crate::commands::config::{
+    PRIVACY_PAUSE_CHANGED_EVENT, TIMED_PAUSE_MINUTES, emit_privacy_pause_changed,
+    schedule_pause_expiry,
+};
 use crate::config::ConfigStore;
 use crate::domain::ClipboardKind;
 use crate::platform::windows::hotkey::HotkeyManager;
-use crate::privacy::PrivacyManager;
+use crate::privacy::{PauseSnapshot, PrivacyManager, now_epoch_ms};
 use crate::storage::{ClipboardRepository, Database, HistoryFilter};
 use crate::{CaptureState, SelfTriggerState};
 
@@ -26,6 +30,9 @@ impl SystemTray {
     const FLOAT_MENU_ID: &'static str = "tray-float";
     const SETTINGS_MENU_ID: &'static str = "tray-settings";
     const PAUSE_MENU_ID: &'static str = "tray-pause";
+    const TIMED_PAUSE_SUBMENU_ID: &'static str = "tray-timed-pause";
+    const TIMED_PAUSE_PREFIX: &'static str = "tray-pause-for:";
+    const SKIP_NEXT_MENU_ID: &'static str = "tray-skip-next";
     const RESTART_MENU_ID: &'static str = "tray-restart";
     const QUIT_MENU_ID: &'static str = "tray-quit";
     const RECENT_SUBMENU_ID: &'static str = "tray-recent";
@@ -61,7 +68,7 @@ impl SystemTray {
         // only triggers a rebuild instead of holding a menu-item handle that
         // would go stale after the first refresh.
         let app_for_refresh = app.clone();
-        app.listen("privacy-pause-changed", move |_event| {
+        app.listen(PRIVACY_PAUSE_CHANGED_EVENT, move |_event| {
             refresh_tray_recent_menu(&app_for_refresh);
         });
 
@@ -87,18 +94,31 @@ impl SystemTray {
         let float_item =
             MenuItem::with_id(app, Self::FLOAT_MENU_ID, "悬浮窗口", true, None::<&str>)
                 .map_err(|error| format!("failed to create the tray float item: {error}"))?;
-        let recording_enabled = !app
+        let pause_snapshot = app
             .try_state::<CaptureState>()
-            .is_some_and(|c| c.is_paused());
+            .map(|capture| capture.pause_snapshot())
+            .unwrap_or_default();
+        let recording_enabled = !pause_snapshot.paused;
+        let pause_label = tray_pause_label(pause_snapshot);
         let pause_item = CheckMenuItem::with_id(
             app,
             Self::PAUSE_MENU_ID,
-            "剪切板记录",
+            pause_label,
             true,
             recording_enabled,
             None::<&str>,
         )
         .map_err(|error| format!("failed to create the tray pause item: {error}"))?;
+        let timed_pause_submenu = Self::build_timed_pause_submenu(app)?;
+        let skip_next_item = CheckMenuItem::with_id(
+            app,
+            Self::SKIP_NEXT_MENU_ID,
+            "忽略下一次复制",
+            true,
+            pause_snapshot.skip_next_capture,
+            None::<&str>,
+        )
+        .map_err(|error| format!("failed to create the tray skip-next item: {error}"))?;
         let restart_item =
             MenuItem::with_id(app, Self::RESTART_MENU_ID, "重启应用", true, None::<&str>)
                 .map_err(|error| format!("failed to create the tray restart item: {error}"))?;
@@ -112,12 +132,33 @@ impl SystemTray {
                 &float_item,
                 &settings_item,
                 &pause_item,
+                &timed_pause_submenu,
+                &skip_next_item,
                 &recent_submenu,
                 &restart_item,
                 &quit_item,
             ],
         )
         .map_err(|error| format!("failed to create the tray menu: {error}"))
+    }
+
+    fn build_timed_pause_submenu<R: Runtime>(app: &AppHandle<R>) -> Result<Submenu<R>, String> {
+        let submenu = Submenu::with_id(app, Self::TIMED_PAUSE_SUBMENU_ID, "定时暂停", true)
+            .map_err(|error| format!("failed to create the timed-pause submenu: {error}"))?;
+        for minutes in TIMED_PAUSE_MINUTES {
+            let item = MenuItem::with_id(
+                app,
+                format!("{}{minutes}", Self::TIMED_PAUSE_PREFIX),
+                format!("暂停 {minutes} 分钟"),
+                true,
+                None::<&str>,
+            )
+            .map_err(|error| format!("failed to create a timed-pause item: {error}"))?;
+            submenu
+                .append(&item)
+                .map_err(|error| format!("failed to append a timed-pause item: {error}"))?;
+        }
+        Ok(submenu)
     }
 
     /// "最近复制" submenu: up to [`TRAY_RECENT_COUNT`] text/link entries, or
@@ -218,35 +259,42 @@ impl SystemTray {
                     return;
                 }
             };
-            let paused = outcome.paused;
-            if let Err(error) = app.emit("privacy-pause-changed", paused) {
-                crate::log_error!("[tray] failed to emit pause-changed: {error}");
-            }
-            // Rebuild so the checkbox reflects the toggled state; the
-            // privacy listener rebuilds again on the event above, which is
-            // idempotent.
+            finish_tray_pause(app, outcome, config.as_ref().map(|state| state.inner()));
+        } else if let Some(minutes) = timed_pause_minutes_from_menu_id(id) {
+            let Some(privacy) = app.try_state::<Mutex<PrivacyManager>>() else {
+                return;
+            };
+            let config = app.try_state::<Mutex<ConfigStore>>();
+            let until_ms = now_epoch_ms() + u64::from(minutes) * 60_000;
+            let outcome = match timed_tray_pause(
+                privacy.inner(),
+                config.as_ref().map(|state| state.inner()),
+                until_ms,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    crate::log_error!("[tray] timed pause unchanged: {error}");
+                    return;
+                }
+            };
+            schedule_pause_expiry(app, until_ms);
+            finish_tray_pause(app, outcome, config.as_ref().map(|state| state.inner()));
+        } else if id == Self::SKIP_NEXT_MENU_ID {
+            let Some(privacy) = app.try_state::<Mutex<PrivacyManager>>() else {
+                return;
+            };
+            let snapshot = match privacy.lock() {
+                Ok(mut privacy) => {
+                    let armed = !privacy.pause_snapshot().skip_next_capture;
+                    privacy.set_skip_next_capture(armed)
+                }
+                Err(_) => {
+                    crate::log_error!("[tray] skip-next unchanged: privacy lock is poisoned");
+                    return;
+                }
+            };
+            emit_privacy_pause_changed(app, snapshot);
             refresh_tray_recent_menu(app);
-            if let Some(error) = outcome.persistence_error {
-                crate::log_error!("[tray] failed to persist the pause state: {error}");
-                let language = config
-                    .as_ref()
-                    .and_then(|config| config.lock().ok())
-                    .map(|config| config.general_settings().language.clone())
-                    .unwrap_or_else(|| "system".to_owned());
-                let chinese = if language == "system" {
-                    crate::platform::os_locale_name()
-                        .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("zh"))
-                } else {
-                    language == "zh-CN" || language == "zh-TW"
-                };
-                // A native, non-blocking warning remains visible when the
-                // main WebView is hidden. No runtime/config lock is held.
-                app.dialog()
-                    .message(pause_persistence_warning(paused, chinese))
-                    .title("Clipboard")
-                    .kind(MessageDialogKind::Warning)
-                    .show(|_| {});
-            }
         } else if id == Self::QUIT_MENU_ID {
             app.exit(0);
         } else if id == Self::RESTART_MENU_ID {
@@ -272,6 +320,7 @@ impl SystemTray {
 
 struct TrayPauseOutcome {
     paused: bool,
+    snapshot: PauseSnapshot,
     persistence_error: Option<String>,
 }
 
@@ -287,9 +336,9 @@ fn toggle_tray_pause(
         .lock()
         .map_err(|_| "privacy manager lock is poisoned".to_owned())?;
     privacy.toggle_pause();
-    let paused = privacy.is_paused();
+    let snapshot = privacy.pause_snapshot();
     if let Some(capture) = capture {
-        capture.set_paused(paused);
+        capture.set_paused(snapshot.paused);
     }
     let persisted = config
         .ok_or_else(|| "configuration state is unavailable".to_owned())
@@ -297,13 +346,100 @@ fn toggle_tray_pause(
             config
                 .lock()
                 .map_err(|_| "configuration lock is poisoned".to_owned())?
-                .set_privacy_paused(paused)
+                .set_privacy_pause(snapshot.paused, None)
                 .map_err(|error| error.to_string())
         });
     Ok(TrayPauseOutcome {
-        paused,
+        paused: snapshot.paused,
+        snapshot,
         persistence_error: persisted.err(),
     })
+}
+
+fn timed_tray_pause(
+    privacy: &Mutex<PrivacyManager>,
+    config: Option<&Mutex<ConfigStore>>,
+    until_ms: u64,
+) -> Result<TrayPauseOutcome, String> {
+    let mut privacy = privacy
+        .lock()
+        .map_err(|_| "privacy manager lock is poisoned".to_owned())?;
+    privacy.pause_until(until_ms);
+    let snapshot = privacy.pause_snapshot();
+    let persisted = config
+        .ok_or_else(|| "configuration state is unavailable".to_owned())
+        .and_then(|config| {
+            config
+                .lock()
+                .map_err(|_| "configuration lock is poisoned".to_owned())?
+                .set_privacy_pause(true, Some(until_ms))
+                .map_err(|error| error.to_string())
+        });
+    Ok(TrayPauseOutcome {
+        paused: snapshot.paused,
+        snapshot,
+        persistence_error: persisted.err(),
+    })
+}
+
+fn finish_tray_pause<R: Runtime>(
+    app: &AppHandle<R>,
+    outcome: TrayPauseOutcome,
+    config: Option<&Mutex<ConfigStore>>,
+) {
+    emit_privacy_pause_changed(app, outcome.snapshot);
+    // Rebuild so the checkbox reflects the toggled state; the privacy listener
+    // rebuilds again on the event above, which is idempotent.
+    refresh_tray_recent_menu(app);
+    if let Some(error) = outcome.persistence_error {
+        crate::log_error!("[tray] failed to persist the pause state: {error}");
+        let language = config
+            .and_then(|config| config.lock().ok())
+            .map(|config| config.general_settings().language.clone())
+            .unwrap_or_else(|| "system".to_owned());
+        let chinese = if language == "system" {
+            crate::platform::os_locale_name()
+                .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("zh"))
+        } else {
+            language == "zh-CN" || language == "zh-TW"
+        };
+        // A native, non-blocking warning remains visible when the main
+        // WebView is hidden. No runtime/config lock is held.
+        app.dialog()
+            .message(pause_persistence_warning(outcome.paused, chinese))
+            .title("Clipboard")
+            .kind(MessageDialogKind::Warning)
+            .show(|_| {});
+    }
+}
+
+fn timed_pause_minutes_from_menu_id(id: &str) -> Option<u32> {
+    let minutes = id
+        .strip_prefix(SystemTray::TIMED_PAUSE_PREFIX)?
+        .parse::<u32>()
+        .ok()?;
+    TIMED_PAUSE_MINUTES.contains(&minutes).then_some(minutes)
+}
+
+fn tray_pause_label(snapshot: PauseSnapshot) -> String {
+    if !snapshot.paused {
+        return "剪切板记录".to_owned();
+    }
+    if let Some(until_ms) = snapshot.pause_until_ms {
+        if let Some(clock) = format_local_clock(until_ms) {
+            return format!("剪切板记录（已暂停至 {clock}）");
+        }
+        return "剪切板记录（已暂停，定时）".to_owned();
+    }
+    "剪切板记录（已暂停）".to_owned()
+}
+
+fn format_local_clock(epoch_ms: u64) -> Option<String> {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(epoch_ms as i64)
+        .single()
+        .map(|time| time.format("%H:%M").to_string())
 }
 
 // Native tray feedback is localized in Rust because it must work without a
@@ -655,6 +791,79 @@ mod tests {
             assert_eq!(ConfigStore::load(&root).unwrap().privacy_paused(), paused);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timed_tray_pause_persists_deadline_and_clears_it_on_resume() {
+        let root = std::env::temp_dir().join(format!(
+            "clipboard-tray-timed-pause-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config = Mutex::new(ConfigStore::load(&root).unwrap());
+        let privacy = Mutex::new(PrivacyManager::new());
+        let capture = CaptureState::new(&privacy.lock().unwrap(), vec![], 1024, 1024);
+        let until = now_epoch_ms() + 30 * 60_000;
+
+        let outcome = timed_tray_pause(&privacy, Some(&config), until).unwrap();
+        assert!(outcome.paused);
+        assert_eq!(outcome.snapshot.pause_until_ms, Some(until));
+        assert!(outcome.persistence_error.is_none());
+        assert!(capture.is_paused());
+        assert_eq!(capture.pause_snapshot().pause_until_ms, Some(until));
+        let saved = ConfigStore::load(&root).unwrap();
+        assert!(saved.privacy_paused());
+        assert_eq!(saved.privacy_pause_until_ms(), Some(until));
+
+        let outcome = toggle_tray_pause(&privacy, Some(&capture), Some(&config)).unwrap();
+        assert!(!outcome.paused);
+        assert_eq!(capture.pause_snapshot().pause_until_ms, None);
+        let saved = ConfigStore::load(&root).unwrap();
+        assert!(!saved.privacy_paused());
+        assert_eq!(saved.privacy_pause_until_ms(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timed_pause_menu_ids_accept_only_supported_durations() {
+        for minutes in TIMED_PAUSE_MINUTES {
+            let id = format!("{}{minutes}", SystemTray::TIMED_PAUSE_PREFIX);
+            assert_eq!(timed_pause_minutes_from_menu_id(&id), Some(minutes));
+        }
+        for id in [
+            "tray-pause-for:",
+            "tray-pause-for:0",
+            "tray-pause-for:45",
+            "tray-pause-for:abc",
+            "tray-pause-for:15x",
+            "tray-skip-next",
+        ] {
+            assert_eq!(timed_pause_minutes_from_menu_id(id), None);
+        }
+    }
+
+    #[test]
+    fn tray_pause_label_reflects_active_indefinite_and_timed_states() {
+        assert_eq!(tray_pause_label(PauseSnapshot::default()), "剪切板记录");
+        assert_eq!(
+            tray_pause_label(PauseSnapshot {
+                paused: true,
+                pause_until_ms: None,
+                skip_next_capture: false,
+            }),
+            "剪切板记录（已暂停）"
+        );
+        let until = 1_800_000_000_000;
+        let clock = format_local_clock(until).unwrap();
+        assert_eq!(clock.len(), 5);
+        assert!(clock.contains(':'));
+        assert_eq!(
+            tray_pause_label(PauseSnapshot {
+                paused: true,
+                pause_until_ms: Some(until),
+                skip_next_capture: false,
+            }),
+            format!("剪切板记录（已暂停至 {clock}）")
+        );
     }
 
     #[test]

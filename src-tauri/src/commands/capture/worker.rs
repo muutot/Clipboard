@@ -102,6 +102,27 @@ fn handle_capture_save_failure(
     note_capture_save_failure(consecutive_errors, stop_receiver, stop_flag)
 }
 
+/// Consumes the one-shot "skip next copy" flag for a real external capture.
+/// Self-triggered writes and empty/unsupported payloads return before reaching
+/// this helper, so they cannot spend the armed skip. Returns true when the
+/// capture must be dropped.
+fn skip_next_capture_once(
+    capture_state: &CaptureState,
+    capture_notices: &mut CaptureNoticeEmitter,
+    app_handle: &AppHandle,
+) -> bool {
+    if !capture_state.take_skip_next_capture() {
+        return false;
+    }
+    // Each armed skip is an explicit user action, so show a fresh notice even
+    // if the previous capture was also skipped once.
+    capture_notices.reset();
+    capture_notices.emit(app_handle, CaptureNoticeReason::SkippedOnce);
+    crate::commands::config::emit_privacy_pause_changed(app_handle, capture_state.pause_snapshot());
+    crate::platform::refresh_tray_recent_menu(app_handle);
+    true
+}
+
 /// The function owns the worker thread's lifecycle resources (database, stop
 /// flag, stop receiver, app handle) and returns once the loop has terminated.
 /// Callers are responsible for spawning the thread and installing the
@@ -270,6 +291,9 @@ pub(crate) fn run_capture_loop(
                     if self_triggered {
                         continue;
                     }
+                    if skip_next_capture_once(&capture_state, &mut capture_notices, &app_handle) {
+                        continue;
+                    }
                     let img_hash = img_hashes[0].clone();
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -414,6 +438,10 @@ pub(crate) fn run_capture_loop(
                         ) {
                             continue;
                         }
+                        if skip_next_capture_once(&capture_state, &mut capture_notices, &app_handle)
+                        {
+                            continue;
+                        }
                         let stored_files = store_captured_file_references(
                             std::slice::from_ref(file_path),
                             &file_storage_path,
@@ -475,6 +503,10 @@ pub(crate) fn run_capture_loop(
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
                             &group_hash,
                         ) {
+                            continue;
+                        }
+                        if skip_next_capture_once(&capture_state, &mut capture_notices, &app_handle)
+                        {
                             continue;
                         }
 
@@ -582,6 +614,9 @@ pub(crate) fn run_capture_loop(
                     kind,
                     &text,
                 ) {
+                    continue;
+                }
+                if skip_next_capture_once(&capture_state, &mut capture_notices, &app_handle) {
                     continue;
                 }
 

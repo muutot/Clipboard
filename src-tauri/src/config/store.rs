@@ -290,10 +290,42 @@ impl ConfigStore {
         self.config.privacy.paused
     }
 
-    pub fn set_privacy_paused(&mut self, value: bool) -> Result<(), StorageError> {
+    pub fn privacy_pause_until_ms(&self) -> Option<u64> {
+        self.config.privacy.pause_until_ms
+    }
+
+    /// Persists the paused flag and optional timed-pause deadline together so
+    /// a crash cannot leave a resumed state with a stale deadline. A resumed
+    /// state always clears the deadline.
+    pub fn set_privacy_pause(
+        &mut self,
+        paused: bool,
+        pause_until_ms: Option<u64>,
+    ) -> Result<(), StorageError> {
+        let pause_until_ms = paused.then_some(pause_until_ms).flatten();
         self.mutate_and_save(|config| {
-            config.privacy.paused = value;
+            config.privacy.paused = paused;
+            config.privacy.pause_until_ms = pause_until_ms;
         })
+    }
+
+    pub fn set_privacy_paused(&mut self, value: bool) -> Result<(), StorageError> {
+        self.set_privacy_pause(value, None)
+    }
+
+    /// Clears a timed pause that expired while the app was closed, and any
+    /// deadline left on an already-resumed state. Healthy active pauses stay
+    /// untouched so startup does not write configuration unnecessarily.
+    pub fn normalize_privacy_pause(&mut self, now_ms: u64) -> Result<bool, StorageError> {
+        let paused = self.config.privacy.paused;
+        let until = self.config.privacy.pause_until_ms;
+        let expired = paused && until.is_some_and(|deadline| deadline <= now_ms);
+        let stale = until.is_some() && (!paused || expired);
+        if !stale {
+            return Ok(false);
+        }
+        self.set_privacy_pause(false, None)?;
+        Ok(true)
     }
 
     pub fn privacy_master_password_hash(&self) -> Option<&str> {

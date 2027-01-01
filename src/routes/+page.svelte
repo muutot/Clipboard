@@ -131,6 +131,14 @@
     parseCaptureNoticePayload,
     type CaptureNoticePayload,
   } from "#lib/services/capture-notice.ts";
+  import {
+    PRIVACY_PAUSE_CHANGED_EVENT,
+    formatPauseRemaining,
+    formatPauseUntil,
+    getPrivacyStatus,
+    parsePrivacyPauseState,
+    type PrivacyPauseState,
+  } from "#lib/services/privacy-pause.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -295,8 +303,45 @@
   let runtimeLabel = $state(_t("app.browserPreview"));
   let statusMessage = $state(_t("app.activateHint"));
   let captureNotice = $state<CaptureNoticePayload | null>(null);
+  let privacyPause = $state<PrivacyPauseState>({
+    paused: false,
+    pauseUntilMs: null,
+    skipNextCapture: false,
+  });
+  let pauseNowMs = $state(Date.now());
+  let privacyPauseRevision = 0;
   let lastBackspaceAt = $state(0);
   let indexedItems = $derived(itemStore.indexed);
+
+  const recordingStatus = $derived.by(() => {
+    if (privacyPause.paused) {
+      if (privacyPause.pauseUntilMs != null) {
+        const remaining = privacyPause.pauseUntilMs - pauseNowMs;
+        if (remaining > 0) {
+          return {
+            tone: "paused" as const,
+            label: _t("capture.pausedCountdown", { time: formatPauseRemaining(remaining) }),
+            title: _t("capture.pausedUntil", {
+              time: formatPauseUntil(privacyPause.pauseUntilMs),
+            }),
+          };
+        }
+      }
+      return {
+        tone: "paused" as const,
+        label: _t("capture.paused"),
+        title: _t("capture.pauseTitle"),
+      };
+    }
+    if (privacyPause.skipNextCapture) {
+      return {
+        tone: "skipNext" as const,
+        label: _t("capture.skipNextCapture"),
+        title: _t("capture.skipNextCaptureArmed"),
+      };
+    }
+    return null;
+  });
 
   const search = createSearchController({
     acceptRecords: (records, deleted) => metadataMutations!.acceptRecords(records, deleted),
@@ -966,6 +1011,32 @@
       if (payload) captureNotice = payload;
     });
 
+    const unlistenPrivacyPause = listen<unknown>(PRIVACY_PAUSE_CHANGED_EVENT, (event) => {
+      const state = parsePrivacyPauseState(event.payload);
+      if (!state) return;
+      privacyPauseRevision += 1;
+      privacyPause = state;
+      pauseNowMs = Date.now();
+    });
+
+    // Subscribe before reading; an event received during the read is newer
+    // than its snapshot and must not be overwritten by that response.
+    void unlistenPrivacyPause
+      .then(() => {
+        if (disposed) return;
+        const revision = privacyPauseRevision;
+        return getPrivacyStatus().then((status) => {
+          if (disposed || !status || revision !== privacyPauseRevision) return;
+          privacyPause = {
+            paused: status.paused,
+            pauseUntilMs: status.pauseUntilMs,
+            skipNextCapture: status.skipNextCapture,
+          };
+          pauseNowMs = Date.now();
+        });
+      })
+      .catch((error) => console.error("Unable to load privacy pause status", error));
+
     const unlistenItemsChanged = listen<ClipboardItemsChangedPayload>(
       "clipboard-items-changed",
       (event) => {
@@ -1141,6 +1212,7 @@
       void unlistenItemsChanged.then((fn) => fn()).catch(() => {});
       void unlistenSearchIndex.then((fn) => fn()).catch(() => {});
       void unlistenCaptureNotice.then((fn) => fn()).catch(() => {});
+      void unlistenPrivacyPause.then((fn) => fn()).catch(() => {});
       void unlistenTrayOpenSettings.then((fn) => fn()).catch(() => {});
       void unlistenOpenDetail.then((fn) => fn()).catch(() => {});
       void unlistenTrayRestartBlocked.then((fn) => fn()).catch(() => {});
@@ -1157,6 +1229,14 @@
   });
 
   const searchCacheLimit = $derived($generalSettings.searchCacheSize);
+  $effect(() => {
+    if (!privacyPause.paused || privacyPause.pauseUntilMs == null) return;
+    pauseNowMs = Date.now();
+    const timer = window.setInterval(() => {
+      pauseNowMs = Date.now();
+    }, 1000);
+    return () => window.clearInterval(timer);
+  });
   $effect(() => {
     void searchCacheLimit;
     untrack(() => updateSearchCache([]));
@@ -1341,6 +1421,10 @@
   function openCaptureNoticeSettings() {
     if (!captureNotice) return;
     void openSettingsWindow(captureNoticeSettingsSection(captureNotice.reason));
+  }
+
+  function openRecordingSettings() {
+    void openSettingsWindow("capture_privacy");
   }
 
   function setFilter(filter: ClipboardFilter) {
@@ -2537,6 +2621,8 @@
     }}
     onsettings={openSettings}
     onsavedsearches={() => (savedSearchDialog = true)}
+    {recordingStatus}
+    onrecordingstatus={openRecordingSettings}
   />
 
   {#if captureNotice}

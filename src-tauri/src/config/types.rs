@@ -402,6 +402,7 @@ pub struct PrivacyConfig {
     pub sensitive_patterns: Vec<String>,
     pub ignored_applications: Vec<String>,
     pub paused: bool,
+    pub pause_until_ms: Option<u64>,
     pub master_password_hash: Option<String>,
 }
 
@@ -415,6 +416,7 @@ impl Default for PrivacyConfig {
                 .collect(),
             ignored_applications: crate::privacy::default_password_manager_apps(),
             paused: false,
+            pause_until_ms: None,
             master_password_hash: None,
         }
     }

@@ -88,7 +88,7 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 ### 🔒 Privacy & security
 
 - **Local-first**: all data in local SQLite, no telemetry
-- **Pause**: one-click pause/resume of capture
+- **Pause**: one-click pause/resume of capture, timed pauses for 15/30/60 minutes, and skip-next-copy once
 - **Ignore apps**: automatic detection of password managers (1Password, Bitwarden, KeePass, …)
 - **Sensitive content**: configurable regex patterns
 - **End-to-end sync** (optional): S3 bucket + AES-256-GCM with password-derived keys, see `docs/SYNC_V1.md`

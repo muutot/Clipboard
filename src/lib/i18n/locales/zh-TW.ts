@@ -130,6 +130,7 @@ const zhTW: LocaleDefinition = {
   },
   captureNotice: {
     paused: "擷取已暫停，新的剪貼簿內容不會儲存。",
+    skippedOnce: "已按設定忽略本次複製，未儲存。",
     ignoredApp: "目前應用程式在忽略清單中，本次複製未儲存。",
     sensitiveContent: "內容符合敏感資訊規則，本次複製未儲存。",
     sensitiveCardNumber: "內容疑似銀行卡號，本次複製未儲存。",
@@ -830,6 +831,15 @@ const zhTW: LocaleDefinition = {
     paused: "已暫停",
     resumed: "已繼續剪貼簿記錄",
     active: "正在記錄",
+    pauseMinutes: "{minutes} 分鐘",
+    pauseForMinutes: "暫停記錄 {minutes} 分鐘",
+    pausedFor: "已暫停記錄 {minutes} 分鐘",
+    pausedUntil: "已暫停至 {time}",
+    pausedCountdown: "已暫停 · {time}",
+    skipNextCapture: "忽略下一次複製",
+    skipNextCaptureArmed: "下一次複製將被忽略",
+    cancelSkipNextCapture: "取消忽略下一次複製",
+    skipNextCaptureCleared: "已取消忽略下一次複製",
   },
   actions: {
     close: "關閉設定",

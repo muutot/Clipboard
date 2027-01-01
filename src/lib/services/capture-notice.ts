@@ -10,6 +10,7 @@ export const CAPTURE_NOTICE_EVENT = "capture-notice";
 
 export const CAPTURE_NOTICE_REASONS = [
   "paused",
+  "skippedOnce",
   "ignoredApp",
   "sensitiveContent",
   "clipboardUnstable",
@@ -66,6 +67,7 @@ export function parseCaptureNoticePayload(payload: unknown): CaptureNoticePayloa
 
 const MESSAGE_KEYS: Record<CaptureNoticeReason, string> = {
   paused: "captureNotice.paused",
+  skippedOnce: "captureNotice.skippedOnce",
   ignoredApp: "captureNotice.ignoredApp",
   sensitiveContent: "captureNotice.sensitiveContent",
   clipboardUnstable: "captureNotice.clipboardUnstable",
@@ -96,6 +98,7 @@ export function captureNoticeMessageKey(
 
 const SETTINGS_SECTIONS: Record<CaptureNoticeReason, SettingsSection> = {
   paused: "capture_privacy",
+  skippedOnce: "capture_privacy",
   ignoredApp: "capture_privacy",
   sensitiveContent: "capture_privacy",
   clipboardUnstable: "capture",

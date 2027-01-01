@@ -131,11 +131,31 @@ pub struct StorageConfigInfo {
     file_storage_path: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyPauseState {
+    pub paused: bool,
+    pub pause_until_ms: Option<u64>,
+    pub skip_next_capture: bool,
+}
+
+impl From<crate::privacy::PauseSnapshot> for PrivacyPauseState {
+    fn from(snapshot: crate::privacy::PauseSnapshot) -> Self {
+        Self {
+            paused: snapshot.paused,
+            pause_until_ms: snapshot.pause_until_ms,
+            skip_next_capture: snapshot.skip_next_capture,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyStatus {
-    paused: bool,
-    master_password_hash_set: bool,
+    pub paused: bool,
+    pub pause_until_ms: Option<u64>,
+    pub skip_next_capture: bool,
+    pub master_password_hash_set: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

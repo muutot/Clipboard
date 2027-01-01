@@ -1,3 +1,6 @@
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::Serialize;
 
 use crate::config::ConfigStore;
@@ -136,8 +139,94 @@ impl SensitivePattern {
     }
 }
 
-pub struct PrivacyManager {
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Runtime recording-pause flags shared by the privacy manager, capture
+/// policy, worker, tray, and commands. Keeping one shared instance prevents
+/// the timed deadline and one-shot skip from drifting between mirrors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PauseSnapshot {
     pub paused: bool,
+    pub pause_until_ms: Option<u64>,
+    pub skip_next_capture: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PauseControl {
+    state: Mutex<PauseSnapshot>,
+}
+
+impl PauseControl {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PauseSnapshot> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn snapshot(&self) -> PauseSnapshot {
+        *self.lock()
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.lock().paused
+    }
+
+    /// Used by storage migration to temporarily stop capture and restore the
+    /// previous flag without discarding an active timed deadline.
+    pub(crate) fn set_paused_raw(&self, paused: bool) {
+        self.lock().paused = paused;
+    }
+
+    pub(crate) fn pause_indefinitely(&self) {
+        let mut state = self.lock();
+        state.paused = true;
+        state.pause_until_ms = None;
+    }
+
+    pub(crate) fn pause_until(&self, until_ms: u64) {
+        let mut state = self.lock();
+        state.paused = true;
+        state.pause_until_ms = Some(until_ms);
+    }
+
+    pub(crate) fn resume(&self) {
+        let mut state = self.lock();
+        state.paused = false;
+        state.pause_until_ms = None;
+    }
+
+    pub(crate) fn toggle(&self) -> bool {
+        let mut state = self.lock();
+        if state.paused {
+            state.paused = false;
+            state.pause_until_ms = None;
+            false
+        } else {
+            state.paused = true;
+            state.pause_until_ms = None;
+            true
+        }
+    }
+
+    pub(crate) fn set_skip_next_capture(&self, armed: bool) -> PauseSnapshot {
+        let mut state = self.lock();
+        state.skip_next_capture = armed;
+        *state
+    }
+
+    pub(crate) fn take_skip_next_capture(&self) -> bool {
+        let mut state = self.lock();
+        std::mem::replace(&mut state.skip_next_capture, false)
+    }
+}
+
+pub struct PrivacyManager {
+    pause: Arc<PauseControl>,
     pub sensitive_patterns: Vec<SensitivePattern>,
 }
 
@@ -154,17 +243,41 @@ impl PrivacyManager {
             .filter_map(|pattern| SensitivePattern::compile(pattern).ok())
             .collect();
         Self {
-            paused: false,
+            pause: Arc::new(PauseControl::default()),
             sensitive_patterns,
         }
     }
 
+    pub(crate) fn pause_control(&self) -> Arc<PauseControl> {
+        self.pause.clone()
+    }
+
+    pub(crate) fn pause_snapshot(&self) -> PauseSnapshot {
+        self.pause.snapshot()
+    }
+
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.pause.is_paused()
     }
 
     pub fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
+        self.pause.toggle();
+    }
+
+    pub(crate) fn pause_indefinitely(&mut self) {
+        self.pause.pause_indefinitely();
+    }
+
+    pub(crate) fn pause_until(&mut self, until_ms: u64) {
+        self.pause.pause_until(until_ms);
+    }
+
+    pub(crate) fn resume_pause(&mut self) {
+        self.pause.resume();
+    }
+
+    pub(crate) fn set_skip_next_capture(&mut self, armed: bool) -> PauseSnapshot {
+        self.pause.set_skip_next_capture(armed)
     }
 
     pub fn is_sensitive_content(&self, text: &str) -> bool {
@@ -178,8 +291,14 @@ impl PrivacyManager {
     }
 
     pub fn sync_with_config(&mut self, config: &ConfigStore) {
-        self.paused = config.privacy_paused();
         self.sensitive_patterns = compile_sensitive_patterns(config.sensitive_patterns());
+        let paused = config.privacy_paused();
+        let until = config.privacy_pause_until_ms();
+        match (paused, until) {
+            (true, Some(until)) if until > now_epoch_ms() => self.pause.pause_until(until),
+            (true, Some(_)) | (false, _) => self.pause.resume(),
+            (true, None) => self.pause.pause_indefinitely(),
+        }
     }
 }
 
@@ -493,7 +612,8 @@ fn luhn_valid(digits: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        PrivacyManager, SensitiveContentKind, compile_sensitive_patterns, detect_sensitive_content,
+        PauseSnapshot, PrivacyManager, SensitiveContentKind, compile_sensitive_patterns,
+        detect_sensitive_content, now_epoch_ms,
     };
 
     #[test]
@@ -726,5 +846,84 @@ mod tests {
         assert!(manager.is_paused());
         manager.toggle_pause();
         assert!(!manager.is_paused());
+    }
+
+    #[test]
+    fn pause_control_tracks_timed_pause_and_skip_next() {
+        let mut manager = PrivacyManager::new();
+        let control = manager.pause_control();
+        assert_eq!(manager.pause_snapshot(), PauseSnapshot::default());
+
+        manager.pause_until(1_700_000_000_000);
+        assert!(control.is_paused());
+        assert_eq!(
+            control.snapshot(),
+            PauseSnapshot {
+                paused: true,
+                pause_until_ms: Some(1_700_000_000_000),
+                skip_next_capture: false,
+            }
+        );
+        assert!(control.set_skip_next_capture(true).skip_next_capture);
+        assert!(control.take_skip_next_capture());
+        assert!(!control.take_skip_next_capture());
+
+        manager.toggle_pause();
+        assert_eq!(manager.pause_snapshot(), PauseSnapshot::default());
+        assert!(!control.is_paused());
+    }
+
+    #[test]
+    fn sync_with_config_applies_indefinite_timed_and_expired_pause() {
+        let root = std::env::temp_dir().join(format!(
+            "clipboard-privacy-pause-sync-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut store = crate::config::ConfigStore::load(&root).unwrap();
+        let mut manager = PrivacyManager::new();
+
+        store.set_privacy_pause(true, None).unwrap();
+        manager.sync_with_config(&store);
+        assert_eq!(
+            manager.pause_snapshot(),
+            PauseSnapshot {
+                paused: true,
+                pause_until_ms: None,
+                skip_next_capture: false,
+            }
+        );
+
+        let until = now_epoch_ms() + 60_000;
+        store.set_privacy_pause(true, Some(until)).unwrap();
+        manager.sync_with_config(&store);
+        assert_eq!(
+            manager.pause_snapshot(),
+            PauseSnapshot {
+                paused: true,
+                pause_until_ms: Some(until),
+                skip_next_capture: false,
+            }
+        );
+
+        // Syncing does not discard a separately armed one-shot skip.
+        manager.set_skip_next_capture(true);
+        manager.sync_with_config(&store);
+        assert!(manager.pause_snapshot().skip_next_capture);
+        manager.set_skip_next_capture(false);
+
+        let expired = now_epoch_ms().saturating_sub(1);
+        store.set_privacy_pause(true, Some(expired)).unwrap();
+        manager.sync_with_config(&store);
+        assert_eq!(manager.pause_snapshot(), PauseSnapshot::default());
+
+        store.set_privacy_pause(true, None).unwrap();
+        manager.sync_with_config(&store);
+        assert!(manager.is_paused());
+        store.set_privacy_paused(false).unwrap();
+        manager.sync_with_config(&store);
+        assert_eq!(manager.pause_snapshot(), PauseSnapshot::default());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

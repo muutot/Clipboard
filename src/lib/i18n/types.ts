@@ -120,6 +120,7 @@ export interface LocaleDefinition {
   };
   captureNotice: {
     paused: string;
+    skippedOnce: string;
     ignoredApp: string;
     sensitiveContent: string;
     sensitiveCardNumber: string;
@@ -785,6 +786,15 @@ export interface LocaleDefinition {
     paused: string;
     resumed: string;
     active: string;
+    pauseMinutes: string;
+    pauseForMinutes: string;
+    pausedFor: string;
+    pausedUntil: string;
+    pausedCountdown: string;
+    skipNextCapture: string;
+    skipNextCaptureArmed: string;
+    cancelSkipNextCapture: string;
+    skipNextCaptureCleared: string;
   };
   actions: {
     close: string;

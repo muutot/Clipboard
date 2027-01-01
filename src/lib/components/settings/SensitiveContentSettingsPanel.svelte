@@ -10,7 +10,18 @@
   } from "#lib/services/capture.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { createFeedback } from "#lib/utils/settings/feedback.svelte.ts";
-  import { invoke } from "@tauri-apps/api/core";
+  import {
+    PRIVACY_PAUSE_CHANGED_EVENT,
+    TIMED_PAUSE_MINUTES,
+    formatPauseUntil,
+    getPrivacyStatus,
+    parsePrivacyPauseState,
+    pausePrivacyFor,
+    setSkipNextCapture as setSkipNextCaptureCommand,
+    togglePrivacyPause as togglePrivacyPauseCommand,
+    type PrivacyPauseState,
+    type TimedPauseMinutes,
+  } from "#lib/services/privacy-pause.ts";
   import { listen } from "@tauri-apps/api/event";
   import { getRuntimeInfo, isTauriRuntime } from "#lib/services/runtime.ts";
 
@@ -29,7 +40,10 @@
   let patternsText = $state("");
   let patternsSaving = $state(false);
   let privacyPaused = $state(false);
+  let pauseUntilMs = $state<number | null>(null);
+  let skipNextCapture = $state(false);
   let pauseLoading = $state(true);
+  let pauseSaving = $state(false);
   let pauseReady = $state(false);
   let pauseRevision = 0;
   let disposed = false;
@@ -37,6 +51,18 @@
   // using native monitoring and self-trigger marking is unavailable.
   let nonWindowsDesktop = $state(false);
   const feedback = createFeedback(3000);
+
+  let pauseStatusLabel = $derived.by(() => {
+    if (!privacyPaused) return _t("capture.active");
+    if (pauseUntilMs == null) return _t("capture.paused");
+    return _t("capture.pausedUntil", { time: formatPauseUntil(pauseUntilMs) });
+  });
+
+  function applyPauseState(next: PrivacyPauseState) {
+    privacyPaused = next.paused;
+    pauseUntilMs = next.pauseUntilMs;
+    skipNextCapture = next.skipNextCapture;
+  }
 
   onMount(() => {
     void loadPrivacy();
@@ -51,10 +77,12 @@
         .catch((error) => console.error("Unable to load runtime capabilities", error));
       // Subscribe before reading; an event received during the read is newer
       // than its snapshot and must not be overwritten by that response.
-      void listen<boolean>("privacy-pause-changed", (event) => {
+      void listen<unknown>(PRIVACY_PAUSE_CHANGED_EVENT, (event) => {
         if (disposed) return;
+        const state = parsePrivacyPauseState(event.payload);
+        if (!state) return;
         pauseRevision += 1;
-        privacyPaused = event.payload;
+        applyPauseState(state);
         pauseReady = true;
       })
         .then((unlisten) => {
@@ -90,10 +118,12 @@
     pauseLoading = true;
     const revision = pauseRevision;
     try {
-      const status = await invoke<{ paused: boolean }>("get_privacy_status");
+      const status = await getPrivacyStatus();
       if (disposed) return;
-      if (revision === pauseRevision) privacyPaused = status.paused;
-      pauseReady = true;
+      if (status) {
+        if (revision === pauseRevision) applyPauseState(status);
+        pauseReady = true;
+      }
     } catch (error) {
       if (!disposed) console.error("Unable to load privacy status", error);
     } finally {
@@ -107,20 +137,61 @@
   }
 
   async function togglePrivacyPause() {
-    if (!isTauriRuntime() || pauseLoading) return;
-    pauseLoading = true;
+    if (!isTauriRuntime() || pauseSaving) return;
+    pauseSaving = true;
 
     const revision = pauseRevision;
     try {
-      const paused = await invoke<boolean>("toggle_privacy_pause");
+      const status = await togglePrivacyPauseCommand();
       if (disposed) return;
-      if (revision === pauseRevision) privacyPaused = paused;
-      feedback.show(_t(privacyPaused ? "capture.paused" : "capture.resumed"), true);
+      if (revision === pauseRevision) applyPauseState(status);
+      feedback.show(_t(status.paused ? "capture.paused" : "capture.resumed"), true);
     } catch (error) {
       console.error("Unable to toggle privacy pause", error);
       feedback.show(error instanceof Error ? error.message : String(error), false);
     } finally {
-      pauseLoading = false;
+      if (!disposed) pauseSaving = false;
+    }
+  }
+
+  async function pauseFor(minutes: TimedPauseMinutes) {
+    if (!isTauriRuntime() || pauseSaving) return;
+    pauseSaving = true;
+
+    const revision = pauseRevision;
+    try {
+      const status = await pausePrivacyFor(minutes);
+      if (disposed) return;
+      if (revision === pauseRevision) applyPauseState(status);
+      feedback.show(_t("capture.pausedFor", { minutes }), true);
+    } catch (error) {
+      console.error("Unable to pause privacy for a timed duration", error);
+      feedback.show(error instanceof Error ? error.message : String(error), false);
+    } finally {
+      if (!disposed) pauseSaving = false;
+    }
+  }
+
+  async function toggleSkipNextCapture() {
+    if (!isTauriRuntime() || pauseSaving) return;
+    pauseSaving = true;
+
+    const revision = pauseRevision;
+    try {
+      const next = await setSkipNextCaptureCommand(!skipNextCapture);
+      if (disposed) return;
+      if (revision === pauseRevision) skipNextCapture = next.skipNextCapture;
+      feedback.show(
+        _t(
+          next.skipNextCapture ? "capture.skipNextCaptureArmed" : "capture.skipNextCaptureCleared",
+        ),
+        true,
+      );
+    } catch (error) {
+      console.error("Unable to update skip-next capture", error);
+      feedback.show(error instanceof Error ? error.message : String(error), false);
+    } finally {
+      if (!disposed) pauseSaving = false;
     }
   }
 
@@ -205,27 +276,53 @@
       searchId="recording.pause"
       config={{
         type: "custom",
-        variant: "toggle",
+        variant: "column",
         icon: "pause",
         label: _t("capture.pauseTitle"),
         desc: _t("capture.pauseDescription"),
       }}
     >
-      <div class="pause-control">
-        <span class="pause-state">{_t(privacyPaused ? "capture.paused" : "capture.active")}</span>
-        <button
-          type="button"
-          class="toggle-switch"
-          class:active={!privacyPaused}
-          role="switch"
-          aria-checked={!privacyPaused}
-          aria-label={_t(privacyPaused ? "capture.resumeAction" : "capture.pauseAction")}
-          title={_t(privacyPaused ? "capture.resumeAction" : "capture.pauseAction")}
-          disabled={pauseLoading || !isTauriRuntime()}
-          onclick={togglePrivacyPause}
-        >
-          <span class="toggle-knob"></span>
-        </button>
+      <div class="pause-controls">
+        <div class="pause-row">
+          <span class="pause-state">{pauseStatusLabel}</span>
+          <button
+            type="button"
+            class="toggle-switch"
+            class:active={!privacyPaused}
+            role="switch"
+            aria-checked={!privacyPaused}
+            aria-label={_t(privacyPaused ? "capture.resumeAction" : "capture.pauseAction")}
+            title={_t(privacyPaused ? "capture.resumeAction" : "capture.pauseAction")}
+            disabled={pauseLoading || pauseSaving || !isTauriRuntime()}
+            onclick={togglePrivacyPause}
+          >
+            <span class="toggle-knob"></span>
+          </button>
+        </div>
+        <div class="pause-actions">
+          {#each TIMED_PAUSE_MINUTES as minutes}
+            <button
+              type="button"
+              class="settings-action-btn"
+              disabled={pauseSaving || !isTauriRuntime()}
+              aria-label={_t("capture.pauseForMinutes", { minutes })}
+              title={_t("capture.pauseForMinutes", { minutes })}
+              onclick={() => void pauseFor(minutes)}
+            >
+              {_t("capture.pauseMinutes", { minutes })}
+            </button>
+          {/each}
+          <button
+            type="button"
+            class="settings-action-btn skip-next-button"
+            class:active={skipNextCapture}
+            aria-pressed={skipNextCapture}
+            disabled={pauseSaving || !isTauriRuntime()}
+            onclick={() => void toggleSkipNextCapture()}
+          >
+            {_t(skipNextCapture ? "capture.cancelSkipNextCapture" : "capture.skipNextCapture")}
+          </button>
+        </div>
       </div>
       {#if nonWindowsDesktop}
         <p class="settings-platform-note">{_t("capture.pollingNote")}</p>
@@ -284,15 +381,36 @@
     max-width: 570px;
   }
 
-  .pause-control {
+  .pause-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pause-row {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
-    flex: 0 0 auto;
   }
 
   .pause-state {
+    min-width: 0;
     color: var(--text-muted);
     font-size: var(--settings-control-size, var(--font-size-secondary, 11px));
+    overflow-wrap: anywhere;
+  }
+
+  .pause-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .skip-next-button.active {
+    border-color: var(--warning-color);
+    color: var(--warning-text);
+    background: color-mix(in srgb, var(--warning-color) 12%, transparent);
   }
 </style>

@@ -141,3 +141,47 @@ describe("main capture notice strip", () => {
     expect(target.querySelector(".capture-notice")).toBeNull();
   });
 });
+
+describe("main recording status", () => {
+  it("shows a timed pause countdown and opens recording settings", async () => {
+    await open();
+    expect(target.querySelector(".recording-status")).toBeNull();
+
+    const until = Date.now() + 90_000;
+    emit("privacy-pause-changed", { paused: true, pauseUntilMs: until, skipNextCapture: false });
+    await settle();
+    const status = target.querySelector<HTMLButtonElement>(".recording-status")!;
+    expect(status.classList.contains("paused")).toBe(true);
+    expect(status.textContent?.trim()).toBe("Paused · 1:30");
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(status.textContent?.trim()).toBe("Paused · 1:29");
+
+    status.click();
+    await settle();
+    expect(bridge.openSettings).toHaveBeenCalledWith("capture_privacy");
+  });
+
+  it("shows skip-next state and hides the indicator once cleared", async () => {
+    await open();
+    emit("privacy-pause-changed", { paused: false, pauseUntilMs: null, skipNextCapture: true });
+    await settle();
+    const status = target.querySelector<HTMLButtonElement>(".recording-status")!;
+    expect(status.classList.contains("skip-next")).toBe(true);
+    expect(status.textContent?.trim()).toBe("Skip next copy");
+
+    emit("privacy-pause-changed", { paused: false, pauseUntilMs: null, skipNextCapture: false });
+    await settle();
+    expect(target.querySelector(".recording-status")).toBeNull();
+  });
+
+  it("shows the skipped-once capture notice", async () => {
+    await open();
+    emit("capture-notice", { reason: "skippedOnce" });
+    await settle();
+    expect(target.querySelector(".capture-notice-message")?.textContent).toBe(
+      "This copy was skipped once and was not saved.",
+    );
+  });
+});

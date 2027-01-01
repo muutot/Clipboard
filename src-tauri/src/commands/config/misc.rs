@@ -2,18 +2,25 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use tauri::{Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::CaptureState;
 use crate::config::ConfigStore;
 use crate::keyboard::{KeyboardConfig, KeyboardManager, is_global_action};
 use crate::platform::windows::hotkey::HotkeyManager;
 use crate::platform::{self, ClipboardMonitor, RuntimeInfo};
-use crate::privacy::PrivacyManager;
+use crate::privacy::{PauseSnapshot, PrivacyManager, now_epoch_ms};
 use crate::storage::{ClipboardRepository, Database};
 
-use super::{ApplicationFilterSettings, DiscoveredApplication, PrivacySettings, PrivacyStatus};
+use super::{
+    ApplicationFilterSettings, DiscoveredApplication, PrivacyPauseState, PrivacySettings,
+    PrivacyStatus,
+};
 use crate::commands::lock::lock_state;
+
+/// Timed pause durations offered by the settings panel and tray menu.
+pub(crate) const TIMED_PAUSE_MINUTES: [u32; 3] = [15, 30, 60];
+pub(crate) const PRIVACY_PAUSE_CHANGED_EVENT: &str = "privacy-pause-changed";
 
 #[tauri::command]
 pub fn get_runtime_info() -> RuntimeInfo {
@@ -47,24 +54,172 @@ pub fn toggle_privacy_pause(
     app: tauri::AppHandle,
     config: tauri::State<'_, Mutex<ConfigStore>>,
     privacy: tauri::State<'_, Mutex<PrivacyManager>>,
-    capture: tauri::State<'_, CaptureState>,
-) -> Result<bool, String> {
+) -> Result<PrivacyStatus, String> {
     // Hold the privacy lock through persistence to serialize with tray
     // toggles. On failure the settings command retains the previous state.
     let mut privacy = lock_state(&privacy, "privacy manager lock is poisoned")?;
+    let mut config = lock_state(&config, "configuration lock is poisoned")?;
     let paused = !privacy.is_paused();
-    lock_state(&config, "configuration lock is poisoned")?
-        .set_privacy_paused(paused)
+    config
+        .set_privacy_pause(paused, None)
         .map_err(|error| error.to_string())?;
-    privacy.paused = paused;
-    capture.set_paused(paused);
+    if paused {
+        privacy.pause_indefinitely();
+    } else {
+        privacy.resume_pause();
+    }
+    let status = privacy_status(&privacy, &config);
+    let snapshot = privacy.pause_snapshot();
+    drop(config);
     drop(privacy);
 
-    if let Err(error) = app.emit("privacy-pause-changed", paused) {
+    emit_privacy_pause_changed(&app, snapshot);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn pause_privacy_for(
+    app: tauri::AppHandle,
+    config: tauri::State<'_, Mutex<ConfigStore>>,
+    privacy: tauri::State<'_, Mutex<PrivacyManager>>,
+    minutes: u32,
+) -> Result<PrivacyStatus, String> {
+    let until_ms = timed_pause_deadline_ms(minutes, now_epoch_ms())?;
+    let mut privacy = lock_state(&privacy, "privacy manager lock is poisoned")?;
+    let mut config = lock_state(&config, "configuration lock is poisoned")?;
+    config
+        .set_privacy_pause(true, Some(until_ms))
+        .map_err(|error| error.to_string())?;
+    privacy.pause_until(until_ms);
+    let status = privacy_status(&privacy, &config);
+    let snapshot = privacy.pause_snapshot();
+    drop(config);
+    drop(privacy);
+
+    emit_privacy_pause_changed(&app, snapshot);
+    schedule_pause_expiry(&app, until_ms);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn set_skip_next_capture(
+    app: tauri::AppHandle,
+    capture: tauri::State<'_, CaptureState>,
+    enabled: bool,
+) -> Result<PrivacyPauseState, String> {
+    let snapshot = capture.set_skip_next_capture(enabled);
+    emit_privacy_pause_changed(&app, snapshot);
+    Ok(PrivacyPauseState::from(snapshot))
+}
+
+fn timed_pause_deadline_ms(minutes: u32, now_ms: u64) -> Result<u64, String> {
+    if !TIMED_PAUSE_MINUTES.contains(&minutes) {
+        return Err("pause duration must be 15, 30 or 60 minutes".to_owned());
+    }
+    Ok(now_ms + u64::from(minutes) * 60_000)
+}
+
+fn privacy_status(privacy: &PrivacyManager, config: &ConfigStore) -> PrivacyStatus {
+    let snapshot = privacy.pause_snapshot();
+    PrivacyStatus {
+        paused: snapshot.paused,
+        pause_until_ms: snapshot.pause_until_ms,
+        skip_next_capture: snapshot.skip_next_capture,
+        master_password_hash_set: config.privacy_master_password_hash().is_some(),
+    }
+}
+
+/// Emits the pause/skip status snapshot shared by the main window and the
+/// settings panel; the tray rebuilds its menu from the same event.
+pub(crate) fn emit_privacy_pause_changed<R: Runtime>(app: &AppHandle<R>, snapshot: PauseSnapshot) {
+    if let Err(error) = app.emit(
+        PRIVACY_PAUSE_CHANGED_EVENT,
+        PrivacyPauseState::from(snapshot),
+    ) {
         crate::log_error!("[privacy] failed to emit pause-changed: {error}");
     }
+}
 
-    Ok(paused)
+/// Schedules a one-shot background wakeup for the timed pause deadline. Each
+/// state change replaces the deadline, and expiry checks the exact deadline
+/// before resuming, so an older timer cannot clear a newer pause.
+pub(crate) fn schedule_pause_expiry<R: Runtime>(app: &AppHandle<R>, until_ms: u64) {
+    let app = app.clone();
+    let spawn = thread::Builder::new()
+        .name("privacy-pause-expiry".to_owned())
+        .spawn(move || {
+            loop {
+                let now = now_epoch_ms();
+                if now >= until_ms {
+                    break;
+                }
+                let remaining = until_ms - now;
+                thread::sleep(Duration::from_millis(remaining.min(60_000)));
+            }
+            expire_timed_pause_for_app(&app, until_ms);
+        });
+    if let Err(error) = spawn {
+        crate::log_warn!("[privacy] failed to schedule timed-pause expiry: {error}");
+    }
+}
+
+pub(crate) fn schedule_pause_expiry_if_needed<R: Runtime>(app: &AppHandle<R>) {
+    let Some(privacy) = app.try_state::<Mutex<PrivacyManager>>() else {
+        return;
+    };
+    let Ok(privacy) = privacy.lock() else {
+        return;
+    };
+    let snapshot = privacy.pause_snapshot();
+    drop(privacy);
+    if snapshot.paused
+        && let Some(until_ms) = snapshot.pause_until_ms
+    {
+        schedule_pause_expiry(app, until_ms);
+    }
+}
+
+fn expire_timed_pause_for_app<R: Runtime>(app: &AppHandle<R>, until_ms: u64) {
+    let Some(privacy) = app.try_state::<Mutex<PrivacyManager>>() else {
+        return;
+    };
+    let Some(config) = app.try_state::<Mutex<ConfigStore>>() else {
+        return;
+    };
+    let Some((snapshot, persist_error)) = expire_timed_pause(&privacy, &config, until_ms) else {
+        return;
+    };
+    if let Some(error) = persist_error {
+        crate::log_error!("[privacy] failed to persist timed-pause expiry: {error}");
+    }
+    emit_privacy_pause_changed(app, snapshot);
+    crate::platform::refresh_tray_recent_menu(app);
+}
+
+/// Resumes only when the runtime still holds the exact timed deadline the
+/// timer was scheduled for; returns the new snapshot and any save error.
+fn expire_timed_pause(
+    privacy: &Mutex<PrivacyManager>,
+    config: &Mutex<ConfigStore>,
+    expected_until_ms: u64,
+) -> Option<(PauseSnapshot, Option<String>)> {
+    let mut privacy = match privacy.lock() {
+        Ok(privacy) => privacy,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let snapshot = privacy.pause_snapshot();
+    if !snapshot.paused || snapshot.pause_until_ms != Some(expected_until_ms) {
+        return None;
+    }
+    let persist_error = match config.lock() {
+        Ok(mut config) => config
+            .set_privacy_pause(false, None)
+            .err()
+            .map(|error| error.to_string()),
+        Err(_) => Some("configuration lock is poisoned".to_owned()),
+    };
+    privacy.resume_pause();
+    Some((privacy.pause_snapshot(), persist_error))
 }
 
 #[tauri::command]
@@ -83,10 +238,7 @@ pub fn get_privacy_status(
     let privacy = lock_state(&privacy, "privacy manager lock is poisoned")?;
     let config = lock_state(&config, "configuration lock is poisoned")?;
 
-    Ok(PrivacyStatus {
-        paused: privacy.is_paused(),
-        master_password_hash_set: config.privacy_master_password_hash().is_some(),
-    })
+    Ok(privacy_status(&privacy, &config))
 }
 
 #[tauri::command]
@@ -967,6 +1119,130 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn timed_pause_deadline_accepts_only_supported_durations() {
+        for minutes in super::TIMED_PAUSE_MINUTES {
+            assert_eq!(
+                super::timed_pause_deadline_ms(minutes, 1_000).unwrap(),
+                1_000 + u64::from(minutes) * 60_000
+            );
+        }
+        for minutes in [0u32, 1, 14, 16, 45, 61, 120] {
+            assert!(super::timed_pause_deadline_ms(minutes, 1_000).is_err());
+        }
+    }
+
+    #[test]
+    fn pause_state_payloads_serialize_in_camel_case() {
+        let snapshot = crate::privacy::PauseSnapshot {
+            paused: true,
+            pause_until_ms: Some(42),
+            skip_next_capture: true,
+        };
+        assert_eq!(
+            serde_json::to_value(crate::commands::config::PrivacyPauseState::from(snapshot))
+                .unwrap(),
+            serde_json::json!({
+                "paused": true,
+                "pauseUntilMs": 42,
+                "skipNextCapture": true,
+            })
+        );
+        let status = crate::commands::config::PrivacyStatus {
+            paused: true,
+            pause_until_ms: None,
+            skip_next_capture: false,
+            master_password_hash_set: true,
+        };
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({
+                "paused": true,
+                "pauseUntilMs": null,
+                "skipNextCapture": false,
+                "masterPasswordHashSet": true,
+            })
+        );
+    }
+
+    #[test]
+    fn expire_timed_pause_resumes_only_the_matching_deadline() {
+        let root =
+            std::env::temp_dir().join(format!("clipboard-timed-pause-{}", uuid::Uuid::new_v4()));
+        let mut store = ConfigStore::load(&root).unwrap();
+        let until = crate::privacy::now_epoch_ms() + 60_000;
+        store.set_privacy_pause(true, Some(until)).unwrap();
+        let mut manager = PrivacyManager::new();
+        manager.sync_with_config(&store);
+        let capture = CaptureState::new(&manager, vec![], 0, 100_000);
+        let privacy = Mutex::new(manager);
+        let config = Mutex::new(store);
+
+        assert!(super::expire_timed_pause(&privacy, &config, until + 1).is_none());
+        assert!(privacy.lock().unwrap().is_paused());
+        assert!(capture.is_paused());
+        assert_eq!(config.lock().unwrap().privacy_pause_until_ms(), Some(until));
+
+        let (snapshot, persist_error) =
+            super::expire_timed_pause(&privacy, &config, until).unwrap();
+        assert!(persist_error.is_none());
+        assert_eq!(
+            snapshot,
+            crate::privacy::PauseSnapshot {
+                paused: false,
+                pause_until_ms: None,
+                skip_next_capture: false,
+            }
+        );
+        assert!(!privacy.lock().unwrap().is_paused());
+        assert!(!capture.is_paused());
+        assert!(!config.lock().unwrap().privacy_paused());
+        assert_eq!(config.lock().unwrap().privacy_pause_until_ms(), None);
+        assert!(super::expire_timed_pause(&privacy, &config, until).is_none());
+
+        drop(config);
+        let reloaded = ConfigStore::load(&root).unwrap();
+        assert!(!reloaded.privacy_paused());
+        assert_eq!(reloaded.privacy_pause_until_ms(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timed_pause_expiry_still_resumes_when_persistence_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "clipboard-timed-pause-failure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut store = ConfigStore::load(&root).unwrap();
+        let until = crate::privacy::now_epoch_ms() + 60_000;
+        store.set_privacy_pause(true, Some(until)).unwrap();
+        let mut manager = PrivacyManager::new();
+        manager.sync_with_config(&store);
+        let privacy = Mutex::new(manager);
+        let config = Mutex::new(store);
+        fs::rename(root.join("conf"), root.join("saved-conf")).unwrap();
+
+        let (snapshot, persist_error) =
+            super::expire_timed_pause(&privacy, &config, until).unwrap();
+        assert!(!snapshot.paused);
+        assert!(persist_error.is_some());
+        assert!(!privacy.lock().unwrap().is_paused());
+        assert!(config.lock().unwrap().privacy_paused());
+        assert_eq!(config.lock().unwrap().privacy_pause_until_ms(), Some(until));
+
+        fs::rename(root.join("saved-conf"), root.join("conf")).unwrap();
+        assert!(
+            config
+                .lock()
+                .unwrap()
+                .normalize_privacy_pause(until)
+                .unwrap()
+        );
+        assert!(!config.lock().unwrap().privacy_paused());
+        assert_eq!(config.lock().unwrap().privacy_pause_until_ms(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     use std::path::PathBuf;
     use std::sync::Mutex;
 

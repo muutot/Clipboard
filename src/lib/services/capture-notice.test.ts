@@ -67,6 +67,7 @@ describe("capture-notice contract", () => {
 
   it("uses danger tone for storage and save failures", () => {
     expect(captureNoticeTone("paused")).toBe("warning");
+    expect(captureNoticeTone("skippedOnce")).toBe("warning");
     expect(captureNoticeTone("sensitiveContent")).toBe("warning");
     expect(captureNoticeTone("storageUnavailable")).toBe("error");
     expect(captureNoticeTone("saveFailed")).toBe("error");
@@ -74,6 +75,7 @@ describe("capture-notice contract", () => {
 
   it("routes privacy skips to capture privacy and storage failures to paths", () => {
     expect(captureNoticeSettingsSection("paused")).toBe("capture_privacy");
+    expect(captureNoticeSettingsSection("skippedOnce")).toBe("capture_privacy");
     expect(captureNoticeSettingsSection("ignoredApp")).toBe("capture_privacy");
     expect(captureNoticeSettingsSection("sensitiveContent")).toBe("capture_privacy");
     expect(captureNoticeSettingsSection("clipboardUnstable")).toBe("capture");

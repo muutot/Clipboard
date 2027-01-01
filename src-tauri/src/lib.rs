@@ -560,6 +560,11 @@ pub fn run() {
             let thumbnail_queue = thumbnail_worker.queue();
 
             let mut privacy_manager = PrivacyManager::new();
+            if let Err(error) =
+                config.normalize_privacy_pause(crate::privacy::now_epoch_ms())
+            {
+                crate::log_warn!("[privacy] failed to clear an expired timed pause: {error}");
+            }
             privacy_manager.sync_with_config(&config);
             let mut clipboard_monitor = ClipboardMonitor::new();
 
@@ -757,6 +762,7 @@ pub fn run() {
             app.manage(SearchResultCache::new());
             app.manage(Mutex::new(search_sync_worker));
             app.manage(Mutex::new(privacy_manager));
+            commands::config::schedule_pause_expiry_if_needed(app.handle());
             app.manage(Mutex::new(clipboard_monitor));
             app.manage(Mutex::new(thumbnail_worker));
             app.manage(Mutex::new(cleanup_worker));
@@ -933,6 +939,8 @@ pub fn run() {
     log_frontend_message,
             transform_text,
             toggle_privacy_pause,
+            pause_privacy_for,
+            set_skip_next_capture,
             check_sensitive_content,
             get_privacy_status,
             get_privacy_settings,
