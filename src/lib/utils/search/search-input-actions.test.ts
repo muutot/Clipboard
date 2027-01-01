@@ -71,6 +71,27 @@ describe("resolveSearchInputAction — Backspace", () => {
     expect(resolved.action).toEqual({ type: "none" });
     expect(resolved.backspaceAt).toBe(900);
   });
+
+  it("treats a keyCode-229 keydown as composing and leaves the key to the IME", () => {
+    for (const key of ["Enter", "ArrowDown", "ArrowUp", "Tab", "Escape"]) {
+      const event = keyEvent({ key });
+      Object.defineProperty(event, "keyCode", { value: 229 });
+      const resolved = resolveSearchInputAction(
+        event,
+        ctx({
+          lastBackspaceAt: 900,
+          suggestionsOpen: true,
+          optionCount: 3,
+          activeOption: "apple",
+          inlineSuggestion: "hello world",
+          caretAtEnd: true,
+        }),
+      );
+      expect(resolved.action).toEqual({ type: "none" });
+      expect(resolved.prevent).toBe(false);
+      expect(resolved.backspaceAt).toBe(900);
+    }
+  });
 });
 
 describe("resolveSearchInputAction — suggestions", () => {

@@ -55,7 +55,11 @@ export function resolveSearchInputAction(
     backspaceAt,
   });
 
-  if (event.isComposing) return none(ctx.lastBackspaceAt);
+  // While an IME composition is active (including the synthetic keyCode-229
+  // keydowns some engines emit) every key belongs to the IME: Enter confirms
+  // the composition instead of committing the query, and arrows/Tab move the
+  // candidate window instead of the suggestions or list selection.
+  if (event.isComposing || event.keyCode === 229) return none(ctx.lastBackspaceAt);
 
   if (event.key === "Backspace") {
     if (ctx.now - ctx.lastBackspaceAt < DOUBLE_BACKSPACE_MS && ctx.query) {

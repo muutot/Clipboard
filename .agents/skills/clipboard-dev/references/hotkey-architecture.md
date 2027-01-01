@@ -211,7 +211,11 @@ Window-only (main window focused):
 - The frontend decision table ignores every keydown with `event.isComposing`
   or `keyCode === 229`: while an IME composition is active the keys belong to
   the IME, and cancelling a composition with Escape must not also hide the
-  window. Keep this guard on top of `resolveKeyAction` when extending it.
+  window. The search input's `resolveSearchInputAction` applies the same guard
+  (Enter that confirms a composition never commits the query), and
+  `SearchHeader` withholds intermediate composition text from `query`/`oninput`
+  until `compositionend`. Keep this guard on top of `resolveKeyAction` when
+  extending it.
 - Plain Escape resolves entirely inside `resolveKeyAction` (the route has no
   capture-phase keydown listener): an already-prevented press, inline editing,
   image fullscreen, the tag edit/saved-search/bulk-tag dialog, or an open card context

@@ -51,6 +51,13 @@
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
+
+  // IME composition: intermediate composition text (pinyin, kana, …) must
+  // never reach `query` — the route would search and reopen suggestions for
+  // every keystroke, and an Enter that confirms the composition would commit
+  // a partial query. Keep the bound value frozen until compositionend, then
+  // publish the final text once through the same oninput path.
+  let composing = $state(false);
 </script>
 
 <header
@@ -64,7 +71,7 @@
   <div class="search-box">
     <input
       bind:this={inputEl}
-      bind:value={query}
+      value={query}
       aria-label={placeholder}
       aria-autocomplete={autocomplete}
       aria-controls={showSuggestions ? "search-suggestions" : undefined}
@@ -77,7 +84,19 @@
       spellcheck="false"
       style={`height: ${height}px; font-size: ${fontSize}px;`}
       {onfocus}
-      {oninput}
+      oninput={(event) => {
+        if (composing) return;
+        query = event.currentTarget.value;
+        oninput();
+      }}
+      oncompositionstart={() => {
+        composing = true;
+      }}
+      oncompositionend={(event) => {
+        composing = false;
+        query = event.currentTarget.value;
+        oninput();
+      }}
       {onblur}
       {onkeydown}
     />
