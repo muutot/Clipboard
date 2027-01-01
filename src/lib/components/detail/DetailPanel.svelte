@@ -3,6 +3,11 @@
   import AppIcon from "#lib/components/card/AppIcon.svelte";
   import type { IconName } from "#lib/types/clipboard.ts";
   import CustomSelect from "#lib/components/common/CustomSelect.svelte";
+  import ContextMenu from "#lib/components/common/ContextMenu.svelte";
+  import type { ContextMenuItem } from "#lib/components/common/ContextMenu.svelte";
+  import { notifyContextMenuOpened, trackContextMenuOpen } from "#lib/services/context-menu.ts";
+  import { buildTextTransformMenu } from "#lib/utils/content/text-transforms.ts";
+  import type { TextTransformOperation } from "#lib/services/clipboard.ts";
   import DetailEditActions from "#lib/components/detail/DetailEditActions.svelte";
   import DetailOcrTab from "#lib/components/detail/DetailOcrTab.svelte";
   import DetailFilePreview from "#lib/components/detail/DetailFilePreview.svelte";
@@ -94,6 +99,8 @@
     onplainpaste: (id: string) => void;
     onformatpaste: (id: string) => void;
     oncleanpaste: (id: string) => void;
+    ontransform: (id: string, operation: TextTransformOperation) => void;
+    ontransformpaste: (id: string, operation: TextTransformOperation) => void;
     onduplicate: (id: string) => void;
     onsaveasnew: (id: string, title: string, content: string) => void;
     oncopyfilename: (id: string) => void;
@@ -120,6 +127,8 @@
     onplainpaste,
     onformatpaste,
     oncleanpaste,
+    ontransform,
+    ontransformpaste,
     onduplicate,
     onsaveasnew,
     oncopyfilename,
@@ -136,6 +145,57 @@
   let activeTab = $state<"preview" | "details" | "tags" | "ocr">("preview");
   let editing = $state(false);
   let editingTitle = $state(false);
+  let transformMenu = $state<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+
+  const DETAIL_TRANSFORM_COPY_PREFIX = "detailTransformCopy:";
+  const DETAIL_TRANSFORM_PASTE_PREFIX = "detailTransformPaste:";
+
+  $effect(() => {
+    if (!transformMenu) return;
+    return trackContextMenuOpen();
+  });
+
+  function openTransformMenu(button: HTMLElement) {
+    if (!item) return;
+    notifyContextMenuOpened();
+    const rect = button.getBoundingClientRect();
+    transformMenu = {
+      x: rect.left,
+      y: rect.bottom + 4,
+      items: [
+        {
+          id: "detailTransformCopy",
+          label: _t("card.transformCopy"),
+          icon: "copy",
+          children: buildTextTransformMenu((path) => _t(path), DETAIL_TRANSFORM_COPY_PREFIX),
+        },
+        {
+          id: "detailTransformPaste",
+          label: _t("card.transformPaste"),
+          icon: "clipboard",
+          children: buildTextTransformMenu((path) => _t(path), DETAIL_TRANSFORM_PASTE_PREFIX),
+        },
+      ],
+    };
+  }
+
+  function closeTransformMenu() {
+    transformMenu = null;
+  }
+
+  function handleTransformMenuAction(id: string) {
+    if (!item) return;
+    if (id.startsWith(DETAIL_TRANSFORM_COPY_PREFIX)) {
+      ontransform(item.id, id.slice(DETAIL_TRANSFORM_COPY_PREFIX.length) as TextTransformOperation);
+      return;
+    }
+    if (id.startsWith(DETAIL_TRANSFORM_PASTE_PREFIX)) {
+      ontransformpaste(
+        item.id,
+        id.slice(DETAIL_TRANSFORM_PASTE_PREFIX.length) as TextTransformOperation,
+      );
+    }
+  }
   let editContent = $state("");
   // Manual language override for the code editor; null = auto-detect.
   let editLanguage = $state<string | null>(null);
@@ -656,6 +716,15 @@
             {_t("copy.copyFileName")}
           </button>
         {:else}
+          <button
+            type="button"
+            onclick={(event) => openTransformMenu(event.currentTarget)}
+            aria-haspopup="menu"
+            aria-expanded={transformMenu !== null}
+          >
+            <AppIcon name="type" size={15} />
+            {_t("card.transform")}
+          </button>
           <button type="button" onclick={() => onplainpaste(item.id)}>
             <AppIcon name="type" size={15} />
             {_t("copy.plainText")}
@@ -781,6 +850,15 @@
       {/if}
     </div>
   </div>
+  {#if transformMenu}
+    <ContextMenu
+      x={transformMenu.x}
+      y={transformMenu.y}
+      items={transformMenu.items}
+      onclose={closeTransformMenu}
+      onaction={handleTransformMenuAction}
+    />
+  {/if}
 {/if}
 
 <style>

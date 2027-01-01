@@ -17,6 +17,7 @@
   import { formatRelativeTime } from "#lib/utils/content/time.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
   import { writeClipboardText, type TextTransformOperation } from "#lib/services/clipboard.ts";
+  import { buildTextTransformMenu } from "#lib/utils/content/text-transforms.ts";
   import { SOURCE_TONE_COLORS } from "#lib/services/clipboard/mapping.ts";
   import { resolveWebSourceName } from "#lib/services/source-mapping.svelte.ts";
   import { getDisplayRemainingLines, getDisplayTitle } from "#lib/utils/content/display-text.ts";
@@ -119,6 +120,7 @@
     onformatpaste: (id: string) => void;
     oncleanpaste: (id: string) => void;
     ontransform?: (id: string, operation: TextTransformOperation) => void;
+    ontransformpaste?: (id: string, operation: TextTransformOperation) => void;
     ondblclickpaste: (id: string) => void;
     doubleClickPaste?: boolean;
     onsaveasnew: (id: string, title: string, content: string) => void;
@@ -136,70 +138,8 @@
   }
 
   const cardActionIds = CARD_ACTION_IDS;
-  const textTransformActions: {
-    id: string;
-    operation: TextTransformOperation;
-    labelKey: string;
-    icon: IconName;
-  }[] = [
-    {
-      id: "transformTrimWhitespace",
-      operation: "trimWhitespace",
-      labelKey: "card.transformTrimWhitespace",
-      icon: "type",
-    },
-    {
-      id: "transformStripUrlTrackingParams",
-      operation: "stripUrlTrackingParams",
-      labelKey: "card.transformStripUrlTrackingParams",
-      icon: "link",
-    },
-    {
-      id: "transformJsonFormat",
-      operation: "jsonFormat",
-      labelKey: "card.transformJsonFormat",
-      icon: "code",
-    },
-    {
-      id: "transformBase64Encode",
-      operation: "base64Encode",
-      labelKey: "card.transformBase64Encode",
-      icon: "upload",
-    },
-    {
-      id: "transformBase64Decode",
-      operation: "base64Decode",
-      labelKey: "card.transformBase64Decode",
-      icon: "download",
-    },
-    {
-      id: "transformUrlEncode",
-      operation: "urlEncode",
-      labelKey: "card.transformUrlEncode",
-      icon: "globe",
-    },
-    {
-      id: "transformUrlDecode",
-      operation: "urlDecode",
-      labelKey: "card.transformUrlDecode",
-      icon: "link",
-    },
-    {
-      id: "transformUpperCase",
-      operation: "toUpperCase",
-      labelKey: "card.transformUpperCase",
-      icon: "arrow-up",
-    },
-    {
-      id: "transformLowerCase",
-      operation: "toLowerCase",
-      labelKey: "card.transformLowerCase",
-      icon: "arrow-down",
-    },
-  ];
-  const textTransformOperationById = new Map(
-    textTransformActions.map((action) => [action.id, action.operation]),
-  );
+  const TRANSFORM_COPY_PREFIX = "transformCopy:";
+  const TRANSFORM_PASTE_PREFIX = "transformPaste:";
 
   let {
     item,
@@ -237,6 +177,7 @@
     onformatpaste,
     oncleanpaste,
     ontransform,
+    ontransformpaste,
     ondblclickpaste,
     doubleClickPaste = false,
     onsaveasnew,
@@ -552,11 +493,13 @@
               id: "transform",
               label: _t("card.transform"),
               icon: "type" as IconName,
-              children: textTransformActions.map((action) => ({
-                id: action.id,
-                label: _t(action.labelKey),
-                icon: action.icon,
-              })),
+              children: buildTextTransformMenu((path) => _t(path), TRANSFORM_COPY_PREFIX),
+            },
+            {
+              id: "transformPaste",
+              label: _t("card.transformPaste"),
+              icon: "clipboard" as IconName,
+              children: buildTextTransformMenu((path) => _t(path), TRANSFORM_PASTE_PREFIX),
             },
           ]
         : []),
@@ -598,9 +541,15 @@
   }
 
   function handleContextAction(id: string) {
-    const transformOperation = textTransformOperationById.get(id);
-    if (transformOperation) {
-      ontransform?.(item.id, transformOperation);
+    if (id.startsWith(TRANSFORM_COPY_PREFIX)) {
+      ontransform?.(item.id, id.slice(TRANSFORM_COPY_PREFIX.length) as TextTransformOperation);
+      return;
+    }
+    if (id.startsWith(TRANSFORM_PASTE_PREFIX)) {
+      ontransformpaste?.(
+        item.id,
+        id.slice(TRANSFORM_PASTE_PREFIX.length) as TextTransformOperation,
+      );
       return;
     }
     if (cardActionIds.includes(id as CardActionId)) {

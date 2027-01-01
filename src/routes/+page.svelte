@@ -40,6 +40,7 @@
     deriveTextEditPatch,
     writeClipboardText,
     transformClipboardItemText,
+    transformClipboardItemTextAndPaste,
     type TextTransformOperation,
   } from "#lib/services/clipboard.ts";
   import { toClipboardItem } from "#lib/services/clipboard/mapping.ts";
@@ -1909,6 +1910,14 @@
     await transformClipboardItemText(item, operation);
   }
 
+  async function transformPasteItem(_id: string, operation: TextTransformOperation) {
+    const item = findLoadedItem(_id);
+    if (!item) return;
+    await transformClipboardItemTextAndPaste(item, operation, {
+      moveToTop: (mid) => moveToTop(mid),
+    });
+  }
+
   async function doubleClickPasteItem(id: string) {
     const item = findLoadedItem(id);
     if (!item) return;
@@ -2562,6 +2571,7 @@
       onformatpaste={formatPaste}
       oncleanpaste={cleanPaste}
       ontransform={transformItem}
+      ontransformpaste={transformPasteItem}
       ondblclickpaste={doubleClickPasteItem}
       onrestore={restoreItem}
       onsavetags={saveTags}
@@ -2595,6 +2605,8 @@
         onplainpaste={plainPaste}
         onformatpaste={formatPaste}
         oncleanpaste={cleanPaste}
+        ontransform={transformItem}
+        ontransformpaste={transformPasteItem}
         onduplicate={duplicateItem}
         onsaveasnew={saveAsNew}
         onocrupdate={(id, patch) => updateItem(id, () => patch)}
@@ -2659,6 +2671,8 @@
     onplainpaste={plainPaste}
     onformatpaste={formatPaste}
     oncleanpaste={cleanPaste}
+    ontransform={transformItem}
+    ontransformpaste={transformPasteItem}
     onduplicate={duplicateItem}
     onsaveasnew={saveAsNew}
     onocrupdate={(id, patch) => updateItem(id, () => patch)}

@@ -121,6 +121,7 @@ pub fn transform_text(input: String, operation: String) -> Result<TextTransform,
         "toUpperCase" => TransformOperation::ToUpperCase,
         "toLowerCase" => TransformOperation::ToLowerCase,
         "jsonFormat" => TransformOperation::JsonFormat,
+        "jsonCompact" => TransformOperation::JsonCompact,
         "base64Encode" => TransformOperation::Base64Encode,
         "base64Decode" => TransformOperation::Base64Decode,
         "urlEncode" => TransformOperation::UrlEncode,
@@ -132,10 +133,16 @@ pub fn transform_text(input: String, operation: String) -> Result<TextTransform,
         "collapseWhitespace" => TransformOperation::CollapseWhitespace,
         "stripUrlTrackingParams" => TransformOperation::StripUrlTrackingParams,
         "cleanPaste" => TransformOperation::CleanPaste,
+        "stripHtml" => TransformOperation::StripHtml,
+        "stripMarkdown" => TransformOperation::StripMarkdown,
+        "removeBlankLines" => TransformOperation::RemoveBlankLines,
+        "sortLines" => TransformOperation::SortLines,
+        "dedupeLines" => TransformOperation::DedupeLines,
+        "timestamp" => TransformOperation::Timestamp,
         _ => return Err(format!("unknown transform operation: {}", operation)),
     };
 
-    let result = op.apply(&input);
+    let result = op.apply(&input).map_err(|error| error.to_string())?;
 
     Ok(TextTransform {
         input,
@@ -223,6 +230,13 @@ mod tests {
             ("base64Decode", "aGk=", "hi"),
             ("urlEncode", "a b", "a%20b"),
             ("urlDecode", "a%20b", "a b"),
+            ("stripHtml", "<b>hi</b>", "hi"),
+            ("stripMarkdown", "**hi**", "hi"),
+            ("removeBlankLines", "a\n\nb", "a\nb"),
+            ("sortLines", "b\na", "a\nb"),
+            ("dedupeLines", "a\nb\na", "a\nb"),
+            ("jsonCompact", "{ \"a\": 1 }", r#"{"a":1}"#),
+            ("timestamp", "2026-10-26T07:33:20Z", "1793000000"),
         ] {
             let transform = transform_text(input.to_owned(), name.to_owned())
                 .unwrap_or_else(|e| panic!("{name} must dispatch: {e}"));
@@ -234,18 +248,47 @@ mod tests {
     #[test]
     fn transform_text_maps_hash_and_format_operations() {
         for name in [
-            "jsonFormat",
             "md5",
             "sha256",
             "sha512",
             "stripUrlTrackingParams",
             "cleanPaste",
+            "stripHtml",
+            "stripMarkdown",
+            "removeBlankLines",
+            "sortLines",
+            "dedupeLines",
         ] {
             transform_text("input".to_owned(), name.to_owned())
                 .unwrap_or_else(|e| panic!("{name} must dispatch: {e}"));
         }
+        for name in ["jsonFormat", "jsonCompact"] {
+            transform_text("{ \"a\": 1 }".to_owned(), name.to_owned())
+                .unwrap_or_else(|e| panic!("{name} must dispatch valid JSON: {e}"));
+        }
+        transform_text("1793000000".to_owned(), "timestamp".to_owned())
+            .unwrap_or_else(|e| panic!("timestamp must dispatch: {e}"));
         let upper = transform_text("x".to_owned(), "toUpperCase".to_owned()).unwrap();
         assert_eq!(upper.operation, TransformOperation::ToUpperCase);
+        let compact = transform_text("{ \"a\": 1 }".to_owned(), "jsonCompact".to_owned()).unwrap();
+        assert_eq!(compact.operation, TransformOperation::JsonCompact);
+        let timestamp = transform_text("1793000000".to_owned(), "timestamp".to_owned()).unwrap();
+        assert_eq!(timestamp.operation, TransformOperation::Timestamp);
+    }
+
+    #[test]
+    fn transform_text_reports_invalid_input_for_fallible_operations() {
+        for (name, input) in [
+            ("jsonFormat", "{name: 1}"),
+            ("jsonCompact", "not json"),
+            ("base64Decode", "不是 base64"),
+            ("urlDecode", "%E4%B8"),
+            ("timestamp", "明天"),
+        ] {
+            let error = transform_text(input.to_owned(), name.to_owned())
+                .expect_err(&format!("{name} must reject invalid input"));
+            assert!(!error.is_empty(), "{name} must explain the rejection");
+        }
     }
 
     #[test]

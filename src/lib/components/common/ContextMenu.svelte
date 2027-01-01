@@ -31,6 +31,9 @@
   let posY = $state(0);
   let positioned = $state(false);
 
+  // Path of the currently expanded submenu chain, e.g. "transform/more".
+  // Keeping the ancestor prefix open lets arbitrarily deep submenus (such as
+  // the transform menu's "More" group) nest and close independently.
   let activeSub = $state<string | null>(null);
   let subOpenLeft = $state(false);
 
@@ -49,17 +52,36 @@
     }
   });
 
-  function openSub(id: string) {
-    // The submenu opens to the right of the parent; flip it to the left
-    // when the menu sits so close to the right edge that the fixed-width
-    // submenu would render outside the viewport, unreachable.
-    const menuRect = menuEl?.getBoundingClientRect();
-    subOpenLeft = menuRect !== undefined && menuRect.right + 8 + 180 > window.innerWidth;
-    activeSub = id;
+  function submenuDepth(list: ContextMenuItem[], depth = 0): number {
+    let deepest = depth;
+    for (const item of list) {
+      if (item.children?.length) {
+        deepest = Math.max(deepest, submenuDepth(item.children, depth + 1));
+      }
+    }
+    return deepest;
   }
 
-  function closeSub(id: string) {
-    if (activeSub === id) activeSub = null;
+  function openSub(path: string) {
+    if (activeSub === path) return;
+    const menuRect = menuEl?.getBoundingClientRect();
+    if (menuRect) {
+      const needed = 8 + 188 * Math.max(1, submenuDepth(items));
+      const spaceRight = window.innerWidth - menuRect.right;
+      const spaceLeft = menuRect.left;
+      subOpenLeft = spaceRight < needed && spaceLeft > spaceRight;
+    }
+    activeSub = path;
+  }
+
+  function closeSub(path: string, parentPath: string) {
+    if (activeSub === path || activeSub?.startsWith(`${path}/`)) {
+      activeSub = parentPath || null;
+    }
+  }
+
+  function isSubOpen(path: string): boolean {
+    return activeSub === path || Boolean(activeSub?.startsWith(`${path}/`));
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -73,27 +95,29 @@
   // Keyboard support for submenu parents (they are plain divs, not buttons):
   // Enter/Space/ArrowRight expand the submenu, ArrowLeft collapses it.
   // (Escape intentionally keeps closing the entire context menu.)
-  function handleParentKeydown(e: KeyboardEvent, id: string) {
+  function focusFirstSubItem(element: HTMLElement | null) {
+    void tick().then(() => {
+      const first = element?.querySelector<HTMLElement>(".submenu .menu-item:not([disabled])");
+      first?.focus();
+    });
+  }
+
+  function handleParentKeydown(
+    e: KeyboardEvent,
+    path: string,
+    parentPath: string,
+    element: HTMLElement | null,
+  ) {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      openSub(id);
-      void tick().then(() => {
-        const first = menuEl?.querySelector<HTMLElement>(
-          '.submenu[role="menu"] button:not([disabled])',
-        );
-        first?.focus();
-      });
+      openSub(path);
+      focusFirstSubItem(element);
     } else if (e.key === "ArrowRight") {
       e.preventDefault();
-      openSub(id);
-      void tick().then(() => {
-        const first = menuEl?.querySelector<HTMLElement>(
-          '.submenu[role="menu"] button:not([disabled])',
-        );
-        first?.focus();
-      });
+      openSub(path);
+      focusFirstSubItem(element);
     } else if (e.key === "ArrowLeft") {
-      closeSub(id);
+      closeSub(path, parentPath);
     }
   }
 
@@ -106,47 +130,27 @@
 
 <svelte:window onkeydowncapture={handleKeydown} onclick={handleClickOutside} />
 
-<div
-  class="context-menu"
-  bind:this={menuEl}
-  style:left="{positioned ? posX : x}px"
-  style:top="{positioned ? posY : y}px"
-  role="menu"
-  aria-label={_t("actions.contextMenu")}
->
-  {#each items as item}
+{#snippet renderItems(list: ContextMenuItem[], parentPath: string)}
+  {#each list as item (item.id)}
+    {@const path = parentPath ? `${parentPath}/${item.id}` : item.id}
     {#if item.children?.length}
       <div
         class="menu-item menu-item-parent"
+        class:destructive={item.destructive}
         role="menuitem"
         tabindex="0"
         aria-haspopup="menu"
-        aria-expanded={activeSub === item.id}
-        onmouseenter={() => openSub(item.id)}
-        onmouseleave={() => closeSub(item.id)}
-        onkeydown={(e) => handleParentKeydown(e, item.id)}
+        aria-expanded={isSubOpen(path)}
+        onmouseenter={() => openSub(path)}
+        onmouseleave={() => closeSub(path, parentPath)}
+        onkeydown={(e) => handleParentKeydown(e, path, parentPath, e.currentTarget)}
       >
         <span class="menu-icon"><AppIcon name={item.icon} size={15} /></span>
         <span class="menu-label">{item.label}</span>
         <span class="menu-chevron"><AppIcon name="chevron-right" size={13} /></span>
-        {#if activeSub === item.id}
+        {#if isSubOpen(path)}
           <div class="submenu" class:open-left={subOpenLeft} role="menu">
-            {#each item.children as child}
-              <button
-                type="button"
-                class="menu-item"
-                class:destructive={child.destructive}
-                role="menuitem"
-                disabled={child.disabled}
-                onclick={() => {
-                  onaction(child.id);
-                  onclose();
-                }}
-              >
-                <span class="menu-icon"><AppIcon name={child.icon} size={15} /></span>
-                <span class="menu-label">{child.label}</span>
-              </button>
-            {/each}
+            {@render renderItems(item.children, path)}
           </div>
         {/if}
       </div>
@@ -157,7 +161,9 @@
         class:destructive={item.destructive}
         role="menuitem"
         disabled={item.disabled}
-        onmouseenter={() => (activeSub = null)}
+        onmouseenter={() => {
+          if (activeSub !== (parentPath || null)) activeSub = parentPath || null;
+        }}
         onclick={() => {
           onaction(item.id);
           onclose();
@@ -168,6 +174,17 @@
       </button>
     {/if}
   {/each}
+{/snippet}
+
+<div
+  class="context-menu"
+  bind:this={menuEl}
+  style:left="{positioned ? posX : x}px"
+  style:top="{positioned ? posY : y}px"
+  role="menu"
+  aria-label={_t("actions.contextMenu")}
+>
+  {@render renderItems(items, "")}
 </div>
 
 <style>

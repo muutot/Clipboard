@@ -59,6 +59,8 @@ function mountPanel(record: ClipboardItem, props: Record<string, unknown> = {}):
       onplainpaste: () => {},
       onformatpaste: () => {},
       oncleanpaste: () => {},
+      ontransform: () => {},
+      ontransformpaste: () => {},
       onduplicate: () => {},
       onsaveasnew: () => {},
       oncopyfilename: () => {},
@@ -592,3 +594,58 @@ describe("DetailPanel truncated captures", () => {
     expect(target.querySelector(".truncated-notice")).toBeNull();
   });
 });
+
+describe("DetailPanel text transform entry", () => {
+  it("offers copy and paste transforms from the action row", async () => {
+    const ontransform = vi.fn();
+    const ontransformpaste = vi.fn();
+    const target = mountPanel(item({ textContent: "hello" }), {
+      ontransform,
+      ontransformpaste,
+    });
+    await settle();
+
+    const transformButton = [
+      ...target.querySelectorAll<HTMLButtonElement>(".detail-actions button"),
+    ].find((button) => button.textContent?.trim() === t("card.transform"))!;
+    expect(transformButton).toBeDefined();
+
+    transformButton.click();
+    flushSync();
+    const copyParent = [
+      ...target.querySelectorAll<HTMLElement>(".context-menu .menu-item-parent"),
+    ].find((candidate) => candidate.textContent?.trim() === t("card.transformCopy"))!;
+    expect(copyParent).toBeDefined();
+    copyParent.dispatchEvent(new MouseEvent("mouseenter"));
+    flushSync();
+    const copyAction = [
+      ...target.querySelectorAll<HTMLButtonElement>(".context-menu .submenu button"),
+    ].find((candidate) => candidate.textContent?.trim() === t("card.transformStripHtml"))!;
+    expect(copyAction).toBeDefined();
+    copyAction.click();
+    flushSync();
+    expect(ontransform).toHaveBeenCalledWith("record", "stripHtml");
+    expect(transformMenu(target)).toBeNull();
+
+    transformButton.click();
+    flushSync();
+    const pasteParent = [
+      ...target.querySelectorAll<HTMLElement>(".context-menu .menu-item-parent"),
+    ].find((candidate) => candidate.textContent?.trim() === t("card.transformPaste"))!;
+    expect(pasteParent).toBeDefined();
+    pasteParent.dispatchEvent(new MouseEvent("mouseenter"));
+    flushSync();
+    const pasteAction = [
+      ...target.querySelectorAll<HTMLButtonElement>(".context-menu .submenu button"),
+    ].find((candidate) => candidate.textContent?.trim() === t("card.transformJsonCompact"))!;
+    expect(pasteAction).toBeDefined();
+    pasteAction.click();
+    flushSync();
+    expect(ontransformpaste).toHaveBeenCalledWith("record", "jsonCompact");
+    expect(transformMenu(target)).toBeNull();
+  });
+});
+
+function transformMenu(target: HTMLElement): HTMLElement | null {
+  return target.querySelector<HTMLElement>(".context-menu");
+}

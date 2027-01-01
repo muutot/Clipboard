@@ -37,6 +37,8 @@
   onplainpaste={() => {}}
   onformatpaste={() => {}}
   oncleanpaste={() => {}}
+  ontransform={() => {}}
+  ontransformpaste={() => {}}
   onduplicate={() => {}}
   onsaveasnew={() => {}}
   oncopyfilename={() => {}}

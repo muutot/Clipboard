@@ -19,6 +19,8 @@ import { getLocale, resolvePath } from "#lib/i18n/index.ts";
 import { generatedClipboardTitle, getDisplayTitle } from "#lib/utils/content/display-text.ts";
 import { formatTextLength, toClipboardItem } from "#lib/services/clipboard/mapping.ts";
 import type { BulkPastePayload } from "#lib/utils/store/bulk-actions.ts";
+import type { TextTransformOperation } from "#lib/utils/content/text-transforms.ts";
+export type { TextTransformOperation };
 import zhCN from "#lib/i18n/locales/zh-CN.ts";
 import zhTW from "#lib/i18n/locales/zh-TW.ts";
 import en from "#lib/i18n/locales/en.ts";
@@ -696,21 +698,27 @@ export interface TextTransformResult {
   result: string;
 }
 
-/** Text transforms exposed from the card context menu. */
-export type TextTransformOperation =
-  | "trimWhitespace"
-  | "stripUrlTrackingParams"
-  | "jsonFormat"
-  | "base64Encode"
-  | "base64Decode"
-  | "urlEncode"
-  | "urlDecode"
-  | "toUpperCase"
-  | "toLowerCase";
+async function transformHydratedItemText(
+  item: ClipboardItem,
+  operation: TextTransformOperation,
+): Promise<string> {
+  const text = item.textContent || item.title;
+  const transform = await invokeTauriRequired<TextTransformResult>(
+    "transform_text",
+    { operation, input: text },
+    "Text transforms require the desktop backend",
+  );
+  if (typeof transform?.result !== "string") {
+    throw new Error("Text transform returned no result");
+  }
+  return transform.result;
+}
 
 /**
  * Transforms one text/link record through the backend and copies the result to
- * the clipboard without pasting it into another application.
+ * the clipboard without pasting it into another application. Invalid input
+ * (bad JSON/Base64/URL/timestamp) rejects from the backend and never writes the
+ * clipboard.
  */
 export async function transformClipboardItemText(
   item: ClipboardItem,
@@ -723,16 +731,8 @@ export async function transformClipboardItemText(
 
   try {
     const hydrated = await hydrateClipboardItem(item);
-    const text = hydrated.textContent || hydrated.title;
-    const transform = await invokeTauriRequired<TextTransformResult>(
-      "transform_text",
-      { operation, input: text },
-      "Text transforms require the desktop backend",
-    );
-    if (typeof transform?.result !== "string") {
-      throw new Error("Text transform returned no result");
-    }
-    await writeClipboardText(transform.result);
+    const result = await transformHydratedItemText(hydrated, operation);
+    await writeClipboardText(result);
     showToast(t("toast.transformSuccess"), "success");
     return true;
   } catch (error) {
@@ -860,6 +860,47 @@ async function pasteToPreviousApp(
     showToast(t(pasteFailureToastKey(error)), "info");
     return "copied";
   }
+}
+
+/**
+ * Transforms one text/link record and delivers the result to the previous
+ * application through the shared paste pipeline (including self-trigger
+ * protection, usage tracking, and copy-only fallback). A transform failure
+ * stops before touching the clipboard or invoking native paste.
+ */
+export async function transformClipboardItemTextAndPaste(
+  item: ClipboardItem,
+  operation: TextTransformOperation,
+  hooks: PasteItemHooks = {},
+): Promise<PasteOutcome> {
+  const locale = getLocale();
+  const messages = locales[locale] ?? locales.en;
+  const t = (path: string, params?: Record<string, string | number>) =>
+    resolvePath(messages, path, params);
+
+  let hydrated: ClipboardItem;
+  let result: string;
+  try {
+    hydrated = await hydrateClipboardItem(item);
+    result = await transformHydratedItemText(hydrated, operation);
+  } catch (error) {
+    logFrontendError("transform clipboard item text for paste", error);
+    showToast(t("toast.transformFailed"), "error");
+    return "failed";
+  }
+
+  return await pasteToPreviousApp(
+    hydrated,
+    {
+      paste: "toast.transformPasteSuccess",
+      copy: "toast.transformSuccess",
+      failed: "toast.transformFailed",
+    },
+    async () => {
+      await writeClipboardText(result);
+    },
+    hooks,
+  );
 }
 
 /**

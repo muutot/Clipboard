@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { transformClipboardItemText } from "./clipboard";
+import { transformClipboardItemText, transformClipboardItemTextAndPaste } from "./clipboard";
 import { t } from "#lib/i18n/index.ts";
 import type { ClipboardItem, PersistedClipboardItem } from "#lib/types/clipboard.ts";
 
@@ -170,6 +170,65 @@ describe("transformClipboardItemText", () => {
 
     expect(await transformClipboardItemText(item, "toLowerCase")).toBe(false);
     expect(bridge.invoke).not.toHaveBeenCalled();
+    expect(bridge.toast).toHaveBeenCalledWith(t("toast.transformFailed"), "error");
+  });
+});
+
+describe("transformClipboardItemTextAndPaste", () => {
+  it("transforms and delivers through the shared paste pipeline", async () => {
+    const item = { ...summary, contentLoaded: true, textContent: "hello" } as ClipboardItem;
+    bridge.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "transform_text") {
+        return { input: args?.input, operation: args?.operation, result: "HELLO" };
+      }
+      if (command === "paste_to_previous_application") return true;
+      return undefined;
+    });
+    const moveToTop = vi.fn();
+
+    expect(await transformClipboardItemTextAndPaste(item, "toUpperCase", { moveToTop })).toBe(
+      "pasted",
+    );
+    expect(bridge.invoke).toHaveBeenCalledWith("transform_text", {
+      operation: "toUpperCase",
+      input: "hello",
+    });
+    expect(bridge.invoke).toHaveBeenCalledWith("write_clipboard_text", { text: "HELLO" });
+    expect(bridge.invoke).toHaveBeenCalledWith("paste_to_previous_application", undefined);
+    expect(bridge.toast).toHaveBeenCalledWith(t("toast.transformPasteSuccess"), "success");
+  });
+
+  it("does not write the clipboard or paste when the transform fails", async () => {
+    const item = { ...summary, contentLoaded: true, textContent: "{bad json" } as ClipboardItem;
+    bridge.invoke.mockImplementation(async (command: string) => {
+      if (command === "transform_text") throw new Error("input is not valid JSON");
+      return true;
+    });
+
+    expect(await transformClipboardItemTextAndPaste(item, "jsonCompact")).toBe("failed");
+    expect(bridge.invoke).not.toHaveBeenCalledWith("write_clipboard_text", expect.anything());
+    expect(bridge.invoke).not.toHaveBeenCalledWith(
+      "paste_to_previous_application",
+      expect.anything(),
+    );
+    expect(bridge.toast).toHaveBeenCalledWith(t("toast.transformFailed"), "error");
+  });
+
+  it("stops before native paste when staging the transformed text fails", async () => {
+    const item = { ...summary, contentLoaded: true, textContent: "abc" } as ClipboardItem;
+    bridge.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "transform_text") {
+        return { input: args?.input, operation: args?.operation, result: "ABC" };
+      }
+      if (command === "write_clipboard_text") throw new Error("synthetic clipboard failure");
+      return true;
+    });
+
+    expect(await transformClipboardItemTextAndPaste(item, "toUpperCase")).toBe("failed");
+    expect(bridge.invoke).not.toHaveBeenCalledWith(
+      "paste_to_previous_application",
+      expect.anything(),
+    );
     expect(bridge.toast).toHaveBeenCalledWith(t("toast.transformFailed"), "error");
   });
 });

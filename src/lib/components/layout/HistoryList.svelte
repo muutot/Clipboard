@@ -60,6 +60,7 @@
     onformatpaste: (id: string) => void;
     oncleanpaste: (id: string) => void;
     ontransform: (id: string, operation: TextTransformOperation) => void;
+    ontransformpaste: (id: string, operation: TextTransformOperation) => void;
     ondblclickpaste: (id: string) => void;
     onrestore: (id: string) => void;
     oncopyPath: (id: string) => void;
@@ -117,6 +118,7 @@
     onformatpaste,
     oncleanpaste,
     ontransform,
+    ontransformpaste,
     ondblclickpaste,
     onrestore,
     oncopyPath,
@@ -174,6 +176,7 @@
       {onformatpaste}
       {oncleanpaste}
       {ontransform}
+      {ontransformpaste}
       {ondblclickpaste}
       {doubleClickPaste}
       {onrestore}
