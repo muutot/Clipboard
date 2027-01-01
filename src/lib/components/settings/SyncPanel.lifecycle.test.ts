@@ -1,6 +1,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { locale } from "#lib/i18n/index.ts";
+import { SYNC_RUN_FINISHED_EVENT } from "#lib/services/sync-run.ts";
 import Panel from "./SyncPanel.svelte";
 
 const bridge = vi.hoisted(() => ({
@@ -12,8 +13,17 @@ const bridge = vi.hoisted(() => ({
   feedback: vi.fn(),
   invoke: vi.fn(),
 }));
+const events = vi.hoisted(() => ({
+  handlers: new Map<string, (event: { payload: unknown }) => void>(),
+  unlisten: vi.fn(),
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    events.handlers.set(name, handler);
+    return events.unlisten;
+  }),
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: bridge.invoke }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: events.listen }));
 vi.mock("#lib/services/runtime.ts", () => ({
   invokeTauri: bridge.invoke,
   invokeTauriRequired: bridge.invoke,
@@ -32,6 +42,10 @@ vi.mock("#lib/services/storage.ts", () => ({
   testSyncConnection: bridge.test,
   runSync: bridge.run,
   rotateSyncNamespace: bridge.rotate,
+  isPlaintextUploadConfirmationError: (error: unknown) =>
+    String(error instanceof Error ? error.message : error).includes(
+      "plaintext upload requires explicit confirmation",
+    ),
 }));
 
 const config = {
@@ -52,6 +66,8 @@ const config = {
   s3AccessKey: "key",
   hasS3SecretKey: false,
   hasSyncPassword: false,
+  allowPlaintextUpload: true,
+  lastSyncSkippedResources: 0,
 };
 
 const syncResult = {
@@ -64,6 +80,8 @@ const syncResult = {
   deletedRemoteObjects: 0,
   bytesUploaded: 0,
   bytesDownloaded: 0,
+  skippedResources: 0,
+  pendingEntries: 0,
 };
 
 let target: HTMLDivElement;
@@ -98,6 +116,7 @@ async function teardown() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  events.handlers.clear();
   bridge.get.mockResolvedValue({ ...config });
   bridge.set.mockResolvedValue(undefined);
   bridge.test.mockResolvedValue({ success: true, message: "connected" });
@@ -198,3 +217,32 @@ it.each(["succeeded", "failed"] as const)(
     expect(bridge.feedback).not.toHaveBeenCalled();
   },
 );
+
+it("unregisters the sync run listener and ignores late events after teardown", async () => {
+  await render("cloud");
+  const handler = events.handlers.get(SYNC_RUN_FINISHED_EVENT);
+  expect(handler).toBeTypeOf("function");
+  await teardown();
+  expect(events.unlisten).toHaveBeenCalled();
+  handler!({
+    payload: {
+      status: "failed",
+      source: "auto",
+      timestampMs: 1_700_000_000_000,
+      uploadedEntries: 0,
+      downloadedEntries: 0,
+      appliedEntries: 0,
+      failedPeers: 0,
+      uploadedResources: 0,
+      downloadedResources: 0,
+      deletedRemoteObjects: 0,
+      bytesUploaded: 0,
+      bytesDownloaded: 0,
+      skippedResources: 0,
+      pendingEntries: 0,
+      error: "late event",
+    },
+  });
+  await settle();
+  expect(bridge.feedback).not.toHaveBeenCalled();
+});

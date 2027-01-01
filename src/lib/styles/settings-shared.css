@@ -997,6 +997,20 @@ button {
   color: var(--text-faint);
 }
 
+/* Warning callout for a privacy/security consequence that needs an explicit
+   acknowledgement (for example unencrypted sync upload). Uses the shared
+   semantic warning tokens like the resource-path and transfer-limit warnings. */
+.settings-warning-note {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning-color) 35%, transparent);
+  border-radius: var(--settings-feedback-radius, 7px);
+  color: var(--warning-text);
+  background: color-mix(in srgb, var(--warning-color) 12%, var(--surface-bg));
+  font-size: var(--settings-description-size, var(--font-size-secondary, 11px));
+  line-height: 1.45;
+}
+
 /* --- Sync form --- */
 .setting-actions-row {
   display: flex;

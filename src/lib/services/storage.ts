@@ -333,8 +333,10 @@ export interface SyncConfig {
   s3AccessKey: string | null;
   hasS3SecretKey: boolean;
   hasSyncPassword: boolean;
+  allowPlaintextUpload: boolean;
   lastSyncMs: number | null;
   lastSyncStatus: string | null;
+  lastSyncSkippedResources: number;
   pendingEntries: number;
   autoSync: boolean;
   autoSyncIntervalSecs: number;
@@ -367,6 +369,7 @@ export interface SyncConfigUpdate {
   s3AccessKey: string | null;
   s3SecretKey?: string | null;
   syncPassword?: string | null;
+  allowPlaintextUpload: boolean;
 }
 
 export async function getSyncConfig(): Promise<SyncConfig> {
@@ -376,6 +379,7 @@ export async function getSyncConfig(): Promise<SyncConfig> {
     remotePath: "clipboard-sync",
     lastSyncMs: null,
     lastSyncStatus: null,
+    lastSyncSkippedResources: 0,
     pendingEntries: 0,
     autoSync: false,
     autoSyncIntervalSecs: 300,
@@ -388,6 +392,7 @@ export async function getSyncConfig(): Promise<SyncConfig> {
     s3AccessKey: null,
     hasS3SecretKey: false,
     hasSyncPassword: false,
+    allowPlaintextUpload: false,
   });
 }
 
@@ -417,6 +422,23 @@ export interface SyncRunResult {
   deletedRemoteObjects: number;
   bytesUploaded: number;
   bytesDownloaded: number;
+  skippedResources: number;
+  pendingEntries: number;
+}
+
+// Backend marker for an unencrypted sync run without the explicit opt-in.
+// Keep in sync with `commands/sync::PLAINTEXT_UPLOAD_CONFIRMATION_REQUIRED`.
+const PLAINTEXT_UPLOAD_ERROR_MARKER = "plaintext upload requires explicit confirmation";
+
+/** True when sync refused to upload without encryption until the user confirms. */
+export function isPlaintextUploadConfirmationError(error: unknown): boolean {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : String(error ?? "");
+  return text.includes(PLAINTEXT_UPLOAD_ERROR_MARKER);
 }
 
 export async function runSync(): Promise<SyncRunResult> {

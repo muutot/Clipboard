@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { onDestroy, onMount } from "svelte";
   import AppIcon from "#lib/components/card/AppIcon.svelte";
   import SelectEntry from "#lib/components/settings/settings-entries/SelectEntry.svelte";
   import TextEntry from "#lib/components/settings/settings-entries/TextEntry.svelte";
@@ -19,13 +20,20 @@
   import BackgroundOperationStatus from "../layout/BackgroundOperationStatus.svelte";
   import {
     getSyncConfig,
+    isPlaintextUploadConfirmationError,
     rotateSyncNamespace,
     runSync,
     setSyncConfig,
     testSyncConnection,
     type SyncConfig,
     type SyncResourceGcMode,
+    type SyncRunResult,
   } from "#lib/services/storage.ts";
+  import {
+    parseSyncRunFinished,
+    SYNC_RUN_FINISHED_EVENT,
+    type SyncRunFinishedPayload,
+  } from "#lib/services/sync-run.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -49,6 +57,7 @@
   const syncBusy = $derived(syncing || operation.active);
   let syncLastMs = $state<number | null>(null);
   let syncStatus = $state<string | null>(null);
+  let syncSkippedResources = $state(0);
   let syncPendingEntries = $state(0);
   let syncAutoSync = $state(false);
   let syncAutoInterval = $state(300);
@@ -67,6 +76,11 @@
   let syncEncryptPassword = $state("");
   let syncHasS3SecretKey = $state(false);
   let syncHasEncryptionPassword = $state(false);
+  let syncAllowPlaintextUpload = $state(false);
+  let syncHasEncryption = $derived(syncHasEncryptionPassword || syncEncryptPassword.length > 0);
+  let syncPlaintextUnconfirmed = $derived(
+    syncProvider === "s3" && !syncHasEncryption && !syncAllowPlaintextUpload,
+  );
   // Hold the sync controls until the stored config arrives so a saved
   // provider/auto-sync value does not render as the default and then flip.
   let syncConfigLoaded = $state(false);
@@ -82,9 +96,38 @@
   let rotating = $state(false);
   let persistQueue: Promise<void> = Promise.resolve();
   let disposed = false;
+  let listenerStopped = false;
+  let unlistenSyncRun: (() => void) | undefined;
+
+  onMount(() => {
+    // Register before fetching the configuration so an automatic run that
+    // finishes during hydration cannot be missed.
+    if (isTauriRuntime()) {
+      void listen<SyncRunFinishedPayload>(SYNC_RUN_FINISHED_EVENT, (event) => {
+        handleSyncRunFinished(event.payload);
+      })
+        .then((unlisten) => {
+          if (listenerStopped) {
+            unlisten();
+            return;
+          }
+          unlistenSyncRun = unlisten;
+        })
+        .catch((error) => {
+          // A missing event permission must not prevent manual sync feedback;
+          // command results still update the panel.
+          console.warn("Unable to listen for sync run events", error);
+        });
+    }
+    void loadSyncConfig();
+    void loadLocalOnly();
+  });
 
   onDestroy(() => {
     disposed = true;
+    listenerStopped = true;
+    unlistenSyncRun?.();
+    unlistenSyncRun = undefined;
   });
 
   function openRotateDialog() {
@@ -119,11 +162,6 @@
       if (!disposed) rotating = false;
     }
   }
-
-  $effect(() => {
-    void loadSyncConfig();
-    void loadLocalOnly();
-  });
 
   async function loadLocalOnly(): Promise<void> {
     if (disposed || !isTauriRuntime()) return;
@@ -181,6 +219,7 @@
       syncRemotePath = cfg.remotePath ?? "";
       syncLastMs = cfg.lastSyncMs ?? null;
       syncStatus = cfg.lastSyncStatus ?? null;
+      syncSkippedResources = cfg.lastSyncSkippedResources ?? 0;
       syncPendingEntries = cfg.pendingEntries ?? 0;
       syncAutoSync = cfg.autoSync ?? false;
       syncAutoInterval = cfg.autoSyncIntervalSecs ?? 300;
@@ -195,6 +234,7 @@
       syncS3AccessKey = cfg.s3AccessKey ?? "";
       syncHasS3SecretKey = cfg.hasS3SecretKey;
       syncHasEncryptionPassword = cfg.hasSyncPassword;
+      syncAllowPlaintextUpload = cfg.allowPlaintextUpload ?? false;
       syncS3SecretKey = "";
       syncEncryptPassword = "";
     } catch (e) {
@@ -239,6 +279,7 @@
       s3AccessKey: syncS3AccessKey || null,
       s3SecretKey: submittedS3SecretKey,
       syncPassword: submittedEncryptionPassword,
+      allowPlaintextUpload: syncAllowPlaintextUpload,
     });
     if (disposed) return;
     if (submittedS3SecretKey) syncHasS3SecretKey = true;
@@ -285,6 +326,67 @@
     }
   }
 
+  function syncRunFeedback(result: SyncRunResult): { message: string; success: boolean } {
+    let message: string;
+    let success = true;
+    if (result.failedPeers > 0) {
+      success = false;
+      message = _t("storage.syncRunPartial", {
+        failed: String(result.failedPeers),
+        uploaded: String(result.uploadedEntries),
+        downloaded: String(result.downloadedEntries),
+        applied: String(result.appliedEntries),
+      });
+    } else if (
+      result.uploadedEntries === 0 &&
+      result.downloadedEntries === 0 &&
+      result.deletedRemoteObjects === 0
+    ) {
+      message = _t("storage.syncNoChanges");
+    } else {
+      message = _t("storage.syncRunSummary", {
+        uploaded: String(result.uploadedEntries),
+        downloaded: String(result.downloadedEntries),
+        applied: String(result.appliedEntries),
+        bytesUp: (result.bytesUploaded / 1024).toFixed(1),
+        bytesDown: (result.bytesDownloaded / 1024).toFixed(1),
+      });
+    }
+    if (result.skippedResources > 0) {
+      message += ` · ${_t("storage.syncSkippedResources", { count: result.skippedResources })}`;
+    }
+    return { message, success };
+  }
+
+  function handleSyncRunFinished(payload: unknown) {
+    if (disposed) return;
+    const event = parseSyncRunFinished(payload);
+    if (!event) return;
+    syncLastMs = event.timestampMs;
+    syncStatus = event.status;
+    syncPendingEntries = event.pendingEntries;
+    syncSkippedResources = event.skippedResources;
+    // A manual run started from this panel reports through handleSyncNow;
+    // suppressing manual events here avoids duplicate feedback when the
+    // broadcast arrives before the command result.
+    if (event.source === "manual") return;
+    if (event.status === "cancelled") {
+      onfeedback(_t("operations.cancelled"), true);
+      return;
+    }
+    if (event.status === "failed") {
+      onfeedback(
+        event.error
+          ? _t("storage.syncAutoRunFailed", { error: event.error })
+          : _t("storage.syncRunFailed"),
+        false,
+      );
+      return;
+    }
+    const feedback = syncRunFeedback(event);
+    onfeedback(feedback.message, feedback.success);
+  }
+
   async function handleSyncNow() {
     if (!isTauriRuntime() || syncBusy || disposed) return;
     syncing = true;
@@ -293,37 +395,12 @@
       if (disposed) return;
       const result = await runSync();
       if (disposed) return;
-      if (result.failedPeers > 0) {
-        onfeedback(
-          _t("storage.syncRunPartial", {
-            failed: String(result.failedPeers),
-            uploaded: String(result.uploadedEntries),
-            downloaded: String(result.downloadedEntries),
-            applied: String(result.appliedEntries),
-          }),
-          false,
-        );
-      } else if (
-        result.uploadedEntries === 0 &&
-        result.downloadedEntries === 0 &&
-        result.deletedRemoteObjects === 0
-      ) {
-        onfeedback(_t("storage.syncNoChanges"), true);
-      } else {
-        onfeedback(
-          _t("storage.syncRunSummary", {
-            uploaded: String(result.uploadedEntries),
-            downloaded: String(result.downloadedEntries),
-            applied: String(result.appliedEntries),
-            bytesUp: (result.bytesUploaded / 1024).toFixed(1),
-            bytesDown: (result.bytesDownloaded / 1024).toFixed(1),
-          }),
-          true,
-        );
-      }
+      const feedback = syncRunFeedback(result);
+      onfeedback(feedback.message, feedback.success);
       syncLastMs = Date.now();
       syncStatus = result.failedPeers === 0 ? "success" : "partial";
-      syncPendingEntries = 0;
+      syncPendingEntries = result.pendingEntries ?? 0;
+      syncSkippedResources = result.skippedResources ?? 0;
     } catch (e) {
       if (disposed) return;
       const cancelled = isOperationCancelled(e);
@@ -332,7 +409,9 @@
           ? _t("operations.cancelled")
           : isLocalOnlyBlockedError(e)
             ? _t("localOnly.syncBlocked")
-            : _t("storage.syncRunFailed") + `: ${String(e)}`,
+            : isPlaintextUploadConfirmationError(e)
+              ? _t("storage.syncPlaintextBlocked")
+              : _t("storage.syncRunFailed") + `: ${String(e)}`,
         cancelled,
       );
       syncStatus = cancelled ? "cancelled" : "failed";
@@ -391,6 +470,26 @@
       searchId="sync.encryption"
     />
 
+    {#if syncProvider === "s3" && !syncHasEncryption}
+      <ToggleEntry
+        config={{
+          type: "toggle",
+          icon: "lock",
+          label: _t("storage.syncPlaintextConfirm"),
+          desc: _t("storage.syncPlaintextConfirmDesc"),
+          get: () => syncAllowPlaintextUpload,
+          set: (v) => (syncAllowPlaintextUpload = v),
+          onchange: () => void saveSyncConfig(),
+        }}
+        searchId="sync.plaintext-confirm"
+      />
+      {#if !syncAllowPlaintextUpload}
+        <p class="settings-warning-note" role="alert">
+          {_t("storage.syncPlaintextBlocked")}
+        </p>
+      {/if}
+    {/if}
+
     <ToggleEntry
       config={{
         type: "toggle",
@@ -440,13 +539,19 @@
                   ? _t("storage.syncStatusPartial")
                   : syncStatus === "cancelled"
                     ? _t("storage.syncStatusCancelled")
-                    : _t("storage.syncStatusFailed")}{/if}
+                    : _t("storage.syncStatusFailed")}{/if}{#if syncSkippedResources > 0}
+              | {_t("storage.syncSkippedResources", {
+                count: syncSkippedResources,
+              })}{/if}
           </p>
+          {#if syncSkippedResources > 0}
+            <p class="sync-now-desc">{_t("storage.syncSkippedResourcesNote")}</p>
+          {/if}
         </div>
         <button
           type="button"
           class="settings-action-btn"
-          disabled={syncBusy || syncTesting}
+          disabled={syncBusy || syncTesting || syncPlaintextUnconfirmed}
           onclick={handleSyncNow}
         >
           {syncBusy ? _t("storage.syncing") : _t("storage.syncNow")}

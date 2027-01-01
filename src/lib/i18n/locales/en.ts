@@ -316,12 +316,16 @@ const en: LocaleDefinition = {
     syncNow: "Sync Now",
     syncing: "Syncing...",
     syncRunFailed: "Sync failed",
+    syncAutoRunFailed: "Auto sync failed: {error}",
     syncSaveFailed: "Failed to save sync configuration",
     syncRunPartial:
       "Sync partially completed: {failed} peer(s) failed; {uploaded} uploaded, {downloaded} downloaded, {applied} applied",
     syncNoChanges: "No changes to sync",
     syncRunSummary:
       "Sync complete: {uploaded} entries uploaded, {downloaded} downloaded, {applied} applied, {bytesUp} KB up / {bytesDown} KB down",
+    syncSkippedResources: "{count} resource(s) skipped",
+    syncSkippedResourcesNote:
+      "Resources are skipped when the file is missing, unreadable, unsupported, or larger than the image/file limits in Advanced.",
     syncPendingCount: "{count} pending",
     syncLastTime: "Last: {time}",
     syncStatusSuccess: "Success",
@@ -355,6 +359,11 @@ const en: LocaleDefinition = {
     syncEncryption: "Encryption Password",
     syncEncryptionPlaceholder: "Leave empty for no encryption",
     syncEncryptionStored: "Stored; enter a value to replace",
+    syncPlaintextConfirm: "Allow Unencrypted Upload",
+    syncPlaintextConfirmDesc:
+      "Upload clipboard text, links, images, and files to S3 without end-to-end encryption. Anyone with access to the bucket can read them.",
+    syncPlaintextBlocked:
+      "Uploads stay blocked until you set an encryption password or allow unencrypted upload above.",
     syncRotate: "Rotate Sync Password",
     syncRotateDesc:
       "Move the namespace to a new storage path and change its key: the whole history is re-uploaded under the new key (this can take a while), and other devices must be re-pointed to the new path and password. A failed rotation leaves the previous configuration unchanged.",

@@ -3,7 +3,9 @@ use std::time::{Duration, SystemTime};
 
 use tauri::Manager;
 
-use crate::commands::sync::{SyncCancellation, run_sync_cancellable};
+use crate::commands::sync::{
+    PLAINTEXT_UPLOAD_CONFIRMATION_REQUIRED, SyncCancellation, SyncRunSource, run_sync_cancellable,
+};
 use crate::config::ConfigStore;
 use clipboard_sync::cancellation::CancellationToken;
 
@@ -32,8 +34,9 @@ impl AutoSyncWorker {
             .name("auto-sync".to_owned())
             .spawn(move || {
                 let mut last_sync_ms: i64 = 0;
+                let mut last_plaintext_notice_ms: i64 = 0;
                 while !worker_stop_flag.is_cancelled() {
-                    let (enabled, interval_secs) = {
+                    let (enabled, interval_secs, needs_plaintext_confirmation) = {
                         let config = app.state::<std::sync::Mutex<ConfigStore>>();
                         let lock_result = config.lock();
                         if let Err(e) = &lock_result {
@@ -49,12 +52,14 @@ impl AutoSyncWorker {
                                 continue;
                             }
                         };
-                        // Read the two values, then drop the guard so it no
-                        // longer borrows the config state across the loop body.
+                        // Read the values, then drop the guard so it no longer
+                        // borrows the config state across the loop body.
                         let enabled = guard.auto_sync() && !guard.privacy_local_only();
                         let interval_secs = guard.auto_sync_interval_secs();
+                        let needs_plaintext_confirmation =
+                            guard.sync_run_needs_plaintext_confirmation();
                         drop(guard);
-                        (enabled, interval_secs)
+                        (enabled, interval_secs, needs_plaintext_confirmation)
                     };
                     let interval_secs = interval_secs.max(1);
 
@@ -65,36 +70,53 @@ impl AutoSyncWorker {
 
                     let interval_ms = interval_secs.saturating_mul(1000) as i64;
                     if enabled && now_ms - last_sync_ms >= interval_ms {
-                        match run_sync_cancellable(&app, &worker_stop_flag) {
-                            Ok(result) => {
-                                crate::log_event!(
-                                    "[auto-sync] done: {} uploaded, {} downloaded, {} applied, {} peers failed",
-                                    result.uploaded_entries,
-                                    result.downloaded_entries,
-                                    result.applied_entries,
-                                    result.failed_peers,
+                        if needs_plaintext_confirmation {
+                            // Uploading without a password stays blocked until
+                            // the user confirms it in settings. Do not emit a
+                            // failed-run event or advance last_sync_ms, so the
+                            // first tick after confirmation runs immediately.
+                            if now_ms - last_plaintext_notice_ms >= interval_ms {
+                                crate::log_warn!(
+                                    "[auto-sync] skipped: {PLAINTEXT_UPLOAD_CONFIRMATION_REQUIRED}"
                                 );
-                                last_sync_ms = SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis()
-                                    as i64;
+                                last_plaintext_notice_ms = now_ms;
                             }
-                            Err(e) => {
-                                if worker_stop_flag.is_cancelled() { break; }
-                                // A manual sync holding SYNC_RUN_LOCK is not
-                                // a completed auto-sync cycle: keep the old
-                                // last_sync_ms so the next tick retries
-                                // immediately instead of deferring a full
-                                // interval.
-                                if e != "sync already in progress" {
+                        } else {
+                            match run_sync_cancellable(
+                                &app,
+                                &worker_stop_flag,
+                                SyncRunSource::Auto,
+                            ) {
+                                Ok(result) => {
+                                    crate::log_event!(
+                                        "[auto-sync] done: {} uploaded, {} downloaded, {} applied, {} peers failed",
+                                        result.uploaded_entries,
+                                        result.downloaded_entries,
+                                        result.applied_entries,
+                                        result.failed_peers,
+                                    );
                                     last_sync_ms = SystemTime::now()
                                         .duration_since(std::time::UNIX_EPOCH)
                                         .unwrap_or_default()
                                         .as_millis()
                                         as i64;
                                 }
-                                crate::log_error!("[auto-sync] failed: {e}");
+                                Err(e) => {
+                                    if worker_stop_flag.is_cancelled() { break; }
+                                    // A manual sync holding SYNC_RUN_LOCK is not
+                                    // a completed auto-sync cycle: keep the old
+                                    // last_sync_ms so the next tick retries
+                                    // immediately instead of deferring a full
+                                    // interval.
+                                    if e != "sync already in progress" {
+                                        last_sync_ms = SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_millis()
+                                            as i64;
+                                    }
+                                    crate::log_error!("[auto-sync] failed: {e}");
+                                }
                             }
                         }
                     }

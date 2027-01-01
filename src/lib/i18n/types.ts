@@ -293,10 +293,13 @@ export interface LocaleDefinition {
     syncNow: string;
     syncing: string;
     syncRunFailed: string;
+    syncAutoRunFailed: string;
     syncSaveFailed: string;
     syncRunPartial: string;
     syncNoChanges: string;
     syncRunSummary: string;
+    syncSkippedResources: string;
+    syncSkippedResourcesNote: string;
     syncPendingCount: string;
     syncLastTime: string;
     syncStatusSuccess: string;
@@ -329,6 +332,9 @@ export interface LocaleDefinition {
     syncEncryption: string;
     syncEncryptionPlaceholder: string;
     syncEncryptionStored: string;
+    syncPlaintextConfirm: string;
+    syncPlaintextConfirmDesc: string;
+    syncPlaintextBlocked: string;
     syncRotate: string;
     syncRotateDesc: string;
     syncRotateNewPassword: string;

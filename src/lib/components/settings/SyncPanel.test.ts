@@ -1,7 +1,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { locale, t } from "#lib/i18n/index.ts";
-import * as storage from "#lib/services/storage.ts";
+import { SYNC_RUN_FINISHED_EVENT } from "#lib/services/sync-run.ts";
 import SyncPanel from "./SyncPanel.svelte";
 
 // One bridge keeps the storage mock hoisted above the vi.mock factories.
@@ -15,8 +15,17 @@ const bridge = vi.hoisted(() => ({
     command === "get_background_operation" ? null : undefined,
   ),
 }));
+const events = vi.hoisted(() => ({
+  handlers: new Map<string, (event: { payload: unknown }) => void>(),
+  unlisten: vi.fn(),
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    events.handlers.set(name, handler);
+    return events.unlisten;
+  }),
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: bridge.invoke }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: events.listen }));
 vi.mock("#lib/services/runtime.ts", () => ({
   invokeTauri: bridge.invoke,
   invokeTauriRequired: bridge.invoke,
@@ -35,6 +44,10 @@ vi.mock("#lib/services/storage.ts", () => ({
   testSyncConnection: bridge.testConnection,
   runSync: bridge.runSync,
   rotateSyncNamespace: bridge.rotate,
+  isPlaintextUploadConfirmationError: (error: unknown) =>
+    String(error instanceof Error ? error.message : error).includes(
+      "plaintext upload requires explicit confirmation",
+    ),
 }));
 
 const syncConfig = {
@@ -55,6 +68,8 @@ const syncConfig = {
   s3AccessKey: "key",
   hasS3SecretKey: false,
   hasSyncPassword: false,
+  allowPlaintextUpload: false,
+  lastSyncSkippedResources: 0,
 };
 
 let target: HTMLDivElement;
@@ -65,6 +80,29 @@ const button = (text: string) =>
   [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === text)!;
 const dialog = () => target.querySelector("dialog")!;
 
+const syncRunPayload = (overrides: Record<string, unknown> = {}) => ({
+  status: "success",
+  source: "auto",
+  timestampMs: 1_700_000_000_000,
+  uploadedEntries: 0,
+  downloadedEntries: 0,
+  appliedEntries: 0,
+  failedPeers: 0,
+  uploadedResources: 0,
+  downloadedResources: 0,
+  deletedRemoteObjects: 0,
+  bytesUploaded: 0,
+  bytesDownloaded: 0,
+  skippedResources: 0,
+  pendingEntries: 0,
+  error: null,
+  ...overrides,
+});
+
+function emitSyncRun(overrides: Record<string, unknown> = {}) {
+  events.handlers.get(SYNC_RUN_FINISHED_EVENT)?.({ payload: syncRunPayload(overrides) });
+}
+
 async function settle() {
   for (let i = 0; i < 20; i++) {
     await Promise.resolve();
@@ -74,6 +112,8 @@ async function settle() {
 
 beforeEach(() => {
   locale.set("en");
+  events.handlers.clear();
+  events.unlisten.mockClear();
   bridge.getConfig.mockReset().mockResolvedValue({ ...syncConfig });
   bridge.setConfig.mockReset().mockResolvedValue(undefined);
   bridge.testConnection.mockReset().mockResolvedValue({ success: true, message: "ok" });
@@ -87,6 +127,8 @@ beforeEach(() => {
     deletedRemoteObjects: 0,
     bytesUploaded: 0,
     bytesDownloaded: 0,
+    skippedResources: 0,
+    pendingEntries: 0,
   });
   bridge.rotate.mockReset().mockResolvedValue(undefined);
   feedback.mockReset();
@@ -162,13 +204,14 @@ it("blocks editing when the configuration load fails", async () => {
 });
 
 it("serializes an automatic save before the manual sync save", async () => {
+  bridge.getConfig.mockResolvedValue({ ...syncConfig, allowPlaintextUpload: true });
   let finishFirstSave!: () => void;
   const firstSave = new Promise<void>((resolve) => (finishFirstSave = resolve));
   bridge.setConfig.mockReturnValueOnce(firstSave);
   render("cloud");
   await settle();
 
-  target.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  target.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Auto Sync"]')!.click();
   await vi.waitFor(() => expect(bridge.setConfig).toHaveBeenCalledTimes(1));
   button("Sync Now").click();
   await settle();
@@ -255,6 +298,7 @@ it("hides the rotation section while sync is off", async () => {
 });
 
 it("shows the local-only hint and localizes a blocked sync run", async () => {
+  bridge.getConfig.mockResolvedValue({ ...syncConfig, allowPlaintextUpload: true });
   const defaultInvoke = bridge.invoke.getMockImplementation()!;
   bridge.invoke.mockImplementation(async (command: string) =>
     command === "get_privacy_settings"
@@ -297,6 +341,7 @@ it("tags every sync card with the settings-search id it is indexed under", async
   expect(ids()).toEqual([
     "sync.provider",
     "sync.encryption",
+    "sync.plaintext-confirm",
     "sync.auto-sync",
     "sync.auto-interval",
     "sync.now",
@@ -325,4 +370,134 @@ it("tags every sync card with the settings-search id it is indexed under", async
     "sync.s3-secret-key",
     "sync.rotate",
   ]);
+});
+
+it("blocks unencrypted sync until the user explicitly confirms plaintext upload", async () => {
+  render("cloud");
+  await settle();
+
+  expect(target.querySelector(".settings-warning-note")?.textContent).toContain(
+    t("storage.syncPlaintextBlocked"),
+  );
+  const syncButton = button("Sync Now") as HTMLButtonElement;
+  expect(syncButton.disabled).toBe(true);
+
+  const toggle = target.querySelector<HTMLButtonElement>(
+    "button[role='switch'][aria-label='Allow Unencrypted Upload']",
+  )!;
+  toggle.click();
+  await settle();
+
+  expect(bridge.setConfig).toHaveBeenCalledWith(
+    expect.objectContaining({ allowPlaintextUpload: true }),
+  );
+  expect(syncButton.disabled).toBe(false);
+  expect(target.querySelector(".settings-warning-note")).toBeNull();
+});
+
+it("hides plaintext confirmation when encryption is stored or being entered", async () => {
+  bridge.getConfig.mockResolvedValue({ ...syncConfig, hasSyncPassword: true });
+  render("cloud");
+  await settle();
+  expect(target.querySelector("button[aria-label='Allow Unencrypted Upload']")).toBeNull();
+  expect((button("Sync Now") as HTMLButtonElement).disabled).toBe(false);
+  await unmount(component);
+
+  bridge.getConfig.mockResolvedValue({ ...syncConfig });
+  render("cloud");
+  await settle();
+  const password = target.querySelector<HTMLInputElement>(
+    "input[aria-label='Encryption Password']",
+  )!;
+  password.value = "draft-password";
+  password.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  expect(target.querySelector("button[aria-label='Allow Unencrypted Upload']")).toBeNull();
+  expect((button("Sync Now") as HTMLButtonElement).disabled).toBe(false);
+});
+
+it("shows skipped resources from the last run and from a manual sync result", async () => {
+  bridge.getConfig.mockResolvedValue({
+    ...syncConfig,
+    allowPlaintextUpload: true,
+    lastSyncMs: 1_700_000_000_000,
+    lastSyncStatus: "success",
+    lastSyncSkippedResources: 2,
+    pendingEntries: 1,
+  });
+  render("cloud");
+  await settle();
+  expect(target.textContent).toContain("2 resource(s) skipped");
+  expect(target.textContent).toContain(t("storage.syncSkippedResourcesNote"));
+
+  bridge.runSync.mockResolvedValueOnce({
+    uploadedEntries: 1,
+    downloadedEntries: 0,
+    appliedEntries: 0,
+    failedPeers: 0,
+    uploadedResources: 0,
+    downloadedResources: 0,
+    deletedRemoteObjects: 0,
+    bytesUploaded: 2048,
+    bytesDownloaded: 0,
+    skippedResources: 3,
+    pendingEntries: 4,
+  });
+  button("Sync Now").click();
+  await settle();
+
+  expect(feedback).toHaveBeenCalledWith(expect.stringContaining("3 resource(s) skipped"), true);
+  expect(target.textContent).toContain("4 pending");
+  expect(target.textContent).toContain("3 resource(s) skipped");
+});
+
+it("updates the panel and reports automatic run outcomes from backend events", async () => {
+  render("cloud");
+  await settle();
+
+  emitSyncRun({
+    status: "success",
+    source: "auto",
+    timestampMs: 1_700_000_000_000,
+    uploadedEntries: 2,
+    downloadedEntries: 1,
+    appliedEntries: 1,
+    bytesUploaded: 2048,
+    bytesDownloaded: 1024,
+    skippedResources: 1,
+    pendingEntries: 3,
+  });
+  await settle();
+  expect(feedback).toHaveBeenCalledWith(expect.stringContaining("1 resource(s) skipped"), true);
+  expect(target.textContent).toContain("3 pending");
+  expect(target.textContent).toContain("1 resource(s) skipped");
+
+  feedback.mockClear();
+  emitSyncRun({ status: "failed", source: "auto", error: "network down", pendingEntries: 2 });
+  await settle();
+  expect(feedback).toHaveBeenCalledWith("Auto sync failed: network down", false);
+  expect(target.textContent).toContain("2 pending");
+
+  // Manual events refresh state but leave feedback to the initiating panel.
+  feedback.mockClear();
+  emitSyncRun({ status: "success", source: "manual", pendingEntries: 0 });
+  await settle();
+  expect(feedback).not.toHaveBeenCalled();
+  expect(target.textContent).toContain("0 pending");
+
+  events.handlers.get(SYNC_RUN_FINISHED_EVENT)?.({ payload: { status: "bogus" } });
+  await settle();
+  expect(feedback).not.toHaveBeenCalled();
+});
+
+it("localizes a backend plaintext confirmation rejection", async () => {
+  bridge.getConfig.mockResolvedValue({ ...syncConfig, allowPlaintextUpload: true });
+  bridge.runSync.mockRejectedValueOnce(
+    new Error("plaintext upload requires explicit confirmation"),
+  );
+  render("cloud");
+  await settle();
+  button("Sync Now").click();
+  await settle();
+  expect(feedback).toHaveBeenCalledWith(t("storage.syncPlaintextBlocked"), false);
 });

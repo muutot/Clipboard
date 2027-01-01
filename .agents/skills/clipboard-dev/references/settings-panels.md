@@ -26,7 +26,7 @@ Read this file and `css-theming.md` before changing settings markup or CSS.
 | Capture          | Filter (ignored apps, max file copy / text capture size) → `IgnoredAppsSettingsPanel`; Web source (domain/title-keyword display-name mapping rules) → `SourceMappingSettingsPanel`; Sensitive content (local-only mode, sensitive patterns, recording pause/indefinite, timed 15/30/60 minutes and one-shot skip next, Windows clipboard auto-clear 1/5/15/30 minutes) → `SensitiveContentSettingsPanel`; Icon cache → `IconCacheSettingsPanel` |
 | Tags             | Manage tags → `TagManagementSettingsPanel`; Auto-tag rules → `TagRulesSettingsPanel`                                                                                                                                                                                                                                                                                                                                                            |
 | Storage          | Paths → `StoragePathsPanel`; Limits (retention, item count, recycle bin, clear active history and empty recycle bin) → `StorageLimitsPanel`; Tools (search index, database repair, import/export) → `StorageToolsPanel`                                                                                                                                                                                                                         |
-| Cloud            | Secondary tabs Cloud (off/S3, endpoint/prefix/credentials, encryption, auto/manual sync), Advanced (immutable segment and resource limits), and S3 (endpoint/region/bucket/credentials, plus the destructive namespace-rotation section — `<dialog>` confirm with a new-password field, wrapped in the shared `BackgroundOperationStatus` for the Sync-kind operation) → `SyncPanel`                                                            |
+| Cloud            | Secondary tabs Cloud (off/S3, endpoint/prefix/credentials, encryption, plaintext-upload confirmation, auto/manual sync with skipped-resource count), Advanced (immutable segment and resource limits), and S3 (endpoint/region/bucket/credentials, plus the destructive namespace-rotation section — `<dialog>` confirm with a new-password field, wrapped in the shared `BackgroundOperationStatus` for the Sync-kind operation) → `SyncPanel` |
 | Keyboard         | Global, Item, Quick, Switch → `KeyboardSettingsPanel` with category prop                                                                                                                                                                                                                                                                                                                                                                        |
 | OCR              | Single current section → `OcrSettingsPanel`                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Statistics       | Storage, Performance, Memory → `StatisticsSettingsPanel`                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -253,7 +253,17 @@ backend until completion or explicit cancellation.
   manual sync and namespace rotation. Teardown suppresses late shared feedback,
   local status writes and post-rotation reload work; backend operations already
   submitted still run to completion. A save queued but not started after
-  teardown is skipped.
+  teardown is skipped. It registers its `sync-run-finished` listener before the
+  initial config load and unregisters it on destroy; events arriving after
+  teardown are ignored. An automatic-run event updates the run status, pending
+  and skipped counters and reports localized success/partial/failure/cancelled
+  feedback; a manual-run event only refreshes those fields because
+  `handleSyncNow` owns that feedback. While the provider is S3 without a stored
+  or drafted encryption password, a confirmation toggle (`sync.plaintext-confirm`)
+  controls `allowPlaintextUpload`; Sync Now stays disabled and a warning note is
+  shown until it is enabled, and the backend's plaintext rejection maps to the
+  same localized note. Last-run skipped resources appear in the Sync Now card
+  with a note pointing at the Advanced image/file limits.
 - OcrSettingsPanel applies the same late-result boundary to detection saves,
   model application and engine changes, including their failure reloads and
   parent feedback. All three writes pass through one panel-local FIFO; detection

@@ -302,12 +302,16 @@ const zhCN: LocaleDefinition = {
     syncNow: "立即同步",
     syncing: "同步中…",
     syncRunFailed: "同步失败",
+    syncAutoRunFailed: "自动同步失败：{error}",
     syncSaveFailed: "保存同步配置失败",
     syncRunPartial:
       "同步部分完成：{failed} 台设备失败；上传 {uploaded} 条，下载 {downloaded} 条，应用 {applied} 条",
     syncNoChanges: "没有需要同步的变更",
     syncRunSummary:
       "同步完成: 上传 {uploaded} 条, 下载 {downloaded} 条, 应用 {applied} 条, 上 {bytesUp} KB / 下 {bytesDown} KB",
+    syncSkippedResources: "跳过 {count} 个资源",
+    syncSkippedResourcesNote:
+      "文件缺失、无法读取、不受支持或超过“高级设置”中的图片/文件大小上限时，会跳过该资源。",
     syncPendingCount: "待同步: {count} 条",
     syncLastTime: "上次: {time}",
     syncStatusSuccess: "成功",
@@ -341,6 +345,10 @@ const zhCN: LocaleDefinition = {
     syncEncryption: "加密密码",
     syncEncryptionPlaceholder: "留空则不加密",
     syncEncryptionStored: "已保存；输入新值可替换",
+    syncPlaintextConfirm: "允许明文上传",
+    syncPlaintextConfirmDesc:
+      "不启用端到端加密，将剪贴板文本、链接、图片和文件直接上传到 S3。任何能访问该存储桶的人都可以读取这些内容。",
+    syncPlaintextBlocked: "在上方设置加密密码或允许明文上传之前，同步上传会保持禁用。",
     syncRotate: "轮换同步密码",
     syncRotateDesc:
       "将命名空间迁移到新的存储路径并更换密钥：全部历史会用新密钥重新上传（可能耗时较久），其他设备需要改用新的存储路径和密码。操作失败时原配置保持不变。",

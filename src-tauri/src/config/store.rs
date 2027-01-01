@@ -791,6 +791,13 @@ impl ConfigStore {
         self.config.sync.auto_sync
     }
 
+    /// Cheap worker-side check (no secret decryption): whether the stored
+    /// configuration still needs the explicit plaintext upload opt-in. The
+    /// run path re-checks the decrypted snapshot before any S3 I/O.
+    pub fn sync_run_needs_plaintext_confirmation(&self) -> bool {
+        self.config.sync.requires_plaintext_confirmation()
+    }
+
     pub fn set_auto_sync(&mut self, enabled: bool) -> Result<(), StorageError> {
         self.mutate_and_save(|config| {
             config.sync.auto_sync = enabled;
@@ -855,10 +862,12 @@ impl ConfigStore {
         &mut self,
         status: &str,
         timestamp_ms: i64,
+        skipped_resources: u64,
     ) -> Result<(), StorageError> {
         self.mutate_and_save(|config| {
             config.sync.last_sync_ms = Some(timestamp_ms);
             config.sync.last_sync_status = Some(status.to_string());
+            config.sync.last_sync_skipped_resources = skipped_resources;
         })
     }
 

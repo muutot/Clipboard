@@ -573,8 +573,10 @@ pub struct SyncConfig {
     pub s3_access_key: Option<String>,
     pub s3_secret_key: Option<String>,
     pub sync_password: Option<String>,
+    pub allow_plaintext_upload: bool,
     pub last_sync_ms: Option<i64>,
     pub last_sync_status: Option<String>,
+    pub last_sync_skipped_resources: u64,
     pub auto_sync: bool,
     pub auto_sync_interval_secs: u64,
     pub segment_max_entries: u32,
@@ -594,8 +596,10 @@ impl Default for SyncConfig {
             s3_access_key: None,
             s3_secret_key: None,
             sync_password: None,
+            allow_plaintext_upload: false,
             last_sync_ms: None,
             last_sync_status: None,
+            last_sync_skipped_resources: 0,
             auto_sync: false,
             auto_sync_interval_secs: 300,
             segment_max_entries: 512,
@@ -603,6 +607,15 @@ impl Default for SyncConfig {
             max_sync_image_bytes: 5_242_880,
             max_sync_file_bytes: 10_485_760,
         }
+    }
+}
+
+impl SyncConfig {
+    /// Without a namespace encryption password every uploaded pack and
+    /// resource is plaintext in the bucket, so a run requires the explicit
+    /// persisted opt-in before it may upload anything.
+    pub fn requires_plaintext_confirmation(&self) -> bool {
+        self.sync_password.as_deref().is_none_or(str::is_empty) && !self.allow_plaintext_upload
     }
 }
 

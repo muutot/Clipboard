@@ -23,7 +23,7 @@ the small per-device head is the only routinely overwritten object.
 
 The desktop runtime supports only S3-compatible storage. `get_sync_config`, `set_sync_config`,
 typed `test_sync_connection`, `sync_now`, and on-demand `materialize_clipboard_item` are the complete
-sync Tauri surface; automatic sync calls the same internal `run_sync_cancellable` function as manual sync. The old remote-backup list/download/verification,
+sync Tauri surface; automatic sync calls the same internal `run_sync_cancellable` function as manual sync. Without an encryption password, runs refuse to upload unless `allow_plaintext_upload` is explicitly enabled in the sync settings; the automatic worker skips due runs until then. Every finished run emits `sync-run-finished` for the settings panel and persists the last-run skipped-resource count. The old remote-backup list/download/verification,
 compaction, WebDAV, baseline and oplog IPC surfaces are not registered.
 
 Each run snapshots configuration once, releases the config lock, derives at most one optional

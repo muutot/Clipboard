@@ -282,8 +282,10 @@ pub struct DiagnosticSyncSummary {
     pub s3_access_key_configured: bool,
     pub s3_secret_key_configured: bool,
     pub sync_password_configured: bool,
+    pub allow_plaintext_upload: bool,
     pub last_sync_ms: Option<i64>,
     pub last_sync_status: Option<String>,
+    pub last_sync_skipped_resources: u64,
     pub auto_sync: bool,
     pub auto_sync_interval_secs: u64,
     pub segment_max_entries: u32,
@@ -423,10 +425,12 @@ impl DiagnosticConfigSummary {
                 s3_access_key_configured: configured(sync.s3_access_key.as_deref()),
                 s3_secret_key_configured: configured(sync.s3_secret_key.as_deref()),
                 sync_password_configured: configured(sync.sync_password.as_deref()),
+                allow_plaintext_upload: sync.allow_plaintext_upload,
                 last_sync_ms: sync.last_sync_ms,
                 last_sync_status: sync.last_sync_status.as_deref().map(|status| {
                     known_or_other(status, &["success", "partial", "cancelled", "failed"])
                 }),
+                last_sync_skipped_resources: sync.last_sync_skipped_resources,
                 auto_sync: sync.auto_sync,
                 auto_sync_interval_secs: sync.auto_sync_interval_secs,
                 segment_max_entries: sync.segment_max_entries,

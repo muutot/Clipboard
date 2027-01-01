@@ -1096,6 +1096,8 @@ fn sync_settings_use_documented_defaults() {
     assert_eq!(sync.resource_gc_mode, "off");
     assert_eq!(sync.max_sync_image_bytes, 5_242_880);
     assert_eq!(sync.max_sync_file_bytes, 10_485_760);
+    assert!(!sync.allow_plaintext_upload);
+    assert_eq!(sync.last_sync_skipped_resources, 0);
 
     let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
     assert_eq!(saved["sync"]["autoSyncIntervalSecs"], 300);
@@ -1103,6 +1105,8 @@ fn sync_settings_use_documented_defaults() {
     assert_eq!(saved["sync"]["resourceGcMode"], "off");
     assert_eq!(saved["sync"]["maxSyncImageBytes"], 5_242_880);
     assert_eq!(saved["sync"]["maxSyncFileBytes"], 10_485_760);
+    assert_eq!(saved["sync"]["allowPlaintextUpload"], false);
+    assert_eq!(saved["sync"]["lastSyncSkippedResources"], 0);
     assert!(saved["sync"].get("maxRemoteOplogFiles").is_none());
     assert!(saved["sync"].get("oplogRolloverEntries").is_none());
     assert!(saved["sync"].get("oplogRolloverSizeBytes").is_none());
@@ -1134,7 +1138,33 @@ fn partial_sync_settings_use_current_defaults() {
     assert_eq!(sync.resource_gc_mode, "off");
     assert_eq!(sync.max_sync_image_bytes, 5_242_880);
     assert_eq!(sync.max_sync_file_bytes, 10_485_760);
+    assert!(!sync.allow_plaintext_upload);
+    assert_eq!(sync.last_sync_skipped_resources, 0);
 
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn sync_status_persists_skipped_resources_and_plaintext_opt_in() {
+    let project = temporary_test_directory("sync-status");
+    let mut store = ConfigStore::load(&project).unwrap();
+    let mut sync = store.sync_config();
+    sync.allow_plaintext_upload = true;
+    store.set_sync_config(sync).unwrap();
+
+    store
+        .update_sync_status("partial", 1_700_000_000_000, 3)
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(saved["sync"]["allowPlaintextUpload"], true);
+    assert_eq!(saved["sync"]["lastSyncStatus"], "partial");
+    assert_eq!(saved["sync"]["lastSyncMs"], 1_700_000_000_000i64);
+    assert_eq!(saved["sync"]["lastSyncSkippedResources"], 3);
+
+    let reloaded = ConfigStore::load(&project).unwrap().sync_config();
+    assert!(reloaded.allow_plaintext_upload);
+    assert_eq!(reloaded.last_sync_skipped_resources, 3);
+    assert_eq!(reloaded.last_sync_status.as_deref(), Some("partial"));
     fs::remove_dir_all(project).unwrap();
 }
 

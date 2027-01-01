@@ -303,12 +303,16 @@ const zhTW: LocaleDefinition = {
     syncNow: "立即同步",
     syncing: "同步中…",
     syncRunFailed: "同步失敗",
+    syncAutoRunFailed: "自動同步失敗：{error}",
     syncSaveFailed: "儲存同步設定失敗",
     syncRunPartial:
       "同步部分完成：{failed} 部裝置失敗；上傳 {uploaded} 筆，下載 {downloaded} 筆，套用 {applied} 筆",
     syncNoChanges: "沒有需要同步的變更",
     syncRunSummary:
       "同步完成：上傳 {uploaded} 筆，下載 {downloaded} 筆，套用 {applied} 筆，上傳 {bytesUp} KB / 下載 {bytesDown} KB",
+    syncSkippedResources: "略過 {count} 個資源",
+    syncSkippedResourcesNote:
+      "檔案遺失、無法讀取、不受支援或超過「高階設定」中的圖片/檔案大小上限時，會略過該資源。",
     syncPendingCount: "待同步：{count} 筆",
     syncLastTime: "上次：{time}",
     syncStatusSuccess: "成功",
@@ -342,6 +346,10 @@ const zhTW: LocaleDefinition = {
     syncEncryption: "加密密碼",
     syncEncryptionPlaceholder: "留空則不加密",
     syncEncryptionStored: "已儲存；輸入新值可替換",
+    syncPlaintextConfirm: "允許明文上傳",
+    syncPlaintextConfirmDesc:
+      "不啟用端對端加密，將剪貼簿文字、連結、圖片和檔案直接上傳到 S3。任何能存取該儲存桶的人都可以讀取這些內容。",
+    syncPlaintextBlocked: "在上方設定加密密碼或允許明文上傳之前，同步上傳會保持停用。",
     syncRotate: "輪換同步密碼",
     syncRotateDesc:
       "將名稱空間移轉到新的儲存路徑並更換金鑰：全部歷史會用新金鑰重新上傳（可能耗時較久），其他裝置需要改用新的儲存路徑和密碼。操作失敗時原設定保持不變。",

@@ -716,6 +716,13 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     i18n("storage.syncEncryptionPlaceholder"),
     ["encryption", "password", "e2ee", "端到端", "加密", "密码"],
   ),
+  entry(
+    "sync.plaintext-confirm",
+    { section: "sync_cloud" },
+    i18n("storage.syncPlaintextConfirm"),
+    i18n("storage.syncPlaintextConfirmDesc"),
+    ["plaintext", "unencrypted", "upload", "明文", "不加密", "上传", "确认"],
+  ),
   entry("sync.auto-sync", { section: "sync_cloud" }, i18n("storage.syncAutoSync"), undefined, [
     i18n("storage.syncAutoSyncEnable"),
     "auto sync",

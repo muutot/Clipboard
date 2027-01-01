@@ -70,6 +70,7 @@ describe("sync settings search entries", () => {
     for (const id of [
       "sync.provider",
       "sync.encryption",
+      "sync.plaintext-confirm",
       "sync.auto-sync",
       "sync.auto-interval",
       "sync.now",
@@ -105,6 +106,7 @@ describe("sync settings search entries", () => {
     expect(searchIds("auto sync")).toContain("sync.auto-sync");
     expect(searchIds("interval")).toContain("sync.auto-interval");
     expect(searchIds("encryption")).toContain("sync.encryption");
+    expect(searchIds("plaintext")).toContain("sync.plaintext-confirm");
     expect(searchIds("segment")).toContain("sync.segment-max-entries");
     expect(searchIds("rotate")).toContain("sync.rotate");
     expect(searchIds("image bytes")).toContain("sync.max-image-bytes");
@@ -115,6 +117,7 @@ describe("sync settings search entries", () => {
     expect(searchIds("存储桶")).toContain("sync.s3-bucket");
     expect(searchIds("分段")).toContain("sync.segment-max-entries");
     expect(searchIds("加密")).toContain("sync.encryption");
+    expect(searchIds("明文")).toContain("sync.plaintext-confirm");
     expect(searchIds("轮换")).toContain("sync.rotate");
   });
 });

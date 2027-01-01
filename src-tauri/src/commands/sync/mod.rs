@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::commands::lock::lock_state;
 use crate::config::{ConfigStore, SyncConfig, SyncProvider};
@@ -37,6 +37,11 @@ pub(crate) use auto::AutoSyncWorker;
 
 const DEFAULT_S3_REGION: &str = "us-east-1";
 const MAX_SYNC_ICON_BYTES: u64 = 1024 * 1024;
+/// Marker returned when an unencrypted run has not been explicitly confirmed.
+/// The settings panel matches this sentence to show localized guidance.
+pub(crate) const PLAINTEXT_UPLOAD_CONFIRMATION_REQUIRED: &str =
+    "plaintext upload requires explicit confirmation";
+pub const SYNC_RUN_FINISHED_EVENT: &str = "sync-run-finished";
 /// Resource byte limits are clamped to a working window, mirroring the
 /// `segment_max_entries` / `auto_sync_interval_secs` treatment: 0 makes the
 /// upload side silently skip every binary while materialization hard-fails,
@@ -67,8 +72,10 @@ pub struct SyncConfigInfo {
     s3_access_key: Option<String>,
     has_s3_secret_key: bool,
     has_sync_password: bool,
+    allow_plaintext_upload: bool,
     last_sync_ms: Option<i64>,
     last_sync_status: Option<String>,
+    last_sync_skipped_resources: u64,
     pending_entries: u64,
     auto_sync: bool,
     auto_sync_interval_secs: u64,
@@ -91,10 +98,11 @@ pub struct SyncRunResult {
     pub bytes_uploaded: u64,
     pub bytes_downloaded: u64,
     pub skipped_resources: u64,
+    pub pending_entries: u64,
 }
 
-impl From<v1::SyncEngineResult> for SyncRunResult {
-    fn from(result: v1::SyncEngineResult) -> Self {
+impl SyncRunResult {
+    fn from_engine(result: v1::SyncEngineResult, pending_entries: u64) -> Self {
         Self {
             uploaded_entries: result.uploaded_entries,
             downloaded_entries: result.downloaded_entries,
@@ -106,6 +114,85 @@ impl From<v1::SyncEngineResult> for SyncRunResult {
             bytes_uploaded: result.bytes_uploaded,
             bytes_downloaded: result.bytes_downloaded,
             skipped_resources: result.skipped_resources,
+            pending_entries,
+        }
+    }
+
+    fn empty(pending_entries: u64) -> Self {
+        Self {
+            uploaded_entries: 0,
+            downloaded_entries: 0,
+            applied_entries: 0,
+            failed_peers: 0,
+            uploaded_resources: 0,
+            downloaded_resources: 0,
+            deleted_remote_objects: 0,
+            bytes_uploaded: 0,
+            bytes_downloaded: 0,
+            skipped_resources: 0,
+            pending_entries,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncRunSource {
+    Manual,
+    Auto,
+}
+
+impl SyncRunSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Broadcast after a manual or automatic run records its outcome. Counters
+/// mirror [`SyncRunResult`]; `error` is diagnostic text only and never carries
+/// clipboard content or secrets.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRunFinished {
+    pub status: String,
+    pub source: String,
+    pub timestamp_ms: i64,
+    #[serde(flatten)]
+    pub result: SyncRunResult,
+    pub error: Option<String>,
+}
+
+impl SyncRunFinished {
+    fn completed(
+        status: &str,
+        source: SyncRunSource,
+        timestamp_ms: i64,
+        result: SyncRunResult,
+    ) -> Self {
+        Self {
+            status: status.to_string(),
+            source: source.as_str().to_string(),
+            timestamp_ms,
+            result,
+            error: None,
+        }
+    }
+
+    fn failed(
+        status: &str,
+        source: SyncRunSource,
+        timestamp_ms: i64,
+        pending_entries: u64,
+        error: &str,
+    ) -> Self {
+        Self {
+            status: status.to_string(),
+            source: source.as_str().to_string(),
+            timestamp_ms,
+            result: SyncRunResult::empty(pending_entries),
+            error: Some(error.to_string()),
         }
     }
 }
@@ -301,8 +388,10 @@ pub fn get_sync_config(
         s3_access_key: sync.s3_access_key,
         has_s3_secret_key: sync.s3_secret_key.is_some(),
         has_sync_password: sync.sync_password.is_some(),
+        allow_plaintext_upload: sync.allow_plaintext_upload,
         last_sync_ms: sync.last_sync_ms,
         last_sync_status: sync.last_sync_status,
+        last_sync_skipped_resources: sync.last_sync_skipped_resources,
         pending_entries: database.count_sync_outbox().unwrap_or(0),
         auto_sync: sync.auto_sync,
         auto_sync_interval_secs: sync.auto_sync_interval_secs,
@@ -335,6 +424,7 @@ pub async fn set_sync_config(
     s3_access_key: Option<String>,
     s3_secret_key: Option<String>,
     sync_password: Option<String>,
+    allow_plaintext_upload: bool,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -358,8 +448,10 @@ pub async fn set_sync_config(
                     s3_access_key: normalized_optional(s3_access_key),
                     s3_secret_key: retain_secret(s3_secret_key, previous.s3_secret_key),
                     sync_password: retain_secret(sync_password, previous.sync_password),
+                    allow_plaintext_upload,
                     last_sync_ms: previous.last_sync_ms,
                     last_sync_status: previous.last_sync_status,
+                    last_sync_skipped_resources: previous.last_sync_skipped_resources,
                     auto_sync,
                     auto_sync_interval_secs: auto_sync_interval_secs.clamp(10, 86_400),
                     segment_max_entries: segment_max_entries.clamp(16, 10_000),
@@ -1272,6 +1364,10 @@ fn run_namespace_rotation(app: &tauri::AppHandle, new_password: String) -> Resul
                 let sync = SyncConfig {
                     remote_path: Some(new_settings.remote_path.clone()),
                     sync_password: new_settings.sync_password.clone(),
+                    // The rotation dialog explicitly confirms the target mode:
+                    // an empty password is the user's plaintext opt-in, while a
+                    // new password clears any earlier plaintext confirmation.
+                    allow_plaintext_upload: new_settings.sync_password.is_none(),
                     ..previous
                 };
                 if let Some(endpoint) = sync.endpoint.as_deref() {
@@ -1340,7 +1436,7 @@ pub(crate) fn try_lock_sync_run() -> Result<std::sync::MutexGuard<'static, ()>, 
 /// Shared entry point for the Tauri command and the auto-sync worker.
 pub(super) fn run_sync(app: &tauri::AppHandle) -> Result<SyncRunResult, String> {
     let cancellation = app.state::<SyncCancellation>().0.child_token();
-    run_sync_cancellable(app, &cancellation)
+    run_sync_cancellable(app, &cancellation, SyncRunSource::Manual)
 }
 
 /// Rotation tombstone key at the configured prefix root, deliberately outside
@@ -1393,9 +1489,26 @@ pub(crate) fn refuse_if_prefix_rotated(store: &impl v1::ObjectStore) -> Result<(
     rotation_refusal(object.as_ref().map(|object| object.bytes.as_slice()))
 }
 
+fn pending_outbox_entries(database: &Database) -> u64 {
+    match database.count_sync_outbox() {
+        Ok(count) => count,
+        Err(error) => {
+            crate::log_warn!("[sync] failed to count pending outbox entries: {error}");
+            0
+        }
+    }
+}
+
+fn emit_sync_run_finished(app: &tauri::AppHandle, event: &SyncRunFinished) {
+    if let Err(error) = app.emit(SYNC_RUN_FINISHED_EVENT, event) {
+        crate::log_error!("[sync] failed to emit {SYNC_RUN_FINISHED_EVENT}: {error}");
+    }
+}
+
 pub(super) fn run_sync_cancellable(
     app: &tauri::AppHandle,
     cancellation: &clipboard_sync::cancellation::CancellationToken,
+    source: SyncRunSource,
 ) -> Result<SyncRunResult, String> {
     cancellation.check()?;
     let _run_guard = try_lock_sync_run()?;
@@ -1409,7 +1522,12 @@ pub(super) fn run_sync_cancellable(
         let token = app
             .state::<SyncCancellation>()
             .register(guard.privacy_local_only(), cancellation)?;
-        (SyncSettings::from_config(&guard)?, token)
+        let sync = guard.sync_config();
+        let settings = SyncSettings::from_sync_config(&sync)?;
+        if sync.requires_plaintext_confirmation() {
+            return Err(PLAINTEXT_UPLOAD_CONFIRMATION_REQUIRED.to_string());
+        }
+        (settings, token)
     };
     // The operation must descend from the registered privacy token so both
     // local-only changes and the current-task cancel button reach all S3 I/O.
@@ -1465,37 +1583,42 @@ pub(super) fn run_sync_cancellable(
     });
     crate::item_operations::invalidate_desktop(app);
     let now_ms = current_time_ms();
-    let result = match outcome {
+    let pending_entries = pending_outbox_entries(database.inner());
+    let (result, event) = match outcome {
         Ok(engine_result) => {
-            if let Ok(mut guard) = config.lock() {
-                let status = if engine_result.failed_peers == 0 {
-                    "success"
-                } else {
-                    "partial"
-                };
-                if let Err(error) = guard.update_sync_status(status, now_ms) {
-                    crate::log_error!("[sync] failed to persist sync status: {error}");
-                }
+            let status = if engine_result.failed_peers == 0 {
+                "success"
+            } else {
+                "partial"
+            };
+            let result = SyncRunResult::from_engine(engine_result, pending_entries);
+            if let Ok(mut guard) = config.lock()
+                && let Err(error) =
+                    guard.update_sync_status(status, now_ms, result.skipped_resources)
+            {
+                crate::log_error!("[sync] failed to persist sync status: {error}");
             }
-            Ok(engine_result.into())
+            let event = SyncRunFinished::completed(status, source, now_ms, result);
+            (Ok(result), event)
         }
         Err(error) => {
+            let status = if operation.token().is_cancelled() {
+                "cancelled"
+            } else {
+                "failed"
+            };
             if let Ok(mut guard) = config.lock()
-                && let Err(status_error) = guard.update_sync_status(
-                    if operation.token().is_cancelled() {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    },
-                    now_ms,
-                )
+                && let Err(status_error) = guard.update_sync_status(status, now_ms, 0)
             {
                 crate::log_error!("[sync] failed to persist failed sync status: {status_error}");
             }
-            Err(error)
+            let event = SyncRunFinished::failed(status, source, now_ms, pending_entries, &error);
+            (Err(error), event)
         }
     };
-    operation.finish(result)
+    let result = operation.finish(result);
+    emit_sync_run_finished(app, &event);
+    result
 }
 
 fn required_value(value: Option<&str>, label: &str) -> Result<String, String> {
@@ -1774,8 +1897,10 @@ mod tests {
             s3_access_key: Some("access".to_string()),
             s3_secret_key: Some("secret".to_string()),
             sync_password: None,
+            allow_plaintext_upload: false,
             last_sync_ms: None,
             last_sync_status: None,
+            last_sync_skipped_resources: 0,
             auto_sync: false,
             auto_sync_interval_secs: 300,
             segment_max_entries: 512,
@@ -1865,24 +1990,95 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_runs_require_explicit_confirmation() {
+        let mut sync = configured_sync();
+        assert!(sync.requires_plaintext_confirmation());
+        assert!(!sync.allow_plaintext_upload);
+
+        sync.allow_plaintext_upload = true;
+        assert!(!sync.requires_plaintext_confirmation());
+
+        sync.allow_plaintext_upload = false;
+        sync.sync_password = Some("sync-password-fixture".to_string());
+        assert!(!sync.requires_plaintext_confirmation());
+
+        // An empty password is still plaintext and stays blocked until the
+        // explicit opt-in is present.
+        sync.sync_password = Some(String::new());
+        assert!(sync.requires_plaintext_confirmation());
+    }
+
+    #[test]
     fn run_result_uses_v1_object_and_resource_counters() {
-        let value = serde_json::to_value(SyncRunResult::from(v1::SyncEngineResult {
-            uploaded_entries: 2,
-            downloaded_entries: 3,
-            applied_entries: 1,
-            failed_peers: 9,
-            uploaded_resources: 4,
-            downloaded_resources: 5,
-            deleted_remote_objects: 6,
-            bytes_uploaded: 7,
-            bytes_downloaded: 8,
-            skipped_resources: 0,
-        }))
+        let value = serde_json::to_value(SyncRunResult::from_engine(
+            v1::SyncEngineResult {
+                uploaded_entries: 2,
+                downloaded_entries: 3,
+                applied_entries: 1,
+                failed_peers: 9,
+                uploaded_resources: 4,
+                downloaded_resources: 5,
+                deleted_remote_objects: 6,
+                bytes_uploaded: 7,
+                bytes_downloaded: 8,
+                skipped_resources: 10,
+            },
+            11,
+        ))
         .unwrap();
 
         assert_eq!(value["uploadedResources"], 4);
         assert_eq!(value["deletedRemoteObjects"], 6);
         assert_eq!(value["failedPeers"], 9);
+        assert_eq!(value["skippedResources"], 10);
+        assert_eq!(value["pendingEntries"], 11);
+    }
+
+    #[test]
+    fn finished_event_serializes_camel_case_counters_and_diagnostics() {
+        let result = SyncRunResult::from_engine(
+            v1::SyncEngineResult {
+                uploaded_entries: 2,
+                downloaded_entries: 3,
+                applied_entries: 1,
+                failed_peers: 1,
+                uploaded_resources: 4,
+                downloaded_resources: 5,
+                deleted_remote_objects: 6,
+                bytes_uploaded: 7,
+                bytes_downloaded: 8,
+                skipped_resources: 9,
+            },
+            10,
+        );
+        let completed = serde_json::to_value(SyncRunFinished::completed(
+            "partial",
+            SyncRunSource::Auto,
+            1_700_000_000_000,
+            result,
+        ))
+        .unwrap();
+        assert_eq!(completed["status"], "partial");
+        assert_eq!(completed["source"], "auto");
+        assert_eq!(completed["timestampMs"], 1_700_000_000_000i64);
+        assert_eq!(completed["uploadedEntries"], 2);
+        assert_eq!(completed["skippedResources"], 9);
+        assert_eq!(completed["pendingEntries"], 10);
+        assert!(completed["error"].is_null());
+
+        let failed = serde_json::to_value(SyncRunFinished::failed(
+            "failed",
+            SyncRunSource::Manual,
+            42,
+            3,
+            "network unreachable",
+        ))
+        .unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["source"], "manual");
+        assert_eq!(failed["pendingEntries"], 3);
+        assert_eq!(failed["skippedResources"], 0);
+        assert_eq!(failed["error"], "network unreachable");
     }
 
     #[test]
