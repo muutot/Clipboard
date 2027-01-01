@@ -164,7 +164,7 @@ pub(super) fn search_clipboard_items_blocking(
             cached.len(),
         );
         return Ok(SearchPage {
-            items: cached.into_iter().map(Into::into).collect(),
+            items: attach_search_matches(database, &query, cached),
             total_count,
             truncated,
         });
@@ -217,10 +217,53 @@ pub(super) fn search_clipboard_items_blocking(
         result.len(),
     );
     Ok(SearchPage {
-        items: result.into_iter().map(Into::into).collect(),
+        items: attach_search_matches(database, &query, result),
         total_count,
         truncated,
     })
+}
+
+/// Adds the per-result hit excerpt for the returned page only. The sorted
+/// search cache keeps storing summaries, so snippet calculation stays off the
+/// cache path and reads full OCR/text sources solely for rows the caller will
+/// actually render. A missing source (or a failed source read) simply omits
+/// the excerpt rather than breaking the search response.
+fn attach_search_matches(
+    database: &Database,
+    query: &str,
+    items: Vec<ClipboardItem>,
+) -> Vec<ClipboardListItem> {
+    let parsed = crate::search::SearchQuery::parse(query);
+    if parsed.terms().is_empty() {
+        return items.into_iter().map(Into::into).collect();
+    }
+
+    let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    let mut matches = std::collections::HashMap::new();
+    match database.get_search_match_sources(&ids) {
+        Ok(sources) => {
+            for source in sources {
+                if let Some(search_match) = crate::search::build_search_match(&parsed, &source) {
+                    matches.insert(source.item_id.clone(), search_match);
+                }
+            }
+        }
+        Err(error) => {
+            crate::log_warn!("[search] unable to read hit excerpts: {error}");
+        }
+    }
+
+    items
+        .into_iter()
+        .map(|item| {
+            let search_match = matches.remove(&item.id);
+            ClipboardListItem {
+                item,
+                content_loaded: false,
+                search_match,
+            }
+        })
+        .collect()
 }
 
 #[tauri::command]

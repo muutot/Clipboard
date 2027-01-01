@@ -401,6 +401,13 @@ mod tests {
                 Ok(documents)
             }
 
+            fn get_search_match_sources(
+                &self,
+                ids: &[impl AsRef<str>],
+            ) -> Result<Vec<crate::storage::SearchMatchSource>, StorageError> {
+                self.database.get_search_match_sources(ids)
+            }
+
             fn acknowledge_search_outbox(&self, sequence: i64) -> Result<u64, StorageError> {
                 self.database.acknowledge_search_outbox(sequence)
             }

@@ -178,6 +178,11 @@ const en: LocaleDefinition = {
     removeTag: "Remove tag",
     truncated: "Truncated",
     truncatedHint: "Content exceeded the capture limit; only the first part was saved",
+    searchMatchTitle: "Title",
+    searchMatchText: "Text",
+    searchMatchOcr: "OCR",
+    searchMatchSource: "Source",
+    searchMatchTag: "Tag",
   },
   time: {
     justNow: "just now",

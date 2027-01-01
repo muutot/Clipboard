@@ -173,6 +173,11 @@ const zhCN: LocaleDefinition = {
     removeTag: "移除标签",
     truncated: "已截断",
     truncatedHint: "内容超过捕获上限，仅保存了前一部分",
+    searchMatchTitle: "标题",
+    searchMatchText: "正文",
+    searchMatchOcr: "OCR",
+    searchMatchSource: "来源",
+    searchMatchTag: "标签",
   },
   time: {
     justNow: "刚刚",

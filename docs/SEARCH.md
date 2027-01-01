@@ -82,6 +82,17 @@ title → text_content → ocr_text（仅 status='completed'）→ source_app �
 查询：MUST(脏) AND MUST(脸)
 ```
 
+## 命中片段与高亮
+
+`search_clipboard_items` 在分页切片后，只为当前返回页的条目读取 SQLite 字段来源并附上
+`searchMatch: { field, excerpt, terms }`；排序缓存仍只保存摘要条目：
+
+- `field` 按 `title` → `text` → `ocr` → `source` → `tag` 优先级选择命中词最多的字段。
+- `ocr` 仅使用 `status = 'completed'` 的识别全文；日期类查询没有关键词时不返回片段。
+- `excerpt` 取命中最多的行并截到 120 字符窗口（两侧按需补 `…`），`terms` 为解析后的查询词；
+  仅靠 n-gram 命中时退回必需的 n-gram。
+- 读取来源失败只记录日志并省略片段，不影响搜索返回；主页面卡片与浮窗搜索行展示字段标签并高亮关键词。
+
 ## 一致性与恢复
 
 - 新记录先写入 SQLite，再异步写入 Tantivy

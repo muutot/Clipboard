@@ -31,7 +31,11 @@ interface EstimateCandidate {
   preview?: string | null;
   title: string;
   customTitle?: boolean;
+  searchMatch?: unknown;
 }
+
+/** One compact hit-excerpt row: `margin-top: 4px` plus a fixed 17px line box. */
+export const SEARCH_MATCH_HEIGHT = 21;
 
 export function estimateCardHeight(
   item: EstimateCandidate,
@@ -51,22 +55,33 @@ export function estimateCardHeight(
     contentWidth,
   } = inputs;
 
+  const searchMatchHeight = item.searchMatch ? SEARCH_MATCH_HEIGHT : 0;
+
   if (item.kind === "image") {
     return (
-      imageHeight + cardPaddingTop + cardPaddingBottom + 4 + (metaHidden ? 0 : 14) + 10 + cardGap
+      imageHeight +
+      cardPaddingTop +
+      cardPaddingBottom +
+      4 +
+      (metaHidden ? 0 : 14) +
+      10 +
+      searchMatchHeight +
+      cardGap
     );
   }
   if (item.kind !== "text" && item.kind !== "link") {
-    return itemHeight({
-      kind: item.kind,
-      imageHeight,
-      textHeight,
-      tallTextHeight,
-      cardGap,
-      cardPaddingTop,
-      cardPaddingBottom,
-      showPreview: showSecondaryText,
-    });
+    return (
+      itemHeight({
+        kind: item.kind,
+        imageHeight,
+        textHeight,
+        tallTextHeight,
+        cardGap,
+        cardPaddingTop,
+        cardPaddingBottom,
+        showPreview: showSecondaryText,
+      }) + searchMatchHeight
+    );
   }
 
   // Custom-title cards render the user title plus the FULL content as the
@@ -102,15 +117,17 @@ export function estimateCardHeight(
     totalLines = 1 + bodyLines;
   }
 
-  return itemHeight({
-    kind: item.kind,
-    textLines: totalLines,
-    textHeight,
-    tallTextHeight,
-    imageHeight,
-    cardGap: cardGap,
-    cardPaddingTop,
-    cardPaddingBottom,
-    showPreview: showSecondaryText,
-  });
+  return (
+    itemHeight({
+      kind: item.kind,
+      textLines: totalLines,
+      textHeight,
+      tallTextHeight,
+      imageHeight,
+      cardGap: cardGap,
+      cardPaddingTop,
+      cardPaddingBottom,
+      showPreview: showSecondaryText,
+    }) + searchMatchHeight
+  );
 }

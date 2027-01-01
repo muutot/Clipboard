@@ -164,6 +164,11 @@ export interface LocaleDefinition {
     removeTag: string;
     truncated: string;
     truncatedHint: string;
+    searchMatchTitle: string;
+    searchMatchText: string;
+    searchMatchOcr: string;
+    searchMatchSource: string;
+    searchMatchTag: string;
   };
   time: {
     justNow: string;

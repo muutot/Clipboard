@@ -35,5 +35,7 @@ pub use repository::{
     HistoryFilter, KindDeleteResult, KindDeleteScope, KindStorageStats, StorageFileReferences,
     TagInfo, TextItemMerge, TextItemUpdate, TransactionalSaveSummary,
 };
-pub use search_repository::{SearchDocument, SearchOperation, SearchOutboxEvent, SearchRepository};
+pub use search_repository::{
+    SearchDocument, SearchMatchSource, SearchOperation, SearchOutboxEvent, SearchRepository,
+};
 pub(crate) use sync_repository::cleanup_stale_sync_snapshots;

@@ -118,6 +118,17 @@ export interface ClipboardItem {
   tags?: string[];
   /** Web-page attribution written by the capture worker for browser copies. */
   webSource?: WebSourceMetadata;
+  /** Present only on search results with content terms: why the row matched. */
+  searchMatch?: SearchMatch;
+}
+
+export type SearchMatchField = "title" | "text" | "ocr" | "source" | "tag";
+
+/** Backend hit excerpt: matched field, short context, and the parsed terms to highlight. */
+export interface SearchMatch {
+  field: SearchMatchField;
+  excerpt: string;
+  terms: string[];
 }
 
 /** The `web` blob of the backend `metadata_json` (schema version 2). */
@@ -579,6 +590,7 @@ export interface PersistedClipboardItem {
   createdAtMs: number;
   lastUsedAtMs: number | null;
   isFavorite: boolean;
+  searchMatch?: SearchMatch;
 }
 
 /**

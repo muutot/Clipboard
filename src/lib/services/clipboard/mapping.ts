@@ -79,6 +79,7 @@ export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
     originalSizeBytes: optionalNumber(metadata.originalSizeBytes),
     tags: parseTags(metadata),
     webSource: parseWebSource(metadata),
+    searchMatch: record.searchMatch,
   };
 }
 

@@ -7,7 +7,12 @@
   import type { IconName } from "#lib/types/clipboard.ts";
   import ContextMenu from "#lib/components/common/ContextMenu.svelte";
   import type { ContextMenuItem } from "#lib/components/common/ContextMenu.svelte";
-  import { CARD_ACTION_IDS, type ClipboardItem, type CardActionId } from "#lib/types/clipboard.ts";
+  import {
+    CARD_ACTION_IDS,
+    type ClipboardItem,
+    type CardActionId,
+    type SearchMatchField,
+  } from "#lib/types/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { formatRelativeTime } from "#lib/utils/content/time.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
@@ -15,6 +20,7 @@
   import { SOURCE_TONE_COLORS } from "#lib/services/clipboard/mapping.ts";
   import { resolveWebSourceName } from "#lib/services/source-mapping.svelte.ts";
   import { getDisplayRemainingLines, getDisplayTitle } from "#lib/utils/content/display-text.ts";
+  import { splitHighlightSegments } from "#lib/utils/search/highlight-terms.ts";
   import { trimTrailingBlankLines } from "#lib/utils/layout/virtual-scroll.ts";
   import { assetUrl as baseAssetUrl } from "#lib/utils/content/format.ts";
   import { convertFileSrc } from "@tauri-apps/api/core";
@@ -31,6 +37,18 @@
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
+
+  const SEARCH_MATCH_FIELD_KEYS: Record<SearchMatchField, string> = {
+    title: "card.searchMatchTitle",
+    text: "card.searchMatchText",
+    ocr: "card.searchMatchOcr",
+    source: "card.searchMatchSource",
+    tag: "card.searchMatchTag",
+  };
+
+  function searchMatchFieldLabel(field: SearchMatchField): string {
+    return _t(SEARCH_MATCH_FIELD_KEYS[field] ?? "card.searchMatchText");
+  }
 
   const assetUrlCache = new Map<string, string | undefined>();
   const MAX_CACHE_SIZE = 500;
@@ -643,6 +661,21 @@
   }
 </script>
 
+{#snippet highlighted(text: string)}
+  {#each splitHighlightSegments(text, item.searchMatch?.terms) as segment}
+    {#if segment.match}<mark>{segment.text}</mark>{:else}{segment.text}{/if}
+  {/each}
+{/snippet}
+
+{#snippet searchMatchRow()}
+  {#if item.searchMatch}
+    <div class="search-match" title={item.searchMatch.excerpt}>
+      <span class="search-match-field">{searchMatchFieldLabel(item.searchMatch.field)}</span>
+      <span class="search-match-text">{@render highlighted(item.searchMatch.excerpt)}</span>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet tagArea()}
   <span class="tag-chips">
     {#each item.tags ?? [] as tag (tag)}
@@ -777,22 +810,23 @@
       {:else}
         <div class="title-line">
           {#if item.customTitle}
-            <div class="text-preview custom-title">{item.title}</div>
+            <div class="text-preview custom-title">{@render highlighted(item.title)}</div>
           {:else}
-            <div class="text-preview">{primaryFirstLine}</div>
+            <div class="text-preview">{@render highlighted(primaryFirstLine)}</div>
           {/if}
           {@render tagArea()}
         </div>
         {#if item.customTitle}
           {#if secondaryPreviewText && secondaryPreviewText !== item.title}
-            <div class="content-preview">{secondaryPreviewText}</div>
+            <div class="content-preview">{@render highlighted(secondaryPreviewText)}</div>
           {/if}
         {:else}
           {#if showSecondaryText && primaryRestLines}
-            <div class="content-preview">{primaryRestLines}</div>
+            <div class="content-preview">{@render highlighted(primaryRestLines)}</div>
           {/if}
         {/if}
       {/if}
+      {@render searchMatchRow()}
     </div>
 
     {#if !hideMetaRow}
@@ -1040,6 +1074,45 @@
     overflow-wrap: anywhere;
     white-space: pre-wrap;
     text-overflow: ellipsis;
+  }
+
+  .search-match {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 17px;
+    margin-top: 4px;
+    overflow: hidden;
+    color: var(--text-muted);
+    font-size: var(--font-size-cardPreview, 11px);
+    line-height: 17px;
+    white-space: nowrap;
+  }
+
+  .search-match-field {
+    flex: 0 0 auto;
+    padding: 0 5px;
+    border: 1px solid color-mix(in srgb, var(--selection-color) 28%, transparent);
+    border-radius: 3px;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--selection-color) 10%, transparent);
+    font-size: var(--font-size-tiny);
+    line-height: 15px;
+  }
+
+  .search-match-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .search-match-text mark,
+  .text-preview mark,
+  .content-preview mark {
+    padding: 0 1px;
+    border-radius: 2px;
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--selection-color) 26%, transparent);
   }
 
   .file-title {

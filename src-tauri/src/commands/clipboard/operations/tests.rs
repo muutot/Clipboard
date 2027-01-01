@@ -13,11 +13,11 @@ use crate::commands::clipboard::types::{
     HistoryFilterArgs, SearchResultCache, SearchSortDirection, SearchSortField, SearchSortRule,
 };
 use crate::config::ConfigStore;
-use crate::domain::{ClipboardItem, ClipboardKind};
+use crate::domain::{ClipboardItem, ClipboardKind, OcrResult, OcrStatus};
 use crate::performance::PerformanceTracker;
-use crate::search::{SearchIndex, SearchSyncWorker};
+use crate::search::{SearchIndex, SearchMatchField, SearchSyncWorker};
 use crate::storage::ClipboardRepository;
-use crate::storage::{Database, HistoryCursor, KindStorageStats, StoragePaths};
+use crate::storage::{Database, HistoryCursor, KindStorageStats, OcrRepository, StoragePaths};
 use std::sync::Mutex;
 
 fn item(id: &str, title: &str) -> ClipboardItem {
@@ -991,6 +991,84 @@ fn search_blocking_sorts_paginates_and_counts_totals() {
     let (ids, total, _) = fixture.search("alpha", Some(1), Some(9), None, None);
     assert!(ids.is_empty());
     assert_eq!(total, 2);
+}
+
+#[test]
+fn search_blocking_attaches_hit_excerpts_for_text_and_ocr() {
+    let fixture = SearchFixture::new("excerpts");
+    fixture
+        .database
+        .save_item(&text_item(
+            "note",
+            "发布清单",
+            "第一行说明\n第二行包含 发布清单 关键词\n第三行",
+            100,
+        ))
+        .unwrap();
+    let mut image = item("receipt", "收据截图");
+    image.kind = ClipboardKind::Image;
+    image.resource_path = Some("receipt.png".to_owned());
+    image.last_used_at_ms = Some(200);
+    fixture.database.save_item(&image).unwrap();
+    fixture
+        .database
+        .save_ocr_result(&OcrResult {
+            item_id: "receipt".to_owned(),
+            status: OcrStatus::Completed,
+            engine: "test".to_owned(),
+            model_version: "1".to_owned(),
+            language: Some("zh-CN".to_owned()),
+            full_text: "商店名称\n发票号码 20260101\n合计 128 元".to_owned(),
+            blocks: vec![],
+            image_hash: "hash-receipt".to_owned(),
+            created_at_ms: 100,
+            completed_at_ms: Some(200),
+            error_message: None,
+        })
+        .unwrap();
+
+    let run = || {
+        search_clipboard_items_blocking(
+            &fixture.database,
+            &fixture.index,
+            &fixture.config,
+            &fixture.tracker,
+            &fixture.cache,
+            &fixture.worker,
+            "关键词".into(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let first = run();
+    let cached = run();
+    for page in [&first, &cached] {
+        let matched = page.items[0].search_match.as_ref().unwrap();
+        assert_eq!(matched.field, SearchMatchField::Text);
+        assert_eq!(matched.excerpt, "第二行包含 发布清单 关键词");
+        assert_eq!(matched.terms, vec!["关键词".to_owned()]);
+    }
+
+    let image_page = search_clipboard_items_blocking(
+        &fixture.database,
+        &fixture.index,
+        &fixture.config,
+        &fixture.tracker,
+        &fixture.cache,
+        &fixture.worker,
+        "发票号码".into(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let matched = image_page.items[0].search_match.as_ref().unwrap();
+    assert_eq!(matched.field, SearchMatchField::Ocr);
+    assert_eq!(matched.excerpt, "发票号码 20260101");
 }
 
 #[test]

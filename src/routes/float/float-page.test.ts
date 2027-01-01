@@ -482,6 +482,30 @@ describe("float search and keyboard navigation", () => {
     expect(page.rows().map((row) => row.title)).toEqual(["found"]);
   });
 
+  it("shows the matched OCR field and highlighted excerpt in search rows", async () => {
+    const receipt = item("receipt");
+    receipt.kind = "image";
+    receipt.title = "Receipt screenshot";
+    receipt.searchMatch = {
+      field: "ocr",
+      excerpt: "发票号码 20260101",
+      terms: ["发票号码"],
+    };
+    bridge.search.mockResolvedValue({
+      items: [receipt],
+      totalCount: 1,
+      truncated: false,
+    });
+    const page = await render();
+    const input = page.target.querySelector<HTMLInputElement>(".float-search input")!;
+    await typeIntoSearch(input, "发票号码");
+    await flushSearch();
+    const row = page.rows()[0];
+    expect(row.querySelector(".float-row-match-field")?.textContent).toBe("OCR");
+    expect(row.querySelector(".float-row-match-text")?.textContent).toBe("发票号码 20260101");
+    expect(row.querySelector(".float-row-match-text mark")?.textContent).toBe("发票号码");
+  });
+
   it("holds IME composition text out of search until compositionend", async () => {
     bridge.search.mockResolvedValue({
       items: [item("中文")],

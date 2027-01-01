@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::super::cleanup::cleanup_orphan_storage_files;
 use crate::STORAGE_KIND_DELETE_SCOPE;
 use crate::domain::{ClipboardItem, ClipboardKind};
-use crate::search::{SearchIndex, SearchSyncSummary, SearchSynchronizer};
+use crate::search::{SearchIndex, SearchMatch, SearchSyncSummary, SearchSynchronizer};
 use crate::storage::{
     ClipboardRepository, Database, HistoryCursor, KindDeleteResult, KindStorageStats, StoragePaths,
 };
@@ -97,6 +97,9 @@ pub struct ClipboardListItem {
     #[serde(flatten)]
     pub(crate) item: ClipboardItem,
     pub(crate) content_loaded: bool,
+    /// Present only in search responses when the query contains content terms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) search_match: Option<SearchMatch>,
 }
 
 impl From<ClipboardItem> for ClipboardListItem {
@@ -104,6 +107,7 @@ impl From<ClipboardItem> for ClipboardListItem {
         Self {
             item,
             content_loaded: false,
+            search_match: None,
         }
     }
 }

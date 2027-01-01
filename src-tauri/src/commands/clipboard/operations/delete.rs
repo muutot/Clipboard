@@ -125,6 +125,7 @@ pub fn list_deleted_clipboard_items(
                 .map(|item| ClipboardListItem {
                     item,
                     content_loaded: true,
+                    search_match: None,
                 })
                 .collect()
         })

@@ -24,6 +24,18 @@ pub struct SearchDocument {
     pub is_favorite: bool,
 }
 
+/// Per-field searchable content for one active item, read only for the returned
+/// search page so hit excerpts can name the matched field and its context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatchSource {
+    pub item_id: String,
+    pub title: String,
+    pub text_content: Option<String>,
+    pub ocr_text: Option<String>,
+    pub source_app: Option<String>,
+    pub tags: Vec<String>,
+}
+
 pub trait SearchRepository {
     fn read_search_outbox(&self, limit: u32) -> Result<Vec<SearchOutboxEvent>, StorageError>;
     fn get_search_document(&self, item_id: &str) -> Result<Option<SearchDocument>, StorageError>;
@@ -31,6 +43,10 @@ pub trait SearchRepository {
         &self,
         item_ids: &[impl AsRef<str>],
     ) -> Result<Vec<SearchDocument>, StorageError>;
+    fn get_search_match_sources(
+        &self,
+        item_ids: &[impl AsRef<str>],
+    ) -> Result<Vec<SearchMatchSource>, StorageError>;
     fn acknowledge_search_outbox(&self, through_sequence: i64) -> Result<u64, StorageError>;
     fn enqueue_full_search_rebuild(&self) -> Result<u64, StorageError>;
     /// Cheap probe used by the search command to skip the synchronizer loop
@@ -135,6 +151,60 @@ impl SearchRepository for Database {
         Ok(documents)
     }
 
+    fn get_search_match_sources(
+        &self,
+        item_ids: &[impl AsRef<str>],
+    ) -> Result<Vec<SearchMatchSource>, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const LOOKUP_CHUNK_SIZE: usize = 500;
+
+        let mut sources = Vec::new();
+        for chunk in item_ids.chunks(LOOKUP_CHUNK_SIZE) {
+            let chunk_sources = self.with_connection(|connection| {
+                let placeholders = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| format!("?{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                let sql = format!(
+                    "SELECT
+                        clipboard_items.id,
+                        clipboard_items.title,
+                        clipboard_items.text_content,
+                        CASE
+                            WHEN ocr_results.status = 'completed' THEN ocr_results.full_text
+                            ELSE NULL
+                        END,
+                        clipboard_items.source_app,
+                        clipboard_items.metadata_json
+                     FROM clipboard_items
+                     LEFT JOIN ocr_results
+                        ON ocr_results.item_id = clipboard_items.id
+                     WHERE clipboard_items.id IN ({placeholders})
+                       AND clipboard_items.deleted = 0"
+                );
+
+                let mut statement = connection.prepare(&sql)?;
+                let rows = statement
+                    .query_map(
+                        rusqlite::params_from_iter(chunk.iter().map(|id| id.as_ref())),
+                        SearchMatchSource::from_row,
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                Ok(rows)
+            })?;
+            sources.extend(chunk_sources);
+        }
+
+        Ok(sources)
+    }
+
     fn acknowledge_search_outbox(&self, through_sequence: i64) -> Result<u64, StorageError> {
         self.with_connection(|connection| {
             let deleted = connection.execute(
@@ -204,25 +274,7 @@ impl SearchDocument {
 
         // Fold user tags into the searchable content so tag names are matched
         // by the n-gram search path.
-        let tag_strings: Vec<String> = metadata_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .map(|value| {
-                value
-                    .get("tags")
-                    .and_then(|tags| tags.as_array())
-                    .map(|array| {
-                        array
-                            .iter()
-                            .filter_map(|tag| tag.as_str())
-                            .map(|tag| tag.trim().to_owned())
-                            .filter(|tag| !tag.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        for tag in tag_strings {
+        for tag in tags_from_metadata(metadata_json.as_deref()) {
             if !content.is_empty() {
                 content.push('\n');
             }
@@ -237,6 +289,40 @@ impl SearchDocument {
             is_favorite: row.get(7)?,
         })
     }
+}
+
+impl SearchMatchSource {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let metadata_json = row.get::<_, Option<String>>(5)?;
+        Ok(Self {
+            item_id: row.get(0)?,
+            title: row.get(1)?,
+            text_content: row.get(2)?,
+            ocr_text: row.get(3)?,
+            source_app: row.get(4)?,
+            tags: tags_from_metadata(metadata_json.as_deref()),
+        })
+    }
+}
+
+fn tags_from_metadata(metadata_json: Option<&str>) -> Vec<String> {
+    metadata_json
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .map(|value| {
+            value
+                .get("tags")
+                .and_then(|tags| tags.as_array())
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|tag| tag.as_str())
+                        .map(|tag| tag.trim().to_owned())
+                        .filter(|tag| !tag.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 fn operation_from_storage(operation: &str) -> Result<SearchOperation, StorageError> {
@@ -325,6 +411,7 @@ mod tests {
         let database = Database::open_in_memory().unwrap();
         let mut item = item("probe", ClipboardKind::Image, "probe-hash");
         item.source_app = Some("Zen Browser".to_owned());
+        item.metadata_json = None;
         database.save_item(&item).unwrap();
         database
             .save_ocr_result(&OcrResult {
@@ -358,6 +445,58 @@ mod tests {
         assert!(single.content.contains("图片里的文字"));
         assert!(single.content.contains("Zen Browser"));
         assert!(single.content.contains("project-x"));
+    }
+
+    #[test]
+    fn match_sources_keep_fields_separate_and_only_completed_ocr() {
+        let database = Database::open_in_memory().unwrap();
+        let mut image = item("image", ClipboardKind::Image, "image-hash");
+        image.source_app = Some("Snipping Tool".to_owned());
+        database.save_item(&image).unwrap();
+        database
+            .set_tags("image", &["财务".to_owned(), "报销".to_owned()])
+            .unwrap();
+        database
+            .save_ocr_result(&OcrResult {
+                item_id: "image".to_owned(),
+                status: OcrStatus::Completed,
+                engine: "test".to_owned(),
+                model_version: "1".to_owned(),
+                language: Some("zh-CN".to_owned()),
+                full_text: "发票号码 20260101".to_owned(),
+                blocks: vec![],
+                image_hash: "image-hash".to_owned(),
+                created_at_ms: 100,
+                completed_at_ms: Some(200),
+                error_message: None,
+            })
+            .unwrap();
+
+        let sources = database.get_search_match_sources(&["image"]).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "title-image");
+        assert_eq!(sources[0].ocr_text.as_deref(), Some("发票号码 20260101"));
+        assert_eq!(sources[0].source_app.as_deref(), Some("Snipping Tool"));
+        assert_eq!(sources[0].tags, vec!["财务".to_owned(), "报销".to_owned()]);
+
+        // Pending/failed OCR text is not indexed and must not leak into a hit excerpt.
+        database
+            .save_ocr_result(&OcrResult {
+                item_id: "image".to_owned(),
+                status: OcrStatus::Failed,
+                engine: "test".to_owned(),
+                model_version: "1".to_owned(),
+                language: None,
+                full_text: "failed text".to_owned(),
+                blocks: vec![],
+                image_hash: "image-hash".to_owned(),
+                created_at_ms: 100,
+                completed_at_ms: Some(200),
+                error_message: Some("boom".to_owned()),
+            })
+            .unwrap();
+        let sources = database.get_search_match_sources(&["image"]).unwrap();
+        assert_eq!(sources[0].ocr_text, None);
     }
 
     #[test]

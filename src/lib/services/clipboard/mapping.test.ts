@@ -36,5 +36,16 @@ describe("toClipboardItem truncation metadata", () => {
     const item = toClipboardItem(record(JSON.stringify({ tags: ["work"] })));
     expect(item.truncated).toBe(false);
     expect(item.originalSizeBytes).toBeUndefined();
+    expect(item.searchMatch).toBeUndefined();
+  });
+
+  it("keeps the search hit excerpt on search results", () => {
+    const searchMatch = {
+      field: "ocr" as const,
+      excerpt: "发票号码 20260101",
+      terms: ["发票号码"],
+    };
+    const item = toClipboardItem({ ...record(null), searchMatch });
+    expect(item.searchMatch).toEqual(searchMatch);
   });
 });

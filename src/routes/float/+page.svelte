@@ -21,6 +21,7 @@
     searchClipboardHistory,
   } from "#lib/services/clipboard.ts";
   import { getDisplayTitle } from "#lib/utils/content/display-text.ts";
+  import { splitHighlightSegments } from "#lib/utils/search/highlight-terms.ts";
   import { generalSettings } from "#lib/services/settings.ts";
   import { applyGeneralSettingsToDocument } from "#lib/services/settings-bootstrap.ts";
   import { resolveThemeColors } from "#lib/utils/settings/theme.ts";
@@ -30,6 +31,7 @@
     ClipboardItemsChangedPayload,
     FloatPanelClickAction,
     HistoryFilterArgs,
+    SearchMatchField,
   } from "#lib/types/clipboard.ts";
   import {
     appendItems,
@@ -374,6 +376,18 @@
 
   function rowTitle(item: ClipboardItem): string {
     return getDisplayTitle(item.title) || item.preview || item.id;
+  }
+
+  const SEARCH_MATCH_FIELD_KEYS: Record<SearchMatchField, string> = {
+    title: "card.searchMatchTitle",
+    text: "card.searchMatchText",
+    ocr: "card.searchMatchOcr",
+    source: "card.searchMatchSource",
+    tag: "card.searchMatchTag",
+  };
+
+  function searchMatchFieldLabel(field: SearchMatchField): string {
+    return _t(SEARCH_MATCH_FIELD_KEYS[field] ?? "card.searchMatchText");
   }
 
   onMount(() => {
@@ -735,6 +749,12 @@
 
 <svelte:window onkeydown={handleDevtoolsKeydown} />
 
+{#snippet highlightedText(text: string, terms: readonly string[] | undefined)}
+  {#each splitHighlightSegments(text, terms) as segment}
+    {#if segment.match}<mark>{segment.text}</mark>{:else}{segment.text}{/if}
+  {/each}
+{/snippet}
+
 <div class="float-shell">
   <!-- svelte-ignore a11y_no_static_element_interactions: header is a window drag handle; inner buttons keep native semantics -->
   <!-- No data-tauri-drag-region: the native modal drag loop would race the
@@ -846,7 +866,21 @@
           }}
         >
           <AppIcon name={item.kind} size={14} />
-          <span class="float-row-title">{rowTitle(item)}</span>
+          <span class="float-row-body">
+            <span class="float-row-title">
+              {@render highlightedText(rowTitle(item), item.searchMatch?.terms)}
+            </span>
+            {#if item.searchMatch && item.searchMatch.field !== "title"}
+              <span class="float-row-match" title={item.searchMatch.excerpt}>
+                <span class="float-row-match-field">
+                  {searchMatchFieldLabel(item.searchMatch.field)}
+                </span>
+                <span class="float-row-match-text">
+                  {@render highlightedText(item.searchMatch.excerpt, item.searchMatch.terms)}
+                </span>
+              </span>
+            {/if}
+          </span>
           {#if !searching && !searchFocused && index < 9}
             <kbd class="float-row-index">{index + 1}</kbd>
           {/if}
@@ -1048,11 +1082,48 @@
   }
 
   .float-row-title {
-    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .float-row-body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .float-row-match {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-muted);
+    font-size: var(--font-size-tiny);
+    line-height: 1.35;
+    white-space: nowrap;
+  }
+
+  .float-row-match-field {
+    flex: 0 0 auto;
+    color: var(--text-secondary);
+  }
+
+  .float-row-match-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .float-row mark {
+    padding: 0 1px;
+    border-radius: 2px;
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--selection-color) 26%, transparent);
   }
 
   .float-row-index {

@@ -291,7 +291,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 
 - [x] 8. 浮窗搜索 + 键盘导航（复用后端搜索、防抖、IME 守卫、↑↓/Home/End/Enter 粘贴、空搜索时 1–9 直接粘贴、分页、浮窗风格门禁）。证据：`src/routes/float/+page.svelte`、`src/routes/float/float-page.test.ts`（26 项通过）、`npm run check` 通过。
 - [x] 9. 搜索框 IME 组合态守卫（组合期间不搜索/不弹建议）。证据：`13e1002d`。
-- [ ] 10. 搜索命中片段与高亮（含 OCR 命中行）。
+- [x] 10. 搜索命中片段与高亮（含 OCR 命中行）。证据：`src-tauri/src/search/snippet.rs`、`storage/search_repository.rs::get_search_match_sources`、`commands/clipboard/operations/listing.rs::attach_search_matches`；`src/lib/components/card/ClipboardCard.svelte` 与 `src/routes/float/+page.svelte` 展示字段标签与高亮；后端 `snippet::tests`（5）、存储与列表相关测试、前端 `ClipboardCard`/`float-page`/`card-height`/`mapping`/`highlight-terms`（43 项）与 `npm run check` 通过。
 - [ ] 11. 纯文本粘贴键盘入口（非编辑态快捷键，复用 plain 粘贴与失败回退）。
 - [ ] 12. 浮窗图片缩略图与 Space 轻量预览。
 - [ ] 13. Windows 图片条目复制同时写入 CF_DIB/CF_BITMAP（并保留现有文件引用）。

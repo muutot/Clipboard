@@ -174,6 +174,11 @@ const zhTW: LocaleDefinition = {
     removeTag: "移除標籤",
     truncated: "已截斷",
     truncatedHint: "內容超過擷取上限，僅儲存了前一部分",
+    searchMatchTitle: "標題",
+    searchMatchText: "內文",
+    searchMatchOcr: "OCR",
+    searchMatchSource: "來源",
+    searchMatchTag: "標籤",
   },
   time: {
     justNow: "剛剛",

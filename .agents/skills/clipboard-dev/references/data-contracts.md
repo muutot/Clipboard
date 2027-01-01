@@ -77,6 +77,16 @@ Active `list_clipboard_items` and `search_clipboard_items` return flattened
 `ClipboardListItem` records with `contentLoaded: false`. SQLite limits text/link previews
 to 2048 Unicode characters and replaces HTML/RTF bodies with empty presence sentinels.
 Titles, file-path JSON and resource/tag metadata remain complete for sorting and card rendering.
+`search_clipboard_items` additionally attaches an optional `searchMatch`
+(`SearchMatch` in `src-tauri/src/search/snippet.rs`; camelCase `{ field, excerpt, terms }`)
+to each item in the returned page, omitted when absent. `field` is one of
+`title`/`text`/`ocr`/`source`/`tag` (field priority order), `excerpt` is the best matched
+line trimmed to 120 characters around the hit with `…` boundaries, and `terms` are the
+parsed query terms (or required n-grams when only n-grams match). Only `completed` OCR
+text contributes; date-only queries omit `searchMatch`; a source-read failure logs and
+omits excerpts instead of failing search. `toClipboardItem` preserves the field as
+`ClipboardItem.searchMatch`. Excerpts are computed only for the requested page from
+SQLite via `get_search_match_sources`, leaving the cached sorted result summary-only.
 `get_clipboard_item(id)` returns the full domain record or null; it never modifies data.
 The domain, export and sync wire contracts remain unchanged. Recycle-bin lists retain full
 content (`contentLoaded: true`) because their keyword matching remains client-side.

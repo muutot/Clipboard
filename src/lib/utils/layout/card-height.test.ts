@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { estimateCardHeight, type CardEstimateInputs } from "./card-height";
+import { SEARCH_MATCH_HEIGHT, estimateCardHeight, type CardEstimateInputs } from "./card-height";
 import { itemHeight } from "./virtual-scroll";
 
 const baseInputs: CardEstimateInputs = {
@@ -126,5 +126,18 @@ describe("estimateCardHeight", () => {
       textContent: "https://example.com",
     };
     expect(estimateCardHeight(linkItem, baseInputs, false)).toBeGreaterThan(0);
+  });
+
+  it("adds the fixed hit-excerpt row for search results on every kind", () => {
+    const match = { field: "ocr", excerpt: "发票号码 20260101", terms: ["发票号码"] };
+    for (const item of [
+      { kind: "text", title: "note", textContent: "body" },
+      { kind: "image", title: "photo", textContent: null },
+      { kind: "file", title: "archive.zip", textContent: null },
+    ]) {
+      expect(estimateCardHeight({ ...item, searchMatch: match }, baseInputs, false)).toBe(
+        estimateCardHeight(item, baseInputs, false) + SEARCH_MATCH_HEIGHT,
+      );
+    }
   });
 });
