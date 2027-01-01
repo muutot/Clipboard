@@ -153,7 +153,7 @@ toolbar opens `SavedSearchDialog`; saving the same name replaces it while retain
 Writes use the shared patch/flush/event flow, with explicit retry for persistence failures.
 Relative dates resolve when applied, so saved “yesterday” does not freeze a timestamp.
 
-`WindowConfig` is retrieved/saved by separate commands and currently defaults to launch-at-startup false, close-to-tray true, and single-instance true. The frontend mirrors it in the shared `windowConfig` store (`settings.ts`), loaded once at startup, so the General panel toggles render the real value without a load animation. Position is stored in the same backend window config group.
+`WindowConfig` is retrieved/saved by separate commands and currently defaults to launch-at-startup false, close-to-tray true, and single-instance true. The frontend mirrors it in the shared `windowConfig` store (`settings.ts`), loaded once at startup, so the General panel toggles render the real value without a load animation. Position is stored in the same backend window config group. `window.floatPanelBounds` stores the float panel's last outer bounds; the float page saves them after drag/resize/hide/close and restore clamps them onto the nearest monitor work area (see `backend-architecture.md`).
 
 Self-start changes keep the config mutex through the native registration and save.
 `platform/autostart.rs::persist_autostart` reads the actual registration, applies the

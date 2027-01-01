@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import { invoke } from "@tauri-apps/api/core";
   import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -95,6 +96,7 @@
   let loadRequestId = 0;
   let searchRequestId = 0;
   let searchTimer: number | undefined;
+  let resizeSaveTimer: number | undefined;
 
   function historyFilterArgs(): HistoryFilterArgs {
     return filter === "favorite" ? { favorite: true } : {};
@@ -108,6 +110,39 @@
     if (searchTimer === undefined) return;
     window.clearTimeout(searchTimer);
     searchTimer = undefined;
+  }
+
+  function clearResizeSaveTimer() {
+    if (resizeSaveTimer === undefined) return;
+    window.clearTimeout(resizeSaveTimer);
+    resizeSaveTimer = undefined;
+  }
+
+  type FloatBounds = { x: number; y: number; width: number; height: number };
+
+  async function saveFloatBounds(bounds: FloatBounds) {
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke("save_float_panel_bounds", bounds);
+    } catch (error) {
+      console.error("Unable to save float panel bounds", error);
+    }
+  }
+
+  async function saveCurrentFloatBounds(win: Window | null) {
+    if (!win || !isTauriRuntime()) return;
+    if (typeof win.outerPosition !== "function" || typeof win.outerSize !== "function") return;
+    try {
+      const [position, size] = await Promise.all([win.outerPosition(), win.outerSize()]);
+      await saveFloatBounds({
+        x: Math.round(position.x),
+        y: Math.round(position.y),
+        width: Math.max(1, Math.round(size.width)),
+        height: Math.max(1, Math.round(size.height)),
+      });
+    } catch (error) {
+      console.error("Unable to read float panel bounds", error);
+    }
   }
 
   async function loadHistoryPage(append: boolean) {
@@ -498,6 +533,7 @@
     let unlistenItemsChanged: (() => void) | undefined;
     let unlistenHistoryInvalidated: (() => void) | undefined;
     let unlistenFocus: (() => void) | undefined;
+    let unlistenResized: (() => void) | undefined;
     if (isTauriRuntime()) {
       // The backend builds this window hidden so creation never races the
       // webview init or steals focus mid-gesture (that race wedged the
@@ -569,13 +605,29 @@
       });
       void resolveFloatWindow().then((win) => {
         if (disposed || !win) return;
+        if (typeof win.onFocusChanged === "function") {
+          win
+            .onFocusChanged(({ payload: focused }) => {
+              if (focused) reload();
+            })
+            .then((unlisten) => {
+              if (disposed) unlisten();
+              else unlistenFocus = unlisten;
+            })
+            .catch(() => {});
+        }
+        if (typeof win.onResized !== "function") return;
         win
-          .onFocusChanged(({ payload: focused }) => {
-            if (focused) reload();
+          .onResized(() => {
+            clearResizeSaveTimer();
+            resizeSaveTimer = window.setTimeout(() => {
+              resizeSaveTimer = undefined;
+              if (!disposed) void saveCurrentFloatBounds(win);
+            }, 250);
           })
           .then((unlisten) => {
             if (disposed) unlisten();
-            else unlistenFocus = unlisten;
+            else unlistenResized = unlisten;
           })
           .catch(() => {});
       });
@@ -585,12 +637,14 @@
       loadRequestId += 1;
       searchRequestId += 1;
       clearSearchTimer();
+      clearResizeSaveTimer();
       endHeaderDrag();
       window.removeEventListener("keydown", onKeyDown);
       unlistenAdded?.();
       unlistenItemsChanged?.();
       unlistenHistoryInvalidated?.();
       unlistenFocus?.();
+      unlistenResized?.();
     };
   });
 
@@ -599,6 +653,7 @@
     previewOpen = false;
     const win = await resolveFloatWindow();
     if (!win) return;
+    await saveCurrentFloatBounds(win);
     try {
       await win.hide();
     } catch (error) {
@@ -608,11 +663,12 @@
 
   function close() {
     previewOpen = false;
-    void resolveFloatWindow().then((win) => {
+    void resolveFloatWindow().then(async (win) => {
       if (!win) {
         showToast(_t("float.closeFailed"), "error");
         return;
       }
+      await saveCurrentFloatBounds(win);
       return win.close().catch((error) => {
         console.error("Unable to close the float panel", error);
         showToast(_t("float.closeFailed"), "error");
@@ -705,6 +761,10 @@
     startY: number;
     winX: number;
     winY: number;
+    lastX: number;
+    lastY: number;
+    width: number;
+    height: number;
     scale: number;
   } | null = null;
 
@@ -730,13 +790,21 @@
     if (requestId !== dragRequestId) return;
     if (!win) return;
     try {
-      const [pos, scale] = await Promise.all([win.outerPosition(), win.scaleFactor()]);
+      const [pos, size, scale] = await Promise.all([
+        win.outerPosition(),
+        win.outerSize(),
+        win.scaleFactor(),
+      ]);
       if (requestId !== dragRequestId) return;
       dragState = {
         startX: event.screenX,
         startY: event.screenY,
         winX: pos.x,
         winY: pos.y,
+        lastX: pos.x,
+        lastY: pos.y,
+        width: size.width,
+        height: size.height,
         scale,
       };
       try {
@@ -764,16 +832,27 @@
     }
     const x = Math.round(dragState.winX + (event.screenX - dragState.startX) * dragState.scale);
     const y = Math.round(dragState.winY + (event.screenY - dragState.startY) * dragState.scale);
+    dragState.lastX = x;
+    dragState.lastY = y;
     void floatWin.setPosition(new PhysicalPosition(x, y)).catch(() => {});
   }
 
   function endHeaderDrag() {
+    const finished = dragState;
     dragRequestId += 1;
     dragState = null;
     window.removeEventListener("pointermove", onHeaderDragMove);
     window.removeEventListener("pointerup", endHeaderDrag);
     window.removeEventListener("pointercancel", endHeaderDrag);
     window.removeEventListener("lostpointercapture", endHeaderDrag);
+    if (finished) {
+      void saveFloatBounds({
+        x: finished.lastX,
+        y: finished.lastY,
+        width: Math.max(1, Math.round(finished.width)),
+        height: Math.max(1, Math.round(finished.height)),
+      });
+    }
   }
 
   function handleDevtoolsKeydown(event: KeyboardEvent) {

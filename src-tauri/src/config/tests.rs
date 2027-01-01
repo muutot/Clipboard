@@ -854,6 +854,27 @@ fn persists_window_position() {
 }
 
 #[test]
+fn persists_float_panel_bounds() {
+    let project = temporary_test_directory("float-panel-bounds");
+    let mut store = ConfigStore::load(&project).unwrap();
+
+    assert_eq!(store.float_panel_bounds(), None);
+
+    store.set_float_panel_bounds(120, -40, 360, 520).unwrap();
+    assert_eq!(store.float_panel_bounds(), Some((120, -40, 360, 520)));
+
+    let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(
+        saved["window"]["floatPanelBounds"],
+        json!({ "x": 120, "y": -40, "width": 360, "height": 520 })
+    );
+
+    let reloaded = ConfigStore::load(&project).unwrap();
+    assert_eq!(reloaded.float_panel_bounds(), Some((120, -40, 360, 520)));
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
 fn persists_privacy_settings() {
     let project = temporary_test_directory("privacy");
     let mut store = ConfigStore::load(&project).unwrap();

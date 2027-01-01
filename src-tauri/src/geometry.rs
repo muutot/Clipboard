@@ -62,14 +62,14 @@ fn clamp_window_axis(pos: i32, size: u32, area_pos: i32, area_size: u32) -> i32 
     (pos as i64).max(lower).min(upper).max(lower) as i32
 }
 
-pub fn clamp_window_position_to_work_areas(
-    window: WindowPosition,
-    work_areas: &[WindowWorkArea],
-) -> WindowPosition {
-    const MIN_WIDTH: u32 = 730;
-    const MIN_HEIGHT: u32 = 500;
-
-    if let Some(area) = work_areas
+/// Picks the work area a window belongs to: the one it overlaps most, then
+/// the one whose center is nearest. Used to clamp saved bounds onto the
+/// nearest remaining display after a monitor is disconnected or rearranged.
+fn nearest_work_area<'a>(
+    window: &WindowPosition,
+    work_areas: &'a [WindowWorkArea],
+) -> Option<&'a WindowWorkArea> {
+    work_areas
         .iter()
         .map(|area| {
             let wr = window.x as i64 + window.width as i64;
@@ -86,29 +86,50 @@ pub fn clamp_window_position_to_work_areas(
                 ar,
                 ab,
             );
-            let dist = window_center_distance_squared(&window, area);
+            let dist = window_center_distance_squared(window, area);
             (intersection, dist, area)
         })
         .max_by(|(int_a, dist_a, _), (int_b, dist_b, _)| {
             int_a.cmp(int_b).then_with(|| dist_b.cmp(dist_a))
         })
         .map(|(_, _, area)| area)
-    {
+}
+
+/// Clamps outer bounds into the nearest work area, enforcing caller-specific
+/// minimum dimensions (capped to the work area when the display is smaller).
+pub fn clamp_window_bounds_to_work_areas(
+    window: WindowPosition,
+    work_areas: &[WindowWorkArea],
+    min_width: u32,
+    min_height: u32,
+) -> WindowPosition {
+    if let Some(area) = nearest_work_area(&window, work_areas) {
+        let width = window.width.clamp(min_width.min(area.width), area.width);
+        let height = window
+            .height
+            .clamp(min_height.min(area.height), area.height);
         return WindowPosition {
-            x: clamp_window_axis(window.x, window.width, area.x, area.width),
-            y: clamp_window_axis(window.y, window.height, area.y, area.height),
-            width: window.width.clamp(MIN_WIDTH.min(area.width), area.width),
-            height: window
-                .height
-                .clamp(MIN_HEIGHT.min(area.height), area.height),
+            x: clamp_window_axis(window.x, width, area.x, area.width),
+            y: clamp_window_axis(window.y, height, area.y, area.height),
+            width,
+            height,
         };
     }
 
     WindowPosition {
-        width: window.width.max(MIN_WIDTH),
-        height: window.height.max(MIN_HEIGHT),
+        width: window.width.max(min_width),
+        height: window.height.max(min_height),
         ..window
     }
+}
+
+pub fn clamp_window_position_to_work_areas(
+    window: WindowPosition,
+    work_areas: &[WindowWorkArea],
+) -> WindowPosition {
+    const MIN_WIDTH: u32 = 730;
+    const MIN_HEIGHT: u32 = 500;
+    clamp_window_bounds_to_work_areas(window, work_areas, MIN_WIDTH, MIN_HEIGHT)
 }
 
 #[cfg(test)]
@@ -187,5 +208,120 @@ mod tests {
         let result = clamp_window_position_to_work_areas(window, &[]);
         assert_eq!(result.width, 730);
         assert_eq!(result.height, 500);
+    }
+
+    #[test]
+    fn bounds_clamp_onto_nearest_monitor_when_saved_position_is_offscreen() {
+        let areas = vec![
+            WindowWorkArea {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            WindowWorkArea {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+        ];
+        let saved = |x, y| WindowPosition {
+            x,
+            y,
+            width: 320,
+            height: 480,
+        };
+
+        assert_eq!(
+            clamp_window_bounds_to_work_areas(saved(-1000, 100), &areas, 260, 320),
+            saved(-1000, 100)
+        );
+        assert_eq!(
+            clamp_window_bounds_to_work_areas(saved(-5000, 200), &areas, 260, 320),
+            saved(-1920, 200)
+        );
+        assert_eq!(
+            clamp_window_bounds_to_work_areas(saved(4000, 900), &areas, 260, 320),
+            saved(1600, 560)
+        );
+    }
+
+    #[test]
+    fn bounds_enforce_float_minimum_size_without_overflow() {
+        let areas = vec![WindowWorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        }];
+        let small = clamp_window_bounds_to_work_areas(
+            WindowPosition {
+                x: 100,
+                y: 100,
+                width: 120,
+                height: 150,
+            },
+            &areas,
+            260,
+            320,
+        );
+        assert_eq!(
+            small,
+            WindowPosition {
+                x: 100,
+                y: 100,
+                width: 260,
+                height: 320,
+            }
+        );
+        // Growing back to the minimum size near an edge keeps the panel inside.
+        let edge = clamp_window_bounds_to_work_areas(
+            WindowPosition {
+                x: 1900,
+                y: 1000,
+                width: 120,
+                height: 150,
+            },
+            &areas,
+            260,
+            320,
+        );
+        assert_eq!(
+            edge,
+            WindowPosition {
+                x: 1920 - 260,
+                y: 1040 - 320,
+                width: 260,
+                height: 320,
+            }
+        );
+
+        let tiny_area = vec![WindowWorkArea {
+            x: 10,
+            y: 20,
+            width: 200,
+            height: 250,
+        }];
+        let tiny = clamp_window_bounds_to_work_areas(
+            WindowPosition {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 480,
+            },
+            &tiny_area,
+            260,
+            320,
+        );
+        assert_eq!(
+            tiny,
+            WindowPosition {
+                x: 10,
+                y: 20,
+                width: 200,
+                height: 250,
+            }
+        );
     }
 }

@@ -972,6 +972,7 @@ pub fn run() {
             get_export_config,
             open_float_panel,
             toggle_float_panel,
+            save_float_panel_bounds,
             set_export_config,
             run_cli_command,
             start_local_api,

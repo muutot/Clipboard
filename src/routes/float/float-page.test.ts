@@ -23,8 +23,13 @@ const bridge = vi.hoisted(() => ({
   paste: vi.fn(),
   emit: vi.fn(),
   showMain: vi.fn(),
+  invoke: vi.fn(),
 }));
 
+vi.mock("@tauri-apps/api/core", async (original) => ({
+  ...(await original<object>()),
+  invoke: bridge.invoke,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   emitTo: bridge.emit,
   listen: bridge.listen,
@@ -121,6 +126,7 @@ beforeEach(() => {
   bridge.paste.mockReset().mockResolvedValue("pasted");
   bridge.emit.mockReset().mockResolvedValue(undefined);
   bridge.showMain.mockReset().mockResolvedValue(undefined);
+  bridge.invoke.mockReset().mockResolvedValue(undefined);
   vi.mocked(WebviewWindow.getByLabel).mockReset().mockResolvedValue(null);
 });
 afterEach(async () => {
@@ -129,7 +135,7 @@ afterEach(async () => {
 });
 
 async function settle() {
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 10; i++) {
     await Promise.resolve();
     flushSync();
   }
@@ -366,11 +372,68 @@ describe("float history reconciliation", () => {
     const page = await render();
     // Only the hide path needs a window handle; startup reveal already ran
     // against the null lookup above.
-    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({ hide } as never);
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({
+      outerPosition: vi.fn(async () => ({ x: 120, y: 80 })),
+      outerSize: vi.fn(async () => ({ width: 320, height: 480 })),
+      hide,
+    } as never);
     page.rows()[0].click();
     await settle();
     expect(bridge.paste).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }), "auto");
-    expect(hide).toHaveBeenCalledOnce();
+    expect(bridge.invoke).toHaveBeenCalledWith("save_float_panel_bounds", {
+      x: 120,
+      y: 80,
+      width: 320,
+      height: 480,
+    });
+    await vi.waitFor(() => expect(hide).toHaveBeenCalledOnce());
+  });
+
+  it("persists the panel bounds before closing", async () => {
+    const close = vi.fn(async () => {});
+    const page = await render();
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({
+      outerPosition: vi.fn(async () => ({ x: 120, y: 80 })),
+      outerSize: vi.fn(async () => ({ width: 320, height: 480 })),
+      close,
+    } as never);
+    page.target.querySelector<HTMLButtonElement>(".float-close")!.click();
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(bridge.invoke).toHaveBeenCalledWith("save_float_panel_bounds", {
+      x: 120,
+      y: 80,
+      width: 320,
+      height: 480,
+    });
+    expect(bridge.invoke.mock.invocationCallOrder[0]).toBeLessThan(
+      close.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("persists the dragged bounds after a header drag", async () => {
+    const page = await render();
+    const setPosition = vi.fn(async () => {});
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({
+      outerPosition: vi.fn(async () => ({ x: 100, y: 100 })),
+      outerSize: vi.fn(async () => ({ width: 320, height: 480 })),
+      scaleFactor: vi.fn(async () => 1),
+      setPosition,
+    } as never);
+    const header = page.target.querySelector(".float-header")!;
+    header.dispatchEvent(
+      new MouseEvent("pointerdown", { bubbles: true, button: 0, screenX: 10, screenY: 20 }),
+    );
+    await settle();
+    window.dispatchEvent(new MouseEvent("pointermove", { screenX: 60, screenY: 50 }));
+    window.dispatchEvent(new MouseEvent("pointerup", { screenX: 60, screenY: 50 }));
+    await settle();
+    expect(setPosition).toHaveBeenCalled();
+    expect(bridge.invoke).toHaveBeenCalledWith("save_float_panel_bounds", {
+      x: 150,
+      y: 130,
+      width: 320,
+      height: 480,
+    });
   });
 
   it("keeps the panel open when copy-and-paste fails so the user can retry", async () => {

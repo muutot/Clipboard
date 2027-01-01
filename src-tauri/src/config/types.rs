@@ -5,6 +5,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::geometry::WindowPosition;
+
 pub(crate) const CONFIG_DIRECTORY_NAME: &str = "conf";
 pub(crate) const CONFIG_FILE_NAME: &str = "conf.json";
 
@@ -517,6 +519,9 @@ pub struct WindowConfig {
     pub y: Option<i32>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Last outer bounds of the on-demand float panel, persisted across
+    /// window close/restart and clamped to the nearest work area on restore.
+    pub float_panel_bounds: Option<WindowPosition>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -531,6 +536,7 @@ impl Default for WindowConfig {
             y: None,
             width: None,
             height: None,
+            float_panel_bounds: None,
             extra: BTreeMap::new(),
         }
     }

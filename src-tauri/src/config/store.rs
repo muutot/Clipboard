@@ -8,6 +8,7 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::geometry::WindowPosition;
 use crate::storage::StorageError;
 
 use super::types::*;
@@ -260,6 +261,28 @@ impl ConfigStore {
             config.window.y = Some(y);
             config.window.width = Some(width);
             config.window.height = Some(height);
+        })
+    }
+
+    pub fn float_panel_bounds(&self) -> Option<(i32, i32, u32, u32)> {
+        let bounds = self.config.window.float_panel_bounds?;
+        Some((bounds.x, bounds.y, bounds.width, bounds.height))
+    }
+
+    pub fn set_float_panel_bounds(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), StorageError> {
+        self.mutate_and_save(|config| {
+            config.window.float_panel_bounds = Some(WindowPosition {
+                x,
+                y,
+                width,
+                height,
+            });
         })
     }
 
