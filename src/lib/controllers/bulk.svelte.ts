@@ -24,6 +24,7 @@ import {
   persistHardDelete,
 } from "#lib/services/clipboard.ts";
 import { showToast } from "#lib/services/toast.ts";
+import { confirmDialog } from "#lib/services/ui/confirm.svelte.ts";
 import { planBulkCopy, planBulkDelete, planBulkPaste } from "#lib/utils/store/bulk-actions.ts";
 export interface BulkDependencies {
   itemStore: ItemStoreView;
@@ -237,15 +238,35 @@ export function createBulkController(deps: BulkDependencies) {
             selectedIds = new Set([...selectedIds, id]);
           }
         }
-        deps.statusMessage = deps.translate("app.deleteFailed");
-        showToast(deps.translate("app.deleteFailed"), "error");
+        deps.statusMessage = deps.translate("app.restoreFailed");
+        showToast(deps.translate("app.restoreFailed"), "error");
       });
+  }
+
+  /** Permanently deleting recycled rows is irreversible, so confirm first. */
+  function confirmPermanentDelete(count: number): Promise<boolean> {
+    return confirmDialog({
+      title: deps.translate("confirm.title"),
+      message:
+        count === 1
+          ? deps.translate("confirm.permanentDeleteMessage")
+          : deps.translate("confirm.permanentDeleteBulkMessage", { count }),
+      confirmLabel: deps.translate("confirm.permanentDelete"),
+      cancelLabel: deps.translate("confirm.cancel"),
+      danger: true,
+    });
   }
 
   function bulkPermanentDelete() {
     const ids = deps.selectedLoadedItems.filter((item) => item.deleted).map((item) => item.id);
     if (ids.length === 0) return;
 
+    void confirmPermanentDelete(ids.length).then((confirmed) => {
+      if (confirmed) performBulkPermanentDelete(ids);
+    });
+  }
+
+  function performBulkPermanentDelete(ids: string[]) {
     const idSet = new Set(ids);
     const snapshot = deps.captureAffected(idSet);
     for (const id of ids) deps.history.addSuppressedId(id);
@@ -275,6 +296,19 @@ export function createBulkController(deps: BulkDependencies) {
     if (selectedItems.length === 0) return;
 
     const useRecycleBin = deps.settings.useRecycleBin;
+    const { permanentIds } = planBulkDelete(selectedItems, useRecycleBin);
+    if (permanentIds.length === 0) {
+      runBulkDelete(selectedItems, useRecycleBin);
+      return;
+    }
+    // A selection that contains recycled rows permanently deletes them;
+    // confirm before touching any row in the batch.
+    void confirmPermanentDelete(permanentIds.length).then((confirmed) => {
+      if (confirmed) runBulkDelete(selectedItems, useRecycleBin);
+    });
+  }
+
+  function runBulkDelete(selectedItems: ClipboardItem[], useRecycleBin: boolean) {
     const { softIds, permanentIds, hardIds } = planBulkDelete(selectedItems, useRecycleBin);
     const operationIds = new Set([...softIds, ...permanentIds, ...hardIds]);
     if (operationIds.size === 0) return;

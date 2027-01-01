@@ -112,6 +112,7 @@ export interface LocaleDefinition {
     copiedItem: string;
     favoriteFailed: string;
     deleteFailed: string;
+    restoreFailed: string;
     browserPreview: string;
     coreConnected: string;
     restartBlockedInDev: string;
@@ -931,6 +932,9 @@ export interface LocaleDefinition {
     confirm: string;
     cancel: string;
     delete: string;
+    permanentDelete: string;
+    permanentDeleteMessage: string;
+    permanentDeleteBulkMessage: string;
   };
   copy: {
     plainText: string;

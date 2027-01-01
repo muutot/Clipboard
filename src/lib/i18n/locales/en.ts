@@ -125,6 +125,7 @@ const en: LocaleDefinition = {
     copiedItem: 'Copied "{title}"',
     favoriteFailed: "Failed to update favorite status",
     deleteFailed: "Failed to delete record",
+    restoreFailed: "Failed to restore record",
     browserPreview: "Browser Preview",
     coreConnected: "Core Connected",
     restartBlockedInDev:
@@ -1017,6 +1018,10 @@ const en: LocaleDefinition = {
     confirm: "Confirm",
     cancel: "Cancel",
     delete: "Delete",
+    permanentDelete: "Delete permanently",
+    permanentDeleteMessage: "Permanently delete this record? It cannot be recovered.",
+    permanentDeleteBulkMessage:
+      "Permanently delete {count} selected records? They cannot be recovered.",
   },
   copy: {
     plainText: "Paste as plain text",

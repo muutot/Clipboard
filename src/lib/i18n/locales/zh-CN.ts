@@ -121,6 +121,7 @@ const zhCN: LocaleDefinition = {
     copiedItem: '已选择"{title}"',
     favoriteFailed: "收藏状态保存失败",
     deleteFailed: "删除记录失败",
+    restoreFailed: "恢复记录失败",
     browserPreview: "浏览器预览",
     coreConnected: "核心已连接",
     restartBlockedInDev: "开发模式下请在终端重启应用，托盘/设置内重启会断开前端开发服务器",
@@ -974,6 +975,9 @@ const zhCN: LocaleDefinition = {
     confirm: "确认",
     cancel: "取消",
     delete: "删除",
+    permanentDelete: "永久删除",
+    permanentDeleteMessage: "永久删除这条记录？删除后无法恢复。",
+    permanentDeleteBulkMessage: "永久删除选中的 {count} 条记录？删除后无法恢复。",
   },
   copy: {
     plainText: "纯文本粘贴",

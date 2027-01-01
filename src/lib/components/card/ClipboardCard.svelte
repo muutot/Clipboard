@@ -561,7 +561,7 @@
         icon: "star",
       },
       { id: "addTag", label: _t("card.addTag"), icon: "tag" },
-      ...(!item.favorite
+      ...(!item.favorite || item.deleted
         ? [
             {
               id: "delete",

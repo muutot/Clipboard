@@ -121,6 +121,7 @@ const zhTW: LocaleDefinition = {
     copiedItem: "已選取「{title}」",
     favoriteFailed: "收藏狀態儲存失敗",
     deleteFailed: "刪除記錄失敗",
+    restoreFailed: "復原記錄失敗",
     browserPreview: "瀏覽器預覽",
     coreConnected: "核心已連線",
     restartBlockedInDev:
@@ -976,6 +977,9 @@ const zhTW: LocaleDefinition = {
     confirm: "確認",
     cancel: "取消",
     delete: "刪除",
+    permanentDelete: "永久刪除",
+    permanentDeleteMessage: "永久刪除這筆記錄？刪除後無法復原。",
+    permanentDeleteBulkMessage: "永久刪除選取的 {count} 筆記錄？刪除後無法復原。",
   },
   copy: {
     plainText: "純文字貼上",

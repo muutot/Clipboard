@@ -1,8 +1,9 @@
 import { flushSync, mount, unmount } from "svelte";
 import { get } from "svelte/store";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import MainPage from "./+page.svelte";
 import { generalSettings } from "#lib/services/settings.ts";
+import { currentConfirm, settleConfirm } from "#lib/services/ui/confirm.svelte.ts";
 import { t } from "#lib/i18n/index.ts";
 import type { GeneralSettings, PersistedClipboardItem } from "#lib/types/clipboard.ts";
 
@@ -24,6 +25,12 @@ vi.mock("@tauri-apps/api/event", () => ({
 let target: HTMLDivElement;
 let app: ReturnType<typeof mount>;
 let savedSettings: GeneralSettings;
+beforeAll(() => {
+  // jsdom cannot open real modal dialogs.
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute("open", "");
+  };
+});
 beforeEach(() => {
   savedSettings = get(generalSettings);
   vi.stubGlobal(
@@ -38,6 +45,7 @@ beforeEach(() => {
   document.body.append(target);
 });
 afterEach(async () => {
+  settleConfirm(false);
   if (app) await unmount(app);
   target.remove();
   Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
@@ -209,6 +217,10 @@ it.each([
   row()!
     .querySelector<HTMLButtonElement>(`button[aria-label="${t("card.delete")}"]`)!
     .click();
+  if (mode === "permanent") {
+    expect(currentConfirm()?.danger).toBe(true);
+    settleConfirm(true);
+  }
   await settle();
   expect(bridge.invoke).toHaveBeenCalledWith(command, { id: record.id });
   expect(row()).toBeNull();
@@ -239,4 +251,94 @@ it.each([
     expect(row()).toBeNull();
     expect(target.querySelector(".detail-panel")).toBeNull();
   }
+});
+
+it("keeps a recycled row when the permanent-delete confirmation is cancelled", async () => {
+  generalSettings.set({ ...savedSettings, useRecycleBin: true });
+  app = mount(MainPage, { target });
+  flushSync();
+  const record = seedMembershipRow();
+  bridge.listeners.get("clipboard-items-changed")?.({ payload: { deletedIds: [record.id] } });
+  flushSync();
+  selectFilter("filter.deleted");
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+  bridge.invoke.mockImplementation(() => new Promise(() => {}));
+  target
+    .querySelector<HTMLElement>(`[data-id="${record.id}"]`)!
+    .querySelector<HTMLButtonElement>(`button[aria-label="${t("card.delete")}"]`)!
+    .click();
+  await settle();
+  expect(currentConfirm()?.message).toBe(t("confirm.permanentDeleteMessage"));
+  settleConfirm(false);
+  await settle();
+  expect(bridge.invoke).not.toHaveBeenCalledWith("permanently_delete_clipboard_item", {
+    id: record.id,
+  });
+  expect(target.querySelector(`[data-id="${record.id}"]`)).not.toBeNull();
+});
+
+it("offers single permanent delete for a recycled favorite but not an active favorite", async () => {
+  generalSettings.set({ ...savedSettings, useRecycleBin: true });
+  app = mount(MainPage, { target });
+  flushSync();
+  const record = {
+    id: "favorite-bin",
+    kind: "text",
+    title: "Favorite bin",
+    textContent: "body",
+    contentHash: "favorite-hash",
+    sourceApp: "test",
+    sizeBytes: 4,
+    createdAtMs: 1,
+    lastUsedAtMs: 1,
+    isFavorite: true,
+  } as PersistedClipboardItem;
+  bridge.listeners.get("clipboard-item-added")?.({ payload: record });
+  flushSync();
+  // Active favorites stay protected from the single-card delete action.
+  expect(
+    target.querySelector(`[data-id="${record.id}"] button[aria-label="${t("card.delete")}"]`),
+  ).toBeNull();
+  bridge.listeners.get("clipboard-items-changed")?.({ payload: { deletedIds: [record.id] } });
+  flushSync();
+  selectFilter("filter.deleted");
+  const deleteButton = target.querySelector<HTMLButtonElement>(
+    `[data-id="${record.id}"] button[aria-label="${t("card.delete")}"]`,
+  );
+  expect(deleteButton).not.toBeNull();
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+  bridge.invoke.mockImplementation((name: string) =>
+    name === "permanently_delete_clipboard_item" ? Promise.resolve(true) : new Promise(() => {}),
+  );
+  deleteButton!.click();
+  await settle();
+  expect(currentConfirm()?.message).toBe(t("confirm.permanentDeleteMessage"));
+  settleConfirm(true);
+  await settle();
+  expect(bridge.invoke).toHaveBeenCalledWith("permanently_delete_clipboard_item", {
+    id: record.id,
+  });
+  expect(target.querySelector(`[data-id="${record.id}"]`)).toBeNull();
+});
+
+it("reports a restore failure with the restore copy", async () => {
+  generalSettings.set({ ...savedSettings, useRecycleBin: true });
+  app = mount(MainPage, { target });
+  flushSync();
+  const record = seedMembershipRow();
+  bridge.listeners.get("clipboard-items-changed")?.({ payload: { deletedIds: [record.id] } });
+  flushSync();
+  selectFilter("filter.deleted");
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+  bridge.invoke.mockImplementation((name: string) =>
+    name === "restore_clipboard_item"
+      ? Promise.reject(new Error("restore failed"))
+      : new Promise(() => {}),
+  );
+  target
+    .querySelector<HTMLElement>(`[data-id="${record.id}"]`)!
+    .querySelector<HTMLButtonElement>(`button[aria-label="${t("card.restore")}"]`)!
+    .click();
+  await settle();
+  expect(target.querySelector(".toast-error")?.textContent).toContain(t("app.restoreFailed"));
 });

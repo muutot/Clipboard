@@ -4,6 +4,7 @@ import Probe, { type ProbeState } from "./controllers.probe.svelte";
 import { createListenerScope } from "./window-lifecycle";
 import * as service from "#lib/services/clipboard.ts";
 import { showToast } from "#lib/services/toast.ts";
+import { currentConfirm, settleConfirm } from "#lib/services/ui/confirm.svelte.ts";
 import {
   appendItems,
   applyItemPatches,
@@ -403,6 +404,8 @@ it.each(["bulkPermanentDelete", "bulkDelete"] as const)(
     out.store!.current = setDetailItem(out.store!.current, out.store!.current.byId.get("initial")!);
     out.bulk!.selectedIds = new Set(["initial"]);
     out.bulk![action]();
+    settleConfirm(true);
+    await settle();
     expect(out.store!.current.byId.has("initial")).toBe(false);
     out.removeCanonical!(new Set(["initial"]));
     out.store!.current = appendItems(out.store!.current, [item("captured")], "history");
@@ -573,6 +576,7 @@ it("rolls back only failed rows of a partial bulk delete while preserving later 
   out.store!.current = setDetailItem(out.store!.current, out.store!.current.byId.get("initial")!);
   out.bulk!.selectedIds = new Set(["initial", "bin"]);
   out.bulk!.bulkDelete();
+  settleConfirm(true);
   await settle();
   expect(service.persistBatchDelete).toHaveBeenCalledWith(["initial"]);
   expect(service.persistBatchPermanentDelete).toHaveBeenCalledWith(["bin"]);
@@ -606,6 +610,7 @@ it.each([true, false])(
     );
     out.bulk!.selectedIds = new Set(["initial", "bin"]);
     out.bulk!.bulkDelete();
+    settleConfirm(true);
     await settle();
     expect(Boolean(out.store!.current.byId.get("initial")!.deleted)).toBe(ok);
     expect(out.store!.current.byId.has("bin")).toBe(!ok);
@@ -615,6 +620,58 @@ it.each([true, false])(
     );
   },
 );
+
+it.each(["bulkDelete", "bulkPermanentDelete"] as const)(
+  "%s asks before permanently deleting recycled rows and keeps them on cancel",
+  async (action) => {
+    out.store!.current = appendItems(
+      out.store!.current,
+      [{ ...item("bin"), deleted: true }],
+      "history",
+    );
+    out.bulk!.selectedIds = new Set(["bin"]);
+    out.bulk![action]();
+    expect(currentConfirm()?.message).toBe("confirm.permanentDeleteMessage");
+    expect(currentConfirm()?.confirmLabel).toBe("confirm.permanentDelete");
+    expect(currentConfirm()?.danger).toBe(true);
+    settleConfirm(false);
+    await settle();
+    expect(service.persistBatchPermanentDelete).not.toHaveBeenCalled();
+    expect(out.store!.current.byId.get("bin")).toBeDefined();
+    expect([...out.bulk!.selectedIds]).toEqual(["bin"]);
+  },
+);
+
+it("uses the bulk wording when a permanent-delete confirmation covers several rows", async () => {
+  vi.mocked(service.persistBatchPermanentDelete).mockResolvedValueOnce(true);
+  out.store!.current = appendItems(
+    out.store!.current,
+    [
+      { ...item("bin-1"), deleted: true },
+      { ...item("bin-2"), deleted: true },
+    ],
+    "history",
+  );
+  out.bulk!.selectedIds = new Set(["bin-1", "bin-2"]);
+  out.bulk!.bulkPermanentDelete();
+  expect(currentConfirm()?.message).toBe("confirm.permanentDeleteBulkMessage");
+  settleConfirm(true);
+  await settle();
+  expect(service.persistBatchPermanentDelete).toHaveBeenCalledWith(["bin-1", "bin-2"]);
+});
+
+it("reports a bulk restore failure with the restore copy", async () => {
+  out.store!.current = applyItemPatches(
+    out.store!.current,
+    new Map([["initial", { deleted: true }]]),
+  );
+  out.bulk!.selectedIds = new Set(["initial"]);
+  vi.mocked(service.persistBatchRestore).mockRejectedValueOnce(new Error("restore failed"));
+  out.bulk!.bulkRestore();
+  await settle();
+  expect(showToast).toHaveBeenCalledWith("app.restoreFailed", "error");
+  expect(showToast).not.toHaveBeenCalledWith("app.deleteFailed", "error");
+});
 
 it("disposes late native listener registrations exactly once", async () => {
   const scope = createListenerScope(),

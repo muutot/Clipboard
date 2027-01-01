@@ -140,7 +140,7 @@
       <AppIcon name="scan" size={16} />
     </button>
   {/if}
-  {#if !item.favorite}
+  {#if !item.favorite || item.deleted}
     <button
       type="button"
       title={_t("card.delete")}

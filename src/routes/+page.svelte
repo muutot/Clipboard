@@ -16,6 +16,7 @@
   import TagEditDialog from "#lib/components/card/TagEditDialog.svelte";
   import SavedSearchDialog from "#lib/components/common/SavedSearchDialog.svelte";
   import BulkTagDialog from "#lib/components/common/BulkTagDialog.svelte";
+  import ConfirmDialog from "#lib/components/common/ConfirmDialog.svelte";
   import OnboardingOverlay from "#lib/components/onboarding/OnboardingOverlay.svelte";
   import { hydrateClipboardItem } from "#lib/services/clipboard.ts";
   import type { SavedSearch } from "#lib/utils/settings/saved-searches.ts";
@@ -49,6 +50,7 @@
     openDevtools,
   } from "#lib/services/runtime.ts";
   import { showToast } from "#lib/services/toast.ts";
+  import { confirmDialog } from "#lib/services/ui/confirm.svelte.ts";
   import { onContextMenuOpenChanged } from "#lib/services/context-menu.ts";
   import { getKeyboardConfig, type KeyboardConfig } from "#lib/services/keyboard.ts";
   import { defaultShortcutsFor } from "#lib/keyboard-defaults.ts";
@@ -1461,8 +1463,24 @@
   }
 
   function permanentlyDeleteItem(id: string) {
+    if (!findLoadedItem(id)?.deleted) return;
+
+    // Deleting a recycled record cannot be undone, so ask first; cancelling
+    // leaves the row and the selection untouched.
+    void confirmDialog({
+      title: _t("confirm.title"),
+      message: _t("confirm.permanentDeleteMessage"),
+      confirmLabel: _t("confirm.permanentDelete"),
+      cancelLabel: _t("confirm.cancel"),
+      danger: true,
+    }).then((confirmed) => {
+      if (confirmed) performPermanentDelete(id);
+    });
+  }
+
+  function performPermanentDelete(id: string) {
     const target = findLoadedItem(id);
-    if (!target) return;
+    if (!target?.deleted) return;
 
     // Capture before removing: a failed delete has to put the row back exactly
     // where it was, in every view that held it, without disturbing rows the
@@ -1527,7 +1545,7 @@
       .catch((error) => {
         console.error("Unable to restore clipboard item", error);
         if (findLoadedItem(id)?.deleted) history.deletedHistorySuppressedIds.delete(id);
-        showToast(_t("app.deleteFailed"), "error");
+        showToast(_t("app.restoreFailed"), "error");
       });
   }
 
@@ -2623,6 +2641,7 @@
 </main>
 
 <Toast />
+<ConfirmDialog />
 {#if onboardingOpen}
   <OnboardingOverlay onclose={completeOnboarding} />
 {/if}
