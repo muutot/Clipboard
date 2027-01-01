@@ -964,6 +964,7 @@ const zhCN: LocaleDefinition = {
     deleteSuccess: "已删除",
     copyFailed: "复制失败",
     copySourceMissing: "该记录对应的文件已不在磁盘上",
+    itemCleaned: "该记录已超过保留期限或历史条数上限，已被自动清理",
     pasteFailed: "粘贴失败",
     pasteRestoreFailedCopied: "恢复原应用失败，已回退为复制",
     pasteAccessibilityPermissionCopied:

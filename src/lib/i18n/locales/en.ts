@@ -1012,6 +1012,8 @@ const en: LocaleDefinition = {
     deleteSuccess: "Deleted",
     copyFailed: "Copy failed",
     copySourceMissing: "The file behind this entry is no longer on disk",
+    itemCleaned:
+      "This record was removed by automatic cleanup because it expired or exceeded the history limit",
     pasteFailed: "Paste failed",
     pasteRestoreFailedCopied:
       "Could not restore the previous application; the content was copied instead",

@@ -914,6 +914,7 @@ export interface LocaleDefinition {
     deleteSuccess: string;
     copyFailed: string;
     copySourceMissing: string;
+    itemCleaned: string;
     pasteFailed: string;
     pasteRestoreFailedCopied: string;
     pasteAccessibilityPermissionCopied: string;

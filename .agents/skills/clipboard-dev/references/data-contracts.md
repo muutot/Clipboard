@@ -541,6 +541,12 @@ Only the original body is hashed, bounded to opened-file size plus one byte;
 legacy/mismatched paths still compare both bodies. Inherited originals use the
 requesting record's digest. This trusts published managed bytes between capture
 or sync integrity checks; it is not a per-copy managed-body integrity scan.
+Both commands reject with the tagged `CopyError` payload. A missing record whose
+id is in the bounded `CleanedHistoryIds` registry (populated by automatic and
+manual cleanup) reports `{kind: "cleaned", message}` instead of `{kind: "not-found"}`;
+`was_clipboard_item_cleaned(id)` exposes the same check to frontend hydration and
+materialization paths. `CopyError::NotFound` keeps the `item not found: {id}`
+Display text so CLI/API 404 mapping is unchanged.
 
 A pack apply folds the decoded iterator one batch at a time (`Database::fold_decoded_batches`) inside the write transaction, so peak residency is one 16 MiB chunk rather than the whole pack (whose ceiling is the 1 GiB global uncompressed limit). The deliberate trade is that decompression of the already-downloaded local pack file runs while the transaction is open: a longer write lock stalls concurrent capture writes, whereas materialising the pack risks the OOM killer on a low-memory machine. A decode failure propagates and drops the transaction, so nothing partial is committed. A regression test asserts the laziness directly with a drop-instrumented payload.
 
@@ -654,7 +660,7 @@ a successfully committed operation can win a late cancellation race.
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `clipboard-item-added`          | capture/write backend (capture, duplicate, save-as-new); capture applies auto-tags before emitting and rereads the canonical row                                                                                                                                                                            | main route inserts or replaces the saved record; settings window refreshes storage stats                                                                                             |
 | `clipboard-items-changed`       | item-level mutators (favorite, tags, inline text edit, file rename, soft delete, restore, permanent delete, and the batch forms)                                                                                                                                                                            | main route and float panel fold the change into their own item stores                                                                                                                |
-| `clipboard-history-invalidated` | destructive storage-kind operation; file import (`import_from_file`); v1 remote apply (`sync_now`)                                                                                                                                                                                                          | main route removes IDs and resets affected pagination/search state; settings window refreshes storage stats                                                                          |
+| `clipboard-history-invalidated` | destructive storage-kind operation; file import (`import_from_file`); v1 remote apply (`sync_now`); scheduled/manual history cleanup (`CleanupWorker`, `enforce_history_cleanup` — payload `{deletedIds}` of hard-deleted ids)                                                                              | main route removes IDs and resets affected pagination/search state; settings window refreshes storage stats                                                                          |
 | `general-settings-changed`      | authoritative config save                                                                                                                                                                                                                                                                                   | settings stores in other WebviewWindows; tray menu rebuilds for language changes                                                                                                     |
 | `keyboard-config-changed`       | successful `configure_keyboard_shortcuts`, `delete_keyboard_action` or `reset_keyboard_config` (full `KeyboardConfig` payload)                                                                                                                                                                              | main route replaces its binding table (toolbar tab hints, keydown decision table) without waiting for window focus                                                                   |
 | `hotkey-registration-failed`    | hotkey refresh/startup reconciliation or non-Windows `native_hotkeys.rs`; emitted once per deduped `HotkeyRegistrationFailure` (`{action, error, fallback?, restoredShortcuts?}`) and replaces/upserts into `HotkeyRegistrationStatus`                                                                      | main route and settings panel upsert the persistent hotkey notice; never cleared by `keyboard-config-changed`                                                                        |
@@ -715,22 +721,28 @@ shared frontend event-consumer tests cover removal from every loaded view.
 
 ## Rejection payloads
 
-Most commands reject with a plain string. `copy_clipboard_item_files` rejects
-with a tagged object, `{ kind, message }`, because its two
-failure modes need opposite reactions from the user.
+Most commands reject with a plain string. `copy_clipboard_item` and
+`copy_clipboard_item_files` reject with a tagged object, `{ kind, message }`,
+because their failure modes need different reactions from the user.
 
-| kind               | Meaning                                                      | User action               |
-| ------------------ | ------------------------------------------------------------ | ------------------------- |
-| `resource-missing` | The record is intact but none of its files exist on disk     | Permanent for that record |
-| `failed`           | Clipboard contention, missing record, platform write failure | Transient, retry          |
+| kind               | Meaning                                                          | User action                         |
+| ------------------ | ---------------------------------------------------------------- | ----------------------------------- |
+| `resource-missing` | The record is intact but none of its files exist on disk         | Permanent for that record           |
+| `cleaned`          | The missing record was hard-deleted by automatic history cleanup | Informative cleanup hint; refreshed |
+| `not-found`        | The record is missing for another reason                         | Generic failure                     |
+| `failed`           | Clipboard contention, platform write failure                     | Transient, retry                    |
 
 `resolve_clipboard_file_paths` returns the same type, so the distinction is made
 where it is known (the empty-resolution branch) instead of being recovered from
-prose on the frontend. `services/clipboard.ts::isFilesCopySourceMissing` is the
-only reader, and it treats a plain string or any untagged rejection as `failed`,
-so a command that has not been converted keeps working. Both the copy path and
-the file-paste path map the tag onto `toast.copySourceMissing`; every other
-rejection still shows `toast.copyFailed` / `toast.filePasteFailed`.
+prose on the frontend. `services/clipboard.ts::isFilesCopySourceMissing` and
+`isClipboardItemCleaned` are the only readers; both treat a plain string or any
+untagged rejection as the generic failure, so a command that has not been
+converted keeps working. The copy, path-copy, transform and paste paths map
+`cleaned` onto `toast.itemCleaned`; `wasClipboardItemCleaned(id)` also turns a
+missing hydration/materialization record into `ClipboardItemCleanedError` when
+the backend remembers the id. The `resource-missing` tag maps onto
+`toast.copySourceMissing`; every other rejection still shows the path's generic
+failure toast (`toast.copyFailed` / `toast.filePasteFailed` / etc.).
 
 `configure_keyboard_shortcuts`, `delete_keyboard_action` and `reset_keyboard_config`
 reject with `KeyboardConfigCommandError`:

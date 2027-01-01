@@ -157,12 +157,22 @@ pub async fn copy_clipboard_item_files(
         let database = app.state::<Database>();
         let paths = app.state::<StoragePaths>();
         let self_trigger = app.state::<SelfTriggerState>();
-        let item = database
-            .get_item(&id)
-            .map_err(|error| ClipboardFilesCopyError::Failed(error.to_string()))?
-            .ok_or_else(|| {
-                ClipboardFilesCopyError::Failed("clipboard item not found".to_owned())
-            })?;
+        let item = match database.get_item(&id) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                let cleaned = app
+                    .try_state::<crate::commands::cleanup::CleanedHistoryIds>()
+                    .is_some_and(|cleaned| cleaned.contains(&id));
+                return Err(if cleaned {
+                    ClipboardFilesCopyError::Cleaned(
+                        "clipboard item was removed by automatic cleanup".to_owned(),
+                    )
+                } else {
+                    ClipboardFilesCopyError::NotFound("clipboard item not found".to_owned())
+                });
+            }
+            Err(error) => return Err(ClipboardFilesCopyError::Failed(error.to_string())),
+        };
         crate::item_operations::CopyContext {
             paths: Some(paths.inner().clone()),
             self_trigger: Some(self_trigger.0.clone()),

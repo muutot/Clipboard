@@ -103,9 +103,23 @@ pub async fn copy_clipboard_item(
             paths: Some(paths.inner().clone()),
             self_trigger: Some(self_trigger.0.clone()),
         };
-        let (_, updated) = crate::item_operations::copy_item_with(&database, &id, |item| {
+        let (_, updated) = match crate::item_operations::copy_item_with(&database, &id, |item| {
             context.write(&database, item)
-        })?;
+        }) {
+            // A stale window can click a card that automatic cleanup already
+            // hard-deleted; answer with a dedicated kind so the UI explains the
+            // cleanup instead of showing a generic copy failure.
+            Err(crate::item_operations::CopyError::NotFound(message))
+                if app
+                    .try_state::<crate::commands::cleanup::CleanedHistoryIds>()
+                    .is_some_and(|cleaned| cleaned.contains(&id)) =>
+            {
+                return Err(
+                    crate::commands::clipboard::types::ClipboardFilesCopyError::Cleaned(message),
+                );
+            }
+            result => result?,
+        };
         if updated {
             search_cache.clear();
             broadcast_item_usage(&app, &database, [id]);

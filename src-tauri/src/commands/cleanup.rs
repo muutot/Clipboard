@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::Manager;
@@ -49,6 +49,149 @@ impl CleanupPolicy {
     }
 }
 
+/// Result of one retention/capacity cleanup sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryCleanupOutcome {
+    /// Ids hard-deleted by this sweep (retention, capacity eviction and
+    /// expired recycle-bin rows). Windows use them to refresh their lists and
+    /// to explain a stale click on a record that was cleaned up.
+    pub deleted_ids: Vec<String>,
+}
+
+/// Bounded memory of ids removed by automatic cleanup. Cleanup hard-deletes
+/// rows permanently, so remembering only the most recent ids is enough to
+/// tell a stale window click "this record was cleaned up" instead of showing a
+/// generic failure.
+const CLEANED_HISTORY_MEMORY_LIMIT: usize = 4096;
+
+#[derive(Clone, Default)]
+pub struct CleanedHistoryIds {
+    ids: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl CleanedHistoryIds {
+    pub fn record(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.ids.lock() {
+            for id in ids {
+                guard.push_back(id.clone());
+            }
+            while guard.len() > CLEANED_HISTORY_MEMORY_LIMIT {
+                guard.pop_front();
+            }
+        }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids
+            .lock()
+            .map(|guard| guard.iter().any(|entry| entry == id))
+            .unwrap_or(false)
+    }
+}
+
+/// Tells every window that automatic cleanup removed these ids so loaded lists
+/// drop them and an open detail panel closes instead of keeping a stale record.
+pub(crate) fn announce_cleaned_history(app: &tauri::AppHandle, deleted_ids: &[String]) {
+    use tauri::Emitter;
+    if let Err(error) = app.emit(
+        "clipboard-history-invalidated",
+        crate::commands::clipboard::ClipboardHistoryInvalidated {
+            deleted_ids: deleted_ids.to_vec(),
+        },
+    ) {
+        crate::log_warn!("[cleanup] unable to broadcast cleaned history ids: {error}");
+    }
+}
+
+/// How long an automatic sweep is postponed while a Clipboard window is
+/// visible, and how often visibility is re-checked while postponing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupDeferralPolicy {
+    pub retry: Duration,
+    pub max_defer: Duration,
+}
+
+impl Default for CleanupDeferralPolicy {
+    fn default() -> Self {
+        Self {
+            retry: Duration::from_secs(15),
+            max_defer: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+/// Bounded deferral gate for the scheduled cleanup worker: while the user is
+/// browsing a visible main/float window the sweep waits, but never longer than
+/// `max_defer` after it first became due.
+pub struct CleanupDeferral {
+    policy: CleanupDeferralPolicy,
+    deferred_since: Option<Instant>,
+}
+
+impl CleanupDeferral {
+    pub fn new(policy: CleanupDeferralPolicy) -> Self {
+        Self {
+            policy,
+            deferred_since: None,
+        }
+    }
+
+    /// Returns how long to wait before checking again, or `None` when the
+    /// sweep may run now (no window visible, or the max deferral elapsed).
+    pub fn poll(&mut self, window_visible: bool, now: Instant) -> Option<Duration> {
+        if !window_visible {
+            self.deferred_since = None;
+            return None;
+        }
+        let since = *self.deferred_since.get_or_insert(now);
+        let waited = now.saturating_duration_since(since);
+        if waited >= self.policy.max_defer {
+            self.deferred_since = None;
+            return None;
+        }
+        Some(self.policy.retry.min(self.policy.max_defer - waited))
+    }
+}
+
+/// Queries whether the main or float window is currently visible. Called from
+/// the cleanup worker thread, so the window getter runs on the main thread with
+/// a bounded wait; if the main loop is busy we conservatively report visible so
+/// the sweep defers rather than deleting records under the user.
+pub(crate) fn any_window_visible(app: &tauri::AppHandle) -> bool {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = app.clone();
+    let scheduled = app.run_on_main_thread(move || {
+        let visible = ["main", crate::commands::float::FLOAT_WINDOW_LABEL]
+            .into_iter()
+            .any(|label| {
+                handle
+                    .get_webview_window(label)
+                    .and_then(|window| window.is_visible().ok())
+                    .unwrap_or(false)
+            });
+        let _ = sender.send(visible);
+    });
+    if scheduled.is_err() {
+        return false;
+    }
+    receiver
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or(true)
+}
+
+/// Whether automatic cleanup recently removed this id. A missing record with a
+/// `true` answer gets a friendly "removed by cleanup" hint instead of a generic
+/// not-found failure.
+#[tauri::command]
+pub fn was_clipboard_item_cleaned(app: tauri::AppHandle, id: String) -> Result<bool, String> {
+    Ok(app
+        .try_state::<CleanedHistoryIds>()
+        .is_some_and(|cleaned| cleaned.contains(&id)))
+}
+
 /// Async: the cleanup walks every resource root and canonicalizes every
 /// referenced path, which can take minutes on a large library, so it runs on
 /// the dedicated blocking pool instead of the main thread.
@@ -72,7 +215,15 @@ pub async fn enforce_history_cleanup(app: tauri::AppHandle) -> Result<u64, Strin
             &capture.storage_maintenance_lock,
             "storage maintenance lock is poisoned",
         )?;
-        enforce_history_cleanup_with_policy(&database, &paths, policy, ORPHAN_FILE_GRACE)
+        let outcome =
+            enforce_history_cleanup_with_policy(&database, &paths, policy, ORPHAN_FILE_GRACE)?;
+        if !outcome.deleted_ids.is_empty() {
+            if let Some(cleaned) = app.try_state::<CleanedHistoryIds>() {
+                cleaned.record(&outcome.deleted_ids);
+            }
+            announce_cleaned_history(&app, &outcome.deleted_ids);
+        }
+        Ok(outcome.deleted_ids.len() as u64)
     })
     .await
     .map_err(|error| format!("cleanup task join failed: {error}"))?
@@ -83,7 +234,7 @@ pub fn enforce_history_cleanup_for(
     config: &ConfigStore,
     paths: &StoragePaths,
     orphan_file_grace: Duration,
-) -> Result<u64, String> {
+) -> Result<HistoryCleanupOutcome, String> {
     enforce_history_cleanup_with_policy(
         database,
         paths,
@@ -97,17 +248,23 @@ pub fn enforce_history_cleanup_with_policy(
     paths: &StoragePaths,
     policy: CleanupPolicy,
     orphan_file_grace: Duration,
-) -> Result<u64, String> {
-    let mut total_deleted = 0u64;
-    total_deleted += database
-        .delete_older_than(policy.retention_days)
-        .map_err(|error| error.to_string())?;
-    total_deleted += database
-        .enforce_capacity_limit(policy.max_items)
-        .map_err(|error| error.to_string())?;
-    total_deleted += database
-        .permanently_delete_expired(policy.recycle_bin_days)
-        .map_err(|error| error.to_string())?;
+) -> Result<HistoryCleanupOutcome, String> {
+    let mut deleted_ids = Vec::new();
+    deleted_ids.extend(
+        database
+            .delete_older_than(policy.retention_days)
+            .map_err(|error| error.to_string())?,
+    );
+    deleted_ids.extend(
+        database
+            .enforce_capacity_limit(policy.max_items)
+            .map_err(|error| error.to_string())?,
+    );
+    deleted_ids.extend(
+        database
+            .permanently_delete_expired(policy.recycle_bin_days)
+            .map_err(|error| error.to_string())?,
+    );
 
     if let Err(error) = cleanup_orphan_storage_files_with_grace(database, paths, orphan_file_grace)
     {
@@ -116,7 +273,7 @@ pub fn enforce_history_cleanup_with_policy(
         crate::log_error!("[cleanup] orphan file cleanup failed: {error}");
     }
 
-    Ok(total_deleted)
+    Ok(HistoryCleanupOutcome { deleted_ids })
 }
 
 #[cfg(test)]
@@ -464,11 +621,91 @@ mod tests {
         };
         // The point of the snapshot is that the run needs no `ConfigStore` at
         // all, so a long cleanup can never hold the shared configuration mutex.
-        let total =
+        let outcome =
             enforce_history_cleanup_with_policy(&database, &paths, policy, ORPHAN_FILE_GRACE)
                 .expect("cleanup must run");
-        assert_eq!(total, 0, "an empty library deletes nothing");
+        assert!(
+            outcome.deleted_ids.is_empty(),
+            "an empty library deletes nothing"
+        );
         let _ = std::fs::remove_dir_all(&paths.project);
+    }
+
+    #[test]
+    fn cleanup_deferral_waits_while_visible_and_runs_when_hidden() {
+        let policy = CleanupDeferralPolicy {
+            retry: Duration::from_secs(15),
+            max_defer: Duration::from_secs(300),
+        };
+        let start = Instant::now();
+        let mut deferral = CleanupDeferral::new(policy);
+
+        assert_eq!(
+            deferral.poll(false, start),
+            None,
+            "hidden windows let the sweep run immediately"
+        );
+        assert_eq!(
+            deferral.poll(true, start),
+            Some(Duration::from_secs(15)),
+            "a visible window postpones the sweep"
+        );
+        assert_eq!(
+            deferral.poll(true, start + Duration::from_secs(10)),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            deferral.poll(false, start + Duration::from_secs(20)),
+            None,
+            "hiding the window releases the deferred sweep"
+        );
+    }
+
+    #[test]
+    fn cleanup_deferral_runs_after_max_defer_even_if_still_visible() {
+        let policy = CleanupDeferralPolicy {
+            retry: Duration::from_secs(15),
+            max_defer: Duration::from_secs(300),
+        };
+        let start = Instant::now();
+        let mut deferral = CleanupDeferral::new(policy);
+
+        assert_eq!(deferral.poll(true, start), Some(Duration::from_secs(15)));
+        assert_eq!(
+            deferral.poll(true, start + Duration::from_secs(295)),
+            Some(Duration::from_secs(5)),
+            "the final retry is clamped to the remaining max deferral"
+        );
+        assert_eq!(
+            deferral.poll(true, start + Duration::from_secs(300)),
+            None,
+            "the sweep runs once max deferral elapses"
+        );
+        assert_eq!(
+            deferral.poll(true, start + Duration::from_secs(305)),
+            Some(Duration::from_secs(15)),
+            "the next sweep gets a fresh deferral window"
+        );
+    }
+
+    #[test]
+    fn cleaned_history_ids_remember_recent_ids_with_a_bound() {
+        let cleaned = CleanedHistoryIds::default();
+        assert!(!cleaned.contains("a"));
+        cleaned.record(&["a".to_owned(), "b".to_owned()]);
+        assert!(cleaned.contains("a"));
+        assert!(cleaned.contains("b"));
+
+        let overflow = CLEANED_HISTORY_MEMORY_LIMIT + 2;
+        let ids: Vec<String> = (0..overflow).map(|index| format!("id-{index}")).collect();
+        cleaned.record(&ids);
+        assert!(!cleaned.contains("a"), "old ids are evicted");
+        assert!(
+            !cleaned.contains("id-0"),
+            "the oldest overflow ids are evicted"
+        );
+        assert!(cleaned.contains(&format!("id-{}", overflow - 1)));
+        assert!(cleaned.contains(&format!("id-{}", overflow - CLEANED_HISTORY_MEMORY_LIMIT)));
     }
 
     #[test]

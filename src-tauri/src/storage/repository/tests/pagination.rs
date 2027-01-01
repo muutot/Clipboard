@@ -125,7 +125,7 @@ fn restore_refreshes_retention_baseline_against_cleanup() {
     // The restored row must survive retention cleanup instead of being
     // hard-deleted behind the user's back, and its restore moment becomes
     // the new history position.
-    assert_eq!(database.delete_older_than(30).unwrap(), 0);
+    assert!(database.delete_older_than(30).unwrap().is_empty());
     let restored = database
         .get_item("ancient")
         .unwrap()
@@ -145,7 +145,7 @@ fn restore_refreshes_retention_baseline_against_cleanup() {
     database
         .restore_deleted_batch(&["ancient-2".to_owned()])
         .unwrap();
-    assert_eq!(database.delete_older_than(30).unwrap(), 0);
+    assert!(database.delete_older_than(30).unwrap().is_empty());
     let batch_restored = database.get_item("ancient-2").unwrap().unwrap();
     assert_eq!(
         batch_restored.last_used_at_ms,
@@ -181,7 +181,7 @@ fn capacity_counts_only_evictable_records() {
         .set_favorite_batch(&["plain".to_owned(), "plain-2".to_owned()], true)
         .unwrap();
     assert_eq!(database.evictable_item_count().unwrap(), 0);
-    assert_eq!(database.enforce_capacity_limit(1).unwrap(), 0);
+    assert!(database.enforce_capacity_limit(1).unwrap().is_empty());
     assert_eq!(database.item_count().unwrap(), 4);
 }
 

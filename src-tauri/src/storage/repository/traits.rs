@@ -223,8 +223,8 @@ pub trait ClipboardRepository {
     /// (non-favorites). Favorites are protected from cleanup, so callers
     /// that predict cleanup must use this instead of [`item_count`].
     fn evictable_item_count(&self) -> Result<u64, StorageError>;
-    fn delete_older_than(&self, days: u32) -> Result<u64, StorageError>;
-    fn enforce_capacity_limit(&self, max_items: u64) -> Result<u64, StorageError>;
+    fn delete_older_than(&self, days: u32) -> Result<Vec<String>, StorageError>;
+    fn enforce_capacity_limit(&self, max_items: u64) -> Result<Vec<String>, StorageError>;
     fn soft_delete(&self, id: &str) -> Result<bool, StorageError>;
     /// Soft-delete all requested active records atomically.
     ///
@@ -240,7 +240,9 @@ pub trait ClipboardRepository {
     fn permanently_delete(&self, id: &str) -> Result<bool, StorageError>;
     /// Permanently removes requested soft-deleted records atomically.
     fn permanently_delete_batch(&self, ids: &[String]) -> Result<bool, StorageError>;
-    fn permanently_delete_expired(&self, days: u32) -> Result<u64, StorageError>;
+    /// Permanently deletes expired recycle-bin records and returns the ids
+    /// removed by this commit.
+    fn permanently_delete_expired(&self, days: u32) -> Result<Vec<String>, StorageError>;
     fn clear_all_non_favorite_items(&self) -> Result<Vec<String>, StorageError>;
     /// Permanently deletes every active non-favorite record in one commit.
     /// Favorites are preserved. Returns the ids removed by this commit.

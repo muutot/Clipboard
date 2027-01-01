@@ -12,7 +12,7 @@
 - 网络访问默认关闭
 - 辅助功能等高权限仅在用户启用快速粘贴等相关能力时按需申请
 
-数量和时间采用双上限：达到任一条件时即可进入清理候选。真正执行清理时必须再次排除收藏项，并同步清理对应的图片、文件、OCR 数据和搜索索引文档。
+数量和时间采用双上限：达到任一条件时即可进入清理候选。真正执行清理时必须再次排除收藏项，并同步清理对应的图片、文件、OCR 数据和搜索索引文档。后台自动清理在启动后与每小时执行；主窗口或浮窗可见时延后，隐藏后立即执行，最长延后 5 分钟；清理完成后广播被删除的条目 ID 让各窗口刷新，点击已清理条目时给出明确提示。
 
 ## 本地优先原则
 
@@ -25,7 +25,7 @@
 
 ## 敏感内容
 
-默认不记录已知密码管理器来源。忽略列表的初始值来自同一份常量（`privacy::PASSWORD_MANAGER_APPS`），当前包含：1Password、Bitwarden、Dashlane、iCloud Keychain、KeePass、KeePassXC、LastPass、NordPass、Windows Credential Manager；用户可在设置的"忽略的应用"中增删，删除后不再有独立的运行时二次拦截层。来源应用识别尚不可用的平台不能假装已经完成敏感来源拦截，应允许用户暂停记录，并在平台能力接入后再执行忽略列表。
+默认不记录已知密码管理器来源。忽略列表的初始值来自同一份常量（`privacy::PASSWORD_MANAGER_APPS`），当前包含：1Password、Apple Passwords、Bitwarden、Dashlane、iCloud Keychain、KeePass、KeePassXC、LastPass、NordPass、Windows Credential Manager；用户可在设置的"忽略的应用"中增删，删除后不再有独立的运行时二次拦截层。来源应用识别尚不可用的平台不能假装已经完成敏感来源拦截，应允许用户暂停记录，并在平台能力接入后再执行忽略列表。
 
 默认文本过滤由内置精准识别与可编辑正则列表组成。内置识别始终生效且不显示原文：通过 Luhn 校验的 13–19 位银行卡号（首位 3–6，数字之间允许单个空格或连字符）、常见密钥前缀（OpenAI/Anthropic `sk-`、Stripe `sk_live_`/`rk_live_`/`sk_test_`/`rk_test_`、GitHub `gh[pousr]_`/`github_pat_`、GitLab `glpat-`、AWS `AKIA`/`ASIA`、Google `AIza`、Slack `xox[abprs]-`）以及 JWT。不做高熵字符串猜测。默认正则有 6 条（可编辑或清空，仅影响这部分补充规则）：社会安全号形状、password/secret/api-key/token 赋值及 JSON 键（凭据键不区分大小写），以及 PEM 私钥头（含 RSA、EC、DSA、OpenSSH、ENCRYPTED、PGP PRIVATE KEY BLOCK 等大写类型）。空字符串或仅空白的凭据值不作为凭据匹配；仅 Luhn 校验通过的卡号才拦截，普通 16 位订单号或时间戳不再误判。命中时主窗口提示条会说明规则类型（银行卡号、API 密钥、JWT、私钥、凭据、社会安全号或自定义规则），不包含原文。这些规则仅决定是否留存，不上传或分析内容，也不能识别所有秘密或保证零误报；用户可编辑或清空正则列表。
 

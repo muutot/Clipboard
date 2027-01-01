@@ -10,6 +10,7 @@ import {
 } from "#lib/utils/store/item-store.ts";
 import {
   hydrateClipboardItem,
+  isClipboardItemCleaned,
   isQuickPasteUnsupported,
   pasteBulkPayload,
   persistLastUsed,
@@ -54,7 +55,10 @@ export function createBulkController(deps: BulkDependencies) {
         selectedItems.push(await hydrateClipboardItem(item));
     } catch (error) {
       console.error("Unable to load selection for copy", error);
-      showToast(deps.translate("toast.copyFailed"), "error");
+      showToast(
+        deps.translate(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.copyFailed"),
+        "error",
+      );
       return;
     }
     // Text/link rows carry the full content in `textContent` while `title`
@@ -99,7 +103,10 @@ export function createBulkController(deps: BulkDependencies) {
         for (const item of items) hydrated.push(await hydrateClipboardItem(item));
       } catch (error) {
         console.error("Unable to load selection for paste", error);
-        showToast(deps.translate("toast.pasteFailed"), "error");
+        showToast(
+          deps.translate(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.pasteFailed"),
+          "error",
+        );
         return;
       }
       const plan = planBulkPaste(hydrated);

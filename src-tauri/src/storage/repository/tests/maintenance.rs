@@ -33,7 +33,10 @@ fn expired_purge_covers_legacy_rows_without_a_delete_timestamp() {
         })
         .unwrap();
 
-    assert_eq!(database.permanently_delete_expired(30).unwrap(), 1);
+    assert_eq!(
+        database.permanently_delete_expired(30).unwrap(),
+        vec!["legacy".to_owned()]
+    );
     assert!(database.get_item("legacy").unwrap().is_none());
 }
 
@@ -59,7 +62,7 @@ fn expired_purge_keeps_favorited_recycle_bin_records() {
         })
         .unwrap();
 
-    assert_eq!(database.permanently_delete_expired(30).unwrap(), 0);
+    assert!(database.permanently_delete_expired(30).unwrap().is_empty());
     assert!(database.get_item("kept").unwrap().is_some());
 }
 
@@ -112,7 +115,7 @@ fn concurrent_capacity_enforcement_does_not_over_evict() {
 
     let evicted: u64 = runners
         .into_iter()
-        .map(|runner| runner.join().unwrap().unwrap())
+        .map(|runner| runner.join().unwrap().unwrap().len() as u64)
         .sum();
 
     // The 500 rows above the cap must go and no more. Without the shared
@@ -176,7 +179,7 @@ fn retention_keeps_a_record_that_was_captured_again() {
         "the reuse is recorded as usage"
     );
 
-    assert_eq!(database.delete_older_than(30).unwrap(), 0);
+    assert!(database.delete_older_than(30).unwrap().is_empty());
     assert!(
         database.get_item("recopied").unwrap().is_some(),
         "a record copied again must survive the retention window"
@@ -202,7 +205,7 @@ fn capacity_eviction_spares_the_most_recently_captured_record() {
         .save_item(&text_item("fresh-again", "hash-fresh", current_time_ms()))
         .unwrap();
 
-    assert_eq!(database.enforce_capacity_limit(1).unwrap(), 2);
+    assert_eq!(database.enforce_capacity_limit(1).unwrap().len(), 2);
     let survivors: Vec<String> = database
         .list_recent(10, 0, &HistoryFilter::default())
         .unwrap()

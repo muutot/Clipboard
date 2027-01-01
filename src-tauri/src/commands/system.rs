@@ -8,6 +8,7 @@ pub use super::api::{
 pub use super::cleanup::{
     StorageCleanupResult, cleanup_orphan_storage_files, cleanup_orphan_storage_files_with_grace,
     cleanup_storage_files, enforce_history_cleanup, enforce_history_cleanup_for,
+    was_clipboard_item_cleaned,
 };
 pub use super::files::{
     IconCacheEntry, copy_clipboard_item_files, delete_icon_files, list_icon_cache,

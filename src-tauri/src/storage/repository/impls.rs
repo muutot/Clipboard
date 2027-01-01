@@ -812,28 +812,27 @@ impl ClipboardRepository for Database {
         })
     }
 
-    fn delete_older_than(&self, days: u32) -> Result<u64, StorageError> {
+    fn delete_older_than(&self, days: u32) -> Result<Vec<String>, StorageError> {
         if days == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.with_connection(|connection| {
             let cutoff_ms = current_time_ms() - i64::from(days) * 86_400_000;
-            let deleted = connection.execute(
-                &format!(
-                    "DELETE FROM clipboard_items
+            let mut statement = connection.prepare(&format!(
+                "DELETE FROM clipboard_items
                  WHERE is_favorite = 0
                    AND deleted = 0
-                   AND {LAST_ACTIVITY_SQL} < ?1"
-                ),
-                [cutoff_ms],
-            )?;
-            Ok(deleted as u64)
+                   AND {LAST_ACTIVITY_SQL} < ?1
+                 RETURNING id"
+            ))?;
+            let rows = statement.query_map([cutoff_ms], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<String>, _>>()?)
         })
     }
 
-    fn enforce_capacity_limit(&self, max_items: u64) -> Result<u64, StorageError> {
+    fn enforce_capacity_limit(&self, max_items: u64) -> Result<Vec<String>, StorageError> {
         if max_items == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.with_connection(|connection| {
             // The COUNT and the DELETE must share one Immediate transaction. The
@@ -852,22 +851,23 @@ impl ClipboardRepository for Database {
                 |row| row.get(0),
             )?;
             if count <= max_items as i64 {
-                return Ok(0);
+                return Ok(Vec::new());
             }
             let excess = count - max_items as i64;
-            let deleted = transaction.execute(
-                &format!(
+            let ids = {
+                let mut statement = transaction.prepare(&format!(
                     "DELETE FROM clipboard_items WHERE id IN (
                      SELECT id FROM clipboard_items
                      WHERE is_favorite = 0 AND deleted = 0
                      ORDER BY {LAST_ACTIVITY_SQL} ASC
                      LIMIT ?1
-                 )"
-                ),
-                [excess],
-            )?;
+                 ) RETURNING id"
+                ))?;
+                let rows = statement.query_map([excess], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            };
             transaction.commit()?;
-            Ok(deleted as u64)
+            Ok(ids)
         })
     }
 
@@ -1057,9 +1057,9 @@ impl ClipboardRepository for Database {
         })
     }
 
-    fn permanently_delete_expired(&self, days: u32) -> Result<u64, StorageError> {
+    fn permanently_delete_expired(&self, days: u32) -> Result<Vec<String>, StorageError> {
         if days == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.with_connection(|connection| {
             let cutoff_ms = current_time_ms() - i64::from(days) * 86_400_000;
@@ -1068,14 +1068,15 @@ impl ClipboardRepository for Database {
             // Favorites stay protected like every other cleanup path: a record
             // the user explicitly favorited inside the recycle bin must not be
             // hard-deleted by expiry.
-            let deleted = connection.execute(
+            let mut statement = connection.prepare(
                 "DELETE FROM clipboard_items
                  WHERE deleted = 1
                    AND is_favorite = 0
-                   AND (deleted_at_ms IS NULL OR deleted_at_ms < ?1)",
-                [cutoff_ms],
+                   AND (deleted_at_ms IS NULL OR deleted_at_ms < ?1)
+                 RETURNING id",
             )?;
-            Ok(deleted as u64)
+            let rows = statement.query_map([cutoff_ms], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<String>, _>>()?)
         })
     }
 

@@ -36,8 +36,13 @@ export async function hydrateClipboardItem(item: ClipboardItem): Promise<Clipboa
   const existing = contentRequests.get(item.id);
   if (existing) return existing;
   const request = invoke<PersistedClipboardItem | null>("get_clipboard_item", { id: item.id })
-    .then((record) => {
-      if (!record) throw new Error("Clipboard record no longer exists");
+    .then(async (record) => {
+      if (!record) {
+        if (await wasClipboardItemCleaned(item.id)) {
+          throw new ClipboardItemCleanedError(item.id);
+        }
+        throw new Error("Clipboard record no longer exists");
+      }
       return { ...toClipboardItem(record), deleted: item.deleted };
     })
     .finally(() => contentRequests.delete(item.id));
@@ -131,6 +136,42 @@ interface FilesCopyFailure {
 export function isFilesCopySourceMissing(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   return (error as FilesCopyFailure).kind === "resource-missing";
+}
+
+/**
+ * Raised when a history record is missing because automatic cleanup removed it
+ * (retention, capacity limit, or expired recycle bin). Callers show a
+ * cleanup-specific toast instead of a generic copy/paste failure.
+ */
+export class ClipboardItemCleanedError extends Error {
+  readonly itemId: string;
+
+  constructor(itemId: string, message = "Clipboard record was removed by automatic cleanup") {
+    super(message);
+    this.name = "ClipboardItemCleanedError";
+    this.itemId = itemId;
+  }
+}
+
+/** True when a rejection says the record was removed by automatic cleanup. */
+export function isClipboardItemCleaned(error: unknown): boolean {
+  if (error instanceof ClipboardItemCleanedError) return true;
+  if (typeof error !== "object" || error === null) return false;
+  return (error as FilesCopyFailure).kind === "cleaned";
+}
+
+/**
+ * Asks the backend whether automatic cleanup removed this id. Returns false
+ * outside Tauri and on any failure so callers keep their existing handling for
+ * a missing record.
+ */
+export async function wasClipboardItemCleaned(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("was_clipboard_item_cleaned", { id });
+  } catch {
+    return false;
+  }
 }
 
 /** Renders a rejection for the console, whether it is a tag or a plain string. */
@@ -235,6 +276,13 @@ export async function materializeClipboardItem(item: ClipboardItem): Promise<Cli
 
   const request = invoke<PersistedClipboardItem>("materialize_clipboard_item", { id: item.id })
     .then(toClipboardItem)
+    .catch(async (error) => {
+      if (isClipboardItemCleaned(error)) throw error;
+      if (await wasClipboardItemCleaned(item.id)) {
+        throw new ClipboardItemCleanedError(item.id);
+      }
+      throw error;
+    })
     .finally(() => materializationRequests.delete(item.id));
   materializationRequests.set(item.id, request);
   return request;
@@ -532,7 +580,10 @@ export async function copyClipboardItem(
       item = await materializeClipboardItem(item);
     } catch (error) {
       logFrontendError("materialize clipboard item for copy", error);
-      showToast(t("toast.copyFailed"), "error");
+      showToast(
+        t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.copyFailed"),
+        "error",
+      );
       return;
     }
   }
@@ -546,7 +597,13 @@ export async function copyClipboardItem(
     } catch (error) {
       logFrontendMessage("error", `Unable to copy item: ${describeInvokeFailure(error)}`);
       showToast(
-        t(isFilesCopySourceMissing(error) ? "toast.copySourceMissing" : "toast.copyFailed"),
+        t(
+          isClipboardItemCleaned(error)
+            ? "toast.itemCleaned"
+            : isFilesCopySourceMissing(error)
+              ? "toast.copySourceMissing"
+              : "toast.copyFailed",
+        ),
         "error",
       );
     }
@@ -557,7 +614,7 @@ export async function copyClipboardItem(
     item = await hydrateClipboardItem(item);
   } catch (error) {
     logFrontendError("hydrate clipboard item for copy", error);
-    showToast(t("toast.copyFailed"), "error");
+    showToast(t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.copyFailed"), "error");
     return;
   }
 
@@ -652,7 +709,10 @@ export async function copyClipboardPath(
       media = await materializeClipboardItem(media);
     } catch (error) {
       logFrontendError("materialize clipboard item for path copy", error);
-      showToast(t("toast.copyFailed"), "error");
+      showToast(
+        t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.copyFailed"),
+        "error",
+      );
       return;
     }
   }
@@ -741,7 +801,10 @@ export async function transformClipboardItemText(
     return true;
   } catch (error) {
     logFrontendError("transform clipboard item text", error);
-    showToast(t("toast.transformFailed"), "error");
+    showToast(
+      t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.transformFailed"),
+      "error",
+    );
     return false;
   }
 }
@@ -829,10 +892,16 @@ async function pasteToPreviousApp(
     resolvedKeys = (await write()) ?? keys;
   } catch (error) {
     // Same split as the copy path: a record whose file is gone must not read as
-    // a transient paste failure.
+    // a transient paste failure, and one removed by cleanup gets its own hint.
     console.error("Unable to prepare clipboard content for paste", describeInvokeFailure(error));
     showToast(
-      t(isFilesCopySourceMissing(error) ? "toast.copySourceMissing" : resolvedKeys.failed),
+      t(
+        isClipboardItemCleaned(error)
+          ? "toast.itemCleaned"
+          : isFilesCopySourceMissing(error)
+            ? "toast.copySourceMissing"
+            : resolvedKeys.failed,
+      ),
       "error",
     );
     return "failed";
@@ -889,7 +958,10 @@ export async function transformClipboardItemTextAndPaste(
     result = await transformHydratedItemText(hydrated, operation);
   } catch (error) {
     logFrontendError("transform clipboard item text for paste", error);
-    showToast(t("toast.transformFailed"), "error");
+    showToast(
+      t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.transformFailed"),
+      "error",
+    );
     return "failed";
   }
 
@@ -926,7 +998,7 @@ export async function pasteClipboardItem(
     item = await hydrateClipboardItem(item);
   } catch (error) {
     logFrontendError("hydrate clipboard item for paste", error);
-    showToast(t("toast.copyFailed"), "error");
+    showToast(t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.copyFailed"), "error");
     return "failed";
   }
 
@@ -1019,7 +1091,13 @@ export async function pasteClipboardItem(
     } catch (error) {
       console.error("Unable to materialize media for paste", error);
       showToast(
-        t(item.kind === "image" ? "toast.imagePasteFailed" : "toast.filePasteFailed"),
+        t(
+          isClipboardItemCleaned(error)
+            ? "toast.itemCleaned"
+            : item.kind === "image"
+              ? "toast.imagePasteFailed"
+              : "toast.filePasteFailed",
+        ),
         "error",
       );
       return "failed";

@@ -881,6 +881,126 @@ mod storage_cleanup_tests {
     }
 
     #[test]
+    fn scheduled_cleanup_worker_defers_while_visible_then_runs_when_hidden() {
+        let paths = temporary_storage("worker-deferral");
+        let database = Database::open(&paths.database).unwrap();
+        let mut config = ConfigStore::load(&paths.project).unwrap();
+        config.set_retention_days(30).unwrap();
+        let mut item = stored_item("cleanup-deferred", ClipboardKind::Text, None, None);
+        item.created_at_ms = chrono::Utc::now().timestamp_millis() - 60 * 86_400_000;
+        database.save_item(&item).unwrap();
+
+        let visible = Arc::new(AtomicBool::new(true));
+        let visible_probe = Arc::clone(&visible);
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_hook = Arc::clone(&deleted);
+        let worker = CleanupWorker::start_with_options(
+            paths.project.clone(),
+            Database::open(&paths.database).unwrap(),
+            paths.clone(),
+            Arc::new(Mutex::new(())),
+            Duration::from_millis(10),
+            commands::cleanup::CleanupDeferralPolicy {
+                retry: Duration::from_millis(10),
+                max_defer: Duration::from_secs(10),
+            },
+            Arc::new(move || visible_probe.load(Ordering::SeqCst)),
+            Arc::new(move |ids: &[String]| {
+                deleted_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend(ids.iter().cloned());
+            }),
+        )
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            database.get_item(&item.id).unwrap().is_some(),
+            "visible window must postpone the sweep"
+        );
+        assert!(
+            deleted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+
+        visible.store(false, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while database.get_item(&item.id).unwrap().is_some() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.stop();
+
+        assert!(database.get_item(&item.id).unwrap().is_none());
+        assert_eq!(
+            deleted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            std::slice::from_ref(&item.id)
+        );
+        drop(database);
+        fs::remove_dir_all(&paths.project).unwrap();
+    }
+
+    #[test]
+    fn scheduled_cleanup_worker_runs_at_max_defer_even_while_visible() {
+        let paths = temporary_storage("worker-max-defer");
+        let database = Database::open(&paths.database).unwrap();
+        let mut config = ConfigStore::load(&paths.project).unwrap();
+        config.set_retention_days(30).unwrap();
+        let mut item = stored_item("cleanup-max-defer", ClipboardKind::Text, None, None);
+        item.created_at_ms = chrono::Utc::now().timestamp_millis() - 60 * 86_400_000;
+        database.save_item(&item).unwrap();
+
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_hook = Arc::clone(&deleted);
+        let worker = CleanupWorker::start_with_options(
+            paths.project.clone(),
+            Database::open(&paths.database).unwrap(),
+            paths.clone(),
+            Arc::new(Mutex::new(())),
+            Duration::from_millis(10),
+            commands::cleanup::CleanupDeferralPolicy {
+                retry: Duration::from_millis(5),
+                max_defer: Duration::from_millis(40),
+            },
+            Arc::new(|| true),
+            Arc::new(move |ids: &[String]| {
+                deleted_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend(ids.iter().cloned());
+            }),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while database.get_item(&item.id).unwrap().is_some() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.stop();
+
+        assert!(
+            database.get_item(&item.id).unwrap().is_none(),
+            "a permanently visible window must not postpone cleanup forever"
+        );
+        assert_eq!(
+            deleted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            std::slice::from_ref(&item.id)
+        );
+        drop(database);
+        fs::remove_dir_all(&paths.project).unwrap();
+    }
+
+    #[test]
     fn scheduled_cleanup_never_replaces_invalid_or_missing_policy_with_defaults() {
         for corrupt in [true, false] {
             let paths = temporary_storage("unreadable-policy");

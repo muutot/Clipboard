@@ -45,15 +45,18 @@ When changing settings, update normalization, valid unions, numeric ranges, clon
 `parseResourceMetadata`, size labels, source tone) lives in `services/clipboard/mapping.ts`.
 
 `hydrateClipboardItem` loads a summary through `get_clipboard_item`, coalesces only
-in-flight requests, and fails on missing records. Native default text/link copy passes only
-the id to the backend, which reads the full record; it never hydrates a body into the WebView.
-Media materialization, formatted paste and browser copy hydrate where needed;
-the main route hydrates detail, inline editing and bulk copy. Format availability uses
-`hasHtml` on summaries. List summaries display persisted bytes rather than a truncated
-character count. First drag of an unhydrated row prepares its content and cancels that drag.
-Only the item store retains full bodies; matching content hashes preserve them across summary
-refreshes, and a changed hash replaces them. Spare search-cache string payloads are bounded
-to 16 MiB as well as the configured row limit (visible views retain their own references).
+in-flight requests, and fails on missing records. When `was_clipboard_item_cleaned(id)`
+confirms automatic cleanup removed the record, it rejects with
+`ClipboardItemCleanedError` instead of the generic missing-record error. Native default
+text/link copy passes only the id to the backend, which reads the full record; it never
+hydrates a body into the WebView. Media materialization, formatted paste and browser
+copy hydrate where needed; the main route hydrates detail, inline editing and bulk copy.
+Format availability uses `hasHtml` on summaries. List summaries display persisted bytes
+rather than a truncated character count. First drag of an unhydrated row prepares its
+content and cancels that drag. Only the item store retains full bodies; matching content
+hashes preserve them across summary refreshes, and a changed hash replaces them. Spare
+search-cache string payloads are bounded to 16 MiB as well as the configured row limit
+(visible views retain their own references).
 
 Owns the record boundary and list operations:
 
@@ -66,10 +69,11 @@ Owns the record boundary and list operations:
 - source-app listing and content-action detection;
 - `PersistedClipboardItem` → `ClipboardItem` mapping (including `tags` parsed from `metadata_json.tags`, `truncated`/`originalSizeBytes` parsed from the capture truncation metadata, and optional search-hit `searchMatch` preserved from search responses);
 - resource metadata parsing and display title/size helpers.
-- `materializeClipboardItem(item)` invokes `materialize_clipboard_item` immediately before a remote image/file action needs local paths and coalesces concurrent frontend callers by item id. It preserves explicit command failures; ordinary list/search/hover paths never call it.
+- `materializeClipboardItem(item)` invokes `materialize_clipboard_item` immediately before a remote image/file action needs local paths and coalesces concurrent frontend callers by item id. It preserves explicit command failures; a failure whose id `wasClipboardItemCleaned` remembers becomes `ClipboardItemCleanedError`, and ordinary list/search/hover paths never call it.
 - `copyClipboardItem(item, hooks?)` is the shared copy path used by the main route and the float panel. Native default copy invokes `copy_clipboard_item(id)` and uses its usage-updated boolean for optional promotion; the backend owns the OS write and usage stamp. Browser copy and formatted paste still use `recordSuccessfulUsage` after the write. Failed writes never stamp/promote; failed metadata persistence is logged without turning a successful OS copy into a copy failure. Text copy also awaits completion so per-row operation guards remain active.
 - `deriveTextEditPatch(item, content)` is the pure title/preview/size rule for in-place edits (media rename in place, text regenerates its title unless `customTitle`); the route keeps persistence and the four-copy fan-out.
 - Text "Save as new" (`saveAsNew` on the main route) invokes `save_clipboard_item_as_new` once — do not reintroduce a frontend `duplicate_clipboard_item` + `update_clipboard_text` pair for that flow (it was non-atomic and collided with `UNIQUE (kind, content_hash)`).
+- `isClipboardItemCleaned(error)` and `wasClipboardItemCleaned(id)` identify records removed by automatic cleanup (`ClipboardItemCleanedError`, the `{kind: "cleaned"}` copy rejection, or the `was_clipboard_item_cleaned` command). `copyClipboardItem`, `copyClipboardPath`, `transformClipboardItemText`, `transformClipboardItemTextAndPaste`, `pasteClipboardItem` and `pasteToPreviousApp` show `toast.itemCleaned` instead of a generic failure toast; the bulk controller and main route detail loader use the same check on hydration failures.
 - `pasteClipboardItem(item, mode, hooks?)` is the shared paste-to-previous-app path. `mode` is `plain` | `format` | `clean` | `auto`; `auto` picks the richest representation by kind (text/link prefer HTML, image/file materialize first). It reads `pasteCleaningEnabled`/`pinCopiedToTop` from `generalSettings`, calls `persistLastUsed`, and shows the mode/kind-specific success or failure toast. Route wrappers (`plainPaste`, `formatPaste`, `cleanPaste`, `doubleClickPasteItem`) only resolve the item and pass `moveToTop`.
 - `transformClipboardItemText(item, operation)` hydrates a summary, transforms `textContent || title` through the backend `transform_text` command, writes the result through `writeClipboardText`, and shows the shared transform success/failure toast. It returns a boolean outcome; empty transform results are written, malformed responses, missing records, and invalid transform input fail without touching the clipboard, and browser preview fails explicitly instead of copying unchanged text. `transformClipboardItemTextAndPaste(item, operation, hooks?)` shares the hydration/transform step and only on success calls `pasteToPreviousApp` with a staging `writeClipboardText(result)` callback and `toast.transformPasteSuccess`/`toast.transformSuccess`/`toast.transformFailed`, so a transform failure never writes the clipboard or invokes native paste; it returns `PasteOutcome`. The shared metadata in `utils/content/text-transforms.ts` defines `TextTransformOperation` and `buildTextTransformMenu(resolve, prefix)`: primary entries (trim whitespace, strip URL tracking parameters, strip HTML, strip Markdown, remove blank lines, sort lines, remove duplicate lines, JSON format/compact, timestamp/date conversion, Base64/URL encode/decode, uppercase/lowercase) plus a nested "More" submenu for strip whitespace, strip newlines, collapse whitespace, MD5, SHA-256, and SHA-512. `transformItem`/`transformPasteItem` on the main route resolve the loaded item and forward the callbacks.
 

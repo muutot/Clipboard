@@ -36,6 +36,7 @@
     listAllTags,
     listSourceApplications,
     materializeClipboardItem,
+    isClipboardItemCleaned,
     copyClipboardItem,
     copyClipboardPath,
     pasteClipboardItem,
@@ -1753,7 +1754,10 @@
     } catch (error) {
       if (requestId !== detailRequestId) return;
       console.error("Unable to load clipboard detail", error);
-      showToast(_t("toast.copyFailed"), "error");
+      showToast(
+        _t(isClipboardItemCleaned(error) ? "toast.itemCleaned" : "toast.copyFailed"),
+        "error",
+      );
     } finally {
       if (pendingDetail === pending) pendingDetail = null;
     }

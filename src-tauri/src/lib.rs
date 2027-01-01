@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cli::LocalApiServer;
 use commands::clipboard::SearchResultCache;
@@ -179,22 +179,31 @@ pub(crate) struct CleanupWorker {
     handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
+pub(crate) type CleanupWindowProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type CleanupDeletedHook = Arc<dyn Fn(&[String]) + Send + Sync>;
+
 impl CleanupWorker {
     fn start(
         project_directory: PathBuf,
         database: Database,
         paths: StoragePaths,
         storage_maintenance_lock: Arc<Mutex<()>>,
+        window_visible: CleanupWindowProbe,
+        on_deleted: CleanupDeletedHook,
     ) -> Result<Self, String> {
-        Self::start_with_interval(
+        Self::start_with_options(
             project_directory,
             database,
             paths,
             storage_maintenance_lock,
             HISTORY_CLEANUP_INTERVAL,
+            commands::cleanup::CleanupDeferralPolicy::default(),
+            window_visible,
+            on_deleted,
         )
     }
 
+    #[cfg(test)]
     fn start_with_interval(
         project_directory: PathBuf,
         database: Database,
@@ -202,42 +211,89 @@ impl CleanupWorker {
         storage_maintenance_lock: Arc<Mutex<()>>,
         interval: Duration,
     ) -> Result<Self, String> {
+        Self::start_with_options(
+            project_directory,
+            database,
+            paths,
+            storage_maintenance_lock,
+            interval,
+            commands::cleanup::CleanupDeferralPolicy::default(),
+            Arc::new(|| false),
+            Arc::new(|_| {}),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_options(
+        project_directory: PathBuf,
+        database: Database,
+        paths: StoragePaths,
+        storage_maintenance_lock: Arc<Mutex<()>>,
+        interval: Duration,
+        deferral_policy: commands::cleanup::CleanupDeferralPolicy,
+        window_visible: CleanupWindowProbe,
+        on_deleted: CleanupDeletedHook,
+    ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (stop_sender, stop_receiver) = mpsc::channel();
         let worker_flag = Arc::clone(&stop_flag);
         let handle = thread::Builder::new()
             .name("history-cleanup".to_owned())
             .spawn(move || {
-                loop {
+                let mut deferral = commands::cleanup::CleanupDeferral::new(deferral_policy);
+                'worker: loop {
+                    if worker_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    // Do not delete records out from under a visible main/float
+                    // window the user may be browsing or selecting from. Re-check
+                    // until the windows hide, or run anyway once the bounded max
+                    // deferral elapsed so retention still has an upper bound.
+                    while let Some(wait) = deferral.poll(window_visible(), Instant::now()) {
+                        if commands::signal::wait_for_stop(&stop_receiver, &worker_flag, wait) {
+                            break 'worker;
+                        }
+                    }
                     if worker_flag.load(Ordering::SeqCst) {
                         break;
                     }
 
                     match ConfigStore::load_existing(&project_directory) {
                         Ok(config) => {
-                            // Hold the storage maintenance lock for the whole run:
-                            // the orphan scan inside must not race a concurrent
-                            // rename's DB-first-then-move sequence, or it can
-                            // delete the not-yet-moved old file and leave the
-                            // rolled-back record pointing at a missing file.
-                            let _maintenance = storage_maintenance_lock
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            match commands::cleanup::enforce_history_cleanup_for(
-                                &database,
-                                &config,
-                                &paths,
-                                commands::cleanup::ORPHAN_FILE_GRACE,
-                            ) {
-                                Ok(total_deleted) if total_deleted > 0 => {
-                                    crate::log_event!(
-                                        "[cleanup] removed {total_deleted} expired history entries"
-                                    );
+                            let outcome = {
+                                // Hold the storage maintenance lock for the whole
+                                // run: the orphan scan inside must not race a
+                                // concurrent rename's DB-first-then-move sequence,
+                                // or it can delete the not-yet-moved old file and
+                                // leave the rolled-back record pointing at a
+                                // missing file.
+                                let _maintenance = storage_maintenance_lock
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                match commands::cleanup::enforce_history_cleanup_for(
+                                    &database,
+                                    &config,
+                                    &paths,
+                                    commands::cleanup::ORPHAN_FILE_GRACE,
+                                ) {
+                                    Ok(outcome) => Some(outcome),
+                                    Err(error) => {
+                                        crate::log_error!(
+                                            "[cleanup] scheduled cleanup failed: {error}"
+                                        );
+                                        None
+                                    }
                                 }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    crate::log_error!("[cleanup] scheduled cleanup failed: {error}")
-                                }
+                            };
+                            if let Some(outcome) = outcome
+                                && !outcome.deleted_ids.is_empty()
+                            {
+                                crate::log_event!(
+                                    "[cleanup] removed {} expired history entries",
+                                    outcome.deleted_ids.len()
+                                );
+                                on_deleted(&outcome.deleted_ids);
                             }
                         }
                         Err(error) => {
@@ -754,12 +810,26 @@ pub fn run() {
             crate::log_error!("[startup] failed to start clipboard monitor");
         }
 
+            let cleaned_history_ids = commands::cleanup::CleanedHistoryIds::default();
+            app.manage(cleaned_history_ids.clone());
             let cleanup_database = Database::open(&paths.database)?;
             let cleanup_worker = CleanupWorker::start(
                 project_directory.clone(),
                 cleanup_database,
                 paths.clone(),
                 Arc::clone(&capture_state.storage_maintenance_lock),
+                {
+                    let app = app.handle().clone();
+                    Arc::new(move || commands::cleanup::any_window_visible(&app))
+                },
+                {
+                    let app = app.handle().clone();
+                    let cleaned_history_ids = cleaned_history_ids.clone();
+                    Arc::new(move |deleted_ids: &[String]| {
+                        cleaned_history_ids.record(deleted_ids);
+                        commands::cleanup::announce_cleaned_history(&app, deleted_ids);
+                    })
+                },
             )?;
 
             // Optional background search-index synchronizer. In `Lazy` mode the
@@ -1164,6 +1234,7 @@ pub fn run() {
             permanently_delete_storage_kind,
             duplicate_clipboard_item,
             enforce_history_cleanup,
+            was_clipboard_item_cleaned,
             clear_all_non_favorite_items,
             empty_recycle_bin,
             get_performance_metrics,

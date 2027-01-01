@@ -10,13 +10,20 @@ use std::sync::{Arc, Mutex};
 #[serde(tag = "kind", content = "message", rename_all = "kebab-case")]
 pub enum CopyError {
     ResourceMissing(String),
+    /// The record no longer exists. Callers that track automatic cleanup can
+    /// rewrite this into `Cleaned` when the id was removed by cleanup.
+    NotFound(String),
+    /// The record was removed by automatic cleanup, not by the user.
+    Cleaned(String),
     Failed(String),
 }
 impl std::fmt::Display for CopyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ResourceMissing(message) => write!(f, "resource missing: {message}"),
-            Self::Failed(message) => f.write_str(message),
+            Self::NotFound(message) | Self::Cleaned(message) | Self::Failed(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -120,7 +127,7 @@ pub fn copy_item_with(
     let mut item = database
         .get_item(id)
         .map_err(|e| CopyError::Failed(e.to_string()))?
-        .ok_or_else(|| CopyError::Failed(format!("item not found: {id}")))?;
+        .ok_or_else(|| CopyError::NotFound(format!("item not found: {id}")))?;
     write(&item)?;
     let updated = match record_usage(database, id) {
         Ok(updated) => updated,
@@ -629,6 +636,20 @@ mod tests {
         db.with_connection(|conn| { conn.execute_batch("CREATE TRIGGER reject_usage BEFORE UPDATE OF last_used_at_ms ON clipboard_items BEGIN SELECT RAISE(ABORT, 'test failure'); END;")?; Ok(()) }).unwrap();
         assert!(!copy_item_with(&db, &row.id, |_| Ok(())).unwrap().1);
     }
+    #[test]
+    fn missing_record_returns_not_found_with_legacy_message() {
+        let db = Database::open_in_memory().unwrap();
+        let error = copy_item_with(&db, "gone", |_| Ok(())).unwrap_err();
+        assert!(matches!(error, CopyError::NotFound(_)));
+        assert_eq!(error.to_string(), "item not found: gone");
+        let cleaned = CopyError::Cleaned("removed by cleanup".into());
+        assert_eq!(cleaned.to_string(), "removed by cleanup");
+        assert_eq!(
+            serde_json::to_value(&cleaned).unwrap(),
+            serde_json::json!({ "kind": "cleaned", "message": "removed by cleanup" })
+        );
+    }
+
     #[test]
     fn missing_media_never_copies_its_title_or_updates_usage() {
         let db = Database::open_in_memory().unwrap();

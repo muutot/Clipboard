@@ -966,6 +966,7 @@ const zhTW: LocaleDefinition = {
     deleteSuccess: "已刪除",
     copyFailed: "複製失敗",
     copySourceMissing: "此記錄對應的檔案已不在磁碟上",
+    itemCleaned: "該記錄已超過保留期限或歷史筆數上限，已被自動清理",
     pasteFailed: "貼上失敗",
     pasteRestoreFailedCopied: "無法還原至原應用程式，已改為複製",
     pasteAccessibilityPermissionCopied:
