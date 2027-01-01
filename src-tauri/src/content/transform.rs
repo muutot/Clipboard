@@ -629,10 +629,10 @@ fn parse_date(input: &str) -> Option<DateTime<Local>> {
         "%Y/%m/%d %H:%M",
     ];
     for format in DATETIME_FORMATS {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(input, format) {
-            if let Some(local) = local_from_naive(naive) {
-                return Some(local);
-            }
+        if let Ok(naive) = NaiveDateTime::parse_from_str(input, format)
+            && let Some(local) = local_from_naive(naive)
+        {
+            return Some(local);
         }
     }
 

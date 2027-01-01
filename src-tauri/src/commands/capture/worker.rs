@@ -252,13 +252,12 @@ pub(crate) fn run_capture_loop(
                 if platform::bounded_command::capture_aborted() {
                     continue;
                 }
-                if source_app_after != source_app {
-                    if let Some(reason) =
+                if source_app_after != source_app
+                    && let Some(reason) =
                         capture_state.skip_reason(source_app_after.as_deref(), privacy_text)
-                    {
-                        capture_notices.emit(&app_handle, reason);
-                        continue;
-                    }
+                {
+                    capture_notices.emit(&app_handle, reason);
+                    continue;
                 }
 
                 if let Some((img, img_width, img_height)) = image_data {

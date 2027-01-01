@@ -103,42 +103,41 @@ fn html_to_plain_text(html: &str) -> Option<String> {
     let mut output = String::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(tag) = parse_html_tag(html, i) {
-                if !tag.name.is_empty() {
-                    if matches!(tag.name.as_str(), "script" | "style") && !tag.closing {
-                        let closing = format!("</{}", tag.name);
-                        if let Some(close_start) =
-                            find_ascii_case_insensitive(html, tag.end, &closing)
-                        {
-                            if let Some(gt) = html[close_start..].find('>') {
-                                i = close_start + gt + 1;
-                            } else {
-                                i = html.len();
-                            }
+        if bytes[i] == b'<'
+            && let Some(tag) = parse_html_tag(html, i)
+        {
+            if !tag.name.is_empty() {
+                if matches!(tag.name.as_str(), "script" | "style") && !tag.closing {
+                    let closing = format!("</{}", tag.name);
+                    if let Some(close_start) = find_ascii_case_insensitive(html, tag.end, &closing)
+                    {
+                        if let Some(gt) = html[close_start..].find('>') {
+                            i = close_start + gt + 1;
                         } else {
                             i = html.len();
                         }
-                        continue;
+                    } else {
+                        i = html.len();
                     }
-                    if is_block_html_tag(&tag.name) {
-                        push_html_newline(&mut output);
-                    } else if matches!(tag.name.as_str(), "td" | "th") {
-                        push_html_space(&mut output);
-                    }
+                    continue;
                 }
-                i = tag.end;
-                continue;
+                if is_block_html_tag(&tag.name) {
+                    push_html_newline(&mut output);
+                } else if matches!(tag.name.as_str(), "td" | "th") {
+                    push_html_space(&mut output);
+                }
             }
+            i = tag.end;
+            continue;
         }
-        if bytes[i] == b'&' {
-            if let Some((decoded, consumed)) = decode_html_entity(&html[i..]) {
-                for ch in decoded.chars() {
-                    push_html_char(&mut output, ch);
-                }
-                i += consumed;
-                continue;
+        if bytes[i] == b'&'
+            && let Some((decoded, consumed)) = decode_html_entity(&html[i..])
+        {
+            for ch in decoded.chars() {
+                push_html_char(&mut output, ch);
             }
+            i += consumed;
+            continue;
         }
         let ch = html[i..].chars().next()?;
         push_html_char(&mut output, ch);
@@ -287,7 +286,7 @@ fn push_html_char(output: &mut String, ch: char) {
 }
 
 fn push_html_space(output: &mut String) {
-    if !output.is_empty() && !output.ends_with(|ch: char| ch == ' ' || ch == '\n') {
+    if !output.is_empty() && !output.ends_with([' ', '\n']) {
         output.push(' ');
     }
 }
@@ -417,10 +416,10 @@ fn rtf_to_plain_text(rtf: &str) -> Option<String> {
                         && bytes[i + 1].is_ascii_hexdigit()
                         && bytes[i + 2].is_ascii_hexdigit()
                     {
-                        if let Ok(value) = u8::from_str_radix(&trimmed[i + 1..i + 3], 16) {
-                            if !current_group_skips(&groups) {
-                                output.push(cp1252_char(value));
-                            }
+                        if let Ok(value) = u8::from_str_radix(&trimmed[i + 1..i + 3], 16)
+                            && !current_group_skips(&groups)
+                        {
+                            output.push(cp1252_char(value));
                         }
                         i += 3;
                     } else {
@@ -500,16 +499,14 @@ fn rtf_to_plain_text(rtf: &str) -> Option<String> {
                         }
                     }
                     "u" => {
-                        if !skip {
-                            if let Some(value) = param {
-                                let code = if value < 0 {
-                                    (value + 65536) as u32
-                                } else {
-                                    value as u32
-                                };
-                                if let Some(ch) = char::from_u32(code) {
-                                    output.push(ch);
-                                }
+                        if !skip && let Some(value) = param {
+                            let code = if value < 0 {
+                                (value + 65536) as u32
+                            } else {
+                                value as u32
+                            };
+                            if let Some(ch) = char::from_u32(code) {
+                                output.push(ch);
                             }
                         }
                         pending_skip = groups.last().map(|group| group.uc).unwrap_or(1);
