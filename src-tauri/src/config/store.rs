@@ -84,7 +84,10 @@ impl ConfigStore {
         }
 
         let mut config: AppConfig = serde_json::from_value(raw)?;
-        if config.privacy.sensitive_patterns == crate::privacy::LEGACY_SENSITIVE_PATTERNS {
+        let needs_default_upgrade = config.privacy.sensitive_patterns
+            == crate::privacy::LEGACY_SENSITIVE_PATTERNS
+            || config.privacy.sensitive_patterns == crate::privacy::PREVIOUS_SENSITIVE_PATTERNS;
+        if needs_default_upgrade {
             config.privacy.sensitive_patterns = crate::privacy::DEFAULT_SENSITIVE_PATTERNS
                 .iter()
                 .map(|pattern| (*pattern).to_owned())

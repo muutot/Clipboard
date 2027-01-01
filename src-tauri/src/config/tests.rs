@@ -351,7 +351,7 @@ fn creates_the_single_project_configuration_file() {
         saved["privacy"]["sensitivePatterns"]
             .as_array()
             .map(|patterns| patterns.len()),
-        Some(7)
+        Some(6)
     );
     assert_eq!(saved["privacy"]["paused"], false);
     assert_eq!(saved["permissions"]["allowNetworkAccess"], false);
@@ -880,7 +880,11 @@ fn persists_privacy_flags_and_sensitive_patterns() {
     let mut store = ConfigStore::load(&project).unwrap();
 
     assert!(store.privacy_local_only());
-    assert_eq!(store.sensitive_patterns().len(), 7);
+    assert_eq!(store.sensitive_patterns().len(), 6);
+    assert_eq!(
+        store.sensitive_patterns(),
+        crate::privacy::DEFAULT_SENSITIVE_PATTERNS
+    );
 
     store.set_privacy_local_only(false).unwrap();
     let stored = store
@@ -1540,38 +1544,42 @@ fn temporary_test_directory(label: &str) -> PathBuf {
 }
 
 #[test]
-fn upgrades_only_untouched_legacy_sensitive_defaults() {
-    use crate::privacy::{DEFAULT_SENSITIVE_PATTERNS, LEGACY_SENSITIVE_PATTERNS};
+fn upgrades_only_untouched_historical_sensitive_defaults() {
+    use crate::privacy::{
+        DEFAULT_SENSITIVE_PATTERNS, LEGACY_SENSITIVE_PATTERNS, PREVIOUS_SENSITIVE_PATTERNS,
+    };
     let project = temporary_test_directory("privacy-default-upgrade");
-    let mut store = ConfigStore::load(&project).unwrap();
-    store
-        .set_sensitive_patterns(
-            LEGACY_SENSITIVE_PATTERNS
-                .iter()
-                .map(|p| p.to_string())
-                .collect(),
-        )
-        .unwrap();
-    let before = fs::read(store.path()).unwrap();
+    for historical in [LEGACY_SENSITIVE_PATTERNS, PREVIOUS_SENSITIVE_PATTERNS] {
+        let mut writer = ConfigStore::load(&project).unwrap();
+        writer
+            .set_sensitive_patterns(historical.iter().map(|p| p.to_string()).collect())
+            .unwrap();
+        let before = fs::read(writer.path()).unwrap();
+        let mut loaded = ConfigStore::load(&project).unwrap();
+        assert_eq!(loaded.sensitive_patterns(), DEFAULT_SENSITIVE_PATTERNS);
+        // Load is read-only for an existing healthy config; next successful save persists it.
+        assert_eq!(fs::read(loaded.path()).unwrap(), before);
+        assert_eq!(
+            ConfigStore::load_existing(&project)
+                .unwrap()
+                .sensitive_patterns(),
+            DEFAULT_SENSITIVE_PATTERNS
+        );
+        loaded.set_privacy_paused(true).unwrap();
+        assert_eq!(
+            ConfigStore::load(&project).unwrap().sensitive_patterns(),
+            DEFAULT_SENSITIVE_PATTERNS
+        );
+    }
     let mut loaded = ConfigStore::load(&project).unwrap();
-    assert_eq!(loaded.sensitive_patterns(), DEFAULT_SENSITIVE_PATTERNS);
-    // Load is read-only for an existing healthy config; next successful save persists it.
-    assert_eq!(fs::read(loaded.path()).unwrap(), before);
-    assert_eq!(
-        ConfigStore::load_existing(&project)
-            .unwrap()
-            .sensitive_patterns(),
-        DEFAULT_SENSITIVE_PATTERNS
-    );
-    loaded.set_privacy_paused(true).unwrap();
-    assert_eq!(
-        ConfigStore::load(&project).unwrap().sensitive_patterns(),
-        DEFAULT_SENSITIVE_PATTERNS
-    );
     for patterns in [
         vec![],
         vec!["CaseSensitive=\\S+".to_owned()],
         LEGACY_SENSITIVE_PATTERNS[1..]
+            .iter()
+            .map(|p| p.to_string())
+            .collect(),
+        PREVIOUS_SENSITIVE_PATTERNS[1..]
             .iter()
             .map(|p| p.to_string())
             .collect(),

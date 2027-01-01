@@ -87,12 +87,18 @@ describe("main capture notice strip", () => {
     await open();
     expect(target.querySelector(".capture-notice")).toBeNull();
 
-    emit("capture-notice", { reason: "sensitiveContent" });
+    emit("capture-notice", { reason: "sensitiveContent", sensitiveKind: "jwt" });
+    await settle();
+    expect(target.querySelector(".capture-notice-message")?.textContent).toBe(
+      "This copy looks like a JWT and was not saved.",
+    );
+    expect(target.querySelector(".app-shell")?.classList.contains("has-capture-notice")).toBe(true);
+
+    emit("capture-notice", { reason: "sensitiveContent", sensitiveKind: "unknown" });
     await settle();
     expect(target.querySelector(".capture-notice-message")?.textContent).toBe(
       "This copy matched a sensitive-content rule and was not saved.",
     );
-    expect(target.querySelector(".app-shell")?.classList.contains("has-capture-notice")).toBe(true);
 
     target.querySelector<HTMLButtonElement>(".capture-notice-action")!.click();
     await settle();

@@ -646,7 +646,8 @@ mod tests {
     fn cli_paste_refuses_text_matching_a_sensitive_pattern() {
         let database = Database::open_in_memory().unwrap();
         let mut privacy = crate::privacy::PrivacyManager::new();
-        privacy.sensitive_patterns = vec![regex_lite::Regex::new("secret").unwrap()];
+        privacy.sensitive_patterns =
+            vec![crate::privacy::SensitivePattern::compile("secret").unwrap()];
         let capture = CaptureState::new(&privacy, Vec::new(), 1024 * 1024, 500_000);
         let args = args(CliCommand::Paste);
 

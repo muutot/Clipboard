@@ -136,6 +136,13 @@ const en: LocaleDefinition = {
     paused: "Capture is paused, so new clipboard content is not saved.",
     ignoredApp: "This app is on the ignored list, so this copy was not saved.",
     sensitiveContent: "This copy matched a sensitive-content rule and was not saved.",
+    sensitiveCardNumber: "This copy looks like a card number and was not saved.",
+    sensitiveApiKey: "This copy looks like an API key or access token and was not saved.",
+    sensitiveJwt: "This copy looks like a JWT and was not saved.",
+    sensitivePrivateKey: "This copy looks like a private key and was not saved.",
+    sensitiveCredential: "This copy looks like a password or credential and was not saved.",
+    sensitiveSsn: "This copy looks like a social security number and was not saved.",
+    sensitiveCustomPattern: "This copy matched a custom sensitive-content rule and was not saved.",
     clipboardUnstable:
       "The clipboard changed too quickly or could not be read; this copy was skipped.",
     unsupportedContent: "This clipboard content is empty or unsupported and was not saved.",
@@ -844,7 +851,7 @@ const en: LocaleDefinition = {
     sensitiveSectionDescription:
       "Local-only mode and sensitive-pattern filtering for captured clipboard text.",
     sensitiveContentDescription:
-      "Clipboard text matching any of these regular expressions is not recorded. One pattern per line; leave empty to disable.",
+      "Luhn-valid card numbers, common API key prefixes and JWTs are always filtered. Text matching any regular expression below (one per line) is also not recorded; edit or clear the list to customize these extra rules.",
     sensitivePatternsLabel: "Sensitive content patterns",
     sensitivePatternsPlaceholder: "e.g. password\\s*[=:]\\s*\\S+",
     sensitivePatternsSaved: "Sensitive content rules saved",

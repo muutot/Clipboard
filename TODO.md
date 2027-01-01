@@ -306,7 +306,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 - [ ] 22. 备份范围补全（OCR 文本 + 标签色板 + 自动标签规则 + 保存搜索，不含凭据/敏感规则/CSS；恢复后补排 OCR）。
 - [ ] 23. 定时本地加密导出真正执行（轮转、上次/下次显示、默认关闭）。
 - [ ] 24. S3 同步隐私与状态（明文上传显式确认、失败/完成事件推送面板、跳过资源可见）。
-- [ ] 25. 敏感扫描精准化（Luhn 卡号、常见 key 前缀、JWT，命中给原因；不做高熵检测）。
+- [x] 25. 敏感扫描精准化（Luhn 卡号、常见 key 前缀、JWT，命中给原因；不做高熵检测）。证据：`src-tauri/src/privacy/mod.rs` 内置结构化扫描器（`SensitiveContentKind` 含 `cardNumber`/`apiKey`/`jwt`/`privateKey`/`credential`/`ssn`/`customPattern`）按边界检测 OpenAI/Anthropic `sk-`、Stripe、GitHub、GitLab、AWS、Google、Slack 常见密钥前缀与 JWT，并以 13–19 位、首位 3–6、单个空格/连字符分隔、Luhn 校验识别卡号，不做高熵检测；可编辑默认正则缩为 6 条（SSN、password/secret/api-key/token 赋值、扩展 PEM 私钥头含 PGP BLOCK），旧版两组完整默认列表在加载时迁移，自定义/部分/重排列表保持不动。`state.rs` 的 `CaptureSkipReason`/`ManualTextRejection` 携带命中类型，`commands/capture/notice.rs` 的 `capture-notice` 负载增加可选 `sensitiveKind`（按负载去重），主窗口提示条按类型显示本地化原因且不含原文；CLI/Local API 拒绝信息附带类型。测试：`privacy::tests`（含 Luhn 正反例、密钥前缀/JWT 边界与各规则命中原因）、`state::tests`、`commands::capture::notice::tests`、`config::tests` 历史默认迁移与自定义列表保留通过；前端 `capture-notice.test.ts`、`CaptureNotice.test.ts`、`main-capture-notice.test.ts`、`locales.test.ts` 与 `npm run check` 通过；仅 Windows 本地单元/组件测试，未做原生窗口视觉验收。
 - [ ] 26. 浮窗位置/尺寸跨关闭/重启持久化 + 最近显示器夹取。
 - [x] 27. 编辑纯文本保存时保留 HTML/RTF。证据：`TextItemUpdate` 新增可选 `html_content`/`rtf_content`（`None` 经 `COALESCE` 保留原值，`Some` 在同一 UPDATE 替换并受 `MAX_IMPORT_TEXT_BYTES` 校验）；`editor.rs::edited_rich_content` 在正文未变时保留原始富文本，正文变化时仅对已有格式重建简单 HTML（转义 `&<>`、换行 `<br>`）与 RTF（`\rtf1\ansi\uc1`、转义 `\{}`、`\par`/`\tab`、UTF-16 `\uN?`）。`commands::clipboard::operations::editor::tests`（5 项）、`storage::repository::tests::lifecycle` 保留/替换/超限回滚用例及存储、剪贴板操作、outbox、orphan 相关 183 项测试通过。
 - [ ] 28. 图片卡片「复制图中文字」动作与识别中/失败提示。

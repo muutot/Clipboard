@@ -26,9 +26,9 @@
 
 默认不记录已知密码管理器来源。忽略列表的初始值来自同一份常量（`privacy::PASSWORD_MANAGER_APPS`），当前包含：1Password、Bitwarden、Dashlane、iCloud Keychain、KeePass、KeePassXC、LastPass、NordPass、Windows Credential Manager；用户可在设置的"忽略的应用"中增删，删除后不再有独立的运行时二次拦截层。来源应用识别尚不可用的平台不能假装已经完成敏感来源拦截，应允许用户暂停记录，并在平台能力接入后再执行忽略列表。
 
-默认本地文本过滤覆盖社会安全号码形状、16 位银行卡号码形状、password/secret/api-key/token 赋值及 JSON 键（凭据键不区分大小写），以及 RSA、EC、DSA、OpenSSH、PKCS8 和加密私钥头。空字符串或仅空白的凭据值不作为凭据匹配。这些规则仅决定是否留存，不上传或分析内容，也不能识别所有秘密或保证零误报；用户可编辑或清空模式列表。
+默认文本过滤由内置精准识别与可编辑正则列表组成。内置识别始终生效且不显示原文：通过 Luhn 校验的 13–19 位银行卡号（首位 3–6，数字之间允许单个空格或连字符）、常见密钥前缀（OpenAI/Anthropic `sk-`、Stripe `sk_live_`/`rk_live_`/`sk_test_`/`rk_test_`、GitHub `gh[pousr]_`/`github_pat_`、GitLab `glpat-`、AWS `AKIA`/`ASIA`、Google `AIza`、Slack `xox[abprs]-`）以及 JWT。不做高熵字符串猜测。默认正则有 6 条（可编辑或清空，仅影响这部分补充规则）：社会安全号形状、password/secret/api-key/token 赋值及 JSON 键（凭据键不区分大小写），以及 PEM 私钥头（含 RSA、EC、DSA、OpenSSH、ENCRYPTED、PGP PRIVATE KEY BLOCK 等大写类型）。空字符串或仅空白的凭据值不作为凭据匹配；仅 Luhn 校验通过的卡号才拦截，普通 16 位订单号或时间戳不再误判。命中时主窗口提示条会说明规则类型（银行卡号、API 密钥、JWT、私钥、凭据、社会安全号或自定义规则），不包含原文。这些规则仅决定是否留存，不上传或分析内容，也不能识别所有秘密或保证零误报；用户可编辑或清空正则列表。
 
-配置加载仅在模式列表与历史完整默认列表逐项一致时升级为新默认；空列表、部分列表、重排列表和自定义列表保持不变。健康旧配置加载时不写盘，升级后的列表立即用于运行时过滤，并在下一次成功保存配置时持久化。CLI paste 和 Local API POST /paste 使用相同的暂停、大小与敏感内容策略，在写入记录和同步队列前拒绝。
+配置加载仅在正则列表与历史完整默认列表（旧版 7 条或更早 7 条）逐项一致时升级为当前 6 条默认；空列表、部分列表、重排列表和自定义列表保持不变。健康旧配置加载时不写盘，升级后的列表立即用于运行时过滤，并在下一次成功保存配置时持久化。CLI paste 和 Local API POST /paste 使用相同的暂停、大小与敏感内容策略，在写入记录和同步队列前拒绝，拒绝信息包含命中的规则类型。
 
 敏感内容处理遵循以下顺序：
 

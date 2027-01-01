@@ -1,3 +1,5 @@
+use serde::Serialize;
+
 use crate::config::ConfigStore;
 
 /// Canonical list of password-manager / credential-vault application names.
@@ -26,9 +28,50 @@ pub fn default_password_manager_apps() -> Vec<String> {
         .collect()
 }
 
-/// Default sensitive-content regex patterns. Matching content is skipped by
-/// the capture pipeline unless the user overrides the list in settings.
+/// Why a captured text was classified as sensitive. Emitted as the optional
+/// `sensitiveKind` field of a `capture-notice` so the user sees which rule
+/// matched without revealing any captured text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SensitiveContentKind {
+    CardNumber,
+    ApiKey,
+    Jwt,
+    PrivateKey,
+    Credential,
+    Ssn,
+    CustomPattern,
+}
+
+const SSN_SENSITIVE_PATTERN: &str = r"\b\d{3}-\d{2}-\d{4}\b";
+const PASSWORD_SENSITIVE_PATTERN: &str =
+    r#"(?i)\bpassword["']?\s*[=:]\s*(?:["'][^"'\s][^"']*["']|[^"'\s,}\]]+)"#;
+const SECRET_SENSITIVE_PATTERN: &str =
+    r#"(?i)\bsecret["']?\s*[=:]\s*(?:["'][^"'\s][^"']*["']|[^"'\s,}\]]+)"#;
+const API_KEY_SENSITIVE_PATTERN: &str =
+    r#"(?i)\bapi[_-]?key["']?\s*[=:]\s*(?:["'][^"'\s][^"']*["']|[^"'\s,}\]]+)"#;
+const TOKEN_SENSITIVE_PATTERN: &str =
+    r#"(?i)\btoken["']?\s*[=:]\s*(?:["'][^"'\s][^"']*["']|[^"'\s,}\]]+)"#;
+// Uppercase PEM headers, including PGP `PRIVATE KEY BLOCK` and arbitrary key
+// type words (RSA, EC, DSA, OPENSSH, ENCRYPTED, ...).
+const PRIVATE_KEY_SENSITIVE_PATTERN: &str =
+    r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----";
+
+/// Default editable sensitive-content regex patterns. Luhn-validated card
+/// numbers, common API key prefixes and JWTs are detected by the built-in
+/// structured scanner instead of regexes, so they stay precise and always run.
 pub const DEFAULT_SENSITIVE_PATTERNS: &[&str] = &[
+    SSN_SENSITIVE_PATTERN,
+    PASSWORD_SENSITIVE_PATTERN,
+    SECRET_SENSITIVE_PATTERN,
+    API_KEY_SENSITIVE_PATTERN,
+    TOKEN_SENSITIVE_PATTERN,
+    PRIVATE_KEY_SENSITIVE_PATTERN,
+];
+
+// Only exact untouched historical default lists are eligible for replacement.
+// Partial, reordered, empty and custom lists remain user-owned.
+pub(crate) const PREVIOUS_SENSITIVE_PATTERNS: &[&str] = &[
     r"\b\d{3}-\d{2}-\d{4}\b",
     r"\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b",
     r#"(?i)\bpassword["']?\s*[=:]\s*(?:["'][^"'\s][^"']*["']|[^"'\s,}\]]+)"#,
@@ -38,8 +81,6 @@ pub const DEFAULT_SENSITIVE_PATTERNS: &[&str] = &[
     r"-----BEGIN\s+(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED)\s+)?PRIVATE\s+KEY-----",
 ];
 
-// Only this exact untouched historical list is eligible for replacement.
-// Partial, reordered, empty and custom lists remain user-owned.
 pub(crate) const LEGACY_SENSITIVE_PATTERNS: &[&str] = &[
     r"\b\d{3}-\d{2}-\d{4}\b",
     r"\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b",
@@ -50,9 +91,54 @@ pub(crate) const LEGACY_SENSITIVE_PATTERNS: &[&str] = &[
     r"-----BEGIN\s+(RSA|EC|DSA|OPENSSH)\s+PRIVATE\s+KEY-----",
 ];
 
+fn builtin_pattern_kind(pattern: &str) -> SensitiveContentKind {
+    if pattern == SSN_SENSITIVE_PATTERN {
+        SensitiveContentKind::Ssn
+    } else if pattern == PRIVATE_KEY_SENSITIVE_PATTERN {
+        SensitiveContentKind::PrivateKey
+    } else if [
+        PASSWORD_SENSITIVE_PATTERN,
+        SECRET_SENSITIVE_PATTERN,
+        API_KEY_SENSITIVE_PATTERN,
+        TOKEN_SENSITIVE_PATTERN,
+    ]
+    .contains(&pattern)
+    {
+        SensitiveContentKind::Credential
+    } else {
+        SensitiveContentKind::CustomPattern
+    }
+}
+
+/// A compiled editable sensitive-content regex tagged with the reason reported
+/// when it matches. Patterns equal to a current default rule keep their
+/// specific reason; every other regex reports `customPattern`.
+#[derive(Debug, Clone)]
+pub struct SensitivePattern {
+    regex: regex_lite::Regex,
+    kind: SensitiveContentKind,
+}
+
+impl SensitivePattern {
+    pub fn compile(pattern: &str) -> Result<Self, regex_lite::Error> {
+        Ok(Self {
+            regex: regex_lite::Regex::new(pattern)?,
+            kind: builtin_pattern_kind(pattern),
+        })
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+
+    pub(crate) fn kind(&self) -> SensitiveContentKind {
+        self.kind
+    }
+}
+
 pub struct PrivacyManager {
     pub paused: bool,
-    pub sensitive_patterns: Vec<regex_lite::Regex>,
+    pub sensitive_patterns: Vec<SensitivePattern>,
 }
 
 impl Default for PrivacyManager {
@@ -65,7 +151,7 @@ impl PrivacyManager {
     pub fn new() -> Self {
         let sensitive_patterns = DEFAULT_SENSITIVE_PATTERNS
             .iter()
-            .filter_map(|p| regex_lite::Regex::new(p).ok())
+            .filter_map(|pattern| SensitivePattern::compile(pattern).ok())
             .collect();
         Self {
             paused: false,
@@ -82,7 +168,13 @@ impl PrivacyManager {
     }
 
     pub fn is_sensitive_content(&self, text: &str) -> bool {
-        self.sensitive_patterns.iter().any(|re| re.is_match(text))
+        self.detect_sensitive_content(text).is_some()
+    }
+
+    /// Returns which rule matched so callers can show a reason without the
+    /// matched text. Structured built-ins run before configured regexes.
+    pub fn detect_sensitive_content(&self, text: &str) -> Option<SensitiveContentKind> {
+        detect_sensitive_content(text, &self.sensitive_patterns)
     }
 
     pub fn sync_with_config(&mut self, config: &ConfigStore) {
@@ -94,10 +186,10 @@ impl PrivacyManager {
 /// Compiles the configured sensitive-content patterns, skipping (and loudly
 /// reporting) entries that fail to parse so a silently ignored rule cannot
 /// leave the user believing a pattern is protecting them.
-fn compile_sensitive_patterns(patterns: &[String]) -> Vec<regex_lite::Regex> {
+pub(crate) fn compile_sensitive_patterns(patterns: &[String]) -> Vec<SensitivePattern> {
     let mut compiled = Vec::with_capacity(patterns.len());
     for pattern in patterns {
-        match regex_lite::Regex::new(pattern) {
+        match SensitivePattern::compile(pattern) {
             Ok(regex) => compiled.push(regex),
             Err(error) => {
                 crate::log_warn!(
@@ -109,9 +201,300 @@ fn compile_sensitive_patterns(patterns: &[String]) -> Vec<regex_lite::Regex> {
     compiled
 }
 
+/// Detection order: built-in structured secrets, JWTs and Luhn card numbers,
+/// then the editable regex list in order. Built-in checks always run, even
+/// when the regex list is empty.
+pub(crate) fn detect_sensitive_content(
+    text: &str,
+    patterns: &[SensitivePattern],
+) -> Option<SensitiveContentKind> {
+    if let Some(kind) = detect_structured_sensitive_content(text) {
+        return Some(kind);
+    }
+    patterns
+        .iter()
+        .find(|pattern| pattern.is_match(text))
+        .map(SensitivePattern::kind)
+}
+
+fn detect_structured_sensitive_content(text: &str) -> Option<SensitiveContentKind> {
+    let bytes = text.as_bytes();
+    // The shortest structured match is a 13-digit card number.
+    if bytes.len() < 13 {
+        return None;
+    }
+    let mut has_digit = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() {
+            has_digit = true;
+            index += 1;
+            continue;
+        }
+        if has_boundary_before(bytes, index) {
+            match byte {
+                b's' if match_openai_key(bytes, index) || match_stripe_key(bytes, index) => {
+                    return Some(SensitiveContentKind::ApiKey);
+                }
+                b'r' if match_stripe_key(bytes, index) => {
+                    return Some(SensitiveContentKind::ApiKey);
+                }
+                b'g' if match_github_token(bytes, index)
+                    || match_github_pat(bytes, index)
+                    || match_gitlab_token(bytes, index) =>
+                {
+                    return Some(SensitiveContentKind::ApiKey);
+                }
+                b'A' if match_aws_access_key(bytes, index)
+                    || match_google_api_key(bytes, index) =>
+                {
+                    return Some(SensitiveContentKind::ApiKey);
+                }
+                b'x' if match_slack_token(bytes, index) => {
+                    return Some(SensitiveContentKind::ApiKey);
+                }
+                b'e' if match_jwt(bytes, index) => {
+                    return Some(SensitiveContentKind::Jwt);
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    (has_digit && contains_card_number(bytes)).then_some(SensitiveContentKind::CardNumber)
+}
+
+// MARK: - Structured secret scanners
+
+#[inline]
+fn is_alnum(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+}
+
+#[inline]
+fn is_upper_alnum(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+#[inline]
+fn is_word_dash(byte: u8) -> bool {
+    is_alnum(byte) || byte == b'_' || byte == b'-'
+}
+
+#[inline]
+fn is_word_underscore(byte: u8) -> bool {
+    is_alnum(byte) || byte == b'_'
+}
+
+#[inline]
+fn is_alnum_dash(byte: u8) -> bool {
+    is_alnum(byte) || byte == b'-'
+}
+
+/// Prefixes must follow the start of the text or a character outside
+/// `[A-Za-z0-9_-]`, so identifiers such as `prefix_sk-...` do not match.
+#[inline]
+fn has_boundary_before(bytes: &[u8], index: usize) -> bool {
+    index == 0 || !is_word_dash(bytes[index - 1])
+}
+
+/// `sk-[A-Za-z0-9_-]{20,}` (OpenAI, Anthropic and compatible providers).
+fn match_openai_key(bytes: &[u8], start: usize) -> bool {
+    if start + 23 > bytes.len() || bytes[start + 1] != b'k' || bytes[start + 2] != b'-' {
+        return false;
+    }
+    (3..23).all(|offset| is_word_dash(bytes[start + offset]))
+}
+
+/// `[rs]k_(?:live|test)_[A-Za-z0-9]{16,}` (Stripe secret/restricted keys).
+fn match_stripe_key(bytes: &[u8], start: usize) -> bool {
+    if start + 24 > bytes.len()
+        || bytes[start + 1] != b'k'
+        || bytes[start + 2] != b'_'
+        || bytes[start + 7] != b'_'
+    {
+        return false;
+    }
+    let mode = &bytes[start + 3..start + 7];
+    if mode != b"live" && mode != b"test" {
+        return false;
+    }
+    (8..24).all(|offset| is_alnum(bytes[start + offset]))
+}
+
+/// `gh[pousr]_[A-Za-z0-9]{36,}` (GitHub classic tokens).
+fn match_github_token(bytes: &[u8], start: usize) -> bool {
+    if start + 40 > bytes.len()
+        || bytes[start + 1] != b'h'
+        || bytes[start + 3] != b'_'
+        || !matches!(bytes[start + 2], b'p' | b'o' | b'u' | b's' | b'r')
+    {
+        return false;
+    }
+    (4..40).all(|offset| is_alnum(bytes[start + offset]))
+}
+
+/// `github_pat_[A-Za-z0-9_]{22,}` (GitHub fine-grained PATs).
+fn match_github_pat(bytes: &[u8], start: usize) -> bool {
+    if start + 33 > bytes.len() || &bytes[start..start + 11] != b"github_pat_" {
+        return false;
+    }
+    (11..33).all(|offset| is_word_underscore(bytes[start + offset]))
+}
+
+/// `glpat-[A-Za-z0-9_-]{20,}` (GitLab personal access tokens).
+fn match_gitlab_token(bytes: &[u8], start: usize) -> bool {
+    if start + 26 > bytes.len() || &bytes[start..start + 6] != b"glpat-" {
+        return false;
+    }
+    (6..26).all(|offset| is_word_dash(bytes[start + offset]))
+}
+
+/// `(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])` (AWS access key IDs).
+fn match_aws_access_key(bytes: &[u8], start: usize) -> bool {
+    if start + 20 > bytes.len()
+        || bytes[start + 2] != b'I'
+        || bytes[start + 3] != b'A'
+        || !matches!(bytes[start + 1], b'K' | b'S')
+    {
+        return false;
+    }
+    if !(4..20).all(|offset| is_upper_alnum(bytes[start + offset])) {
+        return false;
+    }
+    !bytes.get(start + 20).is_some_and(|byte| is_alnum(*byte))
+}
+
+/// `AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])` (Google API keys).
+fn match_google_api_key(bytes: &[u8], start: usize) -> bool {
+    if start + 39 > bytes.len()
+        || bytes[start + 1] != b'I'
+        || bytes[start + 2] != b'z'
+        || bytes[start + 3] != b'a'
+    {
+        return false;
+    }
+    if !(4..39).all(|offset| is_word_dash(bytes[start + offset])) {
+        return false;
+    }
+    !bytes
+        .get(start + 39)
+        .is_some_and(|byte| is_word_dash(*byte))
+}
+
+/// `xox[abprs]-[A-Za-z0-9-]{10,}` (Slack tokens).
+fn match_slack_token(bytes: &[u8], start: usize) -> bool {
+    if start + 15 > bytes.len()
+        || bytes[start + 1] != b'o'
+        || bytes[start + 2] != b'x'
+        || bytes[start + 4] != b'-'
+        || !matches!(bytes[start + 3], b'a' | b'b' | b'p' | b'r' | b's')
+    {
+        return false;
+    }
+    (5..15).all(|offset| is_alnum_dash(bytes[start + offset]))
+}
+
+/// `eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*` (JWT).
+fn match_jwt(bytes: &[u8], start: usize) -> bool {
+    if start + 18 > bytes.len() || &bytes[start..start + 3] != b"eyJ" {
+        return false;
+    }
+    let header_start = start + 3;
+    let mut position = header_start;
+    while position < bytes.len() && is_word_dash(bytes[position]) {
+        position += 1;
+    }
+    if position - header_start < 5
+        || position + 4 > bytes.len()
+        || &bytes[position..position + 4] != b".eyJ"
+    {
+        return false;
+    }
+    position += 4;
+    let payload_start = position;
+    while position < bytes.len() && is_word_dash(bytes[position]) {
+        position += 1;
+    }
+    position - payload_start >= 5 && position < bytes.len() && bytes[position] == b'.'
+}
+
+/// Card numbers: 13-19 digits (single spaces/hyphens allowed between digits)
+/// starting with a 3-6 issuer range and passing the Luhn checksum.
+fn contains_card_number(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_digit() || (index > 0 && bytes[index - 1].is_ascii_digit()) {
+            index += 1;
+            continue;
+        }
+        let mut digits = [0u8; 19];
+        let mut ends = [0usize; 19];
+        digits[0] = bytes[index] - b'0';
+        ends[0] = index + 1;
+        let mut count = 1usize;
+        let mut position = index + 1;
+        while count < 19 && position < bytes.len() {
+            let next = bytes[position];
+            if next.is_ascii_digit() {
+                digits[count] = next - b'0';
+                position += 1;
+                ends[count] = position;
+                count += 1;
+            } else if (next == b' ' || next == b'-')
+                && bytes
+                    .get(position + 1)
+                    .is_some_and(|byte| byte.is_ascii_digit())
+            {
+                digits[count] = bytes[position + 1] - b'0';
+                position += 2;
+                ends[count] = position;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        if count >= 13 {
+            let mut len = count;
+            while len >= 13 {
+                let end = ends[len - 1];
+                if end == bytes.len() || !bytes[end].is_ascii_digit() {
+                    if (3..=6).contains(&digits[0]) && luhn_valid(&digits[..len]) {
+                        return true;
+                    }
+                    break;
+                }
+                len -= 1;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for digit in digits.iter().rev() {
+        let mut value = u32::from(*digit);
+        if double {
+            value *= 2;
+            if value > 9 {
+                value -= 9;
+            }
+        }
+        sum += value;
+        double = !double;
+    }
+    sum % 10 == 0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PrivacyManager, compile_sensitive_patterns};
+    use super::{
+        PrivacyManager, SensitiveContentKind, compile_sensitive_patterns, detect_sensitive_content,
+    };
 
     #[test]
     fn skips_invalid_patterns_without_dropping_valid_ones() {
@@ -127,11 +510,159 @@ mod tests {
     }
 
     #[test]
-    fn detects_credit_card_patterns() {
+    fn detects_luhn_valid_credit_card_numbers() {
         let manager = PrivacyManager::new();
-        assert!(manager.is_sensitive_content("card: 1234-5678-9012-3456"));
-        assert!(manager.is_sensitive_content("4111 1111 1111 1111"));
+        for text in [
+            "card: 4111 1111 1111 1111",
+            "卡号：6222-0212-3456-7894，有效期 12/28",
+            "5500005555555559",
+            "378282246310005",
+            "订单附言 1234 4111 1111 1111 1111",
+        ] {
+            assert_eq!(
+                manager.detect_sensitive_content(text),
+                Some(SensitiveContentKind::CardNumber),
+                "missed {text:?}"
+            );
+        }
         assert!(!manager.is_sensitive_content("hello world"));
+    }
+
+    #[test]
+    fn ignores_numbers_that_fail_luhn_or_look_like_non_card_numbers() {
+        let manager = PrivacyManager::new();
+        for text in [
+            // Luhn checksum fails.
+            "card: 4111 1111 1111 1112",
+            "legacy fixture 1234-5678-9012-3456",
+            // Millisecond timestamps and order numbers are outside card ranges.
+            "1793000000123",
+            "订单号 2026103012345678",
+            // Too short, too long, or a plain phone number.
+            "4111 1111 1111",
+            "41111111111111111111111",
+            "电话 138 0013 8000",
+            "4111--1111-1111-1111",
+            "04111-1111-1111-1111",
+        ] {
+            assert_eq!(
+                manager.detect_sensitive_content(text),
+                None,
+                "false positive {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_common_api_key_prefixes_and_jwt_with_reasons() {
+        let manager = PrivacyManager::new();
+        let openai = format!("sk-{}", "a1".repeat(10));
+        let stripe_restricted = format!("rk_test_{}", "Ab1".repeat(6));
+        let github = format!("ghp_{}", "1234567890".repeat(4));
+        let github_pat = format!("github_pat_{}", "1".repeat(22));
+        let gitlab = format!("glpat-{}", "a".repeat(20));
+        let aws = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let google = format!("AIza{}", "a".repeat(35));
+        let slack = format!("xoxb-{}", "1".repeat(10));
+        let jwt = format!("eyJ{}.eyJ{}.{}", "a".repeat(5), "b".repeat(5), "signature");
+        for text in [
+            format!("OPENAI_API_KEY={openai}"),
+            format!("token: {openai}"),
+            format!("sk_live_{}", "Ab".repeat(8)),
+            stripe_restricted,
+            format!("gho_{}", "1234567890".repeat(4)),
+            github,
+            github_pat,
+            gitlab,
+            format!("aws_access_key_id = {aws}"),
+            google,
+            slack,
+            format!("xoxs-{}", "9".repeat(10)),
+        ] {
+            assert_eq!(
+                manager.detect_sensitive_content(&text),
+                Some(SensitiveContentKind::ApiKey),
+                "missed {text:?}"
+            );
+        }
+        assert_eq!(
+            manager.detect_sensitive_content(&format!("Authorization: Bearer {jwt}")),
+            Some(SensitiveContentKind::Jwt)
+        );
+    }
+
+    #[test]
+    fn ignores_ordinary_text_and_partial_key_like_fragments() {
+        let manager = PrivacyManager::new();
+        for text in [
+            "ask-me-anything-about-this-project".to_owned(),
+            "risk-assessment-template-2026-final".to_owned(),
+            "-----BEGIN PUBLIC KEY-----".to_owned(),
+            "AKIA 是一个前缀".to_owned(),
+            "eyJ 开头的文字".to_owned(),
+            "普通的一段话，没有任何密钥。".to_owned(),
+            format!("prefix_sk-{}", "a".repeat(24)),
+            format!("prefix-sk-{}", "a".repeat(24)),
+            format!("sk-{}", "a".repeat(19)),
+            format!("sk_live_{}", "a".repeat(15)),
+            format!("ghx_{}", "a".repeat(36)),
+            format!("AKIA{}", "A".repeat(17)),
+            format!("AIza{}x", "a".repeat(35)),
+            format!("xoxz-{}", "1".repeat(10)),
+            format!("eyJ{}.eyJ{}.sig", "a".repeat(2), "b".repeat(5)),
+        ] {
+            assert_eq!(
+                manager.detect_sensitive_content(&text),
+                None,
+                "false positive {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn built_in_structured_detection_runs_even_with_an_empty_pattern_list() {
+        let mut manager = PrivacyManager::new();
+        manager.sensitive_patterns.clear();
+        assert_eq!(
+            manager.detect_sensitive_content("4111 1111 1111 1111"),
+            Some(SensitiveContentKind::CardNumber)
+        );
+        assert_eq!(
+            manager.detect_sensitive_content(&format!("sk-{}", "a".repeat(20))),
+            Some(SensitiveContentKind::ApiKey)
+        );
+        assert_eq!(
+            manager.detect_sensitive_content(&format!(
+                "eyJ{}.eyJ{}.sig",
+                "a".repeat(5),
+                "b".repeat(5)
+            )),
+            Some(SensitiveContentKind::Jwt)
+        );
+        // Editable regex rules are off, so their categories do not match.
+        assert_eq!(manager.detect_sensitive_content("password=value"), None);
+    }
+
+    #[test]
+    fn default_pattern_matches_report_their_rule_category() {
+        let manager = PrivacyManager::new();
+        assert_eq!(
+            manager.detect_sensitive_content("123-45-6789"),
+            Some(SensitiveContentKind::Ssn)
+        );
+        assert_eq!(
+            manager.detect_sensitive_content("password=value"),
+            Some(SensitiveContentKind::Credential)
+        );
+        assert_eq!(
+            manager.detect_sensitive_content("-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+            Some(SensitiveContentKind::PrivateKey)
+        );
+        let custom = compile_sensitive_patterns(&["internal-id-\\d+".to_owned()]);
+        assert_eq!(
+            detect_sensitive_content("internal-id-42", &custom),
+            Some(SensitiveContentKind::CustomPattern)
+        );
     }
 
     #[test]

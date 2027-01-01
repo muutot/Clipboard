@@ -129,7 +129,7 @@
     CAPTURE_NOTICE_EVENT,
     captureNoticeSettingsSection,
     parseCaptureNoticePayload,
-    type CaptureNoticeReason,
+    type CaptureNoticePayload,
   } from "#lib/services/capture-notice.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
@@ -294,7 +294,7 @@
   let currentTime = $state(Date.now());
   let runtimeLabel = $state(_t("app.browserPreview"));
   let statusMessage = $state(_t("app.activateHint"));
-  let captureNotice = $state<CaptureNoticeReason | null>(null);
+  let captureNotice = $state<CaptureNoticePayload | null>(null);
   let lastBackspaceAt = $state(0);
   let indexedItems = $derived(itemStore.indexed);
 
@@ -963,7 +963,7 @@
 
     const unlistenCaptureNotice = listen<unknown>(CAPTURE_NOTICE_EVENT, (event) => {
       const payload = parseCaptureNoticePayload(event.payload);
-      if (payload) captureNotice = payload.reason;
+      if (payload) captureNotice = payload;
     });
 
     const unlistenItemsChanged = listen<ClipboardItemsChangedPayload>(
@@ -1340,7 +1340,7 @@
 
   function openCaptureNoticeSettings() {
     if (!captureNotice) return;
-    void openSettingsWindow(captureNoticeSettingsSection(captureNotice));
+    void openSettingsWindow(captureNoticeSettingsSection(captureNotice.reason));
   }
 
   function setFilter(filter: ClipboardFilter) {
@@ -2541,7 +2541,8 @@
 
   {#if captureNotice}
     <CaptureNotice
-      reason={captureNotice}
+      reason={captureNotice.reason}
+      sensitiveKind={captureNotice.sensitiveKind}
       onsettings={openCaptureNoticeSettings}
       onclose={() => (captureNotice = null)}
     />

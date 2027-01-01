@@ -30,7 +30,7 @@ pub struct CaptureState {
 
 #[derive(Clone)]
 pub struct CapturePolicy {
-    pub sensitive_patterns: Arc<RwLock<Vec<regex_lite::Regex>>>,
+    pub sensitive_patterns: Arc<RwLock<Vec<crate::privacy::SensitivePattern>>>,
     pub auto_tag_rules: Arc<RwLock<Vec<crate::tags::CompiledAutoTagRule>>>,
 }
 
@@ -79,7 +79,7 @@ impl CaptureState {
     /// reads the patterns through the same `RwLock`, so the change applies to
     /// the next clipboard event without a worker restart. A poisoned lock is
     /// recovered via `into_inner` rather than silently dropping the update.
-    pub(crate) fn set_sensitive_patterns(&self, patterns: Vec<regex_lite::Regex>) {
+    pub(crate) fn set_sensitive_patterns(&self, patterns: Vec<crate::privacy::SensitivePattern>) {
         let mut guard = match self.policy.sensitive_patterns.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -193,8 +193,10 @@ impl CaptureState {
         }
         // No source app exists for a manual paste, so only the text rules
         // apply; an empty ignore list keeps the app branch inert.
-        if self.policy.skip_reason(&[], None, Some(text)).is_some() {
-            return Some(ManualTextRejection::SensitiveContent);
+        if let Some(CaptureSkipReason::SensitiveContent(kind)) =
+            self.policy.skip_reason(&[], None, Some(text))
+        {
+            return Some(ManualTextRejection::SensitiveContent(kind));
         }
         None
     }
@@ -242,7 +244,7 @@ impl CapturePolicy {
             return Some(CaptureSkipReason::IgnoredApp);
         }
 
-        let sensitive = text.is_some_and(|text| {
+        let sensitive = text.and_then(|text| {
             // Privacy filtering must fail closed: if the lock was poisoned by
             // a panicking writer, still evaluate the recovered pattern list
             // instead of letting sensitive content through.
@@ -250,9 +252,9 @@ impl CapturePolicy {
                 Ok(patterns) => patterns,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            patterns.iter().any(|pattern| pattern.is_match(text))
+            crate::privacy::detect_sensitive_content(text, &patterns)
         });
-        sensitive.then_some(CaptureSkipReason::SensitiveContent)
+        sensitive.map(CaptureSkipReason::SensitiveContent)
     }
 }
 
@@ -261,7 +263,7 @@ impl CapturePolicy {
 pub(crate) enum CaptureSkipReason {
     Paused,
     IgnoredApp,
-    SensitiveContent,
+    SensitiveContent(crate::privacy::SensitiveContentKind),
 }
 
 /// Why a manual text-ingestion path (CLI paste, local API `POST /paste`)
@@ -271,7 +273,7 @@ pub(crate) enum CaptureSkipReason {
 pub(crate) enum ManualTextRejection {
     CapturePaused,
     TextTooLarge,
-    SensitiveContent,
+    SensitiveContent(crate::privacy::SensitiveContentKind),
 }
 
 impl ManualTextRejection {
@@ -279,7 +281,29 @@ impl ManualTextRejection {
         match self {
             Self::CapturePaused => "clipboard capture is paused",
             Self::TextTooLarge => "text exceeds the configured maximum capture size",
-            Self::SensitiveContent => "clipboard text matches a sensitive-content pattern",
+            Self::SensitiveContent(kind) => match kind {
+                crate::privacy::SensitiveContentKind::CardNumber => {
+                    "clipboard text matches a sensitive-content rule (card number)"
+                }
+                crate::privacy::SensitiveContentKind::ApiKey => {
+                    "clipboard text matches a sensitive-content rule (API key)"
+                }
+                crate::privacy::SensitiveContentKind::Jwt => {
+                    "clipboard text matches a sensitive-content rule (JWT)"
+                }
+                crate::privacy::SensitiveContentKind::PrivateKey => {
+                    "clipboard text matches a sensitive-content rule (private key)"
+                }
+                crate::privacy::SensitiveContentKind::Credential => {
+                    "clipboard text matches a sensitive-content rule (credential)"
+                }
+                crate::privacy::SensitiveContentKind::Ssn => {
+                    "clipboard text matches a sensitive-content rule (SSN)"
+                }
+                crate::privacy::SensitiveContentKind::CustomPattern => {
+                    "clipboard text matches a sensitive-content pattern"
+                }
+            },
         }
     }
 
@@ -362,12 +386,15 @@ mod tests {
             0,
             100_000,
         );
-        state.set_sensitive_patterns(vec![regex_lite::Regex::new("secret-token").unwrap()]);
+        state.set_sensitive_patterns(vec![
+            crate::privacy::SensitivePattern::compile("secret-token").unwrap(),
+        ]);
         state
     }
 
     #[test]
     fn skip_reason_prefers_pause_then_ignored_app_then_sensitive_text() {
+        use crate::privacy::SensitiveContentKind;
         let state = state_with_ignored(vec!["KeePass"]);
         state.set_paused(true);
         assert_eq!(
@@ -383,7 +410,15 @@ mod tests {
 
         assert_eq!(
             state.skip_reason(Some("Notepad"), Some("my secret-token")),
-            Some(CaptureSkipReason::SensitiveContent)
+            Some(CaptureSkipReason::SensitiveContent(
+                SensitiveContentKind::CustomPattern
+            ))
+        );
+        assert_eq!(
+            state.skip_reason(Some("Notepad"), Some("card 4111 1111 1111 1111")),
+            Some(CaptureSkipReason::SensitiveContent(
+                SensitiveContentKind::CardNumber
+            ))
         );
         assert_eq!(
             state.skip_reason(Some("Notepad"), Some("ordinary note")),

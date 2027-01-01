@@ -222,7 +222,7 @@ fn gated_capture_state(paused: bool, text_limit: u64) -> CaptureState {
 fn gated_paste_endpoint_refuses_text_matching_a_sensitive_pattern() {
     let database = Database::open_in_memory().unwrap();
     let mut privacy = crate::privacy::PrivacyManager::new();
-    privacy.sensitive_patterns = vec![regex_lite::Regex::new("secret").unwrap()];
+    privacy.sensitive_patterns = vec![crate::privacy::SensitivePattern::compile("secret").unwrap()];
     let capture = CaptureState::new(&privacy, Vec::new(), 1024 * 1024, 500_000);
     let paste = request("POST", "/paste", br#"{"text":"the secret is out"}"#);
 

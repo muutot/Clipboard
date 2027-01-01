@@ -122,7 +122,9 @@ mod capture_tests {
         let state = capture_state();
         assert!(state.should_skip(Some("Notepad"), Some("secret=hunter2")));
 
-        state.set_sensitive_patterns(vec![regex_lite::Regex::new("internal-id-\\d+").unwrap()]);
+        state.set_sensitive_patterns(vec![
+            crate::privacy::SensitivePattern::compile("internal-id-\\d+").unwrap(),
+        ]);
 
         assert!(!state.should_skip(Some("Notepad"), Some("secret=hunter2")));
         assert!(state.should_skip(Some("Notepad"), Some("internal-id-42")));
@@ -391,7 +393,8 @@ mod capture_tests {
     #[test]
     fn invalid_sensitive_patterns_are_excluded_during_initialization() {
         let mut privacy = PrivacyManager::new();
-        privacy.sensitive_patterns = vec![regex_lite::Regex::new("secret").unwrap()];
+        privacy.sensitive_patterns =
+            vec![crate::privacy::SensitivePattern::compile("secret").unwrap()];
         let state = CaptureState::new(&privacy, Vec::new(), 100 * 1024 * 1024, 500_000);
 
         let pattern_count = state
@@ -414,10 +417,10 @@ mod capture_tests {
             "-----BEGIN PRIVATE KEY-----",
         ] {
             assert!(state.should_skip(Some("Browser"), Some(text)));
-            assert_eq!(
+            assert!(matches!(
                 state.reject_manual_text(text),
-                Some(crate::state::ManualTextRejection::SensitiveContent)
-            );
+                Some(crate::state::ManualTextRejection::SensitiveContent(_))
+            ));
         }
         assert!(!state.should_skip(Some("Browser"), Some(r#"{"password":""}"#)));
     }

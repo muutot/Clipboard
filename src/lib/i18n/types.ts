@@ -122,6 +122,13 @@ export interface LocaleDefinition {
     paused: string;
     ignoredApp: string;
     sensitiveContent: string;
+    sensitiveCardNumber: string;
+    sensitiveApiKey: string;
+    sensitiveJwt: string;
+    sensitivePrivateKey: string;
+    sensitiveCredential: string;
+    sensitiveSsn: string;
+    sensitiveCustomPattern: string;
     clipboardUnstable: string;
     unsupportedContent: string;
     storageUnavailable: string;

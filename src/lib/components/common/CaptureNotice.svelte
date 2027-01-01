@@ -5,15 +5,17 @@
     captureNoticeMessageKey,
     captureNoticeTone,
     type CaptureNoticeReason,
+    type SensitiveContentKind,
   } from "#lib/services/capture-notice.ts";
 
   interface Props {
     reason: CaptureNoticeReason;
+    sensitiveKind?: SensitiveContentKind;
     onsettings: () => void;
     onclose: () => void;
   }
 
-  let { reason, onsettings, onclose }: Props = $props();
+  let { reason, sensitiveKind, onsettings, onclose }: Props = $props();
 
   const _t = (path: string) => resolvePath($messages, path);
   const tone = $derived(captureNoticeTone(reason));
@@ -22,7 +24,7 @@
 <div class="capture-notice" class:error={tone === "error"}>
   <AppIcon name="info" size={14} mono />
   <span class="capture-notice-message" role="status" aria-live="polite">
-    {_t(captureNoticeMessageKey(reason))}
+    {_t(captureNoticeMessageKey(reason, sensitiveKind))}
   </span>
   <button type="button" class="capture-notice-action" onclick={onsettings}>
     <AppIcon name="settings" size={13} mono />

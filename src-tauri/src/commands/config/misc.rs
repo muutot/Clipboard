@@ -135,7 +135,7 @@ fn apply_privacy_settings(
     // the regexes fails to compile.
     if let Some(patterns) = sensitive_patterns.as_ref() {
         for pattern in patterns {
-            if let Err(error) = regex_lite::Regex::new(pattern.trim()) {
+            if let Err(error) = crate::privacy::SensitivePattern::compile(pattern.trim()) {
                 return Err(format!("invalid sensitive pattern {pattern:?}: {error}"));
             }
         }
@@ -167,10 +167,7 @@ fn apply_privacy_settings(
     // Mirror the persisted values into the runtime managers so the running
     // capture worker picks them up without a restart.
     if let Some(patterns) = persisted_patterns {
-        let compiled: Vec<regex_lite::Regex> = patterns
-            .iter()
-            .filter_map(|pattern| regex_lite::Regex::new(pattern).ok())
-            .collect();
+        let compiled = crate::privacy::compile_sensitive_patterns(&patterns);
 
         privacy.sensitive_patterns = compiled.clone();
         capture.set_sensitive_patterns(compiled);

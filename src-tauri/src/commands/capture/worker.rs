@@ -143,7 +143,7 @@ pub(crate) fn run_capture_loop(
                 let app_info = platform::platform().get_foreground_app();
                 let source_app = foreground_app_name(&app_info);
                 if let Some(reason) = capture_state.skip_reason(source_app.as_deref(), None) {
-                    capture_notices.emit(&app_handle, reason.into());
+                    capture_notices.emit(&app_handle, reason);
                     continue;
                 }
 
@@ -213,7 +213,7 @@ pub(crate) fn run_capture_loop(
 
                 if let Some(reason) = capture_state.skip_reason(source_app.as_deref(), privacy_text)
                 {
-                    capture_notices.emit(&app_handle, reason.into());
+                    capture_notices.emit(&app_handle, reason);
                     continue;
                 }
 
@@ -235,7 +235,7 @@ pub(crate) fn run_capture_loop(
                     if let Some(reason) =
                         capture_state.skip_reason(source_app_after.as_deref(), privacy_text)
                     {
-                        capture_notices.emit(&app_handle, reason.into());
+                        capture_notices.emit(&app_handle, reason);
                         continue;
                     }
                 }

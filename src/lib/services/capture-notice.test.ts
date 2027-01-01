@@ -7,10 +7,12 @@ import { isSettingsSection } from "#lib/settings-navigation.ts";
 import {
   CAPTURE_NOTICE_EVENT,
   CAPTURE_NOTICE_REASONS,
+  SENSITIVE_CONTENT_KINDS,
   captureNoticeMessageKey,
   captureNoticeSettingsSection,
   captureNoticeTone,
   isCaptureNoticeReason,
+  isSensitiveContentKind,
   parseCaptureNoticePayload,
 } from "./capture-notice.ts";
 
@@ -29,7 +31,24 @@ describe("capture-notice contract", () => {
     });
   });
 
-  it("maps every reason to a resolvable message and a valid settings section", () => {
+  it("accepts a known sensitive-rule category only on sensitive-content notices", () => {
+    for (const sensitiveKind of SENSITIVE_CONTENT_KINDS) {
+      expect(isSensitiveContentKind(sensitiveKind)).toBe(true);
+      expect(parseCaptureNoticePayload({ reason: "sensitiveContent", sensitiveKind })).toEqual({
+        reason: "sensitiveContent",
+        sensitiveKind,
+      });
+    }
+    expect(
+      parseCaptureNoticePayload({ reason: "sensitiveContent", sensitiveKind: "unknown" }),
+    ).toEqual({ reason: "sensitiveContent" });
+    expect(parseCaptureNoticePayload({ reason: "paused", sensitiveKind: "cardNumber" })).toEqual({
+      reason: "paused",
+    });
+    expect(isSensitiveContentKind("unknown")).toBe(false);
+  });
+
+  it("maps every reason and sensitive kind to a resolvable message", () => {
     for (const reason of CAPTURE_NOTICE_REASONS) {
       const key = captureNoticeMessageKey(reason);
       for (const locale of [en, zhCN, zhTW]) {
@@ -37,6 +56,13 @@ describe("capture-notice contract", () => {
       }
       expect(isSettingsSection(captureNoticeSettingsSection(reason))).toBe(true);
     }
+    for (const sensitiveKind of SENSITIVE_CONTENT_KINDS) {
+      const key = captureNoticeMessageKey("sensitiveContent", sensitiveKind);
+      for (const locale of [en, zhCN, zhTW]) {
+        expect(resolvePath(locale, key)).not.toBe(key);
+      }
+    }
+    expect(captureNoticeMessageKey("sensitiveContent")).toBe("captureNotice.sensitiveContent");
   });
 
   it("uses danger tone for storage and save failures", () => {

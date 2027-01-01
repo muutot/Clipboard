@@ -2,7 +2,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CaptureNotice from "./CaptureNotice.svelte";
 import { locale } from "#lib/i18n/index.ts";
-import type { CaptureNoticeReason } from "#lib/services/capture-notice.ts";
+import type { CaptureNoticeReason, SensitiveContentKind } from "#lib/services/capture-notice.ts";
 
 let target: HTMLDivElement;
 let app: ReturnType<typeof mount> | undefined;
@@ -19,10 +19,10 @@ afterEach(async () => {
   target.remove();
 });
 
-function render(reason: CaptureNoticeReason) {
+function render(reason: CaptureNoticeReason, sensitiveKind?: SensitiveContentKind) {
   const onsettings = vi.fn();
   const onclose = vi.fn();
-  app = mount(CaptureNotice, { target, props: { reason, onsettings, onclose } });
+  app = mount(CaptureNotice, { target, props: { reason, sensitiveKind, onsettings, onclose } });
   flushSync();
   return { onsettings, onclose };
 }
@@ -54,6 +54,14 @@ describe("CaptureNotice", () => {
     expect(notice.classList.contains("error")).toBe(true);
     expect(target.querySelector(".capture-notice-message")?.textContent).toBe(
       "Saving failed; this copy was not saved.",
+    );
+  });
+
+  it("names the matched sensitive-content rule category", () => {
+    render("sensitiveContent", "cardNumber");
+
+    expect(target.querySelector(".capture-notice-message")?.textContent).toBe(
+      "This copy looks like a card number and was not saved.",
     );
   });
 
