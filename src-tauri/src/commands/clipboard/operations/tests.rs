@@ -41,6 +41,62 @@ fn item(id: &str, title: &str) -> ClipboardItem {
     }
 }
 
+#[derive(Default)]
+struct TestClipboard {
+    sequence: std::cell::Cell<Option<u32>>,
+    text: std::cell::RefCell<Option<String>>,
+    cleared: std::cell::RefCell<Vec<u32>>,
+}
+
+impl TestClipboard {
+    fn with_text(sequence: u32, text: &str) -> Self {
+        Self {
+            sequence: std::cell::Cell::new(Some(sequence)),
+            text: std::cell::RefCell::new(Some(text.to_owned())),
+            cleared: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::platform::PlatformClipboard for TestClipboard {
+    fn read_clipboard_sequence(&self) -> Option<u32> {
+        self.sequence.get()
+    }
+    fn read_clipboard_contents(&self) -> crate::platform::clipboard_snapshot::ClipboardContents {
+        crate::platform::clipboard_snapshot::ClipboardContents {
+            text: self.text.borrow().clone(),
+            ..Default::default()
+        }
+    }
+    fn read_clipboard_text(&self) -> Option<String> {
+        self.text.borrow().clone()
+    }
+    fn read_clipboard_image(&self) -> Option<(crate::platform::ClipboardImageData, u32, u32)> {
+        None
+    }
+    fn read_clipboard_file_paths(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn clear_clipboard_if_sequence(&self, expected: u32) -> Result<bool, String> {
+        if self.sequence.get() != Some(expected) {
+            return Ok(false);
+        }
+        self.cleared.borrow_mut().push(expected);
+        self.sequence.set(expected.checked_add(1));
+        self.text.replace(None);
+        Ok(true)
+    }
+    fn get_foreground_app(&self) -> crate::platform::ForegroundApp {
+        crate::platform::ForegroundApp::empty()
+    }
+    fn write_clipboard_text_with_self_trigger(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn extract_app_icon(&self, _: &std::path::Path, _: &str, _: &str) -> Option<String> {
+        None
+    }
+}
+
 #[test]
 fn clearing_history_announces_only_rows_soft_deleted_by_its_commit() {
     let database = Database::open_in_memory().unwrap();
@@ -52,7 +108,8 @@ fn clearing_history_announces_only_rows_soft_deleted_by_its_commit() {
     let mut favorite = item("favorite", "favorite");
     favorite.is_favorite = true;
     database.save_item(&favorite).unwrap();
-    let count = super::clear_non_favorite_records(&database, |payload| {
+    let clipboard = TestClipboard::default();
+    let count = super::clear_non_favorite_records(&database, &clipboard, true, 1024, |payload| {
         assert_eq!(payload.deleted_ids, vec!["active"]);
         assert!(payload.removed_ids.is_empty());
         assert_eq!(database.list_deleted(10, 0).unwrap().len(), 2);
@@ -61,7 +118,7 @@ fn clearing_history_announces_only_rows_soft_deleted_by_its_commit() {
     .unwrap();
     assert_eq!(count, 1);
     assert_eq!(
-        super::clear_non_favorite_records(&database, |_| {
+        super::clear_non_favorite_records(&database, &clipboard, true, 1024, |_| {
             panic!("an unchanged history must not notify");
         })
         .unwrap(),
@@ -74,10 +131,108 @@ fn clearing_history_announces_only_rows_soft_deleted_by_its_commit() {
         })
         .unwrap();
     assert!(
-        super::clear_non_favorite_records(&database, |_| {
+        super::clear_non_favorite_records(&database, &clipboard, true, 1024, |_| {
             panic!("a failed clear must not notify");
         })
         .is_err()
+    );
+}
+
+#[test]
+fn clearing_history_without_recycle_bin_permanently_removes_only_active_non_favorites() {
+    let database = Database::open_in_memory().unwrap();
+    database.save_item(&item("active", "active")).unwrap();
+    database
+        .save_item(&item("already-deleted", "deleted"))
+        .unwrap();
+    database.soft_delete("already-deleted").unwrap();
+    let mut favorite = item("favorite", "favorite");
+    favorite.is_favorite = true;
+    database.save_item(&favorite).unwrap();
+    let clipboard = TestClipboard::default();
+    let count = super::clear_non_favorite_records(&database, &clipboard, false, 1024, |payload| {
+        assert_eq!(payload.removed_ids, vec!["active"]);
+        assert!(payload.deleted_ids.is_empty());
+        assert!(database.get_item("active").unwrap().is_none());
+        assert!(database.get_item("already-deleted").unwrap().is_some());
+        assert!(database.get_item("favorite").unwrap().is_some());
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    // Repeating the clear finds nothing and does not notify.
+    assert_eq!(
+        super::clear_non_favorite_records(&database, &clipboard, false, 1024, |_| {
+            panic!("an unchanged history must not notify");
+        })
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn clearing_history_clears_a_matching_system_clipboard_through_the_sequence_guard() {
+    let database = Database::open_in_memory().unwrap();
+    let mut matching = item("matching", "secret");
+    matching.text_content = Some("secret".to_owned());
+    matching.content_hash = crate::content::hash::compute_content_hash("text", "secret", None);
+    database.save_item(&matching).unwrap();
+    let mut other = item("other", "other");
+    other.text_content = Some("other".to_owned());
+    other.content_hash = crate::content::hash::compute_content_hash("text", "other", None);
+    database.save_item(&other).unwrap();
+    let clipboard = TestClipboard::with_text(42, "secret");
+    super::clear_non_favorite_records(&database, &clipboard, true, 1024, |_| {}).unwrap();
+    assert_eq!(*clipboard.cleared.borrow(), vec![42]);
+
+    // A clipboard holding unrelated content is left alone.
+    let clipboard = TestClipboard::with_text(43, "unrelated");
+    super::clear_non_favorite_records(&database, &clipboard, false, 1024, |_| {}).unwrap();
+    assert!(clipboard.cleared.borrow().is_empty());
+}
+
+#[test]
+fn emptying_recycle_bin_removes_every_deleted_row_and_clears_matching_clipboard() {
+    let database = Database::open_in_memory().unwrap();
+    database.save_item(&item("active", "active")).unwrap();
+    let mut recycled = item("recycled", "old secret");
+    recycled.text_content = Some("old secret".to_owned());
+    recycled.content_hash = crate::content::hash::compute_content_hash("text", "old secret", None);
+    database.save_item(&recycled).unwrap();
+    database.soft_delete("recycled").unwrap();
+    let mut recycled_favorite = item("recycled-favorite", "favorite");
+    recycled_favorite.is_favorite = true;
+    database.save_item(&recycled_favorite).unwrap();
+    database.soft_delete("recycled-favorite").unwrap_err();
+    // A favorite can only become deleted through a direct state change; the
+    // recycle bin empties such rows too, matching manual permanent delete.
+    database
+        .with_connection(|connection| {
+            connection.execute(
+                "UPDATE clipboard_items SET deleted = 1, deleted_at_ms = 1 WHERE id = 'recycled-favorite'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let clipboard = TestClipboard::with_text(7, "old secret");
+    let count = super::empty_recycle_bin_records(&database, &clipboard, 1024, |payload| {
+        let mut removed = payload.removed_ids.clone();
+        removed.sort();
+        assert_eq!(removed, vec!["recycled", "recycled-favorite"]);
+        assert!(payload.deleted_ids.is_empty());
+        assert!(database.get_item("active").unwrap().is_some());
+        assert!(database.get_item("recycled").unwrap().is_none());
+        assert!(database.get_item("recycled-favorite").unwrap().is_none());
+    })
+    .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(*clipboard.cleared.borrow(), vec![7]);
+    assert_eq!(
+        super::empty_recycle_bin_records(&database, &clipboard, 1024, |_| {
+            panic!("an empty recycle bin must not notify");
+        })
+        .unwrap(),
+        0
     );
 }
 

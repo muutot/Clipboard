@@ -233,6 +233,7 @@ it("shows the local-only hint and localizes a blocked update check", async () =>
     paused: false,
     localOnly: true,
     sensitivePatterns: [],
+    autoClearClipboardMinutes: 0,
   } as never);
   vi.mocked(invokeTauriRequired).mockRejectedValueOnce(
     new Error("update check is disabled: local-only mode is on"),

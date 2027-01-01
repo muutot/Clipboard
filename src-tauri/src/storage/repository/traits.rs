@@ -242,6 +242,26 @@ pub trait ClipboardRepository {
     fn permanently_delete_batch(&self, ids: &[String]) -> Result<bool, StorageError>;
     fn permanently_delete_expired(&self, days: u32) -> Result<u64, StorageError>;
     fn clear_all_non_favorite_items(&self) -> Result<Vec<String>, StorageError>;
+    /// Permanently deletes every active non-favorite record in one commit.
+    /// Favorites are preserved. Returns the ids removed by this commit.
+    fn delete_all_non_favorite_items(&self) -> Result<Vec<String>, StorageError>;
+    /// Permanently deletes every record in the recycle bin, including
+    /// recycled favorites (the same rule an explicit permanent delete uses).
+    /// Returns the ids removed by this commit.
+    fn empty_recycle_bin(&self) -> Result<Vec<String>, StorageError>;
+    /// Content hashes of every active non-favorite record that clearing the
+    /// history would remove. Read before the clearing commit so the caller
+    /// can check whether the system clipboard still holds one of them.
+    fn active_non_favorite_content_hashes(&self) -> Result<Vec<String>, StorageError>;
+    /// Content hashes of every record currently in the recycle bin.
+    fn deleted_content_hashes(&self) -> Result<Vec<String>, StorageError>;
+    /// Content hashes of every record matching one kind and explicit scope.
+    /// Uses the same predicate as [`Self::permanently_delete_by_kind`].
+    fn kind_content_hashes(
+        &self,
+        kind: ClipboardKind,
+        scope: KindDeleteScope,
+    ) -> Result<Vec<String>, StorageError>;
     fn count_by_kind(&self, kind: &str) -> Result<u64, StorageError>;
     fn size_by_kind(&self, kind: &str) -> Result<u64, StorageError>;
     /// Returns the count and logical byte size for one kind and explicit scope.

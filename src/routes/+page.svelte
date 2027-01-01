@@ -477,7 +477,15 @@
     },
     translate: _t,
   });
-  const { bulkCopy, bulkPasteAll, bulkFavorite, bulkAddTags, bulkDelete } = bulk;
+  const {
+    bulkCopy,
+    bulkPasteAll,
+    bulkFavorite,
+    bulkAddTags,
+    bulkDelete,
+    bulkRestore,
+    bulkPermanentDelete,
+  } = bulk;
 
   let lastClickedIndex = $state(-1);
 
@@ -724,6 +732,9 @@
   );
   const allSelectedFavorites = $derived(
     selectedLoadedItems.length > 0 && selectedLoadedItems.every((item) => item.favorite),
+  );
+  const allSelectedDeleted = $derived(
+    selectedLoadedItems.length > 0 && selectedLoadedItems.every((item) => !!item.deleted),
   );
   const canBulkTag = $derived(
     bulk.selectedIds.size > 0 &&
@@ -2155,82 +2166,6 @@
     });
   }
 
-  function clearHistory() {
-    // The clear-history command operates on active records only. Keep rows
-    // already in the recycle bin visible until they are restored or removed.
-    const nonFavorites = items.filter((item) => !item.favorite && !item.deleted);
-    if (nonFavorites.length === 0) {
-      showToast(_t("toast.noRecordsToClear"), "info");
-      return;
-    }
-
-    const ids = nonFavorites.map((item) => item.id);
-    const idSet = new Set(ids);
-    for (const id of ids) history.deletedHistorySuppressedIds.delete(id);
-    const snapshot = captureAffected(idSet);
-
-    if ($generalSettings.useRecycleBin) {
-      // Soft clear: retain rows locally so they immediately appear in the
-      // recycle-bin filter and can be restored without a reload.
-      itemStore.current = applyItemPatches(
-        itemStore.current,
-        new Map(ids.map((id) => [id, { deleted: true }])),
-      );
-      bulk.selectedIds = new Set([...bulk.selectedIds].filter((id) => !idSet.has(id)));
-
-      void invoke<number>("clear_all_non_favorite_items")
-        .then((count) => {
-          invalidateActiveHistoryPagination();
-          invalidateDeletedHistoryPagination();
-          showToast(_t("toast.clearHistorySuccess", { count }), "success");
-        })
-        .catch((error) => {
-          console.error("Unable to clear history", error);
-          rollbackAffected(snapshot);
-          showToast(_t("app.deleteFailed"), "error");
-        })
-        .finally(() => removalRollbacks.finish(snapshot));
-      return;
-    }
-
-    // Direct clear when the recycle bin is disabled. The backend's compact
-    // clear command is intentionally soft-delete-only, so use the existing
-    // direct-delete command for each active record instead.
-    itemStore.current = removeItems(itemStore.current, idSet);
-    bulk.selectedIds = new Set([...bulk.selectedIds].filter((id) => !idSet.has(id)));
-
-    void Promise.all(
-      ids.map(async (id) => {
-        try {
-          const removed = await persistHardDelete(id);
-          return { id, ok: removed !== false };
-        } catch (error) {
-          console.error("Unable to directly delete history item", id, error);
-          return { id, ok: false };
-        }
-      }),
-    )
-      .then((outcomes) => {
-        const failedIds = new Set(outcomes.filter((outcome) => !outcome.ok).map((o) => o.id));
-        const successfulIds = new Set(
-          outcomes.filter((outcome) => outcome.ok).map((outcome) => outcome.id),
-        );
-        if (successfulIds.size > 0) invalidateActiveHistoryPagination();
-        if (failedIds.size > 0) {
-          // Only the rows this batch could not remove come back; everything that
-          // arrived during the window stays.
-          rollbackAffected(snapshot);
-          itemStore.current = removeItems(itemStore.current, successfulIds);
-          bulk.selectedIds = new Set([...bulk.selectedIds].filter((id) => !successfulIds.has(id)));
-          statusMessage = _t("app.deleteFailed");
-          showToast(_t("app.deleteFailed"), "error");
-          return;
-        }
-        showToast(_t("toast.clearHistorySuccess", { count: ids.length }), "success");
-      })
-      .finally(() => removalRollbacks.finish(snapshot));
-  }
-
   // Carries the pressed card id so the signal is consumed as an edge by the
   // targeted card only; a bare counter would re-fire on every other card the
   // moment it becomes selected.
@@ -2699,10 +2634,13 @@
     <BulkBar
       selectedCount={bulk.selectedIds.size}
       {allSelectedFavorites}
+      {allSelectedDeleted}
       ondeselect={() => (bulk.selectedIds = new Set())}
       oncopy={bulkCopy}
       onpasteall={bulkPasteAll}
       ondelete={bulkDelete}
+      onrestore={bulkRestore}
+      onpermanentdelete={bulkPermanentDelete}
       onfavorite={bulkFavorite}
       ontags={openBulkTagDialog}
       canTag={canBulkTag}

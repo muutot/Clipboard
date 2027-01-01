@@ -15,7 +15,7 @@ use super::{
     KindDeleteScope, KindStorageStats, StorageFileReferences, StoredClipboardItem, TagInfo,
     TextItemMerge, TextItemUpdate, content_exists_on_connection, current_time_ms,
     delete_kind_records, history_predicates, is_valid_tag_color, kind_to_storage,
-    metadata_with_added_tags, query_kind_storage_stats, rewrite_item_tags,
+    metadata_with_added_tags, query_content_hashes, query_kind_storage_stats, rewrite_item_tags,
     sync_item_tags_from_metadata, unique_ids,
 };
 use crate::domain::{ClipboardItem, ClipboardKind};
@@ -1093,6 +1093,83 @@ impl ClipboardRepository for Database {
             };
             tx.commit()?;
             Ok(ids)
+        })
+    }
+
+    fn delete_all_non_favorite_items(&self) -> Result<Vec<String>, StorageError> {
+        self.with_connection(|connection| {
+            let tx = connection.transaction()?;
+            // The delete trigger queues the search-index removal and the OCR
+            // foreign-key cascade for every row, exactly like a single
+            // permanent delete; favorites stay in the history.
+            let ids = {
+                let mut statement = tx.prepare(
+                    "DELETE FROM clipboard_items
+                     WHERE is_favorite = 0 AND deleted = 0 RETURNING id",
+                )?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            };
+            tx.commit()?;
+            Ok(ids)
+        })
+    }
+
+    fn empty_recycle_bin(&self) -> Result<Vec<String>, StorageError> {
+        self.with_connection(|connection| {
+            let tx = connection.transaction()?;
+            // Recycled favorites are removed too: the recycle bin is an
+            // explicit permanent-deletion surface, and manual permanent
+            // delete of a recycled favorite is already allowed.
+            let ids = {
+                let mut statement =
+                    tx.prepare("DELETE FROM clipboard_items WHERE deleted = 1 RETURNING id")?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            };
+            tx.commit()?;
+            Ok(ids)
+        })
+    }
+
+    fn active_non_favorite_content_hashes(&self) -> Result<Vec<String>, StorageError> {
+        self.with_connection(|connection| {
+            query_content_hashes(
+                connection,
+                "SELECT content_hash FROM clipboard_items WHERE is_favorite = 0 AND deleted = 0",
+                [],
+            )
+        })
+    }
+
+    fn deleted_content_hashes(&self) -> Result<Vec<String>, StorageError> {
+        self.with_connection(|connection| {
+            query_content_hashes(
+                connection,
+                "SELECT content_hash FROM clipboard_items WHERE deleted = 1",
+                [],
+            )
+        })
+    }
+
+    fn kind_content_hashes(
+        &self,
+        kind: ClipboardKind,
+        scope: KindDeleteScope,
+    ) -> Result<Vec<String>, StorageError> {
+        self.with_connection(|connection| {
+            query_content_hashes(
+                connection,
+                "SELECT content_hash FROM clipboard_items
+                 WHERE kind = ?1
+                   AND (?2 OR is_favorite = 0)
+                   AND (?3 OR deleted = 0)",
+                params![
+                    kind_to_storage(kind),
+                    scope.include_favorites,
+                    scope.include_deleted,
+                ],
+            )
         })
     }
 

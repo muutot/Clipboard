@@ -1,6 +1,7 @@
 pub mod misc;
 mod paste_batch;
 pub use paste_batch::{begin_paste_batch, end_paste_batch, validate_paste_batch};
+mod privacy_auto_clear;
 pub mod settings;
 pub mod storage;
 
@@ -10,6 +11,7 @@ use crate::config::GeneralConfig;
 use crate::storage::KindStorageStats;
 
 pub use misc::*;
+pub use privacy_auto_clear::ClipboardAutoClearWorker;
 pub use settings::*;
 pub use storage::*;
 
@@ -164,4 +166,5 @@ pub struct PrivacySettings {
     pub paused: bool,
     pub local_only: bool,
     pub sensitive_patterns: Vec<String>,
+    pub auto_clear_clipboard_minutes: u32,
 }

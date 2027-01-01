@@ -5,9 +5,12 @@ const bridge = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), unlisten: v
 vi.mock("@tauri-apps/api/core", () => ({ invoke: bridge.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: bridge.listen }));
 vi.mock("#lib/services/capture.ts", () => ({
-  getPrivacySettings: vi
-    .fn()
-    .mockResolvedValue({ paused: false, localOnly: true, sensitivePatterns: [] }),
+  getPrivacySettings: vi.fn().mockResolvedValue({
+    paused: false,
+    localOnly: true,
+    sensitivePatterns: [],
+    autoClearClipboardMinutes: 0,
+  }),
   setPrivacySettings: vi.fn(),
 }));
 vi.mock("#lib/services/settings.ts", async () => {

@@ -395,6 +395,11 @@ impl Default for HistoryConfig {
     }
 }
 
+/// Intervals offered for the optional system-clipboard auto-clear timer
+/// (minutes after a copy). `0` in the config disables the timer and is the
+/// default; any other value outside this list normalizes to disabled.
+pub const AUTO_CLEAR_CLIPBOARD_MINUTES: [u32; 4] = [1, 5, 15, 30];
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrivacyConfig {
@@ -404,6 +409,10 @@ pub struct PrivacyConfig {
     pub paused: bool,
     pub pause_until_ms: Option<u64>,
     pub master_password_hash: Option<String>,
+    /// Minutes after a clipboard change before the system clipboard is
+    /// cleared automatically; `0` (default) disables the timer. Never deletes
+    /// history or favorites.
+    pub auto_clear_clipboard_minutes: u32,
 }
 
 impl Default for PrivacyConfig {
@@ -418,6 +427,7 @@ impl Default for PrivacyConfig {
             paused: false,
             pause_until_ms: None,
             master_password_hash: None,
+            auto_clear_clipboard_minutes: 0,
         }
     }
 }

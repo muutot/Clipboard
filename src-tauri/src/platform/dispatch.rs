@@ -107,6 +107,25 @@ pub trait PlatformClipboard {
     fn read_clipboard_sequence(&self) -> Option<u32> {
         None
     }
+
+    /// Clears the system clipboard unconditionally. Platforms without a
+    /// native clear keep the default error so callers degrade gracefully.
+    fn clear_clipboard(&self) -> Result<(), String> {
+        Err("clipboard clearing is not supported on this platform".to_owned())
+    }
+
+    /// Clears the system clipboard only while its revision still equals
+    /// `expected`, so content copied after the caller's decision is never
+    /// erased. Returns whether the clipboard was cleared. The default checks
+    /// the sequence then calls `clear_clipboard`; Windows overrides it to
+    /// perform the check and the clear while holding the clipboard lock.
+    fn clear_clipboard_if_sequence(&self, expected: u32) -> Result<bool, String> {
+        if self.read_clipboard_sequence() != Some(expected) {
+            return Ok(false);
+        }
+        self.clear_clipboard()?;
+        Ok(true)
+    }
 }
 
 // ---------------------------------------------------------------------------

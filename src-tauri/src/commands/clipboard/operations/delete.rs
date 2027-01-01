@@ -1,8 +1,11 @@
 //! Removal and recovery: soft delete, clear, restore, permanent delete and
 //! storage-kind purge.
 
+use std::collections::HashSet;
+
 use super::*;
 
+use crate::platform;
 use tauri::Manager;
 
 #[tauri::command]
@@ -67,23 +70,106 @@ pub fn soft_delete_clipboard_item(
 pub fn clear_all_non_favorite_items(
     app: AppHandle,
     database: tauri::State<'_, Database>,
+    config: tauri::State<'_, Mutex<ConfigStore>>,
 ) -> Result<u64, String> {
-    clear_non_favorite_records(&database, |payload| emit_items_changed(&app, payload))
+    let (use_recycle_bin, text_limit) = {
+        let config = lock_state(&config, "configuration lock is poisoned")?;
+        (
+            config.general_settings().use_recycle_bin,
+            config.max_text_capture_bytes() as usize,
+        )
+    };
+    clear_non_favorite_records(
+        &database,
+        platform::platform(),
+        use_recycle_bin,
+        text_limit,
+        |payload| emit_items_changed(&app, payload),
+    )
 }
 
+/// Clears the active history, keeping favorites.
+///
+/// With the recycle bin enabled the records move to the trash (`deletedIds`);
+/// otherwise they are permanently removed (`removedIds`), matching what a
+/// single-item delete would do. When the system clipboard still holds one of
+/// the removed records it is cleared too, guarded by the clipboard revision.
 pub(super) fn clear_non_favorite_records(
     database: &Database,
+    platform: &dyn platform::PlatformClipboard,
+    use_recycle_bin: bool,
+    text_limit: usize,
     notify: impl FnOnce(ClipboardItemsChanged),
 ) -> Result<u64, String> {
+    let removed_hashes: HashSet<String> = database
+        .active_non_favorite_content_hashes()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .collect();
+    let (ids, payload) = if use_recycle_bin {
+        let ids = database
+            .clear_all_non_favorite_items()
+            .map_err(|error| error.to_string())?;
+        let payload = ClipboardItemsChanged {
+            deleted_ids: ids.clone(),
+            ..ClipboardItemsChanged::default()
+        };
+        (ids, payload)
+    } else {
+        let ids = database
+            .delete_all_non_favorite_items()
+            .map_err(|error| error.to_string())?;
+        let payload = ClipboardItemsChanged {
+            removed_ids: ids.clone(),
+            ..ClipboardItemsChanged::default()
+        };
+        (ids, payload)
+    };
+    let count = ids.len() as u64;
+    if count > 0 {
+        notify(payload);
+        clear_clipboard_if_matches(platform, &removed_hashes, text_limit);
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn empty_recycle_bin(
+    app: AppHandle,
+    database: tauri::State<'_, Database>,
+    config: tauri::State<'_, Mutex<ConfigStore>>,
+) -> Result<u64, String> {
+    let text_limit =
+        lock_state(&config, "configuration lock is poisoned")?.max_text_capture_bytes() as usize;
+    empty_recycle_bin_records(&database, platform::platform(), text_limit, |payload| {
+        emit_items_changed(&app, payload)
+    })
+}
+
+/// Permanently deletes every recycled record (including recycled favorites)
+/// in one commit, then clears the system clipboard when it still matches one
+/// of the removed records.
+pub(super) fn empty_recycle_bin_records(
+    database: &Database,
+    platform: &dyn platform::PlatformClipboard,
+    text_limit: usize,
+    notify: impl FnOnce(ClipboardItemsChanged),
+) -> Result<u64, String> {
+    let removed_hashes: HashSet<String> = database
+        .deleted_content_hashes()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .collect();
     let ids = database
-        .clear_all_non_favorite_items()
+        .empty_recycle_bin()
         .map_err(|error| error.to_string())?;
     let count = ids.len() as u64;
     if count > 0 {
         notify(ClipboardItemsChanged {
-            deleted_ids: ids,
+            removed_ids: ids,
             ..ClipboardItemsChanged::default()
         });
+        clear_clipboard_if_matches(platform, &removed_hashes, text_limit);
     }
     Ok(count)
 }
@@ -209,6 +295,17 @@ pub async fn permanently_delete_storage_kind(
             item_count: expected.item_count,
             size_bytes: expected.size_bytes,
         };
+        let text_limit = lock_state(
+            &app.state::<Mutex<ConfigStore>>(),
+            "configuration lock is poisoned",
+        )?
+        .max_text_capture_bytes() as usize;
+        let removed_hashes: HashSet<String> = app
+            .state::<Database>()
+            .kind_content_hashes(kind, crate::STORAGE_KIND_DELETE_SCOPE)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .collect();
         let mut result = permanently_delete_storage_kind_for(
             app.state::<Database>().inner(),
             app.state::<StoragePaths>().inner(),
@@ -219,17 +316,18 @@ pub async fn permanently_delete_storage_kind(
             Some(expected),
         )?;
         drop(ingestion_guard);
-        if result.deleted_count > 0
-            && let Err(error) = app.emit(
+        if result.deleted_count > 0 {
+            if let Err(error) = app.emit(
                 "clipboard-history-invalidated",
                 ClipboardHistoryInvalidated {
                     deleted_ids: result.deleted_ids.clone(),
                 },
-            )
-        {
-            result
-                .warnings
-                .push(format!("main window refresh is pending: {error}"));
+            ) {
+                result
+                    .warnings
+                    .push(format!("main window refresh is pending: {error}"));
+            }
+            clear_clipboard_if_matches(platform::platform(), &removed_hashes, text_limit);
         }
         Ok(result)
     })

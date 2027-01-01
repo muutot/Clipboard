@@ -6,7 +6,7 @@ use super::{ClipboardImageData, PlatformClipboard};
 /// filtering. Platforms with a single-lock read (Windows) override
 /// `PlatformClipboard::read_clipboard_contents`; others fall back to the
 /// per-format readers.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ClipboardContents {
     pub text: Option<String>,
     pub html: Option<String>,

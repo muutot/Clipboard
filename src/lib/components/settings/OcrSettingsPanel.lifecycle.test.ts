@@ -438,7 +438,12 @@ it("shows the local-only hint and localizes a blocked model download", async () 
       if (command === "get_ocr_status") return { ...status };
       if (command === "get_ocr_config") return { ...config };
       if (command === "get_privacy_settings")
-        return { paused: false, localOnly: true, sensitivePatterns: [] };
+        return {
+          paused: false,
+          localOnly: true,
+          sensitivePatterns: [],
+          autoClearClipboardMinutes: 0,
+        };
       if (command === "install_ppocr")
         return Promise.reject(
           new Error(

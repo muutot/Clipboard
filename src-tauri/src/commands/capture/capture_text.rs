@@ -52,6 +52,27 @@ pub(super) fn prepare_capture_text(
     })
 }
 
+/// Classifies a raw text snapshot into the stored `(kind name, content hash)`
+/// identity. Mirrors the capture worker's text classification so the
+/// clipboard-clearing matcher and the capture pipeline agree on what the
+/// current clipboard text would be stored as. Rich-only snapshots derive
+/// their plain fallback first, exactly like capture.
+pub(crate) fn text_capture_identity(
+    text: Option<String>,
+    text_truncated_bytes: Option<usize>,
+    html: Option<String>,
+    rtf: Option<String>,
+) -> Option<(&'static str, String)> {
+    let prepared = prepare_capture_text(text, text_truncated_bytes, html, rtf)?;
+    let kind = if crate::content::detector::is_standalone_link(prepared.text.trim()) {
+        "link"
+    } else {
+        "text"
+    };
+    let content_hash = crate::content::hash::compute_content_hash(kind, &prepared.text, None);
+    Some((kind, content_hash))
+}
+
 /// Builds the text/link `metadata_json` blob, merging the truncation marker
 /// into web-source metadata when both are present.
 pub(super) fn text_capture_metadata(

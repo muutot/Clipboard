@@ -27,6 +27,8 @@ export interface PrivacySettings {
   paused: boolean;
   localOnly: boolean;
   sensitivePatterns: string[];
+  /** Minutes after a copy before the system clipboard is cleared; 0 disables. */
+  autoClearClipboardMinutes: number;
 }
 
 export async function getPrivacySettings(): Promise<PrivacySettings> {
@@ -34,12 +36,14 @@ export async function getPrivacySettings(): Promise<PrivacySettings> {
     paused: false,
     localOnly: true,
     sensitivePatterns: [],
+    autoClearClipboardMinutes: 0,
   });
 }
 
 export async function setPrivacySettings(settings: {
   localOnly?: boolean;
   sensitivePatterns?: string[];
+  autoClearClipboardMinutes?: number;
 }): Promise<PrivacySettings> {
   return invokeTauriRequired<PrivacySettings>(
     "set_privacy_settings",

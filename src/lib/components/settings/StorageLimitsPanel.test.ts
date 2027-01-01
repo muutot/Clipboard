@@ -1,6 +1,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { locale, t } from "#lib/i18n/index.ts";
+import { generalSettings } from "#lib/services/settings.ts";
 import { confirmDialog, currentConfirm, settleConfirm } from "#lib/services/ui/confirm.svelte.ts";
 import Panel from "./StorageLimitsPanel.svelte";
 import ConfirmHost from "../common/ConfirmDialog.svelte";
@@ -83,6 +84,19 @@ const historySaves = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === "s
 function deleteText() {
   target.querySelector<HTMLButtonElement>(".danger-action")!.click();
 }
+function setSettings(value: Record<string, unknown>) {
+  (generalSettings as unknown as { set: (next: unknown) => void }).set(value);
+}
+function cleanupButtons() {
+  return [
+    ...target.querySelectorAll<HTMLButtonElement>(
+      '[data-settings-search-id="storage.clear-history"] .danger-action',
+    ),
+  ];
+}
+function acceptConfirm() {
+  hostTarget.querySelector<HTMLButtonElement>(".confirm-accept")!.click();
+}
 beforeAll(() => {
   // jsdom has no native modal API; keep the production confirmation state and host.
   HTMLDialogElement.prototype.showModal = function () {
@@ -93,6 +107,7 @@ beforeEach(async () => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   bridge.invoke.mockReset().mockImplementation(async (command) => response(command));
   bridge.feedback.mockReset();
+  setSettings({ colorIcons: false });
   events.handlers.clear();
   settleConfirm(false);
   locale.set("en");
@@ -355,4 +370,111 @@ it("reports a mounted deletion failure and keeps the action available for retry"
   expect(target.querySelector<HTMLButtonElement>(".danger-action")!.disabled).toBe(false);
   expect(currentConfirm()).toBeNull();
   expect(target.textContent).toContain(t("storage.deleteByKindTitle"));
+});
+
+it("clears active history after confirmation, reports the count, and refreshes statistics", async () => {
+  bridge.invoke.mockImplementation(async (command) => {
+    if (command === "clear_all_non_favorite_items") return 4;
+    return response(command);
+  });
+  cleanupButtons()[0].click();
+  await settle();
+  expect(currentConfirm()?.message).toBe(t("storage.clearHistoryConfirmPermanent"));
+  expect(currentConfirm()?.confirmLabel).toBe(t("confirm.permanentDelete"));
+
+  acceptConfirm();
+  await settle();
+
+  expect(bridge.invoke).toHaveBeenCalledWith("clear_all_non_favorite_items");
+  expect(bridge.feedback).toHaveBeenCalledWith(
+    t("storage.clearHistorySuccess", { count: 4 }),
+    true,
+  );
+  expect(statsReads()).toHaveLength(8);
+  expect(cleanupButtons().every((button) => !button.disabled)).toBe(true);
+});
+
+it("uses recycle-bin wording and cancellation when the recycle bin is enabled", async () => {
+  setSettings({ colorIcons: false, useRecycleBin: true });
+  await settle();
+  expect(target.textContent).toContain(t("storage.clearHistoryRecycleNote"));
+
+  cleanupButtons()[0].click();
+  await settle();
+  expect(currentConfirm()?.message).toBe(t("storage.clearHistoryConfirmRecycleBin"));
+  expect(currentConfirm()?.confirmLabel).toBe(t("confirm.delete"));
+
+  hostTarget.querySelector<HTMLButtonElement>(".confirm-cancel")!.click();
+  await settle();
+  expect(bridge.invoke).not.toHaveBeenCalledWith("clear_all_non_favorite_items");
+  expect(bridge.feedback).not.toHaveBeenCalled();
+});
+
+it("reports an already empty history without refreshing statistics", async () => {
+  bridge.invoke.mockImplementation(async (command) => {
+    if (command === "clear_all_non_favorite_items") return 0;
+    return response(command);
+  });
+  cleanupButtons()[0].click();
+  await settle();
+  acceptConfirm();
+  await settle();
+
+  expect(bridge.feedback).toHaveBeenCalledWith(t("storage.clearHistoryNothing"), true);
+  expect(statsReads()).toHaveLength(4);
+});
+
+it("empties the recycle bin after a permanent confirmation and reports the count", async () => {
+  bridge.invoke.mockImplementation(async (command) => {
+    if (command === "empty_recycle_bin") return 2;
+    return response(command);
+  });
+  cleanupButtons()[1].click();
+  await settle();
+  expect(currentConfirm()?.message).toBe(t("storage.emptyRecycleBinConfirm"));
+  expect(currentConfirm()?.danger).toBe(true);
+
+  acceptConfirm();
+  await settle();
+
+  expect(bridge.invoke).toHaveBeenCalledWith("empty_recycle_bin");
+  expect(bridge.feedback).toHaveBeenCalledWith(
+    t("storage.emptyRecycleBinSuccess", { count: 2 }),
+    true,
+  );
+  expect(statsReads()).toHaveLength(8);
+});
+
+it("disables both cleanup actions while a request is in flight and reports failures", async () => {
+  const pending = deferred<number>();
+  bridge.invoke.mockImplementation((command) => {
+    if (command === "empty_recycle_bin") return pending.promise;
+    return Promise.resolve(response(command));
+  });
+  cleanupButtons()[1].click();
+  await settle();
+  acceptConfirm();
+  await settle();
+  const busy = cleanupButtons();
+  expect(busy.every((button) => button.disabled)).toBe(true);
+  expect(busy[1].textContent).toBe(t("storage.emptyRecycleBinEmptying"));
+
+  pending.reject(new Error("fixture recycle failure"));
+  await settle();
+  expect(bridge.feedback).toHaveBeenCalledWith(
+    expect.stringContaining("fixture recycle failure"),
+    false,
+  );
+  expect(cleanupButtons().every((button) => !button.disabled)).toBe(true);
+});
+
+it("cancels a pending history cleanup confirmation when the panel is torn down", async () => {
+  cleanupButtons()[0].click();
+  await settle();
+  expect(currentConfirm()?.danger).toBe(true);
+  await closePanel();
+  await settle();
+  expect(currentConfirm()).toBeNull();
+  expect(bridge.invoke).not.toHaveBeenCalledWith("clear_all_non_favorite_items");
+  expect(bridge.feedback).not.toHaveBeenCalled();
 });

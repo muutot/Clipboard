@@ -680,6 +680,13 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     ["敏感内容过滤", "正则", "regex"],
   ),
   entry(
+    "capture.auto-clear-clipboard",
+    { section: "capture_privacy" },
+    i18n("capture.autoClearClipboardLabel"),
+    i18n("capture.autoClearClipboardDesc"),
+    ["剪贴板自动清空", "定时清空", "auto clear"],
+  ),
+  entry(
     "capture.icon-cache",
     { section: "capture_icons" },
     i18n("storage.iconCacheTitle"),

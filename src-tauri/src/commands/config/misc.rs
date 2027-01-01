@@ -253,6 +253,7 @@ pub fn get_privacy_settings(
         paused: privacy.is_paused(),
         local_only: config.privacy_local_only(),
         sensitive_patterns: config.sensitive_patterns().to_vec(),
+        auto_clear_clipboard_minutes: config.auto_clear_clipboard_minutes(),
     })
 }
 
@@ -264,6 +265,7 @@ pub fn set_privacy_settings(
     capture: tauri::State<'_, CaptureState>,
     local_only: Option<bool>,
     sensitive_patterns: Option<Vec<String>>,
+    auto_clear_clipboard_minutes: Option<u32>,
 ) -> Result<PrivacySettings, String> {
     apply_privacy_settings(
         config.inner(),
@@ -272,9 +274,11 @@ pub fn set_privacy_settings(
         capture.inner(),
         local_only,
         sensitive_patterns,
+        auto_clear_clipboard_minutes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_privacy_settings(
     config: &Mutex<ConfigStore>,
     sync_cancellation: &crate::commands::sync::SyncCancellation,
@@ -282,6 +286,7 @@ fn apply_privacy_settings(
     capture: &CaptureState,
     local_only: Option<bool>,
     sensitive_patterns: Option<Vec<String>>,
+    auto_clear_clipboard_minutes: Option<u32>,
 ) -> Result<PrivacySettings, String> {
     // Validate the pattern list up front so nothing is persisted when one of
     // the regexes fails to compile.
@@ -291,6 +296,14 @@ fn apply_privacy_settings(
                 return Err(format!("invalid sensitive pattern {pattern:?}: {error}"));
             }
         }
+    }
+    // Validate the auto-clear interval up front too, so an unsupported value
+    // never persists alongside a valid value from the same request.
+    if let Some(minutes) = auto_clear_clipboard_minutes
+        && minutes != 0
+        && !crate::config::AUTO_CLEAR_CLIPBOARD_MINUTES.contains(&minutes)
+    {
+        return Err(crate::storage::StorageError::InvalidAutoClearMinutes(minutes).to_string());
     }
 
     // Use the same privacy -> config order as pause/getters, and retain the
@@ -306,6 +319,11 @@ fn apply_privacy_settings(
             if value {
                 sync_cancellation.cancel_active();
             }
+        }
+        if let Some(minutes) = auto_clear_clipboard_minutes {
+            config
+                .set_auto_clear_clipboard_minutes(minutes)
+                .map_err(|error| error.to_string())?;
         }
         sensitive_patterns
             .map(|patterns| {
@@ -334,6 +352,7 @@ fn apply_privacy_settings(
         paused: privacy.is_paused(),
         local_only: config.privacy_local_only(),
         sensitive_patterns: config.sensitive_patterns().to_vec(),
+        auto_clear_clipboard_minutes: config.auto_clear_clipboard_minutes(),
     })
 }
 
@@ -963,6 +982,7 @@ mod tests {
             &capture,
             None,
             Some(vec!["new-secret".into()]),
+            None,
         );
         assert!(result.is_err());
         assert_eq!(config.lock().unwrap().sensitive_patterns(), &["old-secret"]);
@@ -991,6 +1011,7 @@ mod tests {
             &capture,
             None,
             Some(vec!["old-secret".into()]),
+            None,
         )
         .unwrap();
         fs::rename(root.join("conf"), root.join("saved-conf")).unwrap();
@@ -1001,7 +1022,8 @@ mod tests {
                 &privacy,
                 &capture,
                 None,
-                Some(vec!["new-secret".into()])
+                Some(vec!["new-secret".into()]),
+                None,
             )
             .is_err()
         );
@@ -1016,7 +1038,8 @@ mod tests {
                 &privacy,
                 &capture,
                 None,
-                Some(vec!["[".into()])
+                Some(vec!["[".into()]),
+                None,
             )
             .is_err()
         );
@@ -1027,6 +1050,7 @@ mod tests {
             &capture,
             Some(true),
             Some(vec!["new-secret".into()]),
+            None,
         )
         .unwrap();
         assert!(saved.local_only);
@@ -1037,6 +1061,77 @@ mod tests {
         assert_eq!(
             ConfigStore::load(&root).unwrap().sensitive_patterns(),
             &["new-secret"]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_clear_interval_persists_and_rejects_unsupported_values() {
+        let root =
+            std::env::temp_dir().join(format!("clipboard-privacy-policy-{}", uuid::Uuid::new_v4()));
+        let store = ConfigStore::load(&root).unwrap();
+        assert_eq!(store.auto_clear_clipboard_minutes(), 0);
+        let privacy = Mutex::new(PrivacyManager::new());
+        let capture = CaptureState::new(&privacy.lock().unwrap(), vec![], 0, 100_000);
+        let config = Mutex::new(store);
+        let cancellation = Default::default();
+
+        let saved = apply_privacy_settings(
+            &config,
+            &cancellation,
+            &privacy,
+            &capture,
+            None,
+            None,
+            Some(15),
+        )
+        .unwrap();
+        assert_eq!(saved.auto_clear_clipboard_minutes, 15);
+        assert_eq!(
+            ConfigStore::load(&root)
+                .unwrap()
+                .auto_clear_clipboard_minutes(),
+            15
+        );
+
+        // Unsupported interval: rejected without touching the stored value,
+        // even when a valid change arrives in the same request.
+        assert!(
+            apply_privacy_settings(
+                &config,
+                &cancellation,
+                &privacy,
+                &capture,
+                Some(false),
+                None,
+                Some(7),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            ConfigStore::load(&root)
+                .unwrap()
+                .auto_clear_clipboard_minutes(),
+            15
+        );
+        assert!(ConfigStore::load(&root).unwrap().privacy_local_only());
+
+        let disabled = apply_privacy_settings(
+            &config,
+            &cancellation,
+            &privacy,
+            &capture,
+            None,
+            None,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(disabled.auto_clear_clipboard_minutes, 0);
+        assert_eq!(
+            ConfigStore::load(&root)
+                .unwrap()
+                .auto_clear_clipboard_minutes(),
+            0
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1070,6 +1165,7 @@ mod tests {
                     &capture,
                     None,
                     Some(vec![pattern]),
+                    None,
                 )
             })
         };

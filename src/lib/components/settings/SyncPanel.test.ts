@@ -258,7 +258,7 @@ it("shows the local-only hint and localizes a blocked sync run", async () => {
   const defaultInvoke = bridge.invoke.getMockImplementation()!;
   bridge.invoke.mockImplementation(async (command: string) =>
     command === "get_privacy_settings"
-      ? { paused: false, localOnly: true, sensitivePatterns: [] }
+      ? { paused: false, localOnly: true, sensitivePatterns: [], autoClearClipboardMinutes: 0 }
       : defaultInvoke(command),
   );
   bridge.runSync.mockRejectedValueOnce(

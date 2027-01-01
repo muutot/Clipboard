@@ -8,10 +8,14 @@
   interface Props {
     selectedCount: number;
     allSelectedFavorites: boolean;
+    /** Every loaded selected row is in the recycle bin. */
+    allSelectedDeleted?: boolean;
     ondeselect: () => void;
     oncopy: () => void;
     onpasteall: () => void;
     ondelete: () => void;
+    onrestore?: () => void;
+    onpermanentdelete?: () => void;
     onfavorite: () => void;
     ontags: () => void;
     canTag: boolean;
@@ -20,10 +24,13 @@
   let {
     selectedCount,
     allSelectedFavorites,
+    allSelectedDeleted = false,
     ondeselect,
     oncopy,
     onpasteall,
     ondelete,
+    onrestore,
+    onpermanentdelete,
     onfavorite,
     ontags,
     canTag,
@@ -38,23 +45,34 @@
         <AppIcon name="copy" size={14} />
         <span>{_t("bulk.copy")}</span>
       </button>
-      <button type="button" onclick={onpasteall}>
-        <AppIcon name="clipboard" size={14} />
-        <span>{_t("bulk.pasteAll")}</span>
-      </button>
-      <button type="button" class="danger" onclick={ondelete}>
-        <AppIcon name="trash" size={14} />
-        <span>{_t("bulk.delete")}</span>
-      </button>
-      <button type="button" onclick={onfavorite}>
-        <AppIcon name="star" size={14} />
-        <span>{allSelectedFavorites ? _t("bulk.unfavorite") : _t("bulk.favorite")}</span>
-      </button>
-      {#if canTag}
-        <button type="button" onclick={ontags}>
-          <AppIcon name="tag" size={14} />
-          <span>{_t("bulk.tag")}</span>
+      {#if allSelectedDeleted}
+        <button type="button" onclick={onrestore}>
+          <AppIcon name="restore" size={14} />
+          <span>{_t("bulk.restore")}</span>
         </button>
+        <button type="button" class="danger" onclick={onpermanentdelete}>
+          <AppIcon name="trash" size={14} />
+          <span>{_t("bulk.permanentDelete")}</span>
+        </button>
+      {:else}
+        <button type="button" onclick={onpasteall}>
+          <AppIcon name="clipboard" size={14} />
+          <span>{_t("bulk.pasteAll")}</span>
+        </button>
+        <button type="button" class="danger" onclick={ondelete}>
+          <AppIcon name="trash" size={14} />
+          <span>{_t("bulk.delete")}</span>
+        </button>
+        <button type="button" onclick={onfavorite}>
+          <AppIcon name="star" size={14} />
+          <span>{allSelectedFavorites ? _t("bulk.unfavorite") : _t("bulk.favorite")}</span>
+        </button>
+        {#if canTag}
+          <button type="button" onclick={ontags}>
+            <AppIcon name="tag" size={14} />
+            <span>{_t("bulk.tag")}</span>
+          </button>
+        {/if}
       {/if}
     </div>
     <button

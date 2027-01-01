@@ -55,6 +55,7 @@ pub enum StorageError {
         path: PathBuf,
     },
     InvalidClipboardKind(String),
+    InvalidAutoClearMinutes(u32),
     InvalidOcrStatus(String),
     OcrRegenerationInProgress(String),
     InvalidSearchOperation(String),
@@ -177,6 +178,10 @@ impl fmt::Display for StorageError {
             Self::InvalidClipboardKind(kind) => {
                 write!(formatter, "unknown clipboard item kind: {kind}")
             }
+            Self::InvalidAutoClearMinutes(minutes) => write!(
+                formatter,
+                "unsupported clipboard auto-clear interval: {minutes} minutes (allowed: 0, 1, 5, 15, 30)"
+            ),
             Self::InvalidOcrStatus(status) => {
                 write!(formatter, "unknown OCR status: {status}")
             }

@@ -42,6 +42,14 @@ impl crate::platform::PlatformClipboard for WindowsPlatform {
         read_clipboard_sequence()
     }
 
+    fn clear_clipboard(&self) -> Result<(), String> {
+        clear::clear_clipboard()
+    }
+
+    fn clear_clipboard_if_sequence(&self, expected: u32) -> Result<bool, String> {
+        clear::clear_clipboard_if_sequence(expected)
+    }
+
     fn read_clipboard_image(&self) -> Option<(crate::platform::ClipboardImageData, u32, u32)> {
         read_clipboard_image()
             .map(|(data, w, h)| (crate::platform::ClipboardImageData::Png(data), w, h))
@@ -147,6 +155,8 @@ fn is_normalized_app_icon(path: &std::path::Path) -> bool {
 
 mod access;
 mod bitmap;
+#[cfg(target_os = "windows")]
+mod clear;
 pub mod dpapi;
 mod files;
 mod foreground;

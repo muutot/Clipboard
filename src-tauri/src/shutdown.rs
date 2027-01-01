@@ -39,6 +39,12 @@ pub fn stop_runtime_services(app: &tauri::AppHandle) {
         lock_or_recover(&cleanup, "history cleanup").stop();
     }
 
+    if let Some(worker) =
+        app.try_state::<Mutex<crate::commands::config::ClipboardAutoClearWorker>>()
+    {
+        lock_or_recover(&worker, "clipboard auto-clear worker").stop();
+    }
+
     if let Some(monitor) = app.try_state::<Mutex<crate::platform::ClipboardMonitor>>()
         && let Err(error) = lock_or_recover(&monitor, "clipboard monitor").stop()
     {

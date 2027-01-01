@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Params, Row, TransactionBehavior, params};
 
 use crate::domain::{ClipboardItem, ClipboardKind};
 use crate::storage::StorageError;
@@ -243,6 +243,19 @@ pub(super) fn content_exists_on_connection(
         params![kind_to_storage(kind), content_hash],
         |row| row.get::<_, bool>(0),
     )?)
+}
+
+/// Collects the `content_hash` column of one query. Used by the clipboard
+/// clearing helpers that read the hashes a bulk delete is about to remove.
+pub(super) fn query_content_hashes(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: impl Params,
+) -> Result<Vec<String>, StorageError> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| row.get(0))?;
+    rows.collect::<Result<Vec<String>, _>>()
+        .map_err(StorageError::from)
 }
 
 pub(super) fn query_kind_storage_stats(

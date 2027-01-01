@@ -29,6 +29,7 @@ use super::types::{
     permanently_delete_storage_kind_for,
 };
 
+mod clipboard_clear;
 mod delete;
 mod duplicate;
 mod editor;
@@ -41,6 +42,7 @@ mod tags;
 #[cfg(test)]
 mod tests;
 
+use clipboard_clear::clear_clipboard_if_matches;
 pub use delete::*;
 pub use duplicate::*;
 pub use editor::*;
@@ -52,7 +54,7 @@ pub use tags::*;
 
 // Private helpers the `tests` submodule reaches as `super::<name>`.
 #[cfg(test)]
-use delete::{clear_non_favorite_records, delete_clipboard_item_record};
+use delete::{clear_non_favorite_records, delete_clipboard_item_record, empty_recycle_bin_records};
 #[cfg(test)]
 use listing::search_clipboard_items_blocking;
 #[cfg(test)]

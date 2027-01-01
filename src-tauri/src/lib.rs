@@ -766,6 +766,13 @@ pub fn run() {
             app.manage(Mutex::new(clipboard_monitor));
             app.manage(Mutex::new(thumbnail_worker));
             app.manage(Mutex::new(cleanup_worker));
+            // Optional system-clipboard auto-clear timer. It re-reads the
+            // managed config on every tick, so changing the interval in
+            // settings takes effect without a restart; disabled (0) is the
+            // default.
+            let auto_clear_worker =
+                commands::config::ClipboardAutoClearWorker::start(app.handle().clone())?;
+            app.manage(Mutex::new(auto_clear_worker));
             app.manage(Mutex::new(LocalApiServer::new(0)));
             if startup_general.local_api_enabled
                 && let Err(error) = commands::api::start_local_api_with(
@@ -1025,6 +1032,7 @@ pub fn run() {
             duplicate_clipboard_item,
             enforce_history_cleanup,
             clear_all_non_favorite_items,
+            empty_recycle_bin,
             get_performance_metrics,
             record_search_interaction_latency,
             memory::get_memory_diagnostics,

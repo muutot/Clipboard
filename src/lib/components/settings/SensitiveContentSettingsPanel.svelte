@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import AppIcon from "#lib/components/card/AppIcon.svelte";
+  import CustomSelect from "#lib/components/common/CustomSelect.svelte";
   import CustomEntry from "#lib/components/settings/settings-entries/CustomEntry.svelte";
   import ToggleEntry from "#lib/components/settings/settings-entries/ToggleEntry.svelte";
   import {
@@ -39,6 +40,7 @@
   let loading = $state(true);
   let patternsText = $state("");
   let patternsSaving = $state(false);
+  let autoClearSaving = $state(false);
   let privacyPaused = $state(false);
   let pauseUntilMs = $state<number | null>(null);
   let skipNextCapture = $state(false);
@@ -57,6 +59,15 @@
     if (pauseUntilMs == null) return _t("capture.paused");
     return _t("capture.pausedUntil", { time: formatPauseUntil(pauseUntilMs) });
   });
+
+  const AUTO_CLEAR_MINUTES = [0, 1, 5, 15, 30] as const;
+  let autoClearOptions = $derived(
+    AUTO_CLEAR_MINUTES.map((minutes) => ({
+      value: String(minutes),
+      label:
+        minutes === 0 ? _t("capture.autoClearOff") : _t("capture.autoClearMinutes", { minutes }),
+    })),
+  );
 
   function applyPauseState(next: PrivacyPauseState) {
     privacyPaused = next.paused;
@@ -225,6 +236,29 @@
     }
   }
 
+  async function saveAutoClearClipboard(value: string | number) {
+    if (!privacy || autoClearSaving) return;
+    const minutes = Number(value);
+    if (!Number.isInteger(minutes) || minutes === privacy.autoClearClipboardMinutes) return;
+    autoClearSaving = true;
+    try {
+      const updated = await setPrivacySettings({ autoClearClipboardMinutes: minutes });
+      if (disposed) return;
+      privacy = { ...privacy!, autoClearClipboardMinutes: updated.autoClearClipboardMinutes };
+      feedback.show(
+        updated.autoClearClipboardMinutes === 0
+          ? _t("capture.autoClearDisabled")
+          : _t("capture.autoClearSaved", { minutes: updated.autoClearClipboardMinutes }),
+        true,
+      );
+    } catch (error) {
+      if (disposed) return;
+      feedback.show(error instanceof Error ? error.message : String(error), false);
+    } finally {
+      if (!disposed) autoClearSaving = false;
+    }
+  }
+
   async function savePatterns() {
     if (!privacy || patternsSaving) return;
     patternsSaving = true;
@@ -368,6 +402,28 @@
           {_t("actions.save")}
         </button>
       </div>
+    </CustomEntry>
+
+    <CustomEntry
+      searchId="capture.auto-clear-clipboard"
+      config={{
+        type: "custom",
+        variant: "column",
+        icon: "clock",
+        label: _t("capture.autoClearClipboardLabel"),
+        desc: _t("capture.autoClearClipboardDesc"),
+      }}
+    >
+      <CustomSelect
+        value={String(privacy.autoClearClipboardMinutes)}
+        options={autoClearOptions}
+        ariaLabel={_t("capture.autoClearClipboardLabel")}
+        disabled={autoClearSaving || nonWindowsDesktop || !isTauriRuntime()}
+        onchange={(value) => void saveAutoClearClipboard(value)}
+      />
+      {#if nonWindowsDesktop}
+        <p class="settings-platform-note">{_t("capture.autoClearUnsupportedNote")}</p>
+      {/if}
     </CustomEntry>
   {/if}
 </div>

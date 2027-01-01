@@ -202,6 +202,7 @@ mod worker;
 // Re-exports so items remain at `crate::commands::capture::*`
 // ---------------------------------------------------------------------------
 
+pub(crate) use capture_text::text_capture_identity;
 pub use files::*;
 pub use helpers::*;
 pub(crate) use worker::run_capture_loop;

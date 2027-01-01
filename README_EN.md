@@ -91,6 +91,8 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 - **Pause**: one-click pause/resume of capture, timed pauses for 15/30/60 minutes, and skip-next-copy once
 - **Ignore apps**: automatic detection of password managers (1Password, Bitwarden, KeePass, …)
 - **Sensitive content**: configurable regex patterns
+- **Clipboard auto-clear** (Windows): clears the system clipboard 1/5/15/30 minutes after each copy, off by default; history and favorites are kept
+- **Clear history & recycle bin**: clear active history or empty the recycle bin from Storage limits; a matching system clipboard is cleared too; recycled multi-selection supports bulk restore / permanent delete
 - **End-to-end sync** (optional): S3 bucket + AES-256-GCM with password-derived keys, see `docs/SYNC_V1.md`
 
 </td>

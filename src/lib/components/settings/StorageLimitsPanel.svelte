@@ -13,6 +13,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { formatBytes } from "#lib/utils/content/format.ts";
   import { confirmDialog } from "#lib/services/ui/confirm.svelte.ts";
+  import { generalSettings } from "#lib/services/settings.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -50,6 +51,7 @@
   });
   let storageKindStatsAvailable = $state(false);
   let deletingStorageKind = $state<StorageKind | null>(null);
+  let historyCleanupBusy = $state<"history" | "recycleBin" | null>(null);
   let storageKindStatsGeneration = 0;
   let historySaveInFlight = false;
   let historySavePending = false;
@@ -199,6 +201,85 @@
 
   function storageKindLabel(kind: StorageKind): string {
     return _t(storageKinds.find((entry) => entry.kind === kind)?.labelKey ?? "filter.text");
+  }
+
+  async function clearHistory() {
+    if (disposed || historyCleanupBusy) return;
+    const useRecycleBin = $generalSettings.useRecycleBin;
+    historyCleanupBusy = "history";
+    try {
+      const confirmed = await confirmDialog(
+        {
+          title: _t("confirm.title"),
+          message: _t(
+            useRecycleBin
+              ? "storage.clearHistoryConfirmRecycleBin"
+              : "storage.clearHistoryConfirmPermanent",
+          ),
+          confirmLabel: _t(useRecycleBin ? "confirm.delete" : "confirm.permanentDelete"),
+          danger: true,
+        },
+        deleteConfirmation.signal,
+      );
+      if (disposed || !confirmed) return;
+
+      const count = await invoke<number>("clear_all_non_favorite_items");
+      if (disposed) return;
+      if (count > 0) {
+        onfeedback(_t("storage.clearHistorySuccess", { count }), true);
+        void loadStorageKindStats();
+      } else {
+        onfeedback(_t("storage.clearHistoryNothing"), true);
+      }
+    } catch (error) {
+      if (disposed) return;
+      console.error("Unable to clear history", error);
+      onfeedback(
+        _t("storage.clearHistoryFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        false,
+      );
+    } finally {
+      if (!disposed) historyCleanupBusy = null;
+    }
+  }
+
+  async function emptyRecycleBin() {
+    if (disposed || historyCleanupBusy) return;
+    historyCleanupBusy = "recycleBin";
+    try {
+      const confirmed = await confirmDialog(
+        {
+          title: _t("confirm.title"),
+          message: _t("storage.emptyRecycleBinConfirm"),
+          confirmLabel: _t("confirm.permanentDelete"),
+          danger: true,
+        },
+        deleteConfirmation.signal,
+      );
+      if (disposed || !confirmed) return;
+
+      const count = await invoke<number>("empty_recycle_bin");
+      if (disposed) return;
+      if (count > 0) {
+        onfeedback(_t("storage.emptyRecycleBinSuccess", { count }), true);
+        void loadStorageKindStats();
+      } else {
+        onfeedback(_t("storage.emptyRecycleBinNothing"), true);
+      }
+    } catch (error) {
+      if (disposed) return;
+      console.error("Unable to empty recycle bin", error);
+      onfeedback(
+        _t("storage.emptyRecycleBinFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+        false,
+      );
+    } finally {
+      if (!disposed) historyCleanupBusy = null;
+    }
   }
 
   async function deleteStorageKind(kind: StorageKind) {
@@ -392,6 +473,56 @@
     </div>
     <p class="storage-kind-delete-scope">{_t("storage.deleteByKindScope")}</p>
   </section>
+
+  <section class="setting-card" data-settings-search-id="storage.clear-history">
+    <EntryHeading
+      icon="trash"
+      label={_t("storage.clearHistoryTitle")}
+      desc={_t("storage.clearHistoryDesc")}
+    />
+    <div class="history-cleanup-list">
+      <div class="history-cleanup-row">
+        <span class="history-cleanup-icon"><AppIcon name="restore" size={15} /></span>
+        <div class="history-cleanup-copy">
+          <strong>{_t("storage.clearHistoryAction")}</strong>
+          <span>
+            {_t(
+              $generalSettings.useRecycleBin
+                ? "storage.clearHistoryRecycleNote"
+                : "storage.clearHistoryPermanentNote",
+            )}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="danger-action"
+          disabled={historyCleanupBusy !== null}
+          onclick={() => void clearHistory()}
+        >
+          {historyCleanupBusy === "history"
+            ? _t("storage.clearHistoryClearing")
+            : _t("storage.clearHistoryAction")}
+        </button>
+      </div>
+      <div class="history-cleanup-row">
+        <span class="history-cleanup-icon"><AppIcon name="trash" size={15} /></span>
+        <div class="history-cleanup-copy">
+          <strong>{_t("storage.emptyRecycleBinTitle")}</strong>
+          <span>{_t("storage.emptyRecycleBinNote")}</span>
+        </div>
+        <button
+          type="button"
+          class="danger-action"
+          disabled={historyCleanupBusy !== null}
+          onclick={() => void emptyRecycleBin()}
+        >
+          {historyCleanupBusy === "recycleBin"
+            ? _t("storage.emptyRecycleBinEmptying")
+            : _t("storage.emptyRecycleBinAction")}
+        </button>
+      </div>
+    </div>
+  </section>
 </div>
 
 <style>
@@ -402,7 +533,14 @@
     margin-top: 12px;
   }
 
-  .storage-kind-delete-row {
+  .history-cleanup-list {
+    display: grid;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .storage-kind-delete-row,
+  .history-cleanup-row {
     display: flex;
     align-items: center;
     gap: 9px;
@@ -413,7 +551,8 @@
     background: var(--input-bg);
   }
 
-  .storage-kind-icon {
+  .storage-kind-icon,
+  .history-cleanup-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -425,20 +564,23 @@
     background: transparent;
   }
 
-  .storage-kind-delete-copy {
+  .storage-kind-delete-copy,
+  .history-cleanup-copy {
     display: grid;
     min-width: 0;
     flex: 1;
     gap: 2px;
   }
 
-  .storage-kind-delete-copy strong {
+  .storage-kind-delete-copy strong,
+  .history-cleanup-copy strong {
     color: var(--text-primary);
     font-size: var(--settings-heading-size);
     font-weight: 560;
   }
 
   .storage-kind-delete-copy span,
+  .history-cleanup-copy span,
   .storage-kind-delete-scope {
     color: var(--text-muted);
     font-size: var(--settings-description-size);

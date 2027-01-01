@@ -357,6 +357,29 @@ impl ConfigStore {
         &self.config.privacy.sensitive_patterns
     }
 
+    /// Minutes offered for the optional auto-clear timer; unknown stored
+    /// values normalize to `0` (disabled) so a hand-edited config cannot
+    /// enable an unintended interval.
+    pub fn auto_clear_clipboard_minutes(&self) -> u32 {
+        let minutes = self.config.privacy.auto_clear_clipboard_minutes;
+        if AUTO_CLEAR_CLIPBOARD_MINUTES.contains(&minutes) {
+            minutes
+        } else {
+            0
+        }
+    }
+
+    /// Persists the auto-clear interval. Only `0` (disabled) and the offered
+    /// intervals are accepted; anything else is rejected before saving.
+    pub fn set_auto_clear_clipboard_minutes(&mut self, minutes: u32) -> Result<(), StorageError> {
+        if minutes != 0 && !AUTO_CLEAR_CLIPBOARD_MINUTES.contains(&minutes) {
+            return Err(StorageError::InvalidAutoClearMinutes(minutes));
+        }
+        self.mutate_and_save(|config| {
+            config.privacy.auto_clear_clipboard_minutes = minutes;
+        })
+    }
+
     /// Persists the sensitive-content pattern list after trimming blanks and
     /// dropping duplicates (first occurrence wins). Invalid regexes are kept
     /// as-is here; callers validate before persisting.

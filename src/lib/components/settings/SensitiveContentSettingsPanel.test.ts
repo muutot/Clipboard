@@ -3,9 +3,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Panel from "./SensitiveContentSettingsPanel.svelte";
 const bridge = vi.hoisted(() => ({ save: vi.fn() }));
 vi.mock("#lib/services/capture.ts", () => ({
-  getPrivacySettings: vi
-    .fn()
-    .mockResolvedValue({ paused: false, localOnly: true, sensitivePatterns: ["stored"] }),
+  getPrivacySettings: vi.fn().mockResolvedValue({
+    paused: false,
+    localOnly: true,
+    sensitivePatterns: ["stored"],
+    autoClearClipboardMinutes: 0,
+  }),
   setPrivacySettings: bridge.save,
 }));
 vi.mock("#lib/services/settings.ts", async () => {

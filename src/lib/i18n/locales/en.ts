@@ -464,6 +464,30 @@ const en: LocaleDefinition = {
     deleteKindFailed: "Failed to delete {kind} data: {error}",
     deleteKindNoData: "No non-favorite {kind} data remains to delete",
     deleteKindRefreshFailed: "Statistics could not be refreshed; reopen Settings to verify",
+    clearHistoryTitle: "Clear History & Recycle Bin",
+    clearHistoryDesc:
+      "Remove active history or permanently empty the recycle bin. When the system clipboard still holds a removed item, it is cleared too.",
+    clearHistoryAction: "Clear history",
+    clearHistoryClearing: "Clearing…",
+    clearHistoryRecycleNote: "Moves non-favorite items to the recycle bin. Favorites are kept.",
+    clearHistoryPermanentNote: "Permanently deletes non-favorite items. Favorites are kept.",
+    clearHistoryConfirmRecycleBin:
+      "Move all non-favorite items from the active history to the recycle bin? Favorites are kept.",
+    clearHistoryConfirmPermanent:
+      "Permanently delete all non-favorite items from the active history? Favorites are kept. This cannot be undone.",
+    clearHistorySuccess: "Cleared {count} items",
+    clearHistoryNothing: "No active history items to clear",
+    clearHistoryFailed: "Failed to clear history: {error}",
+    emptyRecycleBinTitle: "Empty Recycle Bin",
+    emptyRecycleBinNote:
+      "Permanently deletes every item in the recycle bin, including recycled favorites.",
+    emptyRecycleBinAction: "Empty recycle bin",
+    emptyRecycleBinEmptying: "Emptying…",
+    emptyRecycleBinConfirm:
+      "Permanently delete everything in the recycle bin, including recycled favorites? This cannot be undone.",
+    emptyRecycleBinSuccess: "Permanently deleted {count} items from the recycle bin",
+    emptyRecycleBinNothing: "Recycle bin is already empty",
+    emptyRecycleBinFailed: "Failed to empty recycle bin: {error}",
     importTitle: "Import",
     importDesc: "Import clipboard records from a backup file.",
     exportTitle: "Export",
@@ -857,6 +881,15 @@ const en: LocaleDefinition = {
     sensitivePatternsPlaceholder: "e.g. password\\s*[=:]\\s*\\S+",
     sensitivePatternsSaved: "Sensitive content rules saved",
     sensitivePatternsInvalid: "Line {line} has an invalid regex: {error}",
+    autoClearClipboardLabel: "Auto-clear clipboard",
+    autoClearClipboardDesc:
+      "Clears the system clipboard a set time after each copy. History records and favorites are kept.",
+    autoClearOff: "Off",
+    autoClearMinutes: "After {minutes} min",
+    autoClearSaved: "Clipboard will clear after {minutes} min",
+    autoClearDisabled: "Automatic clipboard clearing turned off",
+    autoClearUnsupportedNote:
+      "Automatic clipboard clearing is currently only available on Windows.",
     localOnly: "Local-only mode",
     localOnlyDescription:
       "When enabled the app makes no outbound network requests: version checks, OCR model downloads and S3 sync (manual, automatic, connection tests and remote downloads) are blocked. Capture, search, OCR recognition and local backups keep working offline; content already uploaded is not recalled.",
@@ -916,6 +949,8 @@ const en: LocaleDefinition = {
     favorite: "Favorite all",
     unfavorite: "Unfavorite all",
     delete: "Delete all",
+    restore: "Restore",
+    permanentDelete: "Delete permanently",
     deselectAll: "Deselect all",
     totalN: "{count} items total",
     tag: "Add tags",
