@@ -600,6 +600,29 @@ mod tests {
     }
 
     #[test]
+    fn english_last_week_phrase_narrows_results_by_created_at() {
+        use chrono::{Duration, Local};
+
+        let index = in_memory_index();
+        let now = Local::now().timestamp_millis();
+        let last_week = (Local::now() - Duration::days(8)).timestamp_millis();
+        let old = (Local::now() - Duration::days(30)).timestamp_millis();
+        index
+            .apply_changes(&[
+                SearchIndexChange::Upsert(document_with_time("today", "发票", now)),
+                SearchIndexChange::Upsert(document_with_time("last-week", "发票", last_week)),
+                SearchIndexChange::Upsert(document_with_time("old", "发票", old)),
+            ])
+            .unwrap();
+        index.reload_reader().unwrap();
+
+        let hits = index.search("LAST WEEK 发票", 20).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.item_id.as_str()).collect();
+
+        assert_eq!(ids, vec!["last-week"]);
+    }
+
+    #[test]
     fn date_only_query_returns_items_in_range() {
         use chrono::{Duration, Local};
 

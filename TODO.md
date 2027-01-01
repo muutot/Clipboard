@@ -301,7 +301,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 - [x] 17. 定时暂停 15/30/60 分钟持久化 + 托盘/主窗暂停状态可见 + 仅忽略下一次复制。证据：共享 `privacy::PauseControl` 统一暂停/定时截止/单次忽略状态；`privacy.pauseUntilMs` 与 `privacy.paused` 由 `ConfigStore::set_privacy_pause` 持久化，启动与 `sync_with_config` 清理过期/陈旧截止；`commands/config/misc.rs` 新增 `pause_privacy_for`（严格 15/30/60）、`set_skip_next_capture` 与精确截止匹配的到期恢复；`platform/ui/tray.rs` 增加定时暂停子菜单、暂停至本地时间标签与忽略下一次复制勾选项；`commands/capture/worker.rs` 仅在真实外部复制通过隐私与自触发检查后消费一次并发出 `skippedOnce` 提示；主窗 `Toolbar.svelte` 状态芯片与倒计时、`SensitiveContentSettingsPanel.svelte` 控件/状态联动；`privacy::tests`（14）、`config`/`keyboard::config` 测试（79）、`state::tests`（38）、`commands::config::misc::tests`（17）、`platform::ui::tray::tests`（10）、`notice::tests`（5）、`worker::tests`（5）及前端 7 个测试文件（37 项）通过，`npm run check` 通过。
 - [ ] 18. 清空历史接入 UI（含回收站批量操作）+ 同步清匹配的系统剪贴板 + 默认关闭的定时自动清空。
 - [ ] 19. 工具栏标签筛选入口与已激活筛选可见/一键清除。
-- [ ] 20. 英文/上周/上月自然语言日期搜索统一前后端，并同步指南/README。
+- [x] 20. 英文/上周/上月自然语言日期搜索统一前后端，并同步指南/README。证据：`src-tauri/src/search/date_parser.rs` 新增 `LastWeek`/`LastMonth` 与英文 `today`/`yesterday`/`this week`/`last week`/`this month`/`last month`（大小写不敏感、ASCII 词边界），中文补 `上周`/`上週`/`上月`/`上个月`/`上個月`；`src/lib/utils/search/date-query.ts` 新增 `extractDateQuery` 并采用同一短语表与完整日历范围（周一至周日、完整自然月），`history-filter.ts`/`demo-search.ts` 复用剥离短语后的关键词与日期范围，并与工具栏日期过滤取交集；`search/date_parser.rs`、`search/query.rs` 与新增 `search/index.rs::english_last_week_phrase_narrows_results_by_created_at` 共 43 项测试通过，`date-query`/`history-filter`/`demo-search` 40 项通过，`npm run check`（0 错误）与 `rustfmt`/Prettier 检查通过；指南与 README 已同步；仅单元测试，未做应用内原生搜索验收。
 - [ ] 21. 浏览/选择期间延迟清理（带最大延迟兜底）+ 清理后广播刷新 + 已删条目友好提示。
 - [ ] 22. 备份范围补全（OCR 文本 + 标签色板 + 自动标签规则 + 保存搜索，不含凭据/敏感规则/CSS；恢复后补排 OCR）。
 - [ ] 23. 定时本地加密导出真正执行（轮转、上次/下次显示、默认关闭）。

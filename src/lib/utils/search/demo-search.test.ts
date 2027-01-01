@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { filterDemoSearchResults } from "./demo-search";
 import type { ClipboardItem } from "#lib/types/clipboard.ts";
 
@@ -16,6 +16,10 @@ function item(overrides: Partial<ClipboardItem>): ClipboardItem {
     ...overrides,
   };
 }
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("filterDemoSearchResults", () => {
   const items = [
@@ -54,5 +58,30 @@ describe("filterDemoSearchResults", () => {
 
   it("returns everything for a blank query with no filters", () => {
     expect(filterDemoSearchResults(items, "   ", {})).toHaveLength(4);
+  });
+
+  it("applies natural-language date phrases with remaining keywords", () => {
+    vi.setSystemTime(new Date(2026, 7, 25, 12));
+    const dated = [
+      item({
+        id: "today",
+        title: "standup notes",
+        createdAt: new Date(2026, 7, 25, 9).getTime(),
+      }),
+      item({
+        id: "yesterday",
+        title: "standup notes",
+        createdAt: new Date(2026, 7, 24, 9).getTime(),
+      }),
+      item({
+        id: "other",
+        title: "invoice",
+        createdAt: new Date(2026, 7, 24, 9).getTime(),
+      }),
+    ];
+    expect(filterDemoSearchResults(dated, "yesterday standup", {}).map((r) => r.id)).toEqual([
+      "yesterday",
+    ]);
+    expect(filterDemoSearchResults(dated, "today", {}).map((r) => r.id)).toEqual(["today"]);
   });
 });

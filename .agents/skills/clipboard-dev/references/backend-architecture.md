@@ -562,7 +562,7 @@ Only successfully created staging is cleaned up on serialization, flush or
 publication failure. Failed publication preserves the destination and permits
 retry; the v2 manifest schema and rebuild decisions are unchanged.
 
-Relative-week search subtracts calendar dates before resolving local midnight; it must not subtract 24-hour durations from the current instant. `week_start_date` is tested against New York, Berlin and Lord Howe DST boundaries with the test-only `chrono-tz` dependency, without changing the host timezone.
+Relative-date search (`search/date_parser.rs`) accepts Chinese aliases and English phrases (`today`, `yesterday`, `this week`, `last week`, `this month`, `last month`, case-insensitive on ASCII word boundaries), strips every matched phrase from the query, and resolves full local calendar windows as half-open `[start, end)` ranges (Monday-Sunday weeks, natural months). Relative-week search subtracts calendar dates before resolving local midnight; it must not subtract 24-hour durations from the current instant. `week_start_date` is tested against New York, Berlin and Lord Howe DST boundaries with the test-only `chrono-tz` dependency, without changing the host timezone. The frontend `utils/search/date-query.ts::extractDateQuery` mirrors the same phrase list and calendar ranges for local filtering and browser-preview search; change both sides and their tests together.
 
 `search_clipboard_items` and `rebuild_search_index` are async commands whose SQLite/Tantivy work runs inside `tauri::async_runtime::spawn_blocking`; neither may block the main event loop.
 

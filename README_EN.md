@@ -73,7 +73,7 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 
 - Tantivy full-text engine, N-gram Chinese tokenization
 - Unordered multi-keyword AND matching + BM25 ranking
-- Natural-language date search ("yesterday", "last week")
+- Natural-language date search in English and Chinese ("yesterday", "last week", "last month" / "昨天", "上周", "上月")
 - Source application name participates in search
 - In-detail find (Ctrl+F)
 - Search suggestions (dropdown / inline hints)

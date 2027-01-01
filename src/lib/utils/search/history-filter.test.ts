@@ -230,6 +230,31 @@ describe("filterHistoryItems", () => {
     expect(result.map((entry) => entry.id)).toEqual(["captured-yesterday"]);
   });
 
+  it("strips a mixed natural-language date phrase before local keyword matching", () => {
+    vi.setSystemTime(new Date("2026-08-25T12:00:00"));
+    const yesterdayStandup = item({
+      id: "yesterday-standup",
+      createdAt: new Date(2026, 7, 24, 9).getTime(),
+      textContent: "daily standup notes",
+    });
+    const todayStandup = item({
+      id: "today-standup",
+      createdAt: new Date(2026, 7, 25, 9).getTime(),
+      textContent: "daily standup notes",
+    });
+    const yesterdayInvoice = item({
+      id: "yesterday-invoice",
+      createdAt: new Date(2026, 7, 24, 10).getTime(),
+      textContent: "invoice",
+    });
+
+    const result = filterHistoryItems(
+      { items: [yesterdayStandup, todayStandup, yesterdayInvoice] },
+      { ...base, query: "yesterday standup", activeFilter: "all" },
+    );
+    expect(result.map((entry) => entry.id)).toEqual(["yesterday-standup"]);
+  });
+
   it("combines group, date, and keyword axes in one pass", () => {
     vi.setSystemTime(new Date("2026-08-25T12:00:00"));
     const inRange = item({

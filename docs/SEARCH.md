@@ -61,7 +61,7 @@ title → text_content → ocr_text（仅 status='completed'）→ source_app �
 
 `search/index.rs::SearchIndex::search` 的实际流程：
 
-1. `extract_date_range` 先把「今天」「上周」这类相对日期短语从原文里摘出，得到 `[start_ms, end_ms)`。
+1. `extract_date_range` 先把相对日期短语从原文里摘出，得到本地时区的半开区间 `[start_ms, end_ms)`：中文支持 `今天/今日`、`昨天/昨日`、`本周/本週/这周/這週`、`上周/上週`、`本月/这个月/這個月`、`上月/上个月/上個月`，英文支持 `today`、`yesterday`、`this week`、`last week`、`this month`、`last month`（大小写不敏感、按 ASCII 词边界匹配）；命中短语全部摘除，最后一个命中的周期决定范围。`本周/上周` 覆盖完整周一至周日，`本月/上月` 覆盖完整自然月。前端 `src/lib/utils/search/date-query.ts::extractDateQuery` 使用同一短语表与范围契约做本地过滤和浏览器预览搜索。
 2. 剩余内容按空白切分、去空、`to_lowercase`，再 `sort_unstable` + `dedup`——所以 `脸 脏` 与 `脏 脸`
    得到同一个表示与同一个缓存键。（**不做** NFKC 规范化：全仓没有 `nfkc` 调用。）
 3. `required_ngrams`：长度 ≤3 的词原样保留（保住相邻性，`脸脏` 是一个二字子句而不是两个字子句），

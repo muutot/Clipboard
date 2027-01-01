@@ -3,7 +3,7 @@
 // The route only supplies state; this module never touches stores or IPC.
 
 import {
-  parseDateQuery,
+  extractDateQuery,
   shiftCalendarDays,
   startOfDay,
   endOfDay,
@@ -119,13 +119,21 @@ export function filterHistoryItems(
   const items = usesIndexedResults ? (candidates.indexedItems ?? []) : candidates.items;
 
   const dateRange = resolveDateRange(state.dateFilter);
-  const dateRangeFromNl = !dateRange ? parseDateQuery(normalizedQuery) : null;
-  const effectiveDateRange = dateRange ?? dateRangeFromNl;
-  // A natural-language date token is a filter, not content that must occur
-  // in the record text.
-  const keywords = dateRangeFromNl
-    ? []
-    : normalizedQuery.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const dateQuery = extractDateQuery(normalizedQuery);
+  const naturalDateRange = dateQuery?.range ?? null;
+  // The backend intersects the toolbar date filter with the parsed
+  // natural-language range and strips the date phrase before keyword matching.
+  const effectiveDateRange =
+    dateRange && naturalDateRange
+      ? {
+          from: Math.max(dateRange.from, naturalDateRange.from),
+          to: Math.min(dateRange.to, naturalDateRange.to),
+        }
+      : (dateRange ?? naturalDateRange);
+  const keywords = (dateQuery?.remaining ?? normalizedQuery)
+    .toLocaleLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
 
   return items.filter((item) => {
     if (!matchesGroup(item, state.activeFilter)) return false;

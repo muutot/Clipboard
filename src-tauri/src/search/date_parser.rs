@@ -6,30 +6,93 @@ enum DatePeriod {
     Today,
     Yesterday,
     ThisWeek,
+    LastWeek,
     ThisMonth,
+    LastMonth,
 }
 
-/// The supported Chinese phrases (Simplified and Traditional) mapped to their
-/// [`DatePeriod`].
+/// The supported Chinese and English phrases mapped to their [`DatePeriod`].
 ///
-/// Longer phrases are listed first so an exact match is preferred; aliases such
-/// as `今日` / `昨日` / `这周` / `本週` / `這個月` are accepted alongside the
-/// canonical form.
+/// Chinese aliases are matched as substrings (Simplified and Traditional
+/// forms are accepted alongside the canonical form). ASCII phrases are matched
+/// case-insensitively on ASCII word boundaries so `today's` or `last weekend`
+/// are left untouched. Phrases in the same period are listed together; the
+/// period table order also decides which range wins when a query contains
+/// several different periods (the last matching period wins).
 const RULES: &[(&str, DatePeriod)] = &[
     ("今天", DatePeriod::Today),
     ("今日", DatePeriod::Today),
+    ("today", DatePeriod::Today),
     ("昨天", DatePeriod::Yesterday),
     ("昨日", DatePeriod::Yesterday),
+    ("yesterday", DatePeriod::Yesterday),
     ("本周", DatePeriod::ThisWeek),
     ("本週", DatePeriod::ThisWeek),
     ("这周", DatePeriod::ThisWeek),
     ("這週", DatePeriod::ThisWeek),
+    ("this week", DatePeriod::ThisWeek),
+    ("上周", DatePeriod::LastWeek),
+    ("上週", DatePeriod::LastWeek),
+    ("last week", DatePeriod::LastWeek),
     ("本月", DatePeriod::ThisMonth),
     ("这个月", DatePeriod::ThisMonth),
     ("這個月", DatePeriod::ThisMonth),
+    ("this month", DatePeriod::ThisMonth),
+    ("上月", DatePeriod::LastMonth),
+    ("上个月", DatePeriod::LastMonth),
+    ("上個月", DatePeriod::LastMonth),
+    ("last month", DatePeriod::LastMonth),
 ];
 
-/// Extracts a Chinese relative-date phrase from `input`.
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'\''
+}
+
+/// Replaces every whole-word, case-insensitive occurrence of an ASCII phrase
+/// with a space, returning `None` when the phrase is absent.
+fn replace_ascii_phrase(input: &str, phrase: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let phrase_bytes = phrase.as_bytes();
+    let mut replaced = false;
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let end = index + phrase_bytes.len();
+        if end <= bytes.len()
+            && bytes[index..end].eq_ignore_ascii_case(phrase_bytes)
+            && (index == 0 || !is_ascii_word_byte(bytes[index - 1]))
+            && (end == bytes.len() || !is_ascii_word_byte(bytes[end]))
+        {
+            output.push(' ');
+            index = end;
+            replaced = true;
+            continue;
+        }
+
+        let ch = input[index..]
+            .chars()
+            .next()
+            .expect("index always points at a char boundary");
+        output.push(ch);
+        index += ch.len_utf8();
+    }
+
+    replaced.then_some(output)
+}
+
+fn replace_phrase(input: &str, phrase: &str) -> Option<String> {
+    if phrase.is_ascii() {
+        return replace_ascii_phrase(input, phrase);
+    }
+    if input.contains(phrase) {
+        Some(input.replace(phrase, " "))
+    } else {
+        None
+    }
+}
+
+/// Extracts relative-date phrases from `input`.
 ///
 /// Returns the matching `[start_ms, end_ms)` epoch-millisecond range expressed
 /// in the user's local timezone, plus the remaining query text with every
@@ -42,9 +105,9 @@ pub fn extract_date_range(input: &str) -> (Option<(i64, i64)>, String) {
     // Apply every matching rule so multiple phrases are all stripped; the last
     // one wins for the returned range (an unusual input such as `本周 本月`).
     for (phrase, period) in RULES {
-        if remaining.contains(phrase) {
+        if let Some(next) = replace_phrase(&remaining, phrase) {
             range = Some(period_range(*period));
-            remaining = remaining.replace(phrase, " ");
+            remaining = next;
         }
     }
 
@@ -102,6 +165,11 @@ fn period_range_at(period: DatePeriod, now: DateTime<Local>) -> (i64, i64) {
                 .unwrap_or_else(|| local_midnight(monday));
             (local_midnight(monday), end)
         }
+        DatePeriod::LastWeek => {
+            let monday = week_start_date(now);
+            let previous_monday = monday.checked_sub_days(Days::new(7)).unwrap_or(monday);
+            (local_midnight(previous_monday), local_midnight(monday))
+        }
         DatePeriod::ThisMonth => {
             let first = today.with_day(1).unwrap_or(today);
             let start = local_midnight(first);
@@ -115,6 +183,14 @@ fn period_range_at(period: DatePeriod, now: DateTime<Local>) -> (i64, i64) {
                 .and_then(|date| date.with_day(1))
                 .unwrap_or(first);
             (start, local_midnight(first_of_next_month))
+        }
+        DatePeriod::LastMonth => {
+            let first = today.with_day(1).unwrap_or(today);
+            let previous_first = first
+                .checked_sub_days(Days::new(1))
+                .and_then(|date| date.with_day(1))
+                .unwrap_or(first);
+            (local_midnight(previous_first), local_midnight(first))
         }
     }
 }
@@ -224,12 +300,62 @@ mod tests {
 
     #[test]
     fn aliases_are_recognized() {
-        for phrase in ["今日", "昨日", "这周", "这个月", "本週", "這週", "這個月"] {
+        for phrase in [
+            "今日",
+            "昨日",
+            "这周",
+            "这个月",
+            "本週",
+            "這週",
+            "這個月",
+            "上周",
+            "上週",
+            "上月",
+            "上个月",
+            "上個月",
+        ] {
             assert!(
                 extract_date_range(phrase).0.is_some(),
                 "{phrase} should be recognized"
             );
         }
+    }
+
+    #[test]
+    fn english_phrases_are_case_insensitive_and_keep_keywords() {
+        for (query, expected_rest) in [
+            ("Today invoice", "invoice"),
+            ("YESTERDAY invoice", "invoice"),
+            ("this week invoice", "invoice"),
+            ("LAST WEEK invoice", "invoice"),
+            ("This Month invoice", "invoice"),
+            ("last MONTH invoice", "invoice"),
+        ] {
+            let (range, rest) = extract_date_range(query);
+            assert!(range.is_some(), "{query} should be recognized");
+            assert_eq!(rest, expected_rest, "{query}");
+        }
+    }
+
+    #[test]
+    fn english_phrases_require_word_boundaries() {
+        for phrase in [
+            "todays invoice",
+            "today's invoice",
+            "last weekend",
+            "this monthly",
+        ] {
+            let (range, rest) = extract_date_range(phrase);
+            assert!(range.is_none(), "{phrase} should not match");
+            assert_eq!(rest, phrase);
+        }
+    }
+
+    #[test]
+    fn mixed_english_phrase_and_chinese_keyword_is_split() {
+        let (range, rest) = extract_date_range("last week 发票 内容");
+        assert!(range.is_some());
+        assert_eq!(rest, "发票 内容");
     }
 
     #[test]
@@ -249,6 +375,36 @@ mod tests {
     fn ymd(ms: i64) -> (i32, u32, u32) {
         let dt = Local.timestamp_millis_opt(ms).single().unwrap();
         (dt.year(), dt.month(), dt.day())
+    }
+
+    #[test]
+    fn last_week_runs_from_previous_monday_to_this_monday() {
+        let (start, end) = period_range_at(DatePeriod::LastWeek, local_dt(2026, 8, 25));
+        assert_eq!(ymd(start), (2026, 8, 17));
+        assert_eq!(ymd(end), (2026, 8, 24));
+
+        // Year boundary: Thursday 2026-01-01 belongs to the week starting
+        // Monday 2025-12-29, so last week is 2025-12-22..2025-12-29.
+        let (start, end) = period_range_at(DatePeriod::LastWeek, local_dt(2026, 1, 1));
+        assert_eq!(ymd(start), (2025, 12, 22));
+        assert_eq!(ymd(end), (2025, 12, 29));
+    }
+
+    #[test]
+    fn last_month_spans_previous_calendar_month() {
+        let (start, end) = period_range_at(DatePeriod::LastMonth, local_dt(2026, 8, 31));
+        assert_eq!(ymd(start), (2026, 7, 1));
+        assert_eq!(ymd(end), (2026, 8, 1));
+
+        // Year boundary.
+        let (start, end) = period_range_at(DatePeriod::LastMonth, local_dt(2026, 1, 15));
+        assert_eq!(ymd(start), (2025, 12, 1));
+        assert_eq!(ymd(end), (2026, 1, 1));
+
+        // Short month: March 31 still resolves to February.
+        let (start, end) = period_range_at(DatePeriod::LastMonth, local_dt(2026, 3, 31));
+        assert_eq!(ymd(start), (2026, 2, 1));
+        assert_eq!(ymd(end), (2026, 3, 1));
     }
 
     #[test]

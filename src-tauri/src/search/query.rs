@@ -244,6 +244,13 @@ mod tests {
     // ── Task 4: Matches method coverage ──
 
     #[test]
+    fn english_date_phrase_sets_range_and_keeps_keywords() {
+        let query = SearchQuery::parse("Last Week invoice");
+        assert!(query.date_range().is_some());
+        assert_eq!(query.terms(), &["invoice"]);
+    }
+
+    #[test]
     fn matches_with_empty_query() {
         let query = SearchQuery::parse("");
         assert!(query.matches("anything"));

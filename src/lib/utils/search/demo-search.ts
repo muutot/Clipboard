@@ -1,4 +1,5 @@
 import type { ClipboardItem, HistoryFilterArgs } from "#lib/types/clipboard.ts";
+import { extractDateQuery } from "./date-query.ts";
 import { buildSearchableText } from "./history-filter.ts";
 
 /**
@@ -13,14 +14,23 @@ export function filterDemoSearchResults(
   query: string,
   filter: HistoryFilterArgs,
 ): ClipboardItem[] {
-  const needle = query.trim().toLowerCase();
+  const dateQuery = extractDateQuery(query);
+  const needle = (dateQuery?.remaining ?? query).trim().toLowerCase();
+  const dateFrom =
+    filter.dateFromMs != null && dateQuery
+      ? Math.max(filter.dateFromMs, dateQuery.range.from)
+      : (filter.dateFromMs ?? dateQuery?.range.from);
+  const dateTo =
+    filter.dateToMs != null && dateQuery
+      ? Math.min(filter.dateToMs, dateQuery.range.to)
+      : (filter.dateToMs ?? dateQuery?.range.to);
   return items.filter((item) => {
     if (filter.kind && item.kind !== filter.kind) return false;
     if (filter.favorite && !item.favorite) return false;
     if (filter.tag && !(item.tags ?? []).includes(filter.tag)) return false;
     if (filter.sourceApp && item.sourceApp !== filter.sourceApp) return false;
-    if (filter.dateFromMs != null && item.createdAt < filter.dateFromMs) return false;
-    if (filter.dateToMs != null && item.createdAt > filter.dateToMs) return false;
+    if (dateFrom != null && item.createdAt < dateFrom) return false;
+    if (dateTo != null && item.createdAt > dateTo) return false;
     if (!needle) return true;
     return [
       item.title,
