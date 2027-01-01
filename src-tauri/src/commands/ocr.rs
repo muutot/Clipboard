@@ -11,6 +11,7 @@ use crate::config::ConfigStore;
 use crate::domain::FailedOcrTask;
 use crate::ocr::{
     self, OCR_IDLE_RELEASE_NEVER, OcrEngine, OcrWorkerManager, PpOcrEngine, TesseractOcrEngine,
+    WindowsOcrEngine,
 };
 use crate::storage::{Database, OcrRepository, StoragePaths};
 
@@ -194,10 +195,16 @@ pub async fn get_ocr_status(app: tauri::AppHandle) -> Result<OcrStatusInfo, Stri
 
 /// Whether the running OCR worker has a usable engine with the saved
 /// settings. Mirrors the startup fallback: the configured PP-OCR model or any
-/// available Tesseract installation. Another installed PP-OCR variant does
-/// not help when a different variant is selected and Tesseract is missing.
-fn engine_is_usable(engine: &str, ppocr_available: bool, tesseract_available: bool) -> bool {
-    (engine == "ppocr" && ppocr_available) || tesseract_available
+/// available Tesseract installation, then the zero-download Windows OS OCR
+/// fallback. Another installed PP-OCR variant does not help when a different
+/// variant is selected and the fallbacks are missing.
+fn engine_is_usable(
+    engine: &str,
+    ppocr_available: bool,
+    tesseract_available: bool,
+    windows_ocr_available: bool,
+) -> bool {
+    (engine == "ppocr" && ppocr_available) || tesseract_available || windows_ocr_available
 }
 
 fn get_ocr_status_blocking(
@@ -221,12 +228,18 @@ fn get_ocr_status_blocking(
         (engine, model, installed_variants, ppocr_available)
     };
     let tesseract_available = TesseractOcrEngine::is_available();
+    let windows_ocr_available = WindowsOcrEngine::is_available();
     let engine_available = match engine.as_str() {
         "ppocr" => ppocr_available,
         "tesseract" => tesseract_available,
         _ => false,
     };
-    let usable_engine = engine_is_usable(&engine, ppocr_available, tesseract_available);
+    let usable_engine = engine_is_usable(
+        &engine,
+        ppocr_available,
+        tesseract_available,
+        windows_ocr_available,
+    );
 
     Ok(OcrStatusInfo {
         total_tasks: pending.saturating_add(completed).saturating_add(failed),
@@ -235,7 +248,7 @@ fn get_ocr_status_blocking(
         failed_tasks: failed,
         tesseract_available,
         ppocr_available,
-        has_engine: tesseract_available || !installed_variants.is_empty(),
+        has_engine: tesseract_available || windows_ocr_available || !installed_variants.is_empty(),
         engine_available,
         usable_engine,
         engine,
@@ -1133,23 +1146,30 @@ mod tests {
             "no model files are installed and the default engine is ppocr"
         );
         assert_eq!(status.engine, "ppocr");
+        let windows_ocr_available = WindowsOcrEngine::is_available();
         assert_eq!(
-            status.has_engine, status.tesseract_available,
-            "with no installed variants the fallback flag is exactly tesseract availability"
+            status.has_engine,
+            status.tesseract_available || windows_ocr_available,
+            "with no installed variants the fallback flag covers Tesseract and Windows OCR availability"
         );
-        assert_eq!(status.usable_engine, status.tesseract_available);
+        assert_eq!(
+            status.usable_engine,
+            status.tesseract_available || windows_ocr_available
+        );
         drop(database);
         fixture.cleanup();
     }
 
     #[test]
     fn usable_engine_mirrors_startup_engine_fallback() {
-        assert!(engine_is_usable("ppocr", true, false));
-        assert!(engine_is_usable("ppocr", false, true));
-        assert!(!engine_is_usable("ppocr", false, false));
-        assert!(engine_is_usable("tesseract", false, true));
+        assert!(engine_is_usable("ppocr", true, false, false));
+        assert!(engine_is_usable("ppocr", false, true, false));
+        assert!(engine_is_usable("ppocr", false, false, true));
+        assert!(!engine_is_usable("ppocr", false, false, false));
+        assert!(engine_is_usable("tesseract", false, true, false));
+        assert!(engine_is_usable("tesseract", false, false, true));
         assert!(
-            !engine_is_usable("tesseract", true, false),
+            !engine_is_usable("tesseract", true, false, false),
             "installed PP-OCR models do not make a missing Tesseract engine usable"
         );
     }

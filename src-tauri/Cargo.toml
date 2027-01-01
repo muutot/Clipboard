@@ -62,6 +62,8 @@ pbkdf2 = "0.13"
 [target.'cfg(target_os = "windows")'.dependencies]
 # Typed bindings for current-user API token DACLs and private scratch creation.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+# Zero-download OS OCR fallback (already in the dependency tree via Tauri).
+windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Globalization", "Storage_Streams"] }
 windows-version = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

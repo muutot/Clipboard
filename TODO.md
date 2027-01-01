@@ -314,7 +314,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 - [ ] 30. 坏库/启动恢复过程可见（原因、恢复来源、旧库位置、打开隔离目录）。
 - [ ] 31. 托盘菜单与快速操作标签三语化。
 - [ ] 32. 快速粘贴失败原因说明（管理员窗口/UIPI、焦点校验失败；默认不显示目标应用名）。
-- [ ] 33. Windows OS OCR（Windows.Media.Ocr）仅作无 PP-OCR/Tesseract 时零下载兜底，并更新 `docs/OCR.md`。
+- [x] 33. Windows OS OCR（Windows.Media.Ocr）仅作无 PP-OCR/Tesseract 时零下载兜底，并更新 `docs/OCR.md`。证据：`src-tauri/src/ocr/windows_ocr.rs` 基于 `windows` 0.62 `Windows.Media.Ocr`（仅 Windows target 依赖，零下载），按用户配置语言或 `AvailableRecognizerLanguages()` 创建引擎，`engine="windows-ocr"`、`model_version=""`；复用 `decode_image_file` 并把长边限制在 `min(MaxImageDimension(), 4000)`，转预乘 BGRA8 后 `RecognizeAsync().join()`，逐行合并词框映射回原图像素，`confidence=0.0`，空图返回成功空结果；不手工 `CoInitializeEx`/`CoUninitialize`（实测会触发 `0xc0000005`），依赖 crate 的 `CoIncrementMTAUsage`。`lib.rs` 启动顺序为 PP-OCR → 配置 Tesseract → 任意 Tesseract → `WindowsOcrEngine::new()` → Noop，运行时应用配置不静默切换；`commands/ocr.rs` 的 `usable_engine`/`has_engine` 计入 Windows OS OCR，`engine_available` 仍只反映配置引擎。测试：`ocr::windows_ocr` 6 项辅助单测、`commands::ocr::tests` 12 项、`cargo check --lib` 通过；本机 Windows 11 10.0.29712 真实样本（白底黑字 `你好 12345`，760×180）通过 `CLIPBOARD_WINDOWS_OCR_TEST_IMAGE` 门控测试输出 `language=zh-Hans-CN blocks=1 full_text="你 好 12345"`（`en-US` 本机不可用，约 43ms，块 `left=38 top=61 width=257 height=50`），仅单样本，不能证明全字体/全场景准确率；Clippy 在既有 7 项基线错误外无新增；已更新 `docs/OCR.md` 与 references。
 
 ### P2（顺手项）
 

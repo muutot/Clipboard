@@ -67,7 +67,7 @@ use content::{ThumbnailWorker, self_trigger};
 use keyboard::{GLOBAL_HOTKEY_ACTIONS, KeyboardConfig, KeyboardManager};
 use ocr::{
     NoopOcrEngine, OCR_IDLE_RELEASE_NEVER, OcrEngine, OcrWorkerManager, PpOcrEngine,
-    TesseractOcrEngine,
+    TesseractOcrEngine, WindowsOcrEngine,
 };
 use performance::{PerformanceTracker, StartupMetrics, StartupTimer};
 use platform::hotkey_common::{
@@ -536,6 +536,9 @@ pub fn run() {
                 let fallback_languages = config.tesseract_languages().to_string();
                 crate::log_warn!("[ocr] falling back to Tesseract ({fallback_languages})");
                 Arc::new(TesseractOcrEngine::with_languages(fallback_languages))
+            } else if let Some(windows_ocr) = WindowsOcrEngine::new() {
+                crate::log_warn!("[ocr] falling back to Windows OS OCR");
+                Arc::new(windows_ocr)
             } else {
                 crate::log_warn!("[ocr] no OCR engine available");
                 Arc::new(NoopOcrEngine)

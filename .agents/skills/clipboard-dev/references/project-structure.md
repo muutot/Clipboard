@@ -55,7 +55,7 @@ Hard/permanent removal snapshots remain in `item-store.ts`.
 | `domain/`                | Shared Rust clipboard and OCR domain types                                                                                                                                         |
 | `storage/`               | SQLite connection/repositories, schema + forward migrations, storage paths, sync replication state, recovery/backups, integrity repair helpers                                     |
 | `search/`                | Tantivy schema/query/index, manifest, outbox synchronization                                                                                                                       |
-| `ocr/`                   | Engine trait, PP-OCR/Tesseract/no-op engines, models, restartable worker manager                                                                                                   |
+| `ocr/`                   | Engine trait, PP-OCR/Tesseract/Windows OS OCR/no-op engines, models, restartable worker manager                                                                                    |
 | `content/`               | Detection/actions, hashing/self-trigger rules, file storage, metadata, thumbnails, text transforms                                                                                 |
 | `keyboard/`              | Global-action registry (`actions.rs`), shortcut config in `conf/keyboard.json`, binding parse/match, manager                                                                       |
 | `platform/`              | Clipboard monitor, hotkey (shared `hotkey_common` plan/id/key logic plus the `windows/hotkey` loop and the non-Windows stub), tray, single-instance and platform-specific adapters |

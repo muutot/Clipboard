@@ -23,16 +23,22 @@ OCR 全程默认在本地执行，不上传图片或识别结果。
 
 ## OCR 引擎选择
 
-采用可替换的 `OcrEngine` 接口，业务层不直接依赖某个模型。
+采用可替换的 `OcrEngine` 接口，业务层不直接依赖某个模型。当前实现：
 
-首选实现方向：
+- **PP-OCRv6（`ppocr`）**：主引擎，oar-ocr + ONNX Runtime，使用本地已安装的 tiny / small / medium 模型文件。
+- **Tesseract（`tesseract`）**：显式可选的兼容引擎，调用系统 CLI，仅输出纯文本（无几何块）。
+- **Windows OS OCR（`windows-ocr`）**：Windows 专属的零下载兜底，通过 `Windows.Media.Ocr` 使用系统已安装的识别语言包；不下载模型，设置页也没有选择项，只在没有可用 PP-OCR 模型和 Tesseract 时由启动流程启用。
+- **Noop（`none`）**：所有真实引擎都不可用时的占位实现。
 
-- PaddleOCR 中文检测与识别模型
-- ONNX Runtime 跨平台推理
-- Windows、macOS、Linux 共用相同模型和预处理逻辑
-- 根据设备能力控制线程数和执行提供程序
+启动选择顺序（`src-tauri/src/lib.rs`）：
 
-不优先使用系统 OCR API，因为各平台能力、语言支持和结果结构差异较大。Tesseract 可以作为兼容或开发阶段的备用引擎，但不作为中文体验的最终标准。
+1. 已配置 `ppocr` 且所选模型文件已安装 → PP-OCR；
+2. 已配置 `tesseract` 且 Tesseract 可用 → Tesseract；
+3. 任意 Tesseract 可用 → Tesseract 兜底（记录回退日志）；
+4. Windows 上 `Windows.Media.Ocr` 有已安装识别语言且可激活 → `windows-ocr` 兜底（记录回退日志）；
+5. 否则 → Noop（记录无引擎日志）。
+
+运行时应用配置（`set_ocr_config` / `restart_ocr_engine` / `install_ppocr`）仍要求显式配置的真实引擎：`ppocr` 必须已安装所选模型，`tesseract` 必须可用，不会静默切换到 Windows OS OCR；该兜底只参与启动选择和 `get_ocr_status` 的可用性报告。
 
 模型下载（`install_ppocr`）受隐私开关约束：开启"仅本地模式"时拒绝联网下载（后端返回带 `local-only mode is on` 标记的错误，前端映射为本地化提示并在模型区域显示内联提示）；下载使用带超时的 HTTP 客户端，按文件字节数和 `PpOcrModelFile.sha256` 中固定的上游摘要校验后才激活模型，再将摘要记录到 `<文件名>.sha256`。再次安装发现磁盘文件与摘要不符时重新下载。升级模型时应同步维护发布标签、大小和固定摘要。
 
@@ -41,6 +47,31 @@ OCR 全程默认在本地执行，不上传图片或识别结果。
 固定模型字节数同时是下载写盘上限。声明长度超过规格时，在创建 `.part` 前拒绝；分块响应或未声明长度的响应逐块检查剩余预算，超限块不写入并关闭、清理临时文件，不等待响应结束。进度总量使用固定规格。正常下载结束后仍检查精确大小及 SHA-256，完整校验后才激活。
 
 引擎、模型及阈值的应用共用 `OcrWorkerManager` 的独立操作锁，串行完成读取当前设置、解析补丁、探测引擎、保存配置和重启 worker。全局配置锁在探测和 join 前释放；失败保存不重启，也不会阻塞后续重试。并发测试在旧请求保存后暂停其重启，确认新请求等待，并验证最终 worker 使用最新阈值。
+
+### Windows OS OCR 兜底（`ocr/windows_ocr.rs`）
+
+- **语言与可用性**：先调用 `OcrEngine::TryCreateFromUserProfileLanguages()`（用户语言配置），失败时遍历
+  `AvailableRecognizerLanguages()` 逐个 `TryCreateFromLanguage`；没有任何可用识别语言时
+  `is_available()` 返回 `false`，启动继续落到 Noop。语言标签来自 `RecognizerLanguage().LanguageTag()`
+  （本机实测为 `zh-Hans-CN`），写入结果 `language`；可用语言取决于系统已装语言包（本机 `en-US` 不可用）。
+- **诚实元数据**：`engine` 写 `"windows-ocr"`。Windows 不暴露模型版本概念，`model_version` 保持空字符串，
+  不借用 PP-OCR/Tesseract 的版本号。
+- **图像与缩放**：复用 `content::hash::decode_image_file`（同样受 `MAX_DECODE_DIMENSION = 16384`
+  与 512 MiB 分配预算约束）。按 `OcrEngine::MaxImageDimension()`（本机实测 10000）与 4000px 上限的较小值
+  等比缩放（与 PP-OCR 的 `MAX_OCR_SIDE` 一致，限制峰值内存），最长边不超过上限，短边至少保留 1px。
+  缩放后的 RGBA 原地转换为预乘 alpha 的 BGRA8，经 `DataWriter` → `SoftwareBitmap::CreateCopyFromBuffer`
+  送入 `RecognizeAsync()` 并阻塞等待（`.join()`）；首次 `is_available()` 探测约 5ms，本机识别约 43ms。
+- **文本与几何**：`full_text` 为各非空 `OcrLine::Text()` 去首尾空白后按 `\n` 连接；空图返回成功的空结果
+  （与 Tesseract 空输出一致，不制造失败/重试）。每行把所有 `OcrWord::BoundingRect()` 合并成一个包围盒，
+  再按缩放比例映射回原图像素（左/上向下取整、右/下向上取整、夹取到画布，无效或空框丢弃），
+  以一个按行的 `OcrTextBlock` 保存。坐标是原图像素，可直接用于预览高亮与区块选择。
+  `Windows.Media.Ocr` 不报告置信度，块 `confidence` 固定为 `0.0`（不是低置信度判定，只是无数据）。
+- **COM/WinRT 线程**：引擎是单元结构体，每次识别在调用线程现场创建 WinRT 引擎。`windows` crate
+  的工厂加载在尚未初始化 COM 的线程上会回退 `CoIncrementMTAUsage` 并保持进程 MTA 存活，
+  因此无需手动 `CoInitializeEx`/`CoUninitialize`；手工 MTA 初始化/反初始化会在跨 worker 线程复用缓存工厂时崩溃（本机已复现）。
+- **实测边界**：在本机 Windows 11（10.0.29712）用白底黑字样本 `你好 12345`（Microsoft YaHei 48px）
+  实测输出 `你 好 12345`，1 个行级区块（`left=38, top=61, width=257, height=50`，原图 760×180），
+  耗时约 43ms；中文可能被分词为带空格的形式，一次样本不能证明全字体/全场景识别率。
 
 ## 数据模型
 
@@ -53,7 +84,7 @@ engine
 model_version
 language
 full_text
-blocks_json            文字、置信度和图片坐标（ppocr 引擎；tesseract 仅输出纯文本，无几何数据，故为空数组）
+blocks_json            文字、置信度和图片坐标（ppocr 引擎输出检测框；windows-ocr 输出按行合并的词框并映射回原图像素，confidence 为 0.0；tesseract 仅输出纯文本，无几何数据，故为空数组）
 image_hash
 created_at
 completed_at
@@ -89,9 +120,12 @@ error_message
   worker 在没有可用引擎时只等待停止信号，不领取 `pending` 行，因此旧待办不会被批量标成失败。
 - 采集线程在新图片入库前检查 `OcrWorkerManager::engine_available()`；没有可用引擎时跳过
   `enqueue_ocr`，`regenerate_clipboard_item_ocr` 也直接返回 `false`。
-- `get_ocr_status` 返回 `usableEngine`：已配置的 PP-OCR 模型已安装或 Tesseract 可用，与启动时的
-  引擎回退规则一致。详情 OCR 标签页据此显示「未安装 OCR 引擎」提示与「打开 OCR 设置」按钮。
-- 启动时引擎可用，以及 `set_ocr_config` / `restart_ocr_engine` / `install_ppocr` 成功应用后，
+- `get_ocr_status` 返回 `usableEngine`：已配置的 PP-OCR 模型已安装、Tesseract 可用，或 Windows 上
+  Windows OS OCR 可用，与启动时的引擎回退规则一致；`hasEngine` 同样计入 Windows OS OCR 可用性。
+  `engineAvailable` 仍只反映当前配置的引擎（PP-OCR 或 Tesseract），因此配置引擎不可用但存在兜底时，
+  设置页如实显示配置引擎「不可用」，详情 OCR 标签页仍允许识别。详情 OCR 标签页据此显示「未安装 OCR 引擎」
+  提示与「打开 OCR 设置」按钮。
+- 启动时引擎可用（包括由 Windows OS OCR 兜底就绪），以及 `set_ocr_config` / `restart_ocr_engine` / `install_ppocr` 成功应用后，
   数据库会补齐缺失的图片 OCR 行（仅限未删除且带资源路径的图片），并把因引擎不可用而失败的行
   （无引擎、模型文件未安装、Tesseract 不可用等错误）重置为 `pending`，随后重启 worker 自动补识别。
 - 成功应用配置后发送 `ocr-config-changed` 空载荷事件；已打开的详情 OCR 标签页会刷新引擎可用性
@@ -130,7 +164,7 @@ PP-OCR 的 ONNX 会话（模型权重 + workspace，medium 档约几百 MB）建
 后端把未知值归一化为 600；`0` 表示首个空闲轮询即释放，`u32::MAX` 表示永不释放。
 设置保存走既有 `set_ocr_config` 重启路径，新阈值随新引擎生效。释放发生在两次
 轮询之间、绝无推理并发持有引擎，因此无竞态；不持久化任何状态，OCR 行状态与
-界面完全不受影响。Tesseract/Noop 无常驻会话，保持 trait 默认 no-op。阈值判定
+界面完全不受影响。Tesseract/Windows OCR/Noop 无常驻会话，保持 trait 默认 no-op。阈值判定
 抽成纯函数 `should_release_session` 便于无权重测试。
 
 ## 初始性能目标
