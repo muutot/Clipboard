@@ -132,6 +132,55 @@ const en: LocaleDefinition = {
       "In dev mode, restart the app from the terminal; in-app restart would orphan the frontend dev server",
     settingsOpenFailed: "Could not open the settings window",
   },
+  startup: {
+    recoveryEyebrow: "Startup recovery",
+    recoveryTitle: "Clipboard database restored",
+    schemaResetTitle: "Clipboard database rebuilt",
+    causeDatabaseCorrupt: "The database file was damaged and could not be opened.",
+    causeDatabaseMissing: "The database file was missing at startup.",
+    causeSchemaReset:
+      "The existing database used an older schema that could not be migrated, so it was rebuilt in place.",
+    restoredFromLabel: "Restored from",
+    backupLatest: "Latest backup",
+    backupPrevious: "Previous backup",
+    oldDatabaseLabel: "Quarantined old database",
+    oldDatabaseMissing: "The original database file was missing, so there is no quarantined copy.",
+    searchIndexLabel: "Quarantined old search index",
+    impactRecovered:
+      "Records saved after the last successful backup may be missing. Images and files in the data folder are kept.",
+    impactSchemaReset:
+      "Records from the old database could not be migrated and were removed. The search index was rebuilt.",
+    openDataFolder: "Open data folder",
+    openQuarantineFolder: "Open quarantine folder",
+    openLogsFolder: "Open logs folder",
+    dismiss: "Got it",
+    folderOpenFailed: "Could not open the folder. Check the path and permissions.",
+    failureEyebrow: "Startup stopped",
+    failureTitle: "Clipboard database could not start",
+    failureReasonRecoveryUnavailable:
+      "The database is damaged and no valid backup could be restored. Startup stopped to protect the remaining files.",
+    failureReasonRecoveryFailed:
+      "The database could not be inspected or restored. Another program may be using it, or the folder may not be accessible.",
+    failureReasonUnsupportedSchema:
+      "This database was created by a newer version of Clipboard. Install the newer version instead of opening it with this one.",
+    failureReasonMigrationFailed:
+      "The database migration did not finish. Your previous database is still in place; check the log before retrying.",
+    failureReasonIntegrityCheckFailed:
+      "The database failed its integrity check during startup. Check the log before retrying.",
+    failureReasonDatabaseOpenFailed:
+      "The database could not be opened. It may be in use by another program or the data folder may not be writable.",
+    failureReasonStoragePreparationFailed:
+      "Startup stopped while preparing storage files. Check the log and the data folder permissions.",
+    failureReasonUnknown: "Clipboard could not finish starting. Check the log for details.",
+    databasePathLabel: "Database file",
+    dataFolderLabel: "Data folder",
+    logsFolderLabel: "Logs folder",
+    failureLogHint: "Diagnostic details are written to the log. Clipboard content is not included.",
+    retry: "Retry",
+    restarting: "Restarting…",
+    exit: "Exit",
+    actionFailed: "The action did not finish. Check the log for details.",
+  },
   captureNotice: {
     paused: "Capture is paused, so new clipboard content is not saved.",
     skippedOnce: "This copy was skipped once and was not saved.",

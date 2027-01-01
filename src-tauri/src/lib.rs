@@ -31,6 +31,7 @@ use commands::export::*;
 use commands::files::get_clipboard_item_save_capability;
 use commands::float::*;
 use commands::ocr::*;
+use commands::startup::*;
 use commands::sync::*;
 use commands::system::*;
 use commands::update::*;
@@ -88,8 +89,6 @@ use shutdown::stop_runtime_services;
 use state::{CaptureState, CaptureWorker, SelfTriggerState};
 use storage::{
     Database, KindDeleteScope, OcrRepository, StoragePaths, cleanup_stale_sync_snapshots,
-    discard_database_backups, discard_database_quarantine, quarantine_search_index,
-    recover_database_if_needed, refresh_database_backup,
 };
 use tauri::{Emitter, Manager};
 mod background_operations;
@@ -501,6 +500,28 @@ pub(crate) fn refresh_hotkey_registrations(
     }
 }
 
+fn build_main_window(app: &tauri::App) -> tauri::Result<()> {
+    if let Some(window_config) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+    {
+        let main_window = tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+            .transparent(true)
+            .build()?;
+        // Tao erases the whole client rectangle with the window background on
+        // show; without clipping the webview out of that erase, the content
+        // blinks behind the backdrop for a frame.
+        if let Err(error) = crate::platform::enable_child_clipping(&main_window) {
+            crate::log_warn!("[window] failed to exclude the webview from window erasing: {error}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -515,8 +536,8 @@ pub fn run() {
             let project_directory = resolve_project_directory();
             // Redirect stderr into a rotating log file as early as possible so
             // every eprintln! diagnostic survives in GUI-subsystem builds.
-            if let Some(log_path) = logging::init(&project_directory, crate::logging::LogLevel::Info)
-            {
+            let log_path = logging::init(&project_directory, crate::logging::LogLevel::Info);
+            if let Some(log_path) = &log_path {
                 crate::log_event!("[logging] writing diagnostics to {}", log_path.display());
             }
             let mut config = ConfigStore::load(&project_directory)?;
@@ -547,12 +568,28 @@ pub fn run() {
                 app.manage(guard);
             }
             let mut keyboard = KeyboardManager::load(&project_directory)?;
-            let paths = StoragePaths::initialize_with_resource_directories(
+            let startup_status = StartupStatusState::new();
+            app.manage(startup_status);
+            let paths = match StoragePaths::initialize_with_resource_directories(
                 project_directory.clone(),
                 config.storage_directory().map(PathBuf::from),
                 config.image_storage_path().map(PathBuf::from),
                 config.file_storage_path().map(PathBuf::from),
-            )?;
+            ) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    crate::log_error!("[storage] failed to prepare storage paths: {error}");
+                    let startup_status = app.state::<StartupStatusState>();
+                    startup_status
+                        .configure_unavailable_storage(&project_directory, log_path.as_deref());
+                    startup_status.mark_failed(StartupFailureReason::StoragePreparationFailed);
+                    app.manage(Mutex::new(config));
+                    build_main_window(app)?;
+                    return Ok(());
+                }
+            };
+            app.state::<StartupStatusState>()
+                .configure_paths(&paths, log_path.as_deref());
             if let Err(error) =
                 cleanup_stale_sync_snapshots(&paths.data_directory, Duration::from_secs(3600))
             {
@@ -581,52 +618,21 @@ pub fn run() {
                     .allow_directory(resource_root, true)
                     .map_err(|error| -> String { format!("failed to grant asset access: {error}") })?;
             }
-            let recovery_report = recover_database_if_needed(&paths.database)?;
-            if let Some(report) = &recovery_report {
-                crate::log_warn!(
-                    "[recovery] restored database from {}",
-                    report.restored_from.display()
-                );
-                if let Some(quarantined_database) = &report.quarantined_database {
-                    crate::log_warn!(
-                        "[recovery] quarantined damaged database at {}",
-                        quarantined_database.display()
-                    );
+            let database = match initialize_database(
+                &paths,
+                app.state::<StartupStatusState>().inner(),
+            ) {
+                Ok(database) => database,
+                Err(reason) => {
+                    // Keep the window available so the frontend can explain the
+                    // failure and offer retry, logs, and data-folder actions
+                    // instead of exiting without a visible explanation.
+                    crate::log_error!("[startup] database initialization failed: {reason:?}");
+                    app.manage(Mutex::new(config));
+                    build_main_window(app)?;
+                    return Ok(());
                 }
-            }
-            let database = Database::open(&paths.database)?;
-
-            if database.schema_was_reset() {
-                crate::log_event!("[storage] initialized schema v1; reset derived and recovery state");
-                discard_database_backups(&paths.database)?;
-                if let Some(quarantined_database) = recovery_report
-                    .as_ref()
-                    .and_then(|report| report.quarantined_database.as_deref())
-                {
-                    discard_database_quarantine(quarantined_database)?;
-                }
-                storage::reset_search_index(&paths.search_index)?;
-            } else if recovery_report.is_some()
-                && let Some(quarantined_index) = quarantine_search_index(&paths.search_index)? {
-                    crate::log_warn!(
-                        "[recovery] quarantined stale search index at {}",
-                        quarantined_index.display()
-                    );
-                }
-
-            let repair_result = database.repair()?;
-            if !repair_result.integrity_ok {
-                return Err(storage::StorageError::DatabaseRecoveryUnavailable {
-                    database: paths.database.clone(),
-                    reason: repair_result.integrity_message,
-                }
-                .into());
-            }
-            if let Err(error) = refresh_database_backup(&database, &paths.database) {
-                crate::log_error!("[recovery] failed to refresh database backup: {error}");
-            }
-
-            database.requeue_interrupted_ocr()?;
+            };
 
             // Database::open creates the persistent sync UUID before any
             // capture worker can produce v1 outbox entries.
@@ -902,25 +908,7 @@ pub fn run() {
             // Clone before the store moves into the managed state.
             let startup_general = general.clone();
             app.manage(Mutex::new(config));
-            if let Some(window_config) = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == "main")
-                .cloned()
-            {
-                let main_window =
-                    tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?
-                        .transparent(true)
-                        .build()?;
-                // Tao erases the whole client rectangle with the window
-                // background on show; without clipping the webview out of that
-                // erase, the content blinks behind the backdrop for a frame.
-                if let Err(error) = crate::platform::enable_child_clipping(&main_window) {
-                    crate::log_warn!("[window] failed to exclude the webview from window erasing: {error}");
-                }
-            }
+            build_main_window(app)?;
             app.manage(paths);
             app.manage(database);
             app.manage(Mutex::new(item_operations::ExternalChangeWorker::start(app.handle().clone())?));
@@ -1104,6 +1092,9 @@ pub fn run() {
             get_runtime_info,
             get_window_effect_capabilities,
             get_os_locale,
+            get_startup_status,
+            dismiss_startup_recovery_notice,
+            open_startup_directory,
             open_devtools,
             get_storage_status,
             get_storage_kind_stats,

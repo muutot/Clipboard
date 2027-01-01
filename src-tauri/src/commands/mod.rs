@@ -10,6 +10,7 @@ pub mod float;
 pub mod lock;
 pub mod ocr;
 pub mod signal;
+pub mod startup;
 pub mod sync;
 pub mod system;
 pub mod update;

@@ -12,6 +12,22 @@ use super::{Database, StorageError};
 pub struct DatabaseRecoveryReport {
     pub restored_from: PathBuf,
     pub quarantined_database: Option<PathBuf>,
+    current_database_missing: bool,
+    previous_backup_generation: bool,
+}
+
+impl DatabaseRecoveryReport {
+    /// Whether the damaged database file was absent rather than present but
+    /// unreadable or corrupt. The user-facing recovery notice distinguishes
+    /// the two without exposing raw SQLite diagnostics.
+    pub fn current_database_was_missing(&self) -> bool {
+        self.current_database_missing
+    }
+
+    /// Whether recovery had to fall back from `.backup` to `.backup.prev`.
+    pub fn restored_previous_generation(&self) -> bool {
+        self.previous_backup_generation
+    }
 }
 
 pub fn backup_path(database_path: &Path) -> PathBuf {
@@ -75,6 +91,7 @@ fn recover_database_with_hook(
     // finished and accepted new writes; refresh/discard must retain our source.
     let _lock =
         acquire_backup_lock(database_path).map_err(|error| recovery_error(database_path, error))?;
+    let mut current_database_missing = false;
     let current_error = if database_path
         .try_exists()
         .map_err(|error| recovery_error(database_path, error))?
@@ -98,13 +115,13 @@ fn recover_database_with_hook(
     {
         return Ok(None);
     } else {
+        current_database_missing = true;
         "database file is missing".to_owned()
     };
 
-    let candidates = [
-        backup_path(database_path),
-        previous_backup_path(database_path),
-    ];
+    let latest_backup = backup_path(database_path);
+    let previous_backup = previous_backup_path(database_path);
+    let candidates = [latest_backup, previous_backup.clone()];
     let mut candidate_errors = Vec::new();
     let mut backup = None;
     for candidate in &candidates {
@@ -146,10 +163,13 @@ fn recover_database_with_hook(
         });
     };
 
+    let previous_backup_generation = backup == &previous_backup;
     let quarantined_database = restore_from_backup(database_path, backup, after_staging)?;
     Ok(Some(DatabaseRecoveryReport {
         restored_from: backup.to_path_buf(),
         quarantined_database,
+        current_database_missing,
+        previous_backup_generation,
     }))
 }
 
@@ -992,6 +1012,8 @@ mod tests {
             .unwrap()
             .expect("corrupt database should be restored");
         assert!(report.restored_from.ends_with("clipboard.sqlite3.backup"));
+        assert!(!report.current_database_was_missing());
+        assert!(!report.restored_previous_generation());
         let quarantined_database = report.quarantined_database.unwrap();
         assert!(quarantined_database.is_file());
         assert_eq!(
@@ -1141,6 +1163,8 @@ mod tests {
         let report = recover_database_if_needed(&database_path)
             .unwrap()
             .expect("missing database should be restored from backup");
+        assert!(report.current_database_was_missing());
+        assert!(!report.restored_previous_generation());
         assert!(report.quarantined_database.is_none());
         let restored = Database::open(&database_path).unwrap();
         assert!(restored.get_item("safe").unwrap().is_some());
@@ -1187,6 +1211,8 @@ mod tests {
                 .restored_from
                 .ends_with("clipboard.sqlite3.backup.prev")
         );
+        assert!(!report.current_database_was_missing());
+        assert!(report.restored_previous_generation());
         let restored = Database::open(&database_path).unwrap();
         assert!(restored.get_item("first").unwrap().is_some());
         assert!(restored.get_item("second").unwrap().is_none());

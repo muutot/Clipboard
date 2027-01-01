@@ -240,6 +240,10 @@ Key contracts:
 
 When `imageFullscreenMode` is `"desktop"`, `handleImageFullscreen` synchronously mounts `ImageFullscreenOverlay` with `mode="desktop"` so its `requestFullscreen()` remains in the initiating user gesture. The route owns only the selected file/mode state; the component owns desktop viewer interaction and Fullscreen API cleanup.
 
+### `StartupRecoveryNotice.svelte` and `StartupFailurePage.svelte` (`components/startup/`)
+
+Root `+layout.svelte` owns startup-status gating. `StartupRecoveryNotice` renders as a modal (z-index 400/401, `role="dialog"`, `aria-modal`, focus trap through `trapTabFocus`, Escape dismiss) only in the main window when `state` is `recovered` or `schema-reset` and not dismissed. Props: `status`, `ondismiss`, `onopen(target)`. It shows the localized cause, restored backup path and generation, quarantined old database/search-index paths (or the missing-database note), the data-loss impact, and buttons for the data/quarantine folders plus dismiss; it never shows raw backend errors. `StartupFailurePage` replaces the main UI whenever `state` is `failed`; props: `status`, `onopen`, `onretry`, `onexit`. It shows the localized reason, database/data/log paths, log privacy hint, folder actions, exit, and retry, with inline localized feedback for blocked dev restarts and failed actions. Both use semantic theme variables and the shared button/primary styling; tests live beside both components and in `routes/startup-layout.test.ts`.
+
 ### `OnboardingOverlay.svelte` (`components/onboarding/`)
 
 First-run teaching overlay, mounted by the main route while `onboardingOpen` is true (z-index 300/301: above the image viewer, below the context menu). Props: `onclose` only; every dismissal path (finish, skip, close button, Escape) reports through it, and the route's `completeOnboarding` persists `generalSettings.onboardingCompleted` in the Tauri runtime. The six steps are data-driven from `onboarding.steps` (welcome/search/cards/organize/privacy/power, each `{title, desc, points[]}`), so a content change is a locale edit, not a markup change.

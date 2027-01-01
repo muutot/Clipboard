@@ -6,14 +6,34 @@
   import "#lib/styles/settings-shared.css";
   import { generalSettings } from "#lib/services/settings.ts";
   import { destroySourceMappingRules } from "#lib/services/source-mapping.svelte.ts";
+  import {
+    closeStartupWindow,
+    dismissStartupRecoveryNotice,
+    openStartupDirectory,
+    restartApplication,
+    startupStatus,
+  } from "#lib/services/startup-status.ts";
   import { applyGeneralSettingsToDocument } from "#lib/services/settings-bootstrap.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
   import { isCustomCssRecoveryShortcut } from "#lib/utils/settings/custom-css.ts";
   import { watchSystemTheme } from "#lib/utils/settings/theme.ts";
   import AppContextMenu from "#lib/components/common/AppContextMenu.svelte";
+  import StartupFailurePage from "#lib/components/startup/StartupFailurePage.svelte";
+  import StartupRecoveryNotice from "#lib/components/startup/StartupRecoveryNotice.svelte";
   import { onDestroy, onMount } from "svelte";
 
   let { children } = $props();
+
+  const mainWindow = isTauriRuntime() && getCurrentWindow().label === "main";
+  const failedStatus = $derived($startupStatus?.state === "failed" ? $startupStatus : null);
+  const recoveryStatus = $derived(
+    mainWindow &&
+      $startupStatus &&
+      ($startupStatus.state === "recovered" || $startupStatus.state === "schema-reset") &&
+      !$startupStatus.dismissed
+      ? $startupStatus
+      : null,
+  );
 
   onDestroy(destroySourceMappingRules);
 
@@ -27,7 +47,7 @@
     // page (after `load()` hydrated the settings and Svelte rendered) keeps the
     // first visible frame on the configured theme instead of the startup
     // defaults.
-    if (isTauriRuntime() && getCurrentWindow().label === "main") {
+    if (mainWindow) {
       void invoke("show_main_window_command").catch((error) =>
         console.error("Unable to show the main window", error),
       );
@@ -62,6 +82,22 @@
   });
 </script>
 
-{@render children()}
+{#if failedStatus}
+  <StartupFailurePage
+    status={failedStatus}
+    onopen={openStartupDirectory}
+    onretry={restartApplication}
+    onexit={closeStartupWindow}
+  />
+{:else}
+  {@render children()}
+  {#if recoveryStatus}
+    <StartupRecoveryNotice
+      status={recoveryStatus}
+      ondismiss={() => void dismissStartupRecoveryNotice()}
+      onopen={openStartupDirectory}
+    />
+  {/if}
+{/if}
 
 <AppContextMenu />
