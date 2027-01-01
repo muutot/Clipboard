@@ -83,7 +83,12 @@ impl ClipboardRepository for Database {
     }
 
     fn update_text_item(&self, update: &TextItemUpdate<'_>) -> Result<bool, StorageError> {
-        super::validate_clipboard_text(update.title, Some(update.text_content), None, None)?;
+        super::validate_clipboard_text(
+            update.title,
+            Some(update.text_content),
+            update.html_content,
+            update.rtf_content,
+        )?;
         let size_bytes =
             i64::try_from(update.size_bytes).map_err(|_| StorageError::ValueOutOfRange {
                 field: "size_bytes",
@@ -105,8 +110,8 @@ impl ClipboardRepository for Database {
                                  ELSE '{}' END,
                              '$.customTitle', json(?7)
                          ) END,
-                     html_content = NULL,
-                     rtf_content = NULL
+                     html_content = COALESCE(?8, html_content),
+                     rtf_content = COALESCE(?9, rtf_content)
                  WHERE id = ?1
                    AND deleted = 0
                    AND kind IN ('text', 'link')",
@@ -121,6 +126,8 @@ impl ClipboardRepository for Database {
                     update
                         .custom_title
                         .map(|value| if value { "true" } else { "false" }),
+                    update.html_content,
+                    update.rtf_content,
                 ],
             )?;
             Ok(changed == 1)

@@ -375,6 +375,8 @@ mod tests {
                     content_hash: "later-hash",
                     size_bytes: 10,
                     custom_title: None,
+                    html_content: None,
+                    rtf_content: None,
                 })
                 .unwrap()
         );

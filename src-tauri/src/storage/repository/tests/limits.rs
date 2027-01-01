@@ -26,6 +26,8 @@ fn text_writes_reject_archive_limit_violations_without_mutation() {
                     content_hash: "edited-hash",
                     size_bytes: 1, // A forged size cannot bypass the byte validation.
                     custom_title: Some(true),
+                    html_content: None,
+                    rtf_content: None,
                 })
                 .is_err()
         );
@@ -68,6 +70,8 @@ fn an_edit_at_the_utf8_byte_boundaries_still_creates_a_valid_backup() {
                 content_hash: "boundary-hash",
                 size_bytes: text.len() as u64,
                 custom_title: None,
+                html_content: None,
+                rtf_content: None,
             })
             .unwrap()
     );

@@ -102,6 +102,12 @@ pub struct TextItemUpdate<'a> {
     /// Only this metadata field belongs to text editing. Other keys retain
     /// their current database values, including later tag/language changes.
     pub custom_title: Option<bool>,
+    /// `None` keeps the stored HTML fragment; `Some` replaces it in the same
+    /// UPDATE. Plain-text edits pass a rebuilt snapshot only when the record
+    /// already carried rich content, so format paste stays available.
+    pub html_content: Option<&'a str>,
+    /// RTF counterpart of [`Self::html_content`].
+    pub rtf_content: Option<&'a str>,
 }
 
 /// Outcome of a text edit that would collide with another record carrying the
@@ -144,9 +150,9 @@ pub trait ClipboardRepository {
     /// byte count are updated together with the text.  SQLite's UNIQUE(kind,
     /// content_hash) constraint rejects an edit that would collide with a
     /// different history record without partially updating either row.
-    /// The stale `html_content`/`rtf_content` are cleared as well: after a
-    /// plain-text edit they no longer represent the payload and would
-    /// otherwise be written back verbatim on the next format paste.
+    /// Existing `html_content`/`rtf_content` are preserved unless the update
+    /// supplies replacement snapshots, so a plain-text edit no longer drops
+    /// the format-paste representation.
     /// An optional custom-title flag is merged into current object metadata
     /// in the same UPDATE; callers never replace a stale metadata snapshot.
     fn update_text_item(&self, update: &TextItemUpdate<'_>) -> Result<bool, StorageError>;

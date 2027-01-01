@@ -139,6 +139,8 @@ fn outbox_batch_coalesces_repeated_changes_to_current_state() {
                 content_hash: hash,
                 size_bytes: text.len() as u64,
                 custom_title: None,
+                html_content: None,
+                rtf_content: None,
             })
             .unwrap();
     }

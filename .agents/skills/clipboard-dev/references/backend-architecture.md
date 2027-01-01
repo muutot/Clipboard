@@ -82,11 +82,22 @@ Unix rename and directory-sync behavior is unchanged.
 
 Ordinary text edits pass an optional typed `TextItemUpdate.custom_title`, rather
 than a copied metadata JSON object. `update_text_item` merges only `customTitle`
-into the current stored object in the same SQL update as title/body/hash/size
-and rich-content clearing. Later tag/language commits (including cleared keys)
-and other metadata remain current; JSON true/false stay booleans. An absent flag
-leaves metadata untouched; setting a flag normalizes malformed/non-object metadata
-to an object, matching the former command preparation fallback.
+into the current stored object in the same SQL update as title/body/hash/size and
+optional `html_content`/`rtf_content` replacements. `None` for a rich field keeps
+the stored fragment (`COALESCE`), while `Some` replaces it under the same
+`MAX_IMPORT_TEXT_BYTES` validation; later tag/language commits (including cleared
+keys) and other metadata remain current; JSON true/false stay booleans. An absent
+flag leaves metadata untouched; setting a flag normalizes malformed/non-object
+metadata to an object, matching the former command preparation fallback.
+
+`commands/clipboard/operations/editor.rs::edited_rich_content` decides rich
+snapshots on save: an unchanged plain-text body passes `None`/`None`, preserving
+the original HTML/RTF exactly (title-only edits keep formatting); a changed body
+rebuilds simple snapshots only for formats the record already carried. HTML
+escapes `&<>` and maps newlines to `<br>`; RTF emits `{\rtf1\ansi\uc1 ...}` with
+escaped `\{}`, `\par`/`\tab`, printable ASCII literals, and signed UTF-16 `\uN?`
+escapes for other characters. This keeps format paste available after a
+plain-text edit without writing a stale pre-edit rich snapshot.
 
 `rename.rs::persist_item_rename` uses `Database::rename_item_transactional` after
 any resource copy finishes. Its immediate transaction reads only an active row,

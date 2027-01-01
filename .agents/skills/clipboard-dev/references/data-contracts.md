@@ -459,7 +459,12 @@ are tolerated: `true !== false`, so the legacy "record not found" check still
 rejects missing records for both shapes). The internal
 `TextItemUpdate.custom_title: Option<bool>` owns only the `customTitle` metadata
 key; a single UPDATE merges it into current stored metadata while replacing the
-textual payload. Editing must retain later tag/code-language changes and removals,
+textual payload. `TextItemUpdate` also carries optional `html_content`/`rtf_content`
+snapshots: `None` preserves the stored rich fragment via `COALESCE`, while `Some`
+replaces it in the same UPDATE under the same byte-limit validation. Plain-text
+edits keep format-paste content — an unchanged body preserves the original
+snapshot, and a changed body rebuilds simple HTML/RTF only for formats already
+present (`editor.rs::edited_rich_content`; see `backend-architecture.md`). Editing must retain later tag/code-language changes and removals,
 keeping metadata and `item_tags` consistent. A hash collision with another
 record no longer rejects the edit: the command folds the edited row into the
 existing record — `Database::merge_text_item` soft-deletes the edited row and

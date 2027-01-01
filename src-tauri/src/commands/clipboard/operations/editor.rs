@@ -114,6 +114,7 @@ pub fn update_clipboard_text(
         });
     }
 
+    let (rebuilt_html, rebuilt_rtf) = edited_rich_content(&item, &new_text_content);
     let updated = database
         .update_text_item(&TextItemUpdate {
             id: &id,
@@ -123,6 +124,8 @@ pub fn update_clipboard_text(
             content_hash: &content_hash,
             size_bytes,
             custom_title: Some(custom_title),
+            html_content: rebuilt_html.as_deref(),
+            rtf_content: rebuilt_rtf.as_deref(),
         })
         .map_err(|e| e.to_string())?;
     if updated {
@@ -133,6 +136,61 @@ pub fn update_clipboard_text(
         saved: updated,
         merged: None,
     })
+}
+
+/// Rebuilds plain-text rich snapshots only when the record already carried
+/// rich content and the plain text actually changed. Returning `None` for a
+/// field lets the repository preserve its existing value, so title-only or
+/// unchanged saves keep the original rich formatting.
+fn edited_rich_content(item: &ClipboardItem, new_text: &str) -> (Option<String>, Option<String>) {
+    if item.text_content.as_deref() == Some(new_text) {
+        return (None, None);
+    }
+    (
+        item.html_content
+            .as_ref()
+            .map(|_| plain_text_html(new_text)),
+        item.rtf_content.as_ref().map(|_| plain_text_rtf(new_text)),
+    )
+}
+
+fn plain_text_html(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut output = String::with_capacity(normalized.len() + 16);
+    for character in normalized.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '\n' => output.push_str("<br>"),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+fn plain_text_rtf(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut output = String::from("{\\rtf1\\ansi\\uc1 ");
+    for character in normalized.chars() {
+        match character {
+            '\\' => output.push_str("\\\\"),
+            '{' => output.push_str("\\{"),
+            '}' => output.push_str("\\}"),
+            '\n' => output.push_str("\\par "),
+            '\t' => output.push_str("\\tab "),
+            printable if (' '..='~').contains(&printable) => output.push(printable),
+            other => {
+                let mut units = [0u16; 2];
+                for unit in other.encode_utf16(&mut units).iter() {
+                    let signed = *unit as i16;
+                    output.push_str(&format!("\\u{signed}?"));
+                }
+            }
+        }
+    }
+    output.push('}');
+    output
 }
 
 pub fn cmp_by_field(
@@ -221,4 +279,104 @@ pub fn set_custom_title_metadata(
         );
     serde_json::to_string(&value)
         .map_err(|error| format!("serialize custom title metadata: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{edited_rich_content, plain_text_html, plain_text_rtf};
+    use crate::domain::{ClipboardItem, ClipboardKind};
+    use crate::storage::{ClipboardRepository, Database, TextItemUpdate};
+
+    fn rich_item(html: Option<&str>, rtf: Option<&str>) -> ClipboardItem {
+        ClipboardItem {
+            id: "rich".to_owned(),
+            kind: ClipboardKind::Text,
+            title: "rich".to_owned(),
+            text_content: Some("old text".to_owned()),
+            html_content: html.map(str::to_owned),
+            rtf_content: rtf.map(str::to_owned),
+            resource_path: None,
+            preview_path: None,
+            content_hash: "hash".to_owned(),
+            source_app: None,
+            icon_path: None,
+            size_bytes: 8,
+            created_at_ms: 1,
+            last_used_at_ms: None,
+            is_favorite: false,
+            metadata_json: None,
+        }
+    }
+
+    #[test]
+    fn edited_rich_content_rebuilds_only_present_formats_when_text_changes() {
+        let both = rich_item(Some("<b>old</b>"), Some("{\\rtf old}"));
+        let (html, rtf) = edited_rich_content(&both, "new <text>");
+        assert_eq!(html.as_deref(), Some("new &lt;text&gt;"));
+        assert_eq!(rtf.as_deref(), Some("{\\rtf1\\ansi\\uc1 new <text>}"));
+
+        let html_only = rich_item(Some("<b>old</b>"), None);
+        let (html, rtf) = edited_rich_content(&html_only, "new text");
+        assert_eq!(html.as_deref(), Some("new text"));
+        assert_eq!(rtf, None);
+
+        let plain = rich_item(None, None);
+        assert_eq!(edited_rich_content(&plain, "new text"), (None, None));
+    }
+
+    #[test]
+    fn edited_rich_content_keeps_original_snapshot_when_text_is_unchanged() {
+        let item = rich_item(Some("<b>old</b>"), Some("{\\rtf old}"));
+        assert_eq!(edited_rich_content(&item, "old text"), (None, None));
+    }
+
+    #[test]
+    fn plain_text_html_escapes_markup_and_keeps_line_breaks() {
+        assert_eq!(
+            plain_text_html("a < b & c > d\r\nsecond line"),
+            "a &lt; b &amp; c &gt; d<br>second line"
+        );
+    }
+
+    #[test]
+    fn edited_rich_item_keeps_format_paste_snapshot_in_storage() {
+        let database = Database::open_in_memory().unwrap();
+        let item = rich_item(Some("<b>old</b>"), Some("{\\rtf old}"));
+        database.save_item(&item).unwrap();
+
+        let (html, rtf) = edited_rich_content(&item, "new <text>");
+        assert!(
+            database
+                .update_text_item(&TextItemUpdate {
+                    id: "rich",
+                    kind: ClipboardKind::Text,
+                    title: "rich",
+                    text_content: "new <text>",
+                    content_hash: "hash-new",
+                    size_bytes: 9,
+                    custom_title: None,
+                    html_content: html.as_deref(),
+                    rtf_content: rtf.as_deref(),
+                })
+                .unwrap()
+        );
+
+        let saved = database.get_item("rich").unwrap().unwrap();
+        assert_eq!(saved.text_content.as_deref(), Some("new <text>"));
+        assert_eq!(saved.html_content.as_deref(), Some("new &lt;text&gt;"));
+        assert_eq!(
+            saved.rtf_content.as_deref(),
+            Some("{\\rtf1\\ansi\\uc1 new <text>}")
+        );
+    }
+
+    #[test]
+    fn plain_text_rtf_escapes_controls_and_encodes_unicode() {
+        let rtf = plain_text_rtf("a\\{b}\n\t你好😀");
+        assert!(rtf.starts_with("{\\rtf1\\ansi\\uc1 "));
+        assert!(rtf.ends_with('}'));
+        assert!(rtf.contains("a\\\\\\{b\\}\\par \\tab "));
+        assert!(rtf.contains("\\u20320?\\u22909?"));
+        assert!(rtf.contains("\\u-10179?\\u-8704?"));
+    }
 }

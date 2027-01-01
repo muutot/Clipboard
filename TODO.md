@@ -308,7 +308,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 - [ ] 24. S3 同步隐私与状态（明文上传显式确认、失败/完成事件推送面板、跳过资源可见）。
 - [ ] 25. 敏感扫描精准化（Luhn 卡号、常见 key 前缀、JWT，命中给原因；不做高熵检测）。
 - [ ] 26. 浮窗位置/尺寸跨关闭/重启持久化 + 最近显示器夹取。
-- [ ] 27. 编辑纯文本保存时保留 HTML/RTF。
+- [x] 27. 编辑纯文本保存时保留 HTML/RTF。证据：`TextItemUpdate` 新增可选 `html_content`/`rtf_content`（`None` 经 `COALESCE` 保留原值，`Some` 在同一 UPDATE 替换并受 `MAX_IMPORT_TEXT_BYTES` 校验）；`editor.rs::edited_rich_content` 在正文未变时保留原始富文本，正文变化时仅对已有格式重建简单 HTML（转义 `&<>`、换行 `<br>`）与 RTF（`\rtf1\ansi\uc1`、转义 `\{}`、`\par`/`\tab`、UTF-16 `\uN?`）。`commands::clipboard::operations::editor::tests`（5 项）、`storage::repository::tests::lifecycle` 保留/替换/超限回滚用例及存储、剪贴板操作、outbox、orphan 相关 183 项测试通过。
 - [ ] 28. 图片卡片「复制图中文字」动作与识别中/失败提示。
 - [ ] 29. 热键注册失败全局提示 + 回滚上一可用绑定。
 - [ ] 30. 坏库/启动恢复过程可见（原因、恢复来源、旧库位置、打开隔离目录）。

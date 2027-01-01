@@ -22,6 +22,8 @@ fn update_text_item_replaces_payload_and_preserves_record_metadata() {
                 content_hash: "new-hash",
                 size_bytes: 19,
                 custom_title: None,
+                html_content: None,
+                rtf_content: None,
             })
             .unwrap()
     );
@@ -42,7 +44,7 @@ fn update_text_item_replaces_payload_and_preserves_record_metadata() {
 }
 
 #[test]
-fn update_text_item_clears_stale_rich_content() {
+fn update_text_item_preserves_rich_content_when_replacements_are_omitted() {
     let database = Database::open_in_memory().unwrap();
     let mut original = text_item("rich-edit", "old-rich-hash", 100);
     original.html_content = Some("<p>old html</p>".to_owned());
@@ -59,14 +61,74 @@ fn update_text_item_clears_stale_rich_content() {
                 content_hash: "new-rich-hash",
                 size_bytes: 11,
                 custom_title: None,
+                html_content: None,
+                rtf_content: None,
             })
             .unwrap()
     );
 
     let saved = database.get_item("rich-edit").unwrap().unwrap();
     assert_eq!(saved.text_content.as_deref(), Some("edited body"));
-    assert_eq!(saved.html_content, None);
-    assert_eq!(saved.rtf_content, None);
+    assert_eq!(saved.html_content.as_deref(), Some("<p>old html</p>"));
+    assert_eq!(saved.rtf_content.as_deref(), Some("{\\rtf old}"));
+}
+
+#[test]
+fn update_text_item_replaces_rich_content_when_snapshots_are_supplied() {
+    let database = Database::open_in_memory().unwrap();
+    let mut original = text_item("rich-replace", "old-rich-replace-hash", 100);
+    original.html_content = Some("<p>old html</p>".to_owned());
+    original.rtf_content = Some("{\\rtf old}".to_owned());
+    database.save_item(&original).unwrap();
+
+    assert!(
+        database
+            .update_text_item(&TextItemUpdate {
+                id: "rich-replace",
+                kind: ClipboardKind::Text,
+                title: "edited",
+                text_content: "edited body",
+                content_hash: "new-rich-replace-hash",
+                size_bytes: 11,
+                custom_title: None,
+                html_content: Some("edited body"),
+                rtf_content: Some("{\\rtf1\\ansi\\uc1 edited body}"),
+            })
+            .unwrap()
+    );
+
+    let saved = database.get_item("rich-replace").unwrap().unwrap();
+    assert_eq!(saved.html_content.as_deref(), Some("edited body"));
+    assert_eq!(
+        saved.rtf_content.as_deref(),
+        Some("{\\rtf1\\ansi\\uc1 edited body}")
+    );
+}
+
+#[test]
+fn update_text_item_rejects_oversized_rich_snapshot_without_mutation() {
+    let database = Database::open_in_memory().unwrap();
+    let mut original = text_item("rich-limit", "rich-limit-hash", 100);
+    original.html_content = Some("<p>small</p>".to_owned());
+    database.save_item(&original).unwrap();
+    let oversized = "x".repeat(10_000_001);
+
+    let result = database.update_text_item(&TextItemUpdate {
+        id: "rich-limit",
+        kind: ClipboardKind::Text,
+        title: "edited",
+        text_content: "edited body",
+        content_hash: "rich-limit-new-hash",
+        size_bytes: 11,
+        custom_title: None,
+        html_content: Some(&oversized),
+        rtf_content: None,
+    });
+
+    assert!(result.is_err());
+    let saved = database.get_item("rich-limit").unwrap().unwrap();
+    assert_eq!(saved.text_content.as_deref(), Some("content-rich-limit"));
+    assert_eq!(saved.html_content.as_deref(), Some("<p>small</p>"));
 }
 
 #[test]
@@ -86,6 +148,8 @@ fn update_text_item_merges_custom_title_without_dropping_other_metadata() {
                 content_hash: "new-metadata-hash",
                 size_bytes: 9,
                 custom_title: Some(true),
+                html_content: None,
+                rtf_content: None,
             })
             .unwrap()
     );
@@ -150,6 +214,8 @@ fn text_edit_after_metadata_change(change_tags: bool, clear: bool) {
                 content_hash: "edited-hash",
                 size_bytes: 11,
                 custom_title: Some(custom_title),
+                html_content: None,
+                rtf_content: None,
             })
             .unwrap()
     );
@@ -214,6 +280,8 @@ fn update_text_item_custom_title_is_boolean_and_preserves_metadata_shapes() {
                         content_hash: "edited-hash",
                         size_bytes: 11,
                         custom_title: flag,
+                        html_content: None,
+                        rtf_content: None,
                     })
                     .unwrap()
             );
@@ -257,6 +325,8 @@ fn update_text_item_rejects_hash_collisions_without_partial_changes() {
         content_hash: "existing-hash",
         size_bytes: 17,
         custom_title: Some(true),
+        html_content: None,
+        rtf_content: None,
     });
 
     assert!(matches!(result, Err(StorageError::Sqlite(_))));
