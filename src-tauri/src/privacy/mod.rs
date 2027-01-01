@@ -14,6 +14,7 @@ use crate::config::ConfigStore;
 /// `state.rs`.
 pub const PASSWORD_MANAGER_APPS: &[&str] = &[
     "1Password",
+    "Apple Passwords",
     "Bitwarden",
     "Dashlane",
     "iCloud Keychain",
@@ -615,6 +616,15 @@ mod tests {
         PauseSnapshot, PrivacyManager, SensitiveContentKind, compile_sensitive_patterns,
         detect_sensitive_content, now_epoch_ms,
     };
+
+    #[test]
+    fn default_ignored_apps_include_apple_passwords_and_stay_sorted() {
+        let apps = super::default_password_manager_apps();
+        assert!(apps.iter().any(|app| app == "Apple Passwords"));
+        let mut sorted = apps.clone();
+        sorted.sort_by_key(|app| app.to_lowercase());
+        assert_eq!(apps, sorted);
+    }
 
     #[test]
     fn skips_invalid_patterns_without_dropping_valid_ones() {

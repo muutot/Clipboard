@@ -321,7 +321,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 - [ ] 图片类文件条目生成缩略图/预览（OCR 按需，不自动跑）。
 - [ ] 验证码识别与一键复制动作（高置信规则，不自动替换剪贴板）。
 - [ ] 多选可见性（全选/已选数量/批量操作入口）与回收站批量恢复/彻底删除/清空。
-- [ ] 默认忽略应用名单补 Apple Passwords。
+- [x] 默认忽略应用名单补 Apple Passwords。证据：`src-tauri/src/privacy/mod.rs::PASSWORD_MANAGER_APPS` 按字母序新增 `"Apple Passwords"`，`PrivacyConfig::default` 经 `default_password_manager_apps()` 自动带入新配置忽略列表；新增 `privacy::tests::default_ignored_apps_include_apple_passwords_and_stay_sorted` 校验包含该名称且保持排序；`cargo test --lib privacy::tests` 15 项通过；`docs/DEFAULTS_AND_PRIVACY.md` 默认名单已同步（已有用户自定义忽略列表保持不动）。
 
 ## 暂不纳入实施范围
 
