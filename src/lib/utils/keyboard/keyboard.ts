@@ -9,28 +9,6 @@ export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 }
 
 /**
- * Item-action shortcuts (Ctrl/⌘ letter) that should still operate on the
- * selected entry even when focus is in an editable target such as the search
- * box. Ctrl+A is deliberately excluded so the search box keeps its native
- * "select all text" behavior.
- *
- * `extraBindings` carries the user's configured item-action chords
- * (conf/keyboard.json): a custom binding such as F2 must also punch through
- * editables, otherwise rebinding an action silently disables it while typing.
- */
-export function isItemActionShortcut(
-  event: KeyboardEvent,
-  extraBindings: readonly string[] = [],
-): boolean {
-  if (extraBindings.some((binding) => shortcutMatchesEvent(binding, event))) return true;
-  if (!(event.ctrlKey || event.metaKey) || event.shiftKey) return false;
-  // "f" is excluded: favoriteItem's old default moved to Ctrl+G and Ctrl+F
-  // now belongs to the detail find action (findInDetail). A custom Ctrl+F
-  // favorite binding still punches through via `extraBindings`.
-  return ["c", "d", "g", "e", "t", "s"].includes(event.key.toLowerCase());
-}
-
-/**
  * Native activatable controls fire their click action from the keydown
  * default behavior. When focus sits on one of them, Enter/Space must
  * activate that control — not the list selection below. Note: history

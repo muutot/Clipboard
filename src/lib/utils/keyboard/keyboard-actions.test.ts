@@ -432,15 +432,56 @@ describe("resolveKeyAction — filters and movement", () => {
     input.remove();
   });
 
-  it("lets editables keep their keys except item-action shortcuts", () => {
+  it("keeps native editing shortcuts inside editable targets", () => {
     const input = targetOn("input");
     const withTarget = (e: KeyboardEvent) => Object.defineProperty(e, "target", { value: input });
+    // Unbound editing keys stay native (undo, select-all, etc.).
     expect(resolveKeyAction(withTarget(keyEvent({ key: "z", ctrlKey: true })), ctx()).type).toBe(
       "none",
     );
-    expect(resolveKeyAction(withTarget(keyEvent({ key: "c", ctrlKey: true })), ctx()).type).toBe(
-      "copy-item",
+    expect(resolveKeyAction(withTarget(keyEvent({ key: "a", ctrlKey: true })), ctx()).type).toBe(
+      "none",
     );
+    // Ctrl+C copies the selected text instead of the selected history row,
+    // and the item-action letters never delete/favorite/tag/open/save while
+    // typing in the search box or any other editable field.
+    for (const key of ["c", "d", "g", "t", "e", "s"]) {
+      expect(
+        resolveKeyAction(withTarget(keyEvent({ key, ctrlKey: true })), ctx({ isSearchInput: true }))
+          .type,
+        `Ctrl+${key} inside the search input`,
+      ).toBe("none");
+      expect(
+        resolveKeyAction(withTarget(keyEvent({ key, metaKey: true })), ctx()).type,
+        `Cmd+${key} inside an input`,
+      ).toBe("none");
+    }
+    // Outside editables the same chords keep operating on the selected row.
+    expect(resolveKeyAction(keyEvent({ key: "c", ctrlKey: true }), ctx())).toEqual({
+      type: "copy-item",
+      id: "a",
+      prevent: true,
+    });
+    expect(resolveKeyAction(keyEvent({ key: "d", ctrlKey: true }), ctx())).toEqual({
+      type: "delete-item",
+      id: "a",
+      prevent: true,
+    });
+    input.remove();
+  });
+
+  it("keeps custom item chords out of editable targets too", () => {
+    // Rebinding copyItem to F2 must not hijack F2 inside a field either.
+    const custom = ctx();
+    custom.itemBindings = { ...custom.itemBindings, copyItem: ["F2"] };
+    const input = targetOn("input");
+    const onInput = Object.defineProperty(keyEvent({ key: "F2" }), "target", { value: input });
+    expect(resolveKeyAction(onInput, custom)).toEqual({ type: "none", prevent: false });
+    expect(resolveKeyAction(keyEvent({ key: "F2" }), custom)).toEqual({
+      type: "copy-item",
+      id: "a",
+      prevent: true,
+    });
     input.remove();
   });
 
@@ -549,8 +590,7 @@ describe("resolveKeyAction — Enter, Space, Backspace, select-all", () => {
 
   it("keeps Ctrl+A native inside contenteditable hosts (code editor)", () => {
     // Guarded by the editable-target early return above the select-all
-    // branch (Ctrl+A is not a punch-through chord); this pins the behavior
-    // against branch reordering.
+    // branch; this pins the behavior against branch reordering.
     const editor = targetOn("div", { contenteditable: "true" });
     const onEditor = Object.defineProperty(keyEvent({ key: "a", ctrlKey: true }), "target", {
       value: editor,

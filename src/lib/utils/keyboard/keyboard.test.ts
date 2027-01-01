@@ -3,7 +3,6 @@ import {
   findItemElement,
   isActivatableKeyboardTarget,
   isEditableKeyboardTarget,
-  isItemActionShortcut,
   shortcutMatchesEvent,
 } from "./keyboard";
 
@@ -101,26 +100,6 @@ describe("shortcutMatchesEvent", () => {
     expect(shortcutMatchesEvent("+", keyEvent({ key: "+" }))).toBe(false);
     expect(shortcutMatchesEvent("", keyEvent({ key: "a" }))).toBe(false);
     expect(shortcutMatchesEvent("Shift+", keyEvent({ key: "a", shiftKey: true }))).toBe(false);
-  });
-});
-
-describe("isItemActionShortcut", () => {
-  it("matches the Ctrl/⌘ letter set that operates on the selected entry", () => {
-    for (const key of ["c", "d", "g", "e", "t", "s"]) {
-      expect(isItemActionShortcut(keyEvent({ key, ctrlKey: true }))).toBe(true);
-      expect(isItemActionShortcut(keyEvent({ key: key.toUpperCase(), metaKey: true }))).toBe(true);
-    }
-  });
-
-  it("excludes Ctrl+A so the search box keeps native select-all", () => {
-    expect(isItemActionShortcut(keyEvent({ key: "a", ctrlKey: true }))).toBe(false);
-    expect(isItemActionShortcut(keyEvent({ key: "a", metaKey: true }))).toBe(false);
-  });
-
-  it("requires Ctrl/⌘ without Shift and rejects other keys", () => {
-    expect(isItemActionShortcut(keyEvent({ key: "c" }))).toBe(false);
-    expect(isItemActionShortcut(keyEvent({ key: "c", ctrlKey: true, shiftKey: true }))).toBe(false);
-    expect(isItemActionShortcut(keyEvent({ key: "x", ctrlKey: true }))).toBe(false);
   });
 });
 

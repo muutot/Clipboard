@@ -76,7 +76,7 @@ action id — listeners need no manager changes.
 | `src/lib/keyboard-registry.ts`                             | **The** frontend registry: every action's id, scope (`global` must mirror the backend order 1:1), category, icon, i18n keys, and settings-search id. `GLOBAL_ACTION_IDS`, `isGlobalAction`, `actionsByCategory`.                                 |
 | `src/lib/utils/keyboard/shortcut-bindings.ts`              | `resolveAllBindings` (every registry action), `resolveGlobalBindings` (global only), plus the legacy per-group resolvers (filter position, navigation, single action). Rule everywhere: absent → canonical default, explicitly empty → disabled. |
 | <br />                                                     | <br />                                                                                                                                                                                                                                           |
-| `src/lib/utils/keyboard/keyboard.ts`                       | Target guards (`isEditableKeyboardTarget`, `isItemActionShortcut`, `isActivatableKeyboardTarget`) and `shortcutMatchesEvent` (exact modifier set, canonical format).                                                                             |
+| `src/lib/utils/keyboard/keyboard.ts`                       | Target guards (`isEditableKeyboardTarget`, `isActivatableKeyboardTarget`), `findItemElement`, and `shortcutMatchesEvent` (exact modifier set, canonical format).                                                                                 |
 | `src/lib/utils/keyboard/keyboard-actions.ts`               | Pure `resolveKeyAction` decision table (branch order is load-bearing; unit-tested), ending in the type-to-search fallback.                                                                                                                       |
 | `src/routes/+page.svelte`                                  | `executeKeyAction` handler switch; loads `keyboardShortcuts` on mount and window focus, and applies `keyboard-config-changed` broadcasts.                                                                                                        |
 | `src/lib/components/settings/KeyboardSettingsPanel.svelte` | Renders cards from `HOTKEY_ACTIONS` (no per-action markup); recording, add/remove binding, reset. Listens for `hotkey-registration-failed` to show occupied-chord conflicts.                                                                     |
@@ -234,10 +234,18 @@ Window-only (main window focused):
   with no detail panel open and inside editable targets via its modifier
   chord — so the WebView2 native find bar can never appear; the route turns
   the action into a no-op when no text-like preview is shown. Clearing the
-  binding in settings releases Ctrl+F back to the browser. The
-  `isItemActionShortcut` punch-through letter set therefore excludes `f` (it
-  would re-hijack Ctrl+F inside editable surfaces) and includes `g` for the
-  new favorite default.
+  binding in settings releases Ctrl+F back to the browser. The branch sits
+  above the editable-target return, so Ctrl+F keeps working inside fields.
+- Editable targets keep every item-action chord for themselves: the
+  `resolveKeyAction` early return after the window-level chords (`focus-search`,
+  `find-in-detail`, `toggle-float`, a modifier `quick-paste`, filter switching)
+  yields `none` for the search box, the detail code editor, dialogs and inline
+  editors. Ctrl+C therefore copies the selected text natively, and
+  Ctrl+D/G/E/T/S never delete/favorite/tag/open/save a history row while typing
+  (the former `isItemActionShortcut` punch-through letter list and helper were
+  removed). Item shortcuts operate on the card after arrow navigation moves
+  focus out of the input, or outside editables; custom item chords follow the
+  same rule.
 - `quickPaste` (default `Enter`) pastes the selected entry to the previous
   window; `copyItem` is `Ctrl+C` only. The plain Enter chord is guarded like a
   typing key: inside editable targets (search box, detail editor, dialogs) and
@@ -255,9 +263,9 @@ Window-only (main window focused):
   backfill the new `findInDetail` action; a customized favorite binding is
   left untouched and findInDetail stays unbound.
   `migrate_legacy_enter_paste_default` rewrites a `copyItem` still equal to the
-  old `Ctrl+C, Enter` default (with `quickPaste` absent or empty and Enter not
-  owned by another action) to `copyItem: [Ctrl+C]`, `quickPaste: [Enter]`;
-  customized copy or quickPaste bindings stay untouched.
+  old `Ctrl+C, Enter` default (with `quickPaste` absent or empty) to
+  `copyItem: [Ctrl+C]`, `quickPaste: [Enter]`; customized copy or quickPaste
+  bindings stay untouched.
 - Type-to-search is the final `resolveKeyAction` fallback (`focus-search-type`):
   a printable single character typed outside every editable surface focuses the
   search box and appends the character. Because it sits after all bound chords

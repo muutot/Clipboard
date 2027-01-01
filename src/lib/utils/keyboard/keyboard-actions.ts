@@ -1,7 +1,6 @@
 import {
   isActivatableKeyboardTarget,
   isEditableKeyboardTarget,
-  isItemActionShortcut,
   shortcutMatchesEvent,
 } from "./keyboard";
 
@@ -262,17 +261,14 @@ export function resolveKeyAction(event: KeyboardEvent, ctx: KeyActionContext): K
     }
   }
 
-  // Editable targets keep their keys for typing: only item-action chords
-  // punch through (Ctrl+A stays native so text selection keeps working).
-  const punchThroughBindings = [
-    ...ctx.itemBindings.copyItem,
-    ...ctx.itemBindings.deleteItem,
-    ...ctx.itemBindings.favoriteItem,
-    ...ctx.itemBindings.addTag,
-    ...ctx.itemBindings.openDetail,
-    ...ctx.itemBindings.downloadItem,
-  ];
-  if (editableTarget && !isItemActionShortcut(event, punchThroughBindings)) {
+  // Editable targets keep every remaining key for themselves: Ctrl+C copies
+  // the selected text natively, Ctrl+D/G/E/T/S stay native editor keys (Ctrl+D
+  // must never delete a history row while typing in the search box or detail
+  // editor), and the item-action block below only runs outside editables. The
+  // genuinely window-level chords resolved above (focus-search Ctrl+K,
+  // find-in-detail Ctrl+F, toggle-float Alt+V, a modifier quick-paste chord,
+  // filter switching) keep their documented editable behavior.
+  if (editableTarget) {
     return { type: "none", prevent: false };
   }
 
