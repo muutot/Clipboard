@@ -22,6 +22,10 @@ impl crate::platform::PlatformClipboard for WindowsPlatform {
         read_clipboard_text()
     }
 
+    fn read_clipboard_contents(&self) -> crate::platform::clipboard_snapshot::ClipboardContents {
+        snapshot::read_clipboard_contents()
+    }
+
     fn read_clipboard_html(&self) -> Option<String> {
         read_clipboard_html()
     }
@@ -147,12 +151,13 @@ pub mod dpapi;
 mod files;
 mod foreground;
 mod html;
-mod monitor;
 mod read_text;
 mod register;
 mod rtf;
 #[cfg(target_os = "windows")]
 pub(crate) mod security;
+#[cfg(target_os = "windows")]
+mod snapshot;
 mod write;
 
 #[cfg(target_os = "windows")]
@@ -160,6 +165,9 @@ pub mod hotkey;
 #[cfg(not(target_os = "windows"))]
 #[path = "hotkey_stub.rs"]
 pub mod hotkey;
+// Declared after `hotkey` so the message-window FFI declarations are the
+// later ones; `monitor.rs` allows the intentional clashing-extern warning.
+mod monitor;
 
 #[cfg(all(test, target_os = "windows"))]
 #[path = "hotkey_stub.rs"]

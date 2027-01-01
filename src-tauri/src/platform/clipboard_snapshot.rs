@@ -2,6 +2,20 @@
 //! displays without one, two equal reads provide a best-effort stable sample.
 use super::{ClipboardImageData, PlatformClipboard};
 
+/// Raw multi-format payload read from the clipboard before capture-limit
+/// filtering. Platforms with a single-lock read (Windows) override
+/// `PlatformClipboard::read_clipboard_contents`; others fall back to the
+/// per-format readers.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClipboardContents {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub image: Option<(ClipboardImageData, u32, u32)>,
+    pub files: Vec<String>,
+    pub source_url: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClipboardSnapshot {
     pub text: Option<String>,
@@ -19,16 +33,17 @@ pub struct ClipboardSnapshot {
 
 impl ClipboardSnapshot {
     fn read(platform: &dyn PlatformClipboard, limit: usize) -> Self {
-        let (text, text_truncated_bytes) = bounded_text(platform.read_clipboard_text(), limit);
+        let contents = platform.read_clipboard_contents();
+        let (text, text_truncated_bytes) = bounded_text(contents.text, limit);
         Self {
             text,
             text_truncated_bytes,
-            html: bounded_rich_format(platform.read_clipboard_html(), limit),
-            rtf: bounded_rich_format(platform.read_clipboard_rtf(), limit),
-            image: platform.read_clipboard_image(),
-            files: platform.read_clipboard_file_paths(),
-            source_url: platform
-                .read_clipboard_source_url()
+            html: bounded_rich_format(contents.html, limit),
+            rtf: bounded_rich_format(contents.rtf, limit),
+            image: contents.image,
+            files: contents.files,
+            source_url: contents
+                .source_url
                 .filter(|s| !s.trim().is_empty() && s.len() <= limit),
         }
     }
@@ -201,6 +216,64 @@ mod tests {
         assert_eq!(snapshot.text, Some("x".repeat(100)));
         assert_eq!(snapshot.text_truncated_bytes, Some(200));
         assert_eq!(snapshot.html, None);
+    }
+
+    struct SingleLockContents;
+
+    impl PlatformClipboard for SingleLockContents {
+        fn read_clipboard_sequence(&self) -> Option<u32> {
+            Some(7)
+        }
+        fn read_clipboard_text(&self) -> Option<String> {
+            panic!("snapshot must use read_clipboard_contents when provided");
+        }
+        fn read_clipboard_html(&self) -> Option<String> {
+            panic!("snapshot must use read_clipboard_contents when provided");
+        }
+        fn read_clipboard_rtf(&self) -> Option<String> {
+            panic!("snapshot must use read_clipboard_contents when provided");
+        }
+        fn read_clipboard_image(&self) -> Option<(ClipboardImageData, u32, u32)> {
+            panic!("snapshot must use read_clipboard_contents when provided");
+        }
+        fn read_clipboard_file_paths(&self) -> Vec<String> {
+            panic!("snapshot must use read_clipboard_contents when provided");
+        }
+        fn read_clipboard_source_url(&self) -> Option<String> {
+            panic!("snapshot must use read_clipboard_contents when provided");
+        }
+        fn read_clipboard_contents(&self) -> ClipboardContents {
+            ClipboardContents {
+                text: Some("one".to_owned()),
+                html: Some("<b>one</b>".to_owned()),
+                rtf: Some("{\\rtf1 one}".to_owned()),
+                image: None,
+                files: vec!["C:/one.txt".to_owned()],
+                source_url: Some("https://example.com/page".to_owned()),
+            }
+        }
+        fn get_foreground_app(&self) -> ForegroundApp {
+            ForegroundApp::empty()
+        }
+        fn write_clipboard_text_with_self_trigger(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn extract_app_icon(&self, _: &Path, _: &str, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn snapshot_uses_single_contents_read_when_platform_overrides_it() {
+        let snapshot = read_consistent_snapshot(&SingleLockContents, 100).unwrap();
+        assert_eq!(snapshot.text.as_deref(), Some("one"));
+        assert_eq!(snapshot.html.as_deref(), Some("<b>one</b>"));
+        assert_eq!(snapshot.rtf.as_deref(), Some("{\\rtf1 one}"));
+        assert_eq!(snapshot.files, vec!["C:/one.txt".to_owned()]);
+        assert_eq!(
+            snapshot.source_url.as_deref(),
+            Some("https://example.com/page")
+        );
     }
 
     #[test]

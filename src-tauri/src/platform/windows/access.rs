@@ -49,20 +49,49 @@ pub(super) fn self_trigger_format_id() -> Option<u32> {
     None
 }
 
+/// Copies a global-memory clipboard format while the clipboard is already
+/// open. Callers must hold the clipboard lock; this never opens or closes it.
 #[cfg(target_os = "windows")]
-pub(super) fn read_self_trigger_marker() -> Option<Vec<u8>> {
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn GlobalLock(handle: isize) -> *const u8;
-        fn GlobalUnlock(handle: isize) -> i32;
-        fn GlobalSize(handle: isize) -> usize;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
+pub(super) unsafe fn read_global_clipboard_bytes_locked(
+    format: u32,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if !clipboard_format_available(format) {
+        return None;
     }
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle == 0 {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if !native_payload_size_allowed(size, max_bytes) {
+            return None;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+        GlobalUnlock(handle);
+        Some(bytes)
+    }
+}
 
+/// Reads the self-trigger marker while the clipboard is already open.
+#[cfg(target_os = "windows")]
+pub(super) unsafe fn read_self_trigger_marker_locked() -> Option<Vec<u8>> {
     let format = self_trigger_format_id()?;
-    if unsafe { IsClipboardFormatAvailable(format) } == 0 {
+    unsafe { read_global_clipboard_bytes_locked(format, MAX_SELF_TRIGGER_BYTES) }
+}
+
+/// Reads the self-trigger marker and plain text in one clipboard open so the
+/// monitor's own-write check does not race a second open or read a different
+/// clipboard generation for the text.
+#[cfg(target_os = "windows")]
+pub(super) fn read_self_trigger_marker_and_text() -> Option<(Vec<u8>, Option<String>)> {
+    let format = self_trigger_format_id()?;
+    if !clipboard_format_available(format) {
         return None;
     }
     // The marker decides whether a clipboard change is the application's own
@@ -73,30 +102,25 @@ pub(super) fn read_self_trigger_marker() -> Option<Vec<u8>> {
     if !open_clipboard_with_retry() {
         return None;
     }
+    let _guard = ClipboardGuard;
     unsafe {
-        let handle = GetClipboardData(format);
-        if handle == 0 {
-            CloseClipboard();
-            return None;
-        }
-
-        let size = GlobalSize(handle);
-        if !native_payload_size_allowed(size, MAX_SELF_TRIGGER_BYTES) {
-            CloseClipboard();
-            return None;
-        }
-
-        let ptr = GlobalLock(handle);
-        if ptr.is_null() {
-            CloseClipboard();
-            return None;
-        }
-
-        let marker = std::slice::from_raw_parts(ptr, size).to_vec();
-        GlobalUnlock(handle);
-        CloseClipboard();
-        Some(marker)
+        let marker = read_self_trigger_marker_locked()?;
+        let text = super::read_text::read_clipboard_text_locked();
+        Some((marker, text))
     }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn read_self_trigger_marker() -> Option<Vec<u8>> {
+    let format = self_trigger_format_id()?;
+    if !clipboard_format_available(format) {
+        return None;
+    }
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let _guard = ClipboardGuard;
+    unsafe { read_self_trigger_marker_locked() }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -113,6 +137,7 @@ unsafe extern "system" {
     pub(super) fn OpenClipboard(window: isize) -> i32;
     pub(super) fn CloseClipboard() -> i32;
     pub(super) fn EmptyClipboard() -> i32;
+    pub(super) fn GetClipboardData(format: u32) -> isize;
     pub(super) fn SetClipboardData(format: u32, memory: isize) -> isize;
 }
 
@@ -122,6 +147,7 @@ unsafe extern "system" {
     pub(super) fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
     pub(super) fn GlobalFree(memory: isize) -> isize;
     pub(super) fn GlobalLock(memory: isize) -> *const u8;
+    pub(super) fn GlobalSize(handle: isize) -> usize;
     pub(super) fn GlobalUnlock(memory: isize) -> i32;
 }
 

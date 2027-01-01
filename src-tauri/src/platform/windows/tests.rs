@@ -693,6 +693,10 @@ fn real_clipboard_round_trips_cover_native_write_and_read_paths() {
         assert!(clipboard_change_is_self_write(&marker, text));
         assert!(!clipboard_change_is_self_write(&marker, "unrelated text"));
     }
+    let (marker, observed_text) =
+        read_self_trigger_marker_and_text().expect("marker and text must read in one open");
+    assert_eq!(observed_text.as_deref(), Some(text));
+    assert!(clipboard_change_is_self_write(&marker, text));
 
     // The production HTML write stores CF_HTML plus the plain text and RTF
     // forms and the marker for the text form; each representation must read
@@ -713,6 +717,12 @@ fn real_clipboard_round_trips_cover_native_write_and_read_paths() {
             .expect("self-trigger marker must be set after an HTML write");
         assert!(clipboard_change_is_self_write(&marker, staged_text));
     }
+    let contents = crate::platform::PlatformClipboard::read_clipboard_contents(&WindowsPlatform);
+    assert_eq!(contents.text.as_deref(), Some(staged_text));
+    assert_eq!(contents.html.as_deref(), Some(html_fragment));
+    assert_eq!(contents.rtf.as_deref(), Some("{\\rtf1\\ansi rich}"));
+    assert!(contents.image.is_none());
+    assert!(contents.files.is_empty());
 
     // RTF payloads decode lossily as trimmed text through the registered
     // format name.
@@ -776,6 +786,13 @@ fn real_clipboard_round_trips_cover_native_write_and_read_paths() {
         "CF_BITMAP must be available"
     );
     assert_eq!(read_clipboard_file_paths(), vec![path_string.clone()]);
+    let contents = crate::platform::PlatformClipboard::read_clipboard_contents(&WindowsPlatform);
+    assert_eq!(contents.files, vec![path_string.clone()]);
+    assert_eq!(contents.text.as_deref(), Some(path_string.as_str()));
+    let (_, contents_width, contents_height) = contents
+        .image
+        .expect("single-lock read must include the written image");
+    assert_eq!((contents_width, contents_height), (2, 2));
     let (decoded_png, width, height) =
         read_clipboard_image().expect("written image formats must decode");
     assert_eq!((width, height), (2, 2));

@@ -162,54 +162,26 @@ pub(super) fn parse_cf_html_source_url(data: &[u8]) -> Option<String> {
     (!url.is_empty()).then(|| url.to_owned())
 }
 
+/// Reads the raw CF_HTML payload bytes while the clipboard is already open.
+#[cfg(target_os = "windows")]
+pub(super) unsafe fn read_cf_html_raw_locked() -> Option<Vec<u8>> {
+    let format = html_format_id()?;
+    unsafe { read_global_clipboard_bytes_locked(format, MAX_NATIVE_TEXT_BYTES) }
+}
+
 /// Reads the raw CF_HTML payload bytes, if the registered "HTML Format"
 /// clipboard data is present and within the native size ceiling.
 #[cfg(target_os = "windows")]
 fn read_cf_html_raw() -> Option<Vec<u8>> {
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn GlobalLock(handle: isize) -> *const u8;
-        fn GlobalUnlock(handle: isize) -> i32;
-        fn GlobalSize(handle: isize) -> usize;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-    }
-
     let format = html_format_id()?;
-    unsafe {
-        if IsClipboardFormatAvailable(format) == 0 {
-            return None;
-        }
-
-        if !open_clipboard_with_retry() {
-            return None;
-        }
-
-        let handle = GetClipboardData(format);
-        if handle == 0 {
-            CloseClipboard();
-            return None;
-        }
-
-        let size = GlobalSize(handle);
-        if !native_payload_size_allowed(size, MAX_NATIVE_TEXT_BYTES) {
-            CloseClipboard();
-            return None;
-        }
-
-        let ptr = GlobalLock(handle);
-        if ptr.is_null() {
-            CloseClipboard();
-            return None;
-        }
-
-        let data = std::slice::from_raw_parts(ptr, size).to_vec();
-        GlobalUnlock(handle);
-        CloseClipboard();
-
-        Some(data)
+    if !clipboard_format_available(format) {
+        return None;
     }
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let _guard = ClipboardGuard;
+    unsafe { read_cf_html_raw_locked() }
 }
 
 /// Reads the HTML fragment of a rich-text clipboard copy, if present.

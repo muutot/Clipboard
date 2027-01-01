@@ -2,22 +2,14 @@
 //! and the row-order/channel helpers shared by the Windows paths.
 
 use super::*;
+/// Copies the image bytes (DIB or HBITMAP-converted DIB) while the clipboard
+/// is already open. PNG decoding happens after the caller closes it.
 #[cfg(target_os = "windows")]
-pub fn read_clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn GlobalLock(handle: isize) -> *const u8;
-        fn GlobalUnlock(handle: isize) -> i32;
-        fn GlobalSize(handle: isize) -> usize;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-    }
-
+pub(super) unsafe fn read_clipboard_image_dib_locked() -> Option<Vec<u8>> {
     unsafe {
-        let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
-        let has_dibv5 = IsClipboardFormatAvailable(CF_DIBV5) != 0;
-        let has_bitmap = IsClipboardFormatAvailable(CF_BITMAP) != 0;
+        let has_dib = clipboard_format_available(CF_DIB);
+        let has_dibv5 = clipboard_format_available(CF_DIBV5);
+        let has_bitmap = clipboard_format_available(CF_BITMAP);
 
         if !has_dib && !has_dibv5 && !has_bitmap {
             return None;
@@ -31,13 +23,8 @@ pub fn read_clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
             CF_BITMAP
         };
 
-        if !open_clipboard_with_retry() {
-            return None;
-        }
-
         let handle = GetClipboardData(format);
         if handle == 0 {
-            CloseClipboard();
             return None;
         }
 
@@ -47,7 +34,7 @@ pub fn read_clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
         // Copy the DIB bytes while the clipboard is locked, then close it
         // before PNG encoding so a large screenshot cannot hold the system
         // clipboard open for the entire decode.
-        let dib_bytes = if format == CF_BITMAP {
+        if format == CF_BITMAP {
             hbitmap_to_dib_bytes(handle)
         } else {
             let size = GlobalSize(handle);
@@ -63,10 +50,26 @@ pub fn read_clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
                     Some(bytes)
                 }
             }
-        };
-        CloseClipboard();
-        dib_bytes.and_then(|dib| dib_to_png(&dib))
+        }
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
+    if !clipboard_format_available(CF_DIB)
+        && !clipboard_format_available(CF_DIBV5)
+        && !clipboard_format_available(CF_BITMAP)
+    {
+        return None;
+    }
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let dib_bytes = {
+        let _guard = ClipboardGuard;
+        unsafe { read_clipboard_image_dib_locked() }
+    };
+    dib_bytes.and_then(|dib| dib_to_png(&dib))
 }
 
 /// Converts an `HBITMAP` into a bottom-up 32-bpp DIB buffer (BITMAPINFOHEADER

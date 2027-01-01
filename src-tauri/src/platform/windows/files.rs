@@ -1,25 +1,18 @@
 //! CF_HDROP file-path reads.
 
 use super::*;
+/// Reads CF_HDROP file paths while the clipboard is already open.
 #[cfg(target_os = "windows")]
-pub fn read_clipboard_file_paths() -> Vec<String> {
+pub(super) unsafe fn read_clipboard_file_paths_locked() -> Vec<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
     unsafe extern "system" {
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn DragQueryFileW(hdrop: isize, index: u32, buffer: *mut u16, max_count: u32) -> u32;
     }
 
     unsafe {
-        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
-            return vec![];
-        }
-
-        if !open_clipboard_with_retry() {
+        if !clipboard_format_available(CF_HDROP) {
             return vec![];
         }
 
@@ -29,7 +22,6 @@ pub fn read_clipboard_file_paths() -> Vec<String> {
         // make the subsequent GlobalUnlock operate on the wrong value.
         let handle = GetClipboardData(CF_HDROP);
         if handle == 0 {
-            CloseClipboard();
             return vec![];
         }
 
@@ -53,9 +45,20 @@ pub fn read_clipboard_file_paths() -> Vec<String> {
             }
         }
 
-        CloseClipboard();
         paths
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_file_paths() -> Vec<String> {
+    if !clipboard_format_available(CF_HDROP) {
+        return vec![];
+    }
+    if !open_clipboard_with_retry() {
+        return vec![];
+    }
+    let _guard = ClipboardGuard;
+    unsafe { read_clipboard_file_paths_locked() }
 }
 
 #[cfg(not(target_os = "windows"))]

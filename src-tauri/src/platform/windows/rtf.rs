@@ -26,61 +26,38 @@ pub(super) fn rtf_format_id() -> Option<u32> {
     })
 }
 
-/// Reads the RTF payload of a rich-text clipboard copy, if present. RTF is
-/// ASCII-superset text (`{\rtf1 ...}`) so the raw bytes decode lossily
-/// without the fragment-header parsing CF_HTML requires.
+/// Reads raw RTF payload bytes while the clipboard is already open.
+#[cfg(target_os = "windows")]
+pub(super) unsafe fn read_clipboard_rtf_bytes_locked() -> Option<Vec<u8>> {
+    let format = rtf_format_id()?;
+    unsafe { read_global_clipboard_bytes_locked(format, MAX_NATIVE_TEXT_BYTES) }
+}
+
+/// Decodes raw RTF bytes lossily and trims surrounding whitespace. RTF is an
+/// ASCII superset (`{\rtf1 ...}`), so it does not need CF_HTML's header parsing.
+pub(super) fn decode_rtf_bytes(data: &[u8]) -> Option<String> {
+    let rtf = String::from_utf8_lossy(data);
+    let trimmed = rtf.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Reads the RTF payload of a rich-text clipboard copy, if present.
 #[cfg(target_os = "windows")]
 pub fn read_clipboard_rtf() -> Option<String> {
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn GlobalLock(handle: isize) -> *const u8;
-        fn GlobalUnlock(handle: isize) -> i32;
-        fn GlobalSize(handle: isize) -> usize;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-    }
-
     let format = rtf_format_id()?;
-    unsafe {
-        if IsClipboardFormatAvailable(format) == 0 {
-            return None;
-        }
-
-        if !open_clipboard_with_retry() {
-            return None;
-        }
-
-        let handle = GetClipboardData(format);
-        if handle == 0 {
-            CloseClipboard();
-            return None;
-        }
-
-        let size = GlobalSize(handle);
-        if !native_payload_size_allowed(size, MAX_NATIVE_TEXT_BYTES) {
-            CloseClipboard();
-            return None;
-        }
-
-        let ptr = GlobalLock(handle);
-        if ptr.is_null() {
-            CloseClipboard();
-            return None;
-        }
-
-        let data = std::slice::from_raw_parts(ptr, size).to_vec();
-        GlobalUnlock(handle);
-        CloseClipboard();
-
-        let rtf = String::from_utf8_lossy(&data);
-        let trimmed = rtf.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
+    if !clipboard_format_available(format) {
+        return None;
     }
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let _guard = ClipboardGuard;
+    let data = unsafe { read_clipboard_rtf_bytes_locked() }?;
+    decode_rtf_bytes(&data)
 }
 
 #[cfg(not(target_os = "windows"))]

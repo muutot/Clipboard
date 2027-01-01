@@ -61,40 +61,23 @@ pub(super) fn format_id_to_name(_format_id: u32) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub fn read_clipboard_text() -> Option<String> {
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn GlobalLock(handle: isize) -> *const u8;
-        fn GlobalSize(handle: isize) -> usize;
-        fn GlobalUnlock(handle: isize) -> i32;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-    }
-
+pub(super) unsafe fn read_clipboard_text_locked() -> Option<String> {
     unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-            return None;
-        }
-
-        if !open_clipboard_with_retry() {
+        if !clipboard_format_available(CF_UNICODETEXT) {
             return None;
         }
 
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle == 0 {
-            CloseClipboard();
             return None;
         }
 
         let size = GlobalSize(handle);
         if !native_payload_size_allowed(size, MAX_NATIVE_TEXT_BYTES) || !size.is_multiple_of(2) {
-            CloseClipboard();
             return None;
         }
         let ptr = GlobalLock(handle) as *const u16;
         if ptr.is_null() {
-            CloseClipboard();
             return None;
         }
 
@@ -105,10 +88,21 @@ pub fn read_clipboard_text() -> Option<String> {
         let len = (0..cap_u16).take_while(|&i| *ptr.add(i) != 0).count();
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
         GlobalUnlock(handle);
-        CloseClipboard();
 
         Some(text)
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_clipboard_text() -> Option<String> {
+    if !clipboard_format_available(CF_UNICODETEXT) {
+        return None;
+    }
+    if !open_clipboard_with_retry() {
+        return None;
+    }
+    let _guard = ClipboardGuard;
+    unsafe { read_clipboard_text_locked() }
 }
 
 #[cfg(not(target_os = "windows"))]

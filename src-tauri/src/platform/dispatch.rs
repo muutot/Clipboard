@@ -67,6 +67,20 @@ pub trait PlatformClipboard {
     }
     fn extract_app_icon(&self, icon_dir: &Path, app_name: &str, exe_path: &str) -> Option<String>;
 
+    /// Reads every clipboard format in one consistent read. Windows overrides
+    /// this to hold the clipboard lock once for all formats; the default keeps
+    /// the per-format calls for other platforms and test doubles.
+    fn read_clipboard_contents(&self) -> super::clipboard_snapshot::ClipboardContents {
+        super::clipboard_snapshot::ClipboardContents {
+            text: self.read_clipboard_text(),
+            html: self.read_clipboard_html(),
+            rtf: self.read_clipboard_rtf(),
+            image: self.read_clipboard_image(),
+            files: self.read_clipboard_file_paths(),
+            source_url: self.read_clipboard_source_url(),
+        }
+    }
+
     /// Reads the optional HTML fragment used for paste-by-format.
     /// Windows: `HTML Format`/CF_HTML; macOS: `public.html`; Linux: `text/html`.
     fn read_clipboard_html(&self) -> Option<String> {
