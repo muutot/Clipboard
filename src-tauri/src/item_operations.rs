@@ -48,9 +48,31 @@ impl CopyContext {
                     .into_iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect::<Vec<_>>();
-                self.write_marked(&files.join("\n"), || {
-                    platform.write_clipboard_files_with_self_trigger(&files)
-                })
+                let text = files.join("\n");
+                if item.kind == ClipboardKind::Image {
+                    match files.first().and_then(|path| std::fs::read(path).ok()) {
+                        Some(image_bytes) => {
+                            self.write_marked_media(&text, Some(("image", &image_bytes)), || {
+                                platform.write_clipboard_image_and_files_with_self_trigger(
+                                    &image_bytes,
+                                    &files,
+                                )
+                            })
+                        }
+                        None => {
+                            crate::log_warn!(
+                                "[copy] image resource could not be read; writing file reference only"
+                            );
+                            self.write_marked(&text, || {
+                                platform.write_clipboard_files_with_self_trigger(&files)
+                            })
+                        }
+                    }
+                } else {
+                    self.write_marked(&text, || {
+                        platform.write_clipboard_files_with_self_trigger(&files)
+                    })
+                }
             }
         }
     }
@@ -59,18 +81,30 @@ impl CopyContext {
         text: &str,
         write: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), CopyError> {
-        let registration = self.self_trigger.as_ref().and_then(|guard| {
-            guard
-                .lock()
-                .ok()
-                .map(|mut guard| guard.mark_clipboard_write(text))
+        self.write_marked_media(text, None, write)
+    }
+    fn write_marked_media(
+        &self,
+        text: &str,
+        media: Option<(&str, &[u8])>,
+        write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), CopyError> {
+        let registrations = self.self_trigger.as_ref().and_then(|guard| {
+            let mut guard = guard.lock().ok()?;
+            let mut registrations = vec![guard.mark_clipboard_write(text)];
+            if let Some((kind, data)) = media {
+                registrations.push(guard.mark_media_write(kind, data));
+            }
+            Some(registrations)
         });
         let result = write();
         if result.is_err()
-            && let (Some(guard), Some(registration)) = (&self.self_trigger, registration)
+            && let (Some(guard), Some(registrations)) = (&self.self_trigger, registrations)
             && let Ok(mut guard) = guard.lock()
         {
-            guard.cancel_registration(&registration);
+            for registration in registrations {
+                guard.cancel_registration(&registration);
+            }
         }
         result.map_err(CopyError::Failed)
     }
@@ -733,6 +767,65 @@ mod tests {
             "first\r\nsecond",
         ));
     }
+    #[test]
+    fn image_write_registers_media_hashes_and_cancels_them_on_failure() {
+        let guard = Arc::new(Mutex::new(
+            crate::content::self_trigger::SelfTriggerGuard::new(),
+        ));
+        let context = CopyContext {
+            paths: None,
+            self_trigger: Some(guard.clone()),
+        };
+        let path = r"C:\managed\image.png";
+        assert!(
+            context
+                .write_marked_media(path, Some(("image", b"image-bytes")), || {
+                    assert!(
+                        guard
+                            .lock()
+                            .unwrap()
+                            .is_media_write_self_triggered("image", b"image-bytes")
+                    );
+                    assert!(
+                        guard
+                            .lock()
+                            .unwrap()
+                            .is_text_write_self_triggered("file", path)
+                    );
+                    Err("busy".into())
+                })
+                .is_err()
+        );
+        assert!(
+            !guard
+                .lock()
+                .unwrap()
+                .is_media_write_self_triggered("image", b"image-bytes")
+        );
+        assert!(
+            !guard
+                .lock()
+                .unwrap()
+                .is_text_write_self_triggered("file", path)
+        );
+
+        context
+            .write_marked_media(path, Some(("image", b"image-bytes")), || Ok(()))
+            .unwrap();
+        assert!(
+            guard
+                .lock()
+                .unwrap()
+                .is_media_write_self_triggered("image", b"image-bytes")
+        );
+        assert!(
+            guard
+                .lock()
+                .unwrap()
+                .is_text_write_self_triggered("file", path)
+        );
+    }
+
     #[test]
     fn membership_actions_preserve_favorites_and_recycle_guards() {
         let db = Database::open_in_memory().unwrap();

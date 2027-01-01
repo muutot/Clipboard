@@ -249,11 +249,115 @@ pub(super) fn build_drop_files_bytes(paths: &[String]) -> Result<Vec<u8>, String
     Ok(header)
 }
 
+#[cfg(target_os = "windows")]
+#[link(name = "Gdi32")]
+unsafe extern "system" {
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const u8,
+        usage: u32,
+        bits: *mut *mut u8,
+        section: isize,
+        offset: u32,
+    ) -> isize;
+    fn DeleteObject(object: isize) -> i32;
+}
+
+/// Creates an `HBITMAP` backed by the DIB pixels so CF_BITMAP consumers see
+/// the same image as CF_DIB. The handle stays owned by the caller until a
+/// successful `SetClipboardData(CF_BITMAP)` transfers it to the clipboard.
+#[cfg(target_os = "windows")]
+pub(super) fn create_dib_bitmap(dib: &[u8]) -> Option<isize> {
+    const HEADER_SIZE: usize = 40;
+    const DIB_RGB_COLORS: u32 = 0;
+    if dib.len() <= HEADER_SIZE {
+        return None;
+    }
+    let mut bits: *mut u8 = std::ptr::null_mut();
+    let bitmap = unsafe { CreateDIBSection(0, dib.as_ptr(), DIB_RGB_COLORS, &mut bits, 0, 0) };
+    if bitmap == 0 {
+        return None;
+    }
+    if bits.is_null() {
+        unsafe { DeleteObject(bitmap) };
+        return None;
+    }
+    let pixels = &dib[HEADER_SIZE..];
+    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits, pixels.len()) };
+    Some(bitmap)
+}
+
+/// Native image representations prepared before `EmptyClipboard`, so a decode
+/// or allocation failure degrades to the file-only clipboard write instead of
+/// clearing the user's clipboard first.
+#[cfg(target_os = "windows")]
+struct OptionalClipboardImage {
+    dib_memory: Option<isize>,
+    bitmap: Option<isize>,
+}
+
+#[cfg(target_os = "windows")]
+impl OptionalClipboardImage {
+    fn prepare(png_bytes: Option<&[u8]>) -> Self {
+        let Some(png_bytes) = png_bytes else {
+            return Self {
+                dib_memory: None,
+                bitmap: None,
+            };
+        };
+        let Some(dib) = png_to_dib(png_bytes) else {
+            crate::log_warn!(
+                "[clipboard] stored image could not be decoded for native clipboard formats"
+            );
+            return Self {
+                dib_memory: None,
+                bitmap: None,
+            };
+        };
+        let dib_memory = allocate_global_bytes(&dib).ok();
+        let bitmap = create_dib_bitmap(&dib);
+        if dib_memory.is_none() && bitmap.is_none() {
+            crate::log_warn!("[clipboard] failed to prepare native image clipboard formats");
+        }
+        Self { dib_memory, bitmap }
+    }
+
+    fn release(&mut self) {
+        if let Some(memory) = self.dib_memory.take() {
+            unsafe { GlobalFree(memory) };
+        }
+        if let Some(bitmap) = self.bitmap.take() {
+            unsafe { DeleteObject(bitmap) };
+        }
+    }
+}
+
 /// Writes `CF_HDROP` (dropped file references) plus the joined paths as
 /// `CF_UNICODETEXT` and the private hash marker. Pasting into a file manager
 /// copies the referenced files; text consumers still receive the path list.
 #[cfg(target_os = "windows")]
 pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), String> {
+    write_clipboard_files_and_optional_image(paths, None)
+}
+
+/// Writes an image entry copy: the existing `CF_HDROP` file reference and
+/// path text stay intact, and the stored PNG is also exposed as `CF_DIB` and
+/// `CF_BITMAP` so document/chat consumers can paste pixels. If decoding or
+/// bitmap preparation fails before the clipboard is touched, the file-only
+/// write still runs.
+#[cfg(target_os = "windows")]
+pub fn write_clipboard_image_and_files_with_self_trigger(
+    image_bytes: &[u8],
+    paths: &[String],
+) -> Result<(), String> {
+    write_clipboard_files_and_optional_image(paths, Some(image_bytes))
+}
+
+#[cfg(target_os = "windows")]
+fn write_clipboard_files_and_optional_image(
+    paths: &[String],
+    png_bytes: Option<&[u8]>,
+) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -273,8 +377,10 @@ pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), S
     // Allocate every buffer before touching the clipboard: once
     // EmptyClipboard succeeds the user's previous contents are gone, so the
     // primary payload's allocation must not be reachable after that point.
-    // The text/marker forms stay best-effort and may fail harmlessly later.
+    // The text/marker/image forms stay best-effort and may fail harmlessly
+    // later.
     let drop_memory = allocate_global_bytes(&buffer)?;
+    let mut image = OptionalClipboardImage::prepare(png_bytes);
     let text_memory =
         wide.len()
             .checked_mul(std::mem::size_of::<u16>())
@@ -297,6 +403,7 @@ pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), S
     unsafe {
         if !open_clipboard_with_retry() {
             GlobalFree(drop_memory);
+            image.release();
             if let Some(memory) = text_memory {
                 GlobalFree(memory);
             }
@@ -309,6 +416,7 @@ pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), S
 
         if EmptyClipboard() == 0 {
             GlobalFree(drop_memory);
+            image.release();
             if let Some(memory) = text_memory {
                 GlobalFree(memory);
             }
@@ -320,6 +428,7 @@ pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), S
 
         if SetClipboardData(CF_HDROP, drop_memory) == 0 {
             GlobalFree(drop_memory);
+            image.release();
             if let Some(memory) = text_memory {
                 GlobalFree(memory);
             }
@@ -329,11 +438,21 @@ pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), S
             return Err("failed to write files to the system clipboard".to_owned());
         }
 
-        // The file list is the primary payload. Once CF_HDROP is in place
-        // the user's previous clipboard contents are already gone, so a
-        // failure in the text form must not abort with an error: the files
-        // would still be pasteable while the caller reports failure. Treat
-        // the text form as best-effort instead.
+        // The file list is the primary payload and the user's previous
+        // clipboard contents are already gone. Image, text and marker forms
+        // are best-effort from here: a failure in one form must not report
+        // the whole copy as failed while the files remain pasteable.
+        if let Some(memory) = image.dib_memory.take()
+            && SetClipboardData(CF_DIB, memory) == 0
+        {
+            GlobalFree(memory);
+        }
+        if let Some(bitmap) = image.bitmap.take()
+            && SetClipboardData(CF_BITMAP, bitmap) == 0
+        {
+            DeleteObject(bitmap);
+        }
+
         if let Some(text_memory) = text_memory
             && SetClipboardData(CF_UNICODETEXT, text_memory) == 0
         {
@@ -353,4 +472,12 @@ pub fn write_clipboard_files_with_self_trigger(paths: &[String]) -> Result<(), S
 #[cfg(not(target_os = "windows"))]
 pub fn write_clipboard_files_with_self_trigger(_paths: &[String]) -> Result<(), String> {
     Err("Windows clipboard file writing is not supported on this platform".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn write_clipboard_image_and_files_with_self_trigger(
+    _image_bytes: &[u8],
+    _paths: &[String],
+) -> Result<(), String> {
+    Err("Windows clipboard image writing is not supported on this platform".to_owned())
 }

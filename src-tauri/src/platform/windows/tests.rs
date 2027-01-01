@@ -249,6 +249,77 @@ fn bgra_conversion_does_not_reserve_trailing_allocation_bytes() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn encoded_dib_is_bottom_up_bgra_and_round_trips_through_dib_to_png() {
+    let mut image = image::RgbaImage::new(2, 2);
+    image.put_pixel(0, 0, image::Rgba([255, 0, 0, 255])); // top-left red
+    image.put_pixel(1, 0, image::Rgba([0, 255, 0, 255])); // top-right green
+    image.put_pixel(0, 1, image::Rgba([0, 0, 255, 255])); // bottom-left blue
+    image.put_pixel(1, 1, image::Rgba([255, 255, 255, 128])); // bottom-right translucent white
+
+    let dib = bitmap::encode_dib_32bpp(&image).expect("encodable DIB");
+    assert_eq!(&dib[0..4], &40u32.to_le_bytes());
+    assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+    assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+    assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+    assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+    assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+    // Bottom-up layout: the first pixel is the bottom-left blue pixel in BGRA.
+    assert_eq!(&dib[40..44], &[255, 0, 0, 255]);
+    assert_eq!(&dib[44..48], &[255, 255, 255, 128]);
+
+    let (png, width, height) = dib_to_png(&dib).expect("encoded DIB must decode");
+    assert_eq!((width, height), (2, 2));
+    let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+    assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+    assert_eq!(decoded.get_pixel(1, 1).0, [255, 255, 255, 128]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn png_to_dib_rejects_malformed_or_oversized_images() {
+    assert!(bitmap::png_to_dib(b"not a png").is_none());
+    let mut oversized_header = vec![0u8; 24];
+    oversized_header[0..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    oversized_header[8..12].copy_from_slice(&13u32.to_be_bytes());
+    oversized_header[12..16].copy_from_slice(b"IHDR");
+    oversized_header[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+    oversized_header[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+    assert!(bitmap::png_to_dib(&oversized_header).is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn dib_bitmap_creation_round_trips_pixels_through_gdi() {
+    unsafe extern "system" {
+        fn DeleteObject(object: isize) -> i32;
+    }
+    let mut image = image::RgbaImage::new(2, 2);
+    image.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+    image.put_pixel(1, 0, image::Rgba([0, 255, 0, 255]));
+    image.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+    image.put_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
+    let dib = bitmap::encode_dib_32bpp(&image).unwrap();
+    let bitmap = write::create_dib_bitmap(&dib).expect("CreateDIBSection must succeed");
+    assert_ne!(bitmap, 0);
+
+    let readback =
+        unsafe { bitmap::hbitmap_to_dib_bytes(bitmap) }.expect("GetDIBits must read the bitmap");
+    let (png, width, height) = dib_to_png(&readback).expect("readback DIB must decode");
+    assert_eq!((width, height), (2, 2));
+    let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+    assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+    assert_eq!(decoded.get_pixel(1, 1).0, [255, 255, 255, 255]);
+
+    assert_ne!(unsafe { DeleteObject(bitmap) }, 0);
+    assert!(write::create_dib_bitmap(&[0u8; 39]).is_none());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn dib_to_png_rejects_pixel_payload_shorter_than_header_claims() {
     let mut header = [0u8; 40];
     header[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
@@ -680,7 +751,44 @@ fn real_clipboard_round_trips_cover_native_write_and_read_paths() {
     std::fs::write(&file_path, b"round trip").unwrap();
     let path_string = file_path.to_string_lossy().into_owned();
     write_clipboard_files_with_self_trigger(std::slice::from_ref(&path_string)).unwrap();
-    assert_eq!(read_clipboard_file_paths(), vec![path_string]);
+    assert_eq!(read_clipboard_file_paths(), vec![path_string.clone()]);
+
+    // An image-entry copy writes CF_DIB and CF_BITMAP alongside the existing
+    // CF_HDROP file reference and self-trigger marker.
+    let mut source = image::RgbaImage::new(2, 2);
+    source.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+    source.put_pixel(1, 0, image::Rgba([0, 255, 0, 255]));
+    source.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+    source.put_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    source.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    write_clipboard_image_and_files_with_self_trigger(
+        &png.into_inner(),
+        std::slice::from_ref(&path_string),
+    )
+    .unwrap();
+    assert!(
+        clipboard_format_available(CF_DIB),
+        "CF_DIB must be available"
+    );
+    assert!(
+        clipboard_format_available(CF_BITMAP),
+        "CF_BITMAP must be available"
+    );
+    assert_eq!(read_clipboard_file_paths(), vec![path_string.clone()]);
+    let (decoded_png, width, height) =
+        read_clipboard_image().expect("written image formats must decode");
+    assert_eq!((width, height), (2, 2));
+    let decoded = image::load_from_memory(&decoded_png).unwrap().to_rgba8();
+    assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+    assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+    assert_eq!(decoded.get_pixel(1, 1).0, [255, 255, 255, 255]);
+    if let Some(marker_format) = self_trigger_format_id() {
+        let marker = get_clipboard_format_bytes(marker_format)
+            .expect("self-trigger marker must be set after an image copy");
+        assert!(clipboard_change_is_self_write(&marker, &path_string));
+    }
 
     // The change sequence is observable after every write above.
     assert!(read_clipboard_sequence().is_some());

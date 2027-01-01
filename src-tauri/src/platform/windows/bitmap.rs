@@ -194,6 +194,53 @@ pub(super) unsafe fn hbitmap_to_dib_bytes(hbitmap: isize) -> Option<Vec<u8>> {
     }
 }
 
+/// Encodes RGBA pixels as a bottom-up 32-bpp BI_RGB DIB (BITMAPINFOHEADER
+/// followed by BGRA rows) for CF_DIB and CF_BITMAP. Returns `None` when the
+/// dimensions overflow or exceed the shared native image budget.
+#[cfg(target_os = "windows")]
+pub(super) fn encode_dib_32bpp(image: &image::RgbaImage) -> Option<Vec<u8>> {
+    let (width_u32, height_u32) = image.dimensions();
+    let image_size = dib_32bpp_image_size(width_u32, height_u32)? as usize;
+    const HEADER_SIZE: usize = 40;
+    let mut dib = vec![0u8; HEADER_SIZE + image_size];
+    dib[0..4].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+    dib[4..8].copy_from_slice(&(width_u32 as i32).to_le_bytes());
+    // Positive biHeight keeps the classic bottom-up row layout read by
+    // `dib_to_png` and expected by most Windows clipboard consumers.
+    dib[8..12].copy_from_slice(&(height_u32 as i32).to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    dib[20..24].copy_from_slice(&(image_size as u32).to_le_bytes());
+
+    let width = width_u32 as usize;
+    let height = height_u32 as usize;
+    let row_bytes = width * 4;
+    let source = image.as_raw();
+    for y in 0..height {
+        let source_start = (height - 1 - y) * row_bytes;
+        let target_start = HEADER_SIZE + y * row_bytes;
+        let source_row = &source[source_start..source_start + row_bytes];
+        let target_row = &mut dib[target_start..target_start + row_bytes];
+        for (target, pixel) in target_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source_row.as_chunks::<4>().0)
+        {
+            *target = [pixel[2], pixel[1], pixel[0], pixel[3]];
+        }
+    }
+    Some(dib)
+}
+
+/// Decodes a stored PNG through the shared bounded image decoder and encodes
+/// it as a clipboard DIB. Malformed or over-budget images return `None`.
+#[cfg(target_os = "windows")]
+pub(super) fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let decoded = crate::content::hash::decode_image_bytes(png_bytes)?;
+    encode_dib_32bpp(&decoded.to_rgba8())
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if dib.len() < 40 {

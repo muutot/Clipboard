@@ -42,6 +42,17 @@ pub trait PlatformClipboard {
     fn write_clipboard_files_with_self_trigger(&self, paths: &[String]) -> Result<(), String> {
         self.write_clipboard_text_with_self_trigger(&paths.join("\n"))
     }
+    /// Writes an image record copy with both native image pixels and the
+    /// existing file references (CF_DIB + CF_BITMAP alongside CF_HDROP on
+    /// Windows). Platforms without a native image writer keep the file-only
+    /// behavior.
+    fn write_clipboard_image_and_files_with_self_trigger(
+        &self,
+        _image_bytes: &[u8],
+        paths: &[String],
+    ) -> Result<(), String> {
+        self.write_clipboard_files_with_self_trigger(paths)
+    }
     /// Writes a rich-text payload (CF_HTML + plain text + optional RTF on
     /// Windows) with the same self-trigger marker as the text writer, so a
     /// hidden WebView can stage format pastes. Unsupported platforms return

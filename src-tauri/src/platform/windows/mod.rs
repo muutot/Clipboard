@@ -64,6 +64,14 @@ impl crate::platform::PlatformClipboard for WindowsPlatform {
         write_clipboard_files_with_self_trigger(paths)
     }
 
+    fn write_clipboard_image_and_files_with_self_trigger(
+        &self,
+        image_bytes: &[u8],
+        paths: &[String],
+    ) -> Result<(), String> {
+        write_clipboard_image_and_files_with_self_trigger(image_bytes, paths)
+    }
+
     fn extract_app_icon(
         &self,
         icon_dir: &std::path::Path,
@@ -173,7 +181,7 @@ pub use register::{register_global_hotkey, unregister_global_hotkey};
 pub use rtf::read_clipboard_rtf;
 pub use write::{
     write_clipboard_files_with_self_trigger, write_clipboard_html_with_self_trigger,
-    write_clipboard_text_with_self_trigger,
+    write_clipboard_image_and_files_with_self_trigger, write_clipboard_text_with_self_trigger,
 };
 
 use access::*;
