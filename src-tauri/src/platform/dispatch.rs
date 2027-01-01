@@ -78,6 +78,7 @@ pub trait PlatformClipboard {
             image: self.read_clipboard_image(),
             files: self.read_clipboard_file_paths(),
             source_url: self.read_clipboard_source_url(),
+            read_failed: false,
         }
     }
 

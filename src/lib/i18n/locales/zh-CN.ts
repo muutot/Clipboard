@@ -127,6 +127,17 @@ const zhCN: LocaleDefinition = {
     restartBlockedInDev: "开发模式下请在终端重启应用，托盘/设置内重启会断开前端开发服务器",
     settingsOpenFailed: "设置窗口打开失败",
   },
+  captureNotice: {
+    paused: "采集已暂停，新的剪贴板内容不会保存。",
+    ignoredApp: "当前应用在忽略列表中，本次复制未保存。",
+    sensitiveContent: "内容命中敏感信息规则，本次复制未保存。",
+    clipboardUnstable: "剪贴板内容变化过快或暂时无法读取，本次已跳过。",
+    unsupportedContent: "剪贴板内容为空或暂不支持，未保存。",
+    storageUnavailable: "存储暂不可用，本次复制未保存。",
+    saveFailed: "保存失败，本次复制未保存。",
+    openSettings: "打开设置",
+    dismiss: "关闭采集提示",
+  },
   filter: {
     all: "全部",
     text: "文本",

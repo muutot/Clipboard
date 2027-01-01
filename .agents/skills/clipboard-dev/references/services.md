@@ -238,11 +238,12 @@ promotes style declarations, caches the last compiled source and owns one style 
 also subscribes specifically to CSS settings so every WebView responds to saved changes;
 its capture-phase recovery key listener and subscription are removed on teardown.
 
-| Service                 | Responsibility                                                                          |
-| ----------------------- | --------------------------------------------------------------------------------------- |
-| `toast.ts`              | listener-based toast pub/sub; public producer is `showToast(message, type?, duration?)` |
-| `paths.ts`              | writable `iconsDir` used to resolve source icon keys                                    |
-| `settings-bootstrap.ts` | applies font/theme variables to `document.documentElement`                              |
+| Service                 | Responsibility                                                                                                                                                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `toast.ts`              | listener-based toast pub/sub; public producer is `showToast(message, type?, duration?)`                                                                                                                                      |
+| `capture-notice.ts`     | reason-only `capture-notice` event contract: reason union/validation, localized message keys, settings-section routing (`capture_privacy` / `capture` / `storage_paths`) and warning/error tone; never carries captured text |
+| `paths.ts`              | writable `iconsDir` used to resolve source icon keys                                                                                                                                                                         |
+| `settings-bootstrap.ts` | applies font/theme variables to `document.documentElement`                                                                                                                                                                   |
 
 `settings-bootstrap.ts` is used at startup; per-panel live preview code must remain consistent with it. Do not create a second divergent theme/font mapping. Long-lived windows that outlive the settings window (settings page, float panel) subscribe to `generalSettings` and re-apply it to the document on remote changes; the root layout bootstraps once at load and owns the live custom CSS subscription.
 

@@ -132,6 +132,18 @@ const en: LocaleDefinition = {
       "In dev mode, restart the app from the terminal; in-app restart would orphan the frontend dev server",
     settingsOpenFailed: "Could not open the settings window",
   },
+  captureNotice: {
+    paused: "Capture is paused, so new clipboard content is not saved.",
+    ignoredApp: "This app is on the ignored list, so this copy was not saved.",
+    sensitiveContent: "This copy matched a sensitive-content rule and was not saved.",
+    clipboardUnstable:
+      "The clipboard changed too quickly or could not be read; this copy was skipped.",
+    unsupportedContent: "This clipboard content is empty or unsupported and was not saved.",
+    storageUnavailable: "Storage is unavailable right now; this copy was not saved.",
+    saveFailed: "Saving failed; this copy was not saved.",
+    openSettings: "Settings",
+    dismiss: "Dismiss capture notice",
+  },
   filter: {
     all: "All",
     text: "Text",

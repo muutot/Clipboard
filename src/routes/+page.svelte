@@ -23,6 +23,7 @@
   import type { HistoryDateFilter } from "#lib/utils/search/history-filter.ts";
   import { createSearchAutoClear } from "#lib/utils/search/search-auto-clear.ts";
   import Toast from "#lib/components/common/Toast.svelte";
+  import CaptureNotice from "#lib/components/common/CaptureNotice.svelte";
   import { demoClipboardItems } from "#lib/data/demo-items.ts";
   import {
     persistDelete,
@@ -124,6 +125,12 @@
   import { iconsDir } from "#lib/services/paths.ts";
   import { getStorageStatus } from "#lib/services/storage.ts";
   import { openSettingsWindow } from "#lib/services/settings-window.ts";
+  import {
+    CAPTURE_NOTICE_EVENT,
+    captureNoticeSettingsSection,
+    parseCaptureNoticePayload,
+    type CaptureNoticeReason,
+  } from "#lib/services/capture-notice.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -287,6 +294,7 @@
   let currentTime = $state(Date.now());
   let runtimeLabel = $state(_t("app.browserPreview"));
   let statusMessage = $state(_t("app.activateHint"));
+  let captureNotice = $state<CaptureNoticeReason | null>(null);
   let lastBackspaceAt = $state(0);
   let indexedItems = $derived(itemStore.indexed);
 
@@ -896,6 +904,8 @@
     refreshTagColors();
 
     const unlisten = listen<PersistedClipboardItem>("clipboard-item-added", (event) => {
+      // A successful capture supersedes any skip/failure notice still shown.
+      captureNotice = null;
       const newItem = toClipboardItem(event.payload);
       metadataMutations!.acceptRecords([newItem], false);
       if (pendingDetail?.id === newItem.id) pendingDetail.item = newItem;
@@ -950,6 +960,11 @@
     );
 
     const unlistenSearchIndex = listen("search-index-changed", () => invalidateSearchResults());
+
+    const unlistenCaptureNotice = listen<unknown>(CAPTURE_NOTICE_EVENT, (event) => {
+      const payload = parseCaptureNoticePayload(event.payload);
+      if (payload) captureNotice = payload.reason;
+    });
 
     const unlistenItemsChanged = listen<ClipboardItemsChangedPayload>(
       "clipboard-items-changed",
@@ -1125,6 +1140,7 @@
       void unlistenHistoryInvalidated.then((fn) => fn()).catch(() => {});
       void unlistenItemsChanged.then((fn) => fn()).catch(() => {});
       void unlistenSearchIndex.then((fn) => fn()).catch(() => {});
+      void unlistenCaptureNotice.then((fn) => fn()).catch(() => {});
       void unlistenTrayOpenSettings.then((fn) => fn()).catch(() => {});
       void unlistenOpenDetail.then((fn) => fn()).catch(() => {});
       void unlistenTrayRestartBlocked.then((fn) => fn()).catch(() => {});
@@ -1320,6 +1336,11 @@
   }
   async function openSettings() {
     await openSettingsWindow();
+  }
+
+  function openCaptureNoticeSettings() {
+    if (!captureNotice) return;
+    void openSettingsWindow(captureNoticeSettingsSection(captureNotice));
   }
 
   function setFilter(filter: ClipboardFilter) {
@@ -2466,6 +2487,7 @@
 <main
   class="app-shell"
   class:split-detail={detailDisplayMode === "split" && detailItem != null}
+  class:has-capture-notice={captureNotice != null}
   bind:this={appShellEl}
 >
   <SearchHeader
@@ -2516,6 +2538,14 @@
     onsettings={openSettings}
     onsavedsearches={() => (savedSearchDialog = true)}
   />
+
+  {#if captureNotice}
+    <CaptureNotice
+      reason={captureNotice}
+      onsettings={openCaptureNoticeSettings}
+      onclose={() => (captureNotice = null)}
+    />
+  {/if}
 
   <div
     class="main-content"
@@ -2707,6 +2737,10 @@
     border: 1px solid var(--border-color);
     color: var(--text-primary);
     background: color-mix(in srgb, var(--bg-app) var(--window-opacity-shell, 98.5%), transparent);
+  }
+
+  .app-shell.has-capture-notice {
+    grid-template-rows: auto auto auto minmax(0, 1fr) auto;
   }
 
   .main-content {

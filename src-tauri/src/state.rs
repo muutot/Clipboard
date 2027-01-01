@@ -154,16 +154,28 @@ impl CaptureState {
         }
     }
 
-    pub(crate) fn should_skip(&self, source_app: Option<&str>, text: Option<&str>) -> bool {
+    /// Why the capture loop would skip this clipboard change, or `None` when
+    /// it may proceed. Used both by the skip decision and by the lightweight
+    /// capture notice so the UI can name the reason without seeing content.
+    pub(crate) fn skip_reason(
+        &self,
+        source_app: Option<&str>,
+        text: Option<&str>,
+    ) -> Option<CaptureSkipReason> {
         if self.is_paused() {
-            return true;
+            return Some(CaptureSkipReason::Paused);
         }
 
         let ignored = match self.ignored_apps.lock() {
             Ok(apps) => apps,
             Err(poisoned) => poisoned.into_inner(),
         };
-        self.policy.should_skip(&ignored, source_app, text)
+        self.policy.skip_reason(&ignored, source_app, text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn should_skip(&self, source_app: Option<&str>, text: Option<&str>) -> bool {
+        self.skip_reason(source_app, text).is_some()
     }
 
     /// Privacy gate for the manual text-ingestion paths (CLI paste and the
@@ -181,7 +193,7 @@ impl CaptureState {
         }
         // No source app exists for a manual paste, so only the text rules
         // apply; an empty ignore list keeps the app branch inert.
-        if self.policy.should_skip(&[], None, Some(text)) {
+        if self.policy.skip_reason(&[], None, Some(text)).is_some() {
             return Some(ManualTextRejection::SensitiveContent);
         }
         None
@@ -218,19 +230,19 @@ impl CaptureState {
 }
 
 impl CapturePolicy {
-    fn should_skip(
+    fn skip_reason(
         &self,
         ignored_apps: &[String],
         source_app: Option<&str>,
         text: Option<&str>,
-    ) -> bool {
+    ) -> Option<CaptureSkipReason> {
         // The user-managed ignore list (seeded with known password managers
         // by default) always wins.
         if source_app.is_some_and(|app| app_matches(app, ignored_apps)) {
-            return true;
+            return Some(CaptureSkipReason::IgnoredApp);
         }
 
-        text.is_some_and(|text| {
+        let sensitive = text.is_some_and(|text| {
             // Privacy filtering must fail closed: if the lock was poisoned by
             // a panicking writer, still evaluate the recovered pattern list
             // instead of letting sensitive content through.
@@ -239,8 +251,17 @@ impl CapturePolicy {
                 Err(poisoned) => poisoned.into_inner(),
             };
             patterns.iter().any(|pattern| pattern.is_match(text))
-        })
+        });
+        sensitive.then_some(CaptureSkipReason::SensitiveContent)
     }
+}
+
+/// Why the capture loop skipped a clipboard change before persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureSkipReason {
+    Paused,
+    IgnoredApp,
+    SensitiveContent,
 }
 
 /// Why a manual text-ingestion path (CLI paste, local API `POST /paste`)
@@ -327,4 +348,47 @@ fn normalize_app_name(app: &str) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| leaf.to_owned());
     path_name.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_ignored(apps: Vec<&str>) -> CaptureState {
+        let privacy = PrivacyManager::new();
+        let state = CaptureState::new(
+            &privacy,
+            apps.into_iter().map(str::to_owned).collect(),
+            0,
+            100_000,
+        );
+        state.set_sensitive_patterns(vec![regex_lite::Regex::new("secret-token").unwrap()]);
+        state
+    }
+
+    #[test]
+    fn skip_reason_prefers_pause_then_ignored_app_then_sensitive_text() {
+        let state = state_with_ignored(vec!["KeePass"]);
+        state.set_paused(true);
+        assert_eq!(
+            state.skip_reason(Some("KeePass"), Some("secret-token")),
+            Some(CaptureSkipReason::Paused)
+        );
+
+        state.set_paused(false);
+        assert_eq!(
+            state.skip_reason(Some("KeePass"), Some("secret-token")),
+            Some(CaptureSkipReason::IgnoredApp)
+        );
+
+        assert_eq!(
+            state.skip_reason(Some("Notepad"), Some("my secret-token")),
+            Some(CaptureSkipReason::SensitiveContent)
+        );
+        assert_eq!(
+            state.skip_reason(Some("Notepad"), Some("ordinary note")),
+            None
+        );
+        assert!(!state.should_skip(Some("Notepad"), Some("ordinary note")));
+    }
 }

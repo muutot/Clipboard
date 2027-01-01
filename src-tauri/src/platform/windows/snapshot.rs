@@ -37,7 +37,10 @@ fn read_raw_clipboard_contents() -> Option<RawClipboardContents> {
 #[cfg(target_os = "windows")]
 pub(super) fn read_clipboard_contents() -> crate::platform::clipboard_snapshot::ClipboardContents {
     let Some(raw) = read_raw_clipboard_contents() else {
-        return Default::default();
+        return crate::platform::clipboard_snapshot::ClipboardContents {
+            read_failed: true,
+            ..Default::default()
+        };
     };
 
     let html = raw.html_raw.as_deref().and_then(super::html::parse_cf_html);
@@ -61,5 +64,6 @@ pub(super) fn read_clipboard_contents() -> crate::platform::clipboard_snapshot::
         image,
         files: raw.files,
         source_url,
+        read_failed: false,
     }
 }

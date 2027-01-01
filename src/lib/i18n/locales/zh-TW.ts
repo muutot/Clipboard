@@ -128,6 +128,17 @@ const zhTW: LocaleDefinition = {
       "開發模式下請在終端重新啟動應用程式，系統匣/設定內重新啟動會中斷前端開發伺服器",
     settingsOpenFailed: "設定視窗開啟失敗",
   },
+  captureNotice: {
+    paused: "擷取已暫停，新的剪貼簿內容不會儲存。",
+    ignoredApp: "目前應用程式在忽略清單中，本次複製未儲存。",
+    sensitiveContent: "內容符合敏感資訊規則，本次複製未儲存。",
+    clipboardUnstable: "剪貼簿內容變化過快或暫時無法讀取，本次已略過。",
+    unsupportedContent: "剪貼簿內容為空或暫不支援，未儲存。",
+    storageUnavailable: "儲存空間暫時無法使用，本次複製未儲存。",
+    saveFailed: "儲存失敗，本次複製未儲存。",
+    openSettings: "開啟設定",
+    dismiss: "關閉擷取提示",
+  },
   filter: {
     all: "全部",
     text: "文字",

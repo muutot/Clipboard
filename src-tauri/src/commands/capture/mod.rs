@@ -192,6 +192,7 @@ pub fn unmark_self_triggered_image(
 mod capture_text;
 mod files;
 mod helpers;
+mod notice;
 #[cfg(test)]
 mod tests;
 mod web_source;

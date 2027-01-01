@@ -15,6 +15,7 @@ use super::helpers::{
     apply_capture_auto_tags, foreground_app_name, normalize_platform_image_to_png,
     should_skip_self_triggered_hash, should_skip_self_triggered_text,
 };
+use super::notice::{CaptureNoticeEmitter, CaptureNoticeReason};
 use super::web_source;
 use crate::content;
 use crate::content::self_trigger::SelfTriggerGuard;
@@ -120,6 +121,7 @@ pub(crate) fn run_capture_loop(
     app_handle: AppHandle,
 ) {
     let mut consecutive_errors = 0u32;
+    let mut capture_notices = CaptureNoticeEmitter::default();
 
     loop {
         if stop_flag.load(Ordering::SeqCst) || stop_signal_requested(&stop_receiver) {
@@ -140,7 +142,8 @@ pub(crate) fn run_capture_loop(
                     platform::bounded_command::CaptureBudget::enter(stop_flag.clone());
                 let app_info = platform::platform().get_foreground_app();
                 let source_app = foreground_app_name(&app_info);
-                if capture_state.should_skip(source_app.as_deref(), None) {
+                if let Some(reason) = capture_state.skip_reason(source_app.as_deref(), None) {
+                    capture_notices.emit(&app_handle, reason.into());
                     continue;
                 }
 
@@ -156,6 +159,7 @@ pub(crate) fn run_capture_loop(
                         ) {
                             break;
                         }
+                        capture_notices.emit(&app_handle, CaptureNoticeReason::StorageUnavailable);
                         continue;
                     }
                 };
@@ -178,8 +182,16 @@ pub(crate) fn run_capture_loop(
                     platform,
                     max_text_capture_bytes,
                 ) else {
+                    if stop_flag.load(Ordering::SeqCst) || stop_signal_requested(&stop_receiver) {
+                        break;
+                    }
+                    capture_notices.emit(&app_handle, CaptureNoticeReason::ClipboardUnstable);
                     continue;
                 };
+                if snapshot.read_failed {
+                    capture_notices.emit(&app_handle, CaptureNoticeReason::ClipboardUnstable);
+                    continue;
+                }
                 let platform::clipboard_snapshot::ClipboardSnapshot {
                     text,
                     text_truncated_bytes,
@@ -188,16 +200,20 @@ pub(crate) fn run_capture_loop(
                     image: image_data,
                     files: file_paths,
                     source_url,
+                    ..
                 } = snapshot;
 
                 // Prepare text before the privacy checks so a rich-only
                 // capture's derived plain fallback is also scanned for
                 // sensitive content. Image/file branches keep using their
                 // payload and never require this preparation to succeed.
+                let had_rich_only_content = text.is_none() && (html.is_some() || rtf.is_some());
                 let prepared = prepare_capture_text(text, text_truncated_bytes, html, rtf);
                 let privacy_text = prepared.as_ref().map(|item| item.text.as_str());
 
-                if capture_state.should_skip(source_app.as_deref(), privacy_text) {
+                if let Some(reason) = capture_state.skip_reason(source_app.as_deref(), privacy_text)
+                {
+                    capture_notices.emit(&app_handle, reason.into());
                     continue;
                 }
 
@@ -215,10 +231,13 @@ pub(crate) fn run_capture_loop(
                 if platform::bounded_command::capture_aborted() {
                     continue;
                 }
-                if source_app_after != source_app
-                    && capture_state.should_skip(source_app_after.as_deref(), privacy_text)
-                {
-                    continue;
+                if source_app_after != source_app {
+                    if let Some(reason) =
+                        capture_state.skip_reason(source_app_after.as_deref(), privacy_text)
+                    {
+                        capture_notices.emit(&app_handle, reason.into());
+                        continue;
+                    }
                 }
 
                 if let Some((img, img_width, img_height)) = image_data {
@@ -231,6 +250,7 @@ pub(crate) fn run_capture_loop(
                     if img.is_empty() {
                         // Never persist a dangling resource (see the write
                         // path below): normalization produced nothing usable.
+                        capture_notices.emit(&app_handle, CaptureNoticeReason::UnsupportedContent);
                         continue;
                     }
                     // One pass computes the raw + normalized hashes and checks
@@ -268,6 +288,7 @@ pub(crate) fn run_capture_loop(
                         // A record pointing at an unwritten file renders
                         // broken forever and fails every OCR/thumbnail job,
                         // so drop this capture instead of saving it.
+                        capture_notices.emit(&app_handle, CaptureNoticeReason::StorageUnavailable);
                         continue;
                     }
                     let img_path = image_dir.join(format!("{}.png", img_hash));
@@ -282,6 +303,7 @@ pub(crate) fn run_capture_loop(
                             e
                         );
                         // Same as above: never persist a dangling resource.
+                        capture_notices.emit(&app_handle, CaptureNoticeReason::SaveFailed);
                         continue;
                     }
                     crate::log_event!("[clipboard-worker] saved image: {}", img_path.display());
@@ -329,6 +351,7 @@ pub(crate) fn run_capture_loop(
                     match database.save_item_returning(&item) {
                         Ok(saved) => {
                             consecutive_errors = 0;
+                            capture_notices.reset();
                             let saved_id = saved.id.clone();
                             let ocr_available = app_handle
                                 .try_state::<crate::ocr::OcrWorkerManager>()
@@ -363,6 +386,7 @@ pub(crate) fn run_capture_loop(
                             ) {
                                 break;
                             }
+                            capture_notices.emit(&app_handle, CaptureNoticeReason::SaveFailed);
                         }
                     }
                     continue;
@@ -422,6 +446,7 @@ pub(crate) fn run_capture_loop(
                         match database.save_item_returning(&item) {
                             Ok(saved) => {
                                 consecutive_errors = 0;
+                                capture_notices.reset();
                                 finish_saved_capture(
                                     &database,
                                     &capture_state,
@@ -439,6 +464,7 @@ pub(crate) fn run_capture_loop(
                                 ) {
                                     break;
                                 }
+                                capture_notices.emit(&app_handle, CaptureNoticeReason::SaveFailed);
                             }
                         }
                     } else {
@@ -489,6 +515,7 @@ pub(crate) fn run_capture_loop(
                         match database.save_item_returning(&item) {
                             Ok(saved) => {
                                 consecutive_errors = 0;
+                                capture_notices.reset();
                                 finish_saved_capture(
                                     &database,
                                     &capture_state,
@@ -506,6 +533,7 @@ pub(crate) fn run_capture_loop(
                                 ) {
                                     break;
                                 }
+                                capture_notices.emit(&app_handle, CaptureNoticeReason::SaveFailed);
                             }
                         }
                     }
@@ -513,6 +541,11 @@ pub(crate) fn run_capture_loop(
                 }
 
                 let Some(prepared) = prepared else {
+                    // Empty clipboards stay silent; rich-only content whose
+                    // plain fallback could not be extracted is unsupported.
+                    if had_rich_only_content {
+                        capture_notices.emit(&app_handle, CaptureNoticeReason::UnsupportedContent);
+                    }
                     continue;
                 };
                 let text = prepared.text;
@@ -591,6 +624,7 @@ pub(crate) fn run_capture_loop(
                 match database.save_item_returning(&item) {
                     Ok(saved) => {
                         consecutive_errors = 0;
+                        capture_notices.reset();
                         finish_saved_capture(&database, &capture_state, &app_handle, &saved);
                     }
                     Err(e) => {
@@ -603,6 +637,7 @@ pub(crate) fn run_capture_loop(
                         ) {
                             break;
                         }
+                        capture_notices.emit(&app_handle, CaptureNoticeReason::SaveFailed);
                     }
                 }
             }

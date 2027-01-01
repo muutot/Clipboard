@@ -14,6 +14,10 @@ pub struct ClipboardContents {
     pub image: Option<(ClipboardImageData, u32, u32)>,
     pub files: Vec<String>,
     pub source_url: Option<String>,
+    /// True when the platform could not open/read the clipboard at all, as
+    /// opposed to a successfully read empty clipboard. Only platforms that
+    /// can distinguish the two (Windows open failure) set this.
+    pub read_failed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +33,8 @@ pub struct ClipboardSnapshot {
     /// Originating page URL from the CF_HTML `SourceURL:` header
     /// (Windows/Chromium only; `None` elsewhere).
     pub source_url: Option<String>,
+    /// The clipboard could not be opened/read for this sample.
+    pub read_failed: bool,
 }
 
 impl ClipboardSnapshot {
@@ -45,6 +51,7 @@ impl ClipboardSnapshot {
             source_url: contents
                 .source_url
                 .filter(|s| !s.trim().is_empty() && s.len() <= limit),
+            read_failed: contents.read_failed,
         }
     }
 }
@@ -250,6 +257,7 @@ mod tests {
                 image: None,
                 files: vec!["C:/one.txt".to_owned()],
                 source_url: Some("https://example.com/page".to_owned()),
+                read_failed: false,
             }
         }
         fn get_foreground_app(&self) -> ForegroundApp {
@@ -274,6 +282,46 @@ mod tests {
             snapshot.source_url.as_deref(),
             Some("https://example.com/page")
         );
+        assert!(!snapshot.read_failed);
+    }
+
+    struct ReadFailed;
+
+    impl PlatformClipboard for ReadFailed {
+        fn read_clipboard_sequence(&self) -> Option<u32> {
+            Some(9)
+        }
+        fn read_clipboard_contents(&self) -> ClipboardContents {
+            ClipboardContents {
+                read_failed: true,
+                ..Default::default()
+            }
+        }
+        fn read_clipboard_text(&self) -> Option<String> {
+            None
+        }
+        fn read_clipboard_image(&self) -> Option<(ClipboardImageData, u32, u32)> {
+            None
+        }
+        fn read_clipboard_file_paths(&self) -> Vec<String> {
+            vec![]
+        }
+        fn get_foreground_app(&self) -> ForegroundApp {
+            ForegroundApp::empty()
+        }
+        fn write_clipboard_text_with_self_trigger(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn extract_app_icon(&self, _: &Path, _: &str, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn snapshot_preserves_clipboard_read_failure_for_capture_notice() {
+        let snapshot = read_consistent_snapshot(&ReadFailed, 100).unwrap();
+        assert!(snapshot.read_failed);
+        assert_eq!(snapshot.text, None);
     }
 
     #[test]

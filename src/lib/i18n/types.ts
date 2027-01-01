@@ -118,6 +118,17 @@ export interface LocaleDefinition {
     restartBlockedInDev: string;
     settingsOpenFailed: string;
   };
+  captureNotice: {
+    paused: string;
+    ignoredApp: string;
+    sensitiveContent: string;
+    clipboardUnstable: string;
+    unsupportedContent: string;
+    storageUnavailable: string;
+    saveFailed: string;
+    openSettings: string;
+    dismiss: string;
+  };
   filter: {
     all: string;
     text: string;
