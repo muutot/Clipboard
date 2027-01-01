@@ -13,6 +13,7 @@ pub enum QuickActionLabelKind {
     Color,
     Amount,
     Ip,
+    Otp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,6 +70,16 @@ pub fn detect_actions(markers: &ContentMarkers) -> Vec<QuickAction> {
             payload: date.clone(),
             label_kind: QuickActionLabelKind::Date,
             display_value: date.clone(),
+        });
+    }
+
+    for code in &markers.verification_codes {
+        actions.push(QuickAction {
+            label: format!("Copy verification code {}", code),
+            action_type: "copy".to_owned(),
+            payload: code.clone(),
+            label_kind: QuickActionLabelKind::Otp,
+            display_value: code.clone(),
         });
     }
 
@@ -256,6 +267,38 @@ mod tests {
             action.label_kind == QuickActionLabelKind::Color
                 && action.display_value == "rgb(255, 70, 85)"
         }));
+    }
+
+    #[test]
+    fn detects_verification_code_copy_action() {
+        let markers = detect_markers("Your verification code is 123456");
+        let actions = detect_actions(&markers);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].label, "Copy verification code 123456");
+        assert_eq!(actions[0].action_type, "copy");
+        assert_eq!(actions[0].payload, "123456");
+        assert_eq!(actions[0].label_kind, QuickActionLabelKind::Otp);
+        assert_eq!(actions[0].display_value, "123456");
+    }
+
+    #[test]
+    fn verification_code_action_serializes_as_otp_kind() {
+        let actions = detect_actions(&detect_markers("验证码：G-123456"));
+        assert_eq!(actions.len(), 1);
+        let json = serde_json::to_value(&actions[0]).unwrap();
+        assert_eq!(json["actionType"], "copy");
+        assert_eq!(json["payload"], "G-123456");
+        assert_eq!(json["labelKind"], "otp");
+    }
+
+    #[test]
+    fn verification_code_actions_stay_before_other_copy_actions() {
+        let markers = detect_markers("验证码：123456 颜色 #ff4655 金额 $12.00");
+        let actions = detect_actions(&markers);
+        let kinds: Vec<_> = actions.iter().map(|action| action.label_kind).collect();
+        assert_eq!(kinds[0], QuickActionLabelKind::Otp);
+        assert!(kinds.contains(&QuickActionLabelKind::Color));
+        assert!(kinds.contains(&QuickActionLabelKind::Amount));
     }
 
     #[test]

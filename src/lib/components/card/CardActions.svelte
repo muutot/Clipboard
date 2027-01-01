@@ -57,6 +57,8 @@
         <AppIcon name="calendar" size={16} />
       {:else if quickActionKind(action) === "color"}
         <AppIcon name="palette" size={16} />
+      {:else if quickActionKind(action) === "otp"}
+        <AppIcon name="lock" size={16} />
       {:else}
         <AppIcon name="copy" size={16} />
       {/if}

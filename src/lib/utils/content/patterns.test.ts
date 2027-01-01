@@ -3,6 +3,7 @@ import {
   COLOR_RE,
   detectQuickActions,
   extractColors,
+  extractVerificationCodes,
   quickActionKind,
   quickActionLabelKind,
 } from "./patterns";
@@ -30,6 +31,7 @@ describe("quickActionLabelKind", () => {
       "amount",
     );
     expect(quickActionLabelKind(action({ payload: "anything", labelKind: "ip" }))).toBe("ip");
+    expect(quickActionLabelKind(action({ payload: "123456", labelKind: "otp" }))).toBe("otp");
   });
 
   it("classifies open and date actions from their type or scheme", () => {
@@ -66,6 +68,9 @@ describe("quickActionKind", () => {
     expect(
       quickActionKind(action({ payload: "https://x", actionType: "open", kind: "color" })),
     ).toBe("color");
+    expect(
+      quickActionKind(action({ payload: "123456", actionType: "copy", labelKind: "otp" })),
+    ).toBe("otp");
   });
 
   it("derives the kind from the action type and payload", () => {
@@ -123,5 +128,64 @@ describe("quickActionKind", () => {
     // body (e.g. file extensions) are not touched.
     const keep = detectQuickActions("open https://example.com/a.b.c", true);
     expect(keep.find((entry) => entry.kind === "url")?.payload).toBe("https://example.com/a.b.c");
+  });
+});
+
+describe("extractVerificationCodes", () => {
+  it("detects verification codes only in high-confidence keyword contexts", () => {
+    for (const [text, expected] of [
+      ["Your verification code is 123456.", ["123456"]],
+      ["【示例】验证码：G-123456，5分钟内有效", ["G-123456"]],
+      ["123456是您的验证码", ["123456"]],
+      ["Use 482913 as your security code", ["482913"]],
+      ["123456 is your OTP", ["123456"]],
+      ["G-123456 is your Google verification code", ["G-123456"]],
+      ["OTP: 654321", ["654321"]],
+      ["the code is 246810", ["246810"]],
+      ["您的动态码为：135790", ["135790"]],
+    ] as const) {
+      expect(extractVerificationCodes(text), text).toEqual([...expected]);
+    }
+  });
+
+  it("rejects low-confidence lookalikes", () => {
+    for (const text of [
+      "zip code 12345",
+      "postal code: 123456",
+      "promo code SAVE20",
+      "error code 500",
+      "your verification code is required",
+      "验证码已发送，请查收",
+      "Your verification code: 2024-01-15",
+      "hotpot 123456",
+      "your code is abcd",
+      "Your verification code is not 123456",
+      "123456 is not your verification code",
+      "123456 is your old verification code",
+      "Your old verification code is 123456",
+      "这不是验证码 123456",
+      "Order 123456 verification code",
+      "Your verification code is 123456789",
+    ]) {
+      expect(extractVerificationCodes(text), text).toEqual([]);
+    }
+  });
+
+  it("deduplicates repeated values", () => {
+    expect(extractVerificationCodes("Your code is 123456. 123456 is your code.")).toEqual([
+      "123456",
+    ]);
+  });
+
+  it("surfaces verification codes as copy actions in firstOnly and full modes", () => {
+    const text = "Your verification code is 123456. Color #ff4655.";
+    for (const actions of [detectQuickActions(text, true), detectQuickActions(text)]) {
+      expect(actions.find((entry) => entry.kind === "otp")).toMatchObject({
+        actionType: "copy",
+        payload: "123456",
+        labelKind: "otp",
+        displayValue: "123456",
+      });
+    }
   });
 });

@@ -91,6 +91,17 @@ describe("quickActionLabel", () => {
         zhCN: "复制 IP 192.168.1.1",
         zhTW: "複製 IP 192.168.1.1",
       },
+      {
+        action: action({
+          payload: "123456",
+          actionType: "copy",
+          labelKind: "otp",
+          displayValue: "123456",
+        }),
+        en: "Copy verification code 123456",
+        zhCN: "复制验证码 123456",
+        zhTW: "複製驗證碼 123456",
+      },
     ];
     for (const entry of cases) {
       expect(quickActionLabel(entry.action, en)).toBe(entry.en);

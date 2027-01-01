@@ -974,6 +974,7 @@ const zhCN: LocaleDefinition = {
     quickActionColor: "复制颜色 {value}",
     quickActionAmount: "复制金额 {value}",
     quickActionIp: "复制 IP {value}",
+    quickActionOtp: "复制验证码 {value}",
     contextMenu: "上下文菜单",
     closeViewer: "关闭",
     dragWindow: "拖拽窗口",

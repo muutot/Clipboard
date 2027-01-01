@@ -715,6 +715,20 @@ labels to 40 characters. Frontend fallback `detectQuickActions` supplies the
 same fields, and `quickActionLabelKind` retains payload heuristics for
 older/fallback actions.
 
+Verification-code quick actions (`labelKind: "otp"`) come from
+`detector.rs::extract_verification_codes` and `actions.rs::detect_actions`.
+Detection is phrase-level only (verification/login/sign-in/security/confirmation/
+authentication/one-time code, OTP/2FA/TOTP, 验证码/校验码/动态码/安全码/确认码,
+etc.) in forward ("code is 123456") or reverse ("123456 is your Google
+verification code") context; a bare "code" is never matched, so zip/promo/error
+codes cannot trigger it. Accepted tokens are 4–8 digits, letter-prefixed codes
+such as `G-123456`, or 4–8 character mixed alphanumeric codes; dates, phone
+numbers, negated ("is not your code") and old/previous/expired phrasing are
+rejected. The action is `copy` only: detection surfaces a button and never
+writes the clipboard; clicking reuses the existing copy quick-action path. The
+frontend fallback `patterns.ts::extractVerificationCodes` mirrors the same
+keyword/context/validation rules.
+
 URL tracking cleanup splits off `#fragment` before looking for a query string.
 Fragments, including SPA routes with their own `?` parameters, remain byte-for-byte
 unchanged in both the standalone transform and clean-paste pipeline.

@@ -11,6 +11,8 @@ pub struct ContentMarkers {
     pub has_currency: bool,
     pub has_ip_address: bool,
     pub has_url: bool,
+    #[serde(default)]
+    pub has_verification_code: bool,
     pub emails: Vec<String>,
     pub phone_numbers: Vec<String>,
     pub color_values: Vec<String>,
@@ -19,6 +21,8 @@ pub struct ContentMarkers {
     pub currency_values: Vec<String>,
     pub ip_addresses: Vec<String>,
     pub urls: Vec<String>,
+    #[serde(default)]
+    pub verification_codes: Vec<String>,
 }
 
 pub fn detect_markers(text: &str) -> ContentMarkers {
@@ -50,6 +54,9 @@ pub fn detect_markers(text: &str) -> ContentMarkers {
     let dates = extract_dates(trimmed);
     markers.has_date = dates.has_date;
     markers.date_values = dates.normalized_values;
+
+    markers.verification_codes = extract_verification_codes(trimmed);
+    markers.has_verification_code = !markers.verification_codes.is_empty();
 
     markers.is_link = is_standalone_link(trimmed);
 
@@ -93,6 +100,265 @@ static RE_COLOR_RGB: LazyLock<regex_lite::Regex> =
     LazyLock::new(|| regex_lite::Regex::new(r"rgba?\([^)]+\)").unwrap());
 static RE_COLOR_HSL: LazyLock<regex_lite::Regex> =
     LazyLock::new(|| regex_lite::Regex::new(r"hsla?\([^)]+\)").unwrap());
+
+/// Verification-code keywords are deliberately phrase-level rather than a bare
+/// "code": "zip code", "promo code" and "error code" must never turn a nearby
+/// number into an OTP action. ASCII keywords keep word boundaries so "otp"
+/// cannot match inside "hotpot"; CJK keywords have no word boundaries.
+static RE_OTP_KEYWORD: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    let mut ascii_keywords = [
+        "2-step verification code",
+        "two-step verification code",
+        "verification code",
+        "verification pin",
+        "verify code",
+        "login code",
+        "sign-in code",
+        "sign in code",
+        "signin code",
+        "security code",
+        "confirmation code",
+        "authentication code",
+        "auth code",
+        "one-time code",
+        "one time code",
+        "one-time password",
+        "one time password",
+        "one-time passcode",
+        "one time passcode",
+        "one-time pin",
+        "one time pin",
+        "two-factor code",
+        "two factor code",
+        "2fa code",
+        "mfa code",
+        "totp",
+        "otp",
+        "2fa",
+        "mfa",
+        "your code",
+        "the code is",
+    ];
+    ascii_keywords.sort_by_key(|keyword| std::cmp::Reverse(keyword.len()));
+    let mut cjk_keywords = [
+        "一次性密码",
+        "一次性密碼",
+        "动态口令",
+        "動態口令",
+        "动态密码",
+        "動態密碼",
+        "验证码",
+        "驗證碼",
+        "校验码",
+        "校驗碼",
+        "动态码",
+        "動態碼",
+        "安全码",
+        "安全碼",
+        "确认码",
+        "確認碼",
+    ];
+    cjk_keywords.sort_by_key(|keyword| std::cmp::Reverse(keyword.len()));
+    let mut parts: Vec<String> = ascii_keywords
+        .iter()
+        .map(|keyword| format!(r"\b{}\b", regex_lite::escape(keyword)))
+        .collect();
+    parts.extend(
+        cjk_keywords
+            .iter()
+            .map(|keyword| regex_lite::escape(keyword)),
+    );
+    regex_lite::Regex::new(&format!("(?i)(?:{})", parts.join("|"))).unwrap()
+});
+
+/// Code immediately after a keyword: optional parenthetical, connector
+/// ("is"/"are"/"为"/"是"), then the token. The caller rejects a zero-offset
+/// token after an ASCII keyword so "code123456" needs an explicit separator.
+static RE_OTP_AFTER: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    regex_lite::Regex::new(
+        r"(?i)^\s*(?:[（(][^）)]{0,24}[）)]\s*)?(?:(?:is|are)\b\s*[:：]?\s*|(?:为|為|是)\s*[:：]?\s*)?[:：=\-—]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)",
+    )
+    .unwrap()
+});
+
+/// Code before a keyword: "<code> is your <brand> verification code",
+/// "<code> as the verification code", or "<code> 是您的验证码". The connector
+/// is required so an unrelated token immediately before the keyword is not
+/// promoted to an OTP.
+static RE_OTP_BEFORE: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    regex_lite::Regex::new(
+        r"(?i)([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\s*(?:(?:is|are|as)\b\s*[:：]?\s*|(?:为|為|是)\s*[:：]?\s*)((?:[A-Za-z]+\s*|您的|你的|您|你){0,4})$",
+    )
+    .unwrap()
+});
+
+const REJECTED_OTP_ASCII_WORDS: &[&str] = &[
+    "not",
+    "no",
+    "never",
+    "invalid",
+    "wrong",
+    "incorrect",
+    "expired",
+    "old",
+    "previous",
+    "prior",
+    "last",
+    "former",
+];
+
+const REJECTED_OTP_CJK_TERMS: &[&str] = &[
+    "旧",
+    "舊",
+    "过期",
+    "過期",
+    "失效",
+    "错误",
+    "錯誤",
+    "不是",
+    "之前",
+    "以前",
+    "原来",
+    "原來",
+    "上一个",
+    "上一個",
+];
+
+fn head_chars(text: &str, max_chars: usize) -> &str {
+    text.char_indices()
+        .nth(max_chars)
+        .map_or(text, |(index, _)| &text[..index])
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> &str {
+    let mut start = text.len();
+    for (count, (index, _)) in text.char_indices().rev().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        start = index;
+    }
+    &text[start..]
+}
+
+fn ascii_words(text: &str) -> Vec<String> {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.to_ascii_lowercase())
+        .collect()
+}
+
+/// Forward keyword context only looks at the two words immediately before the
+/// keyword (plus a short CJK suffix): an unrelated "not" from an earlier
+/// sentence must not suppress a real code later in the message.
+fn forward_otp_context_is_rejected(prefix: &str) -> bool {
+    let tail = tail_chars(prefix, 32);
+    let mut words = ascii_words(tail);
+    let keep_from = words.len().saturating_sub(2);
+    words.drain(..keep_from);
+    if words
+        .iter()
+        .any(|word| REJECTED_OTP_ASCII_WORDS.contains(&word.as_str()))
+    {
+        return true;
+    }
+    let cjk_tail = tail_chars(prefix, 6);
+    REJECTED_OTP_CJK_TERMS
+        .iter()
+        .any(|term| cjk_tail.contains(term))
+}
+
+fn reverse_otp_context_is_rejected(middle: &str) -> bool {
+    let words = ascii_words(middle);
+    if words.len() > 3 {
+        return true;
+    }
+    words
+        .iter()
+        .any(|word| REJECTED_OTP_ASCII_WORDS.contains(&word.as_str()))
+}
+
+fn is_verification_code(token: &str) -> bool {
+    if !token.is_ascii() {
+        return false;
+    }
+    let compact_len = token
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .count();
+    if !(4..=8).contains(&compact_len) {
+        return false;
+    }
+    let has_digit = token.chars().any(|character| character.is_ascii_digit());
+    if !has_digit {
+        return false;
+    }
+    let has_letter = token
+        .chars()
+        .any(|character| character.is_ascii_alphabetic());
+    if !has_letter {
+        // Pure-digit codes must not contain separators, so dates such as
+        // "2024-01" or "2024-01-15" are never mistaken for a code.
+        return token.chars().all(|character| character.is_ascii_digit());
+    }
+    let mut previous_hyphen = true;
+    for character in token.chars() {
+        if character == '-' {
+            if previous_hyphen {
+                return false;
+            }
+            previous_hyphen = true;
+        } else {
+            if !character.is_ascii_alphanumeric() {
+                return false;
+            }
+            previous_hyphen = false;
+        }
+    }
+    !previous_hyphen
+}
+
+fn push_verification_code(results: &mut Vec<String>, token: &str) {
+    if !is_verification_code(token) {
+        return;
+    }
+    if !results.iter().any(|existing| existing == token) {
+        results.push(token.to_owned());
+    }
+}
+
+fn extract_verification_codes(text: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    for keyword in RE_OTP_KEYWORD.find_iter(text) {
+        let keyword_text = keyword.as_str();
+        let keyword_is_ascii = keyword_text
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric());
+        let prefix = &text[..keyword.start()];
+        let forward_rejected = forward_otp_context_is_rejected(prefix);
+
+        if !forward_rejected {
+            let suffix = head_chars(&text[keyword.end()..], 64);
+            if let Some(captures) = RE_OTP_AFTER.captures(suffix)
+                && let Some(token) = captures.get(1)
+                && !(keyword_is_ascii && token.start() == 0)
+            {
+                push_verification_code(&mut results, token.as_str());
+            }
+        }
+
+        let prefix_tail = tail_chars(prefix, 64);
+        if let Some(captures) = RE_OTP_BEFORE.captures(prefix_tail)
+            && let Some(token) = captures.get(1)
+            && let Some(middle) = captures.get(2)
+            && !reverse_otp_context_is_rejected(middle.as_str())
+        {
+            push_verification_code(&mut results, token.as_str());
+        }
+    }
+    results
+}
 
 fn extract_urls(text: &str) -> Vec<String> {
     RE_URL
@@ -460,5 +726,67 @@ mod tests {
         let markers = detect_markers("192.168.1.1");
         assert!(!markers.has_phone);
         assert!(markers.has_ip_address);
+    }
+
+    #[test]
+    fn detects_verification_codes_in_forward_and_reverse_contexts() {
+        for (text, expected) in [
+            ("Your verification code is 123456.", vec!["123456"]),
+            ("【示例】验证码：G-123456，5分钟内有效", vec!["G-123456"]),
+            ("123456是您的验证码", vec!["123456"]),
+            ("Use 482913 as your security code", vec!["482913"]),
+            ("123456 is your OTP", vec!["123456"]),
+            (
+                "G-123456 is your Google verification code",
+                vec!["G-123456"],
+            ),
+            ("OTP: 654321", vec!["654321"]),
+            ("the code is 246810", vec!["246810"]),
+            ("您的动态码为：135790", vec!["135790"]),
+        ] {
+            let markers = detect_markers(text);
+            assert_eq!(markers.verification_codes, expected, "{text}");
+            assert_eq!(
+                markers.has_verification_code,
+                !expected.is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_code_detection_requires_high_confidence_context() {
+        for text in [
+            "zip code 12345",
+            "postal code: 123456",
+            "promo code SAVE20",
+            "error code 500",
+            "your verification code is required",
+            "验证码已发送，请查收",
+            "Your verification code: 2024-01-15",
+            "hotpot 123456",
+            "your code is abcd",
+            "Your verification code is not 123456",
+            "123456 is not your verification code",
+            "123456 is your old verification code",
+            "Your old verification code is 123456",
+            "这不是验证码 123456",
+            "Order 123456 verification code",
+            "Your verification code is 123456789",
+        ] {
+            let markers = detect_markers(text);
+            assert!(
+                markers.verification_codes.is_empty(),
+                "{text}: {:?}",
+                markers.verification_codes
+            );
+            assert!(!markers.has_verification_code, "{text}");
+        }
+    }
+
+    #[test]
+    fn verification_code_detection_deduplicates_values() {
+        let markers = detect_markers("Your code is 123456. 123456 is your code.");
+        assert_eq!(markers.verification_codes, vec!["123456"]);
     }
 }

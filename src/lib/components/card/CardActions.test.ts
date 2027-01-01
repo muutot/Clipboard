@@ -81,4 +81,20 @@ describe("CardActions quick action labels", () => {
     expect(button()?.title).toBe("傳送電子郵件至 user@example.com");
     expect(button()?.getAttribute("aria-label")).toBe("傳送電子郵件至 user@example.com");
   });
+
+  it("renders verification-code actions with the lock icon", () => {
+    render([
+      {
+        label: "Copy verification code 123456",
+        actionType: "copy",
+        payload: "123456",
+        labelKind: "otp",
+        displayValue: "123456",
+      },
+    ]);
+
+    const button = host.querySelector<HTMLButtonElement>(".actions button");
+    expect(button?.title).toBe("Copy verification code 123456");
+    expect(button?.innerHTML).toContain("M7 11V7");
+  });
 });

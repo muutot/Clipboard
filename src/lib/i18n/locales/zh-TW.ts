@@ -976,6 +976,7 @@ const zhTW: LocaleDefinition = {
     quickActionColor: "複製顏色 {value}",
     quickActionAmount: "複製金額 {value}",
     quickActionIp: "複製 IP {value}",
+    quickActionOtp: "複製驗證碼 {value}",
     contextMenu: "右鍵選單",
     closeViewer: "關閉",
     dragWindow: "拖曳視窗",

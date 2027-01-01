@@ -1030,6 +1030,7 @@ const en: LocaleDefinition = {
     quickActionColor: "Copy color {value}",
     quickActionAmount: "Copy amount {value}",
     quickActionIp: "Copy IP {value}",
+    quickActionOtp: "Copy verification code {value}",
     contextMenu: "Context menu",
     closeViewer: "Close",
     dragWindow: "Drag window",

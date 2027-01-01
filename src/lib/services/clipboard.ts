@@ -475,13 +475,14 @@ export async function listSourceApplications(): Promise<string[] | null> {
   return invokeTauri<string[]>("list_source_applications");
 }
 
-export type QuickActionLabelKind = "email" | "phone" | "url" | "date" | "color" | "amount" | "ip";
+export type QuickActionLabelKind =
+  "email" | "phone" | "url" | "date" | "color" | "amount" | "ip" | "otp";
 
 export interface QuickAction {
   label: string;
   actionType: "open" | "copy" | "viewDate";
   payload: string;
-  kind?: "url" | "email" | "phone" | "date" | "color" | "copy";
+  kind?: "url" | "email" | "phone" | "date" | "color" | "otp" | "copy";
   labelKind?: QuickActionLabelKind;
   displayValue?: string;
 }

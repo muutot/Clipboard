@@ -33,6 +33,170 @@ export function extractColors(text: string): string[] {
   return [...new Set(text.match(COLOR_RE) ?? [])];
 }
 
+const OTP_ASCII_KEYWORDS = [
+  "2-step verification code",
+  "two-step verification code",
+  "verification code",
+  "verification pin",
+  "verify code",
+  "login code",
+  "sign-in code",
+  "sign in code",
+  "signin code",
+  "security code",
+  "confirmation code",
+  "authentication code",
+  "auth code",
+  "one-time code",
+  "one time code",
+  "one-time password",
+  "one time password",
+  "one-time passcode",
+  "one time passcode",
+  "one-time pin",
+  "one time pin",
+  "two-factor code",
+  "two factor code",
+  "2fa code",
+  "mfa code",
+  "totp",
+  "otp",
+  "2fa",
+  "mfa",
+  "your code",
+  "the code is",
+];
+
+const OTP_CJK_KEYWORDS = [
+  "一次性密码",
+  "一次性密碼",
+  "动态口令",
+  "動態口令",
+  "动态密码",
+  "動態密碼",
+  "验证码",
+  "驗證碼",
+  "校验码",
+  "校驗碼",
+  "动态码",
+  "動態碼",
+  "安全码",
+  "安全碼",
+  "确认码",
+  "確認碼",
+];
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Same phrase-level keyword rule as the Rust detector: a bare "code" is never
+// matched, so zip/promo/error codes do not turn nearby numbers into OTPs.
+const OTP_KEYWORD_RE = (() => {
+  const ascii = [...OTP_ASCII_KEYWORDS]
+    .sort((a, b) => b.length - a.length)
+    .map((keyword) => `\\b${escapeRegExp(keyword)}\\b`);
+  const cjk = [...OTP_CJK_KEYWORDS]
+    .sort((a, b) => b.length - a.length)
+    .map((keyword) => escapeRegExp(keyword));
+  return new RegExp(`(?:${[...ascii, ...cjk].join("|")})`, "gi");
+})();
+
+const OTP_AFTER_RE =
+  /^\s*(?:[（(][^）)]{0,24}[）)]\s*)?(?:(?:is|are)\b\s*[:：]?\s*|(?:为|為|是)\s*[:：]?\s*)?[:：=\-—]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)/i;
+const OTP_BEFORE_RE =
+  /([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\s*(?:(?:is|are|as)\b\s*[:：]?\s*|(?:为|為|是)\s*[:：]?\s*)((?:[A-Za-z]+\s*|您的|你的|您|你){0,4})$/i;
+
+const REJECTED_OTP_ASCII_WORDS = new Set([
+  "not",
+  "no",
+  "never",
+  "invalid",
+  "wrong",
+  "incorrect",
+  "expired",
+  "old",
+  "previous",
+  "prior",
+  "last",
+  "former",
+]);
+
+const REJECTED_OTP_CJK_TERMS = [
+  "旧",
+  "舊",
+  "过期",
+  "過期",
+  "失效",
+  "错误",
+  "錯誤",
+  "不是",
+  "之前",
+  "以前",
+  "原来",
+  "原來",
+  "上一个",
+  "上一個",
+];
+
+function asciiWords(text: string): string[] {
+  return text
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((word) => word.toLowerCase());
+}
+
+function forwardOtpContextIsRejected(prefix: string): boolean {
+  const tail = prefix.slice(-32);
+  const words = asciiWords(tail).slice(-2);
+  if (words.some((word) => REJECTED_OTP_ASCII_WORDS.has(word))) return true;
+  const cjkTail = prefix.slice(-6);
+  return REJECTED_OTP_CJK_TERMS.some((term) => cjkTail.includes(term));
+}
+
+function reverseOtpContextIsRejected(middle: string): boolean {
+  const words = asciiWords(middle);
+  if (words.length > 3) return true;
+  return words.some((word) => REJECTED_OTP_ASCII_WORDS.has(word));
+}
+
+function isVerificationCode(token: string): boolean {
+  if (!/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(token)) return false;
+  const compactLength = token.replace(/-/g, "").length;
+  if (compactLength < 4 || compactLength > 8) return false;
+  if (!/[0-9]/.test(token)) return false;
+  if (!/[A-Za-z]/.test(token)) return /^[0-9]+$/.test(token);
+  return true;
+}
+
+export function extractVerificationCodes(text: string): string[] {
+  const results: string[] = [];
+  const push = (token: string | undefined) => {
+    if (token && isVerificationCode(token) && !results.includes(token)) results.push(token);
+  };
+
+  for (const match of text.matchAll(OTP_KEYWORD_RE)) {
+    const keyword = match[0];
+    const index = match.index ?? 0;
+    const keywordIsAscii = /^[A-Za-z0-9]/.test(keyword);
+    const prefix = text.slice(0, index);
+
+    if (!forwardOtpContextIsRejected(prefix)) {
+      const suffix = text.slice(index + keyword.length, index + keyword.length + 64);
+      const after = OTP_AFTER_RE.exec(suffix);
+      const token = after?.[1];
+      if (after && token) {
+        const tokenOffset = after[0].length - token.length;
+        if (!(keywordIsAscii && tokenOffset === 0)) push(token);
+      }
+    }
+
+    const before = OTP_BEFORE_RE.exec(prefix.slice(-64));
+    if (before && !reverseOtpContextIsRejected(before[2] ?? "")) push(before[1]);
+  }
+  return results;
+}
+
 export function parseIsoDate(value: string): Date | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!match) return null;
@@ -173,6 +337,17 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
         displayValue: date,
       });
 
+    const verificationCode = extractVerificationCodes(text)[0];
+    if (verificationCode)
+      actions.push({
+        label: `Copy verification code ${verificationCode}`,
+        actionType: "copy",
+        payload: verificationCode,
+        kind: "otp",
+        labelKind: "otp",
+        displayValue: verificationCode,
+      });
+
     return actions;
   }
 
@@ -217,6 +392,14 @@ export function detectQuickActions(text: string, firstOnly?: boolean): QuickActi
       payload: v,
       kind: "date" as const,
       labelKind: "date" as const,
+      displayValue: v,
+    })),
+    ...extractVerificationCodes(text).map((v) => ({
+      label: `Copy verification code ${v}`,
+      actionType: "copy" as const,
+      payload: v,
+      kind: "otp" as const,
+      labelKind: "otp" as const,
       displayValue: v,
     })),
     ...extractColors(text).map((v) => ({
@@ -267,7 +450,8 @@ export function quickActionLabelKind(action: QuickAction): QuickActionLabelKind 
  */
 export function quickActionKind(
   action: QuickAction,
-): "url" | "email" | "phone" | "date" | "color" | "copy" {
+): "url" | "email" | "phone" | "date" | "color" | "otp" | "copy" {
+  if (action.labelKind === "otp") return "otp";
   if (action.kind) return action.kind;
   if (action.actionType === "viewDate") return "date";
   if (action.payload.startsWith("mailto:")) return "email";

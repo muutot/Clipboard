@@ -921,6 +921,7 @@ export interface LocaleDefinition {
     quickActionColor: string;
     quickActionAmount: string;
     quickActionIp: string;
+    quickActionOtp: string;
     contextMenu: string;
     closeViewer: string;
     dragWindow: string;

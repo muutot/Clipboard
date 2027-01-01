@@ -12,6 +12,7 @@ const LABEL_KEYS: Record<QuickActionLabelKind, string> = {
   color: "actions.quickActionColor",
   amount: "actions.quickActionAmount",
   ip: "actions.quickActionIp",
+  otp: "actions.quickActionOtp",
 };
 
 const URL_LABEL_MAX_CHARS = 40;
