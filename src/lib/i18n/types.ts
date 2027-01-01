@@ -149,6 +149,9 @@ export interface LocaleDefinition {
   card: {
     copy: string;
     copyPath: string;
+    copyOcrText: string;
+    ocrRecognizing: string;
+    ocrNoResult: string;
     export: string;
     saveAs: string;
     favorite: string;

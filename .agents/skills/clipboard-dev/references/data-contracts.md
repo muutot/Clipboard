@@ -48,7 +48,12 @@ external file modifications.
 Frontend `ClipboardItem.ocrBlocks?: OcrTextBlock[]` comes from the existing
 `get_clipboard_item_ocr` result's `blocks` array, preserving text/confidence/left/top/width/height.
 Coordinates refer to original image pixels. This is derived UI state, not a new
-clipboard-row column or sync DTO field.
+clipboard-row column or sync DTO field. `OcrItemRecord` in `src/lib/types/clipboard.ts`
+is the shared camelCase shape of that result (`fullText`, `blocks`, `status`,
+`errorMessage`) used by `DetailOcrTab` and the card `copyOcrText` action;
+`OcrRecordStatus` is the backend job state and `ClipboardItem.ocrStatus` adds the
+frontend-only `"none"` sentinel. The card action reuses `get_clipboard_item_ocr`
+and adds no new IPC command.
 
 Failed OCR list/batch retry contract: `list_failed_ocr` returns `FailedOcrTask[]`
 with camelCase `itemId`, `title`, and `errorMessage`; `retry_failed_ocr(ids?: string[] | null)`

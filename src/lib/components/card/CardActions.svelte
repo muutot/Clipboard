@@ -86,6 +86,16 @@
       <AppIcon name="link" size={16} />
     </button>
   {/if}
+  {#if item.kind === "image"}
+    <button
+      type="button"
+      title={_t("card.copyOcrText")}
+      aria-label={_t("card.copyOcrText")}
+      onclick={(event) => onrunaction("copyOcrText", event)}
+    >
+      <AppIcon name="scan" size={16} />
+    </button>
+  {/if}
   {#if item.kind === "image" || item.kind === "file"}
     <button
       type="button"

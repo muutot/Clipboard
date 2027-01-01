@@ -3,9 +3,10 @@
   import Checkbox from "#lib/components/common/Checkbox.svelte";
   import OcrImageOverlay from "#lib/components/detail/OcrImageOverlay.svelte";
   import { ocrBlockMatches, selectedOcrText } from "#lib/utils/content/ocr-blocks.ts";
+  import { ocrFailureKey, ocrFailureReason } from "#lib/utils/content/ocr-failure.ts";
   import { assetUrl } from "#lib/utils/content/format.ts";
   import { showToast } from "#lib/services/toast.ts";
-  import type { ClipboardItem, OcrTextBlock } from "#lib/types/clipboard.ts";
+  import type { ClipboardItem, OcrItemRecord, OcrTextBlock } from "#lib/types/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { writeClipboardText } from "#lib/services/clipboard.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
@@ -17,13 +18,6 @@
     item: ClipboardItem;
     onocrupdate: (id: string, patch: Partial<ClipboardItem>) => void;
     query?: string;
-  }
-
-  interface OcrItemRecord {
-    fullText: string;
-    blocks: OcrTextBlock[];
-    status: "pending" | "processing" | "completed" | "failed";
-    errorMessage: string | null;
   }
 
   interface OcrStatusSnapshot {
@@ -120,39 +114,6 @@
       unlisten?.();
     };
   });
-
-  function ocrFailureKey(error: string | undefined): string | null {
-    const raw = (error ?? "").toLowerCase();
-    if (!raw) return null;
-    if (raw.includes("no ocr engine configured") || raw.includes("ocr engine unavailable")) {
-      return "detail.ocrReasonNoEngine";
-    }
-    if (raw.includes("model files are not installed")) return "detail.ocrReasonModelMissing";
-    if (raw.includes("tesseract is not available") || raw.includes("failed to run tesseract")) {
-      return "detail.ocrReasonTesseractUnavailable";
-    }
-    if (
-      raw.includes("image file not found") ||
-      raw.includes("failed to load image") ||
-      raw.includes("failed to open image")
-    ) {
-      return "detail.ocrReasonImageUnreadable";
-    }
-    if (raw.includes("timed out")) return "detail.ocrReasonTimeout";
-    if (
-      raw.includes("ocr returned no text") ||
-      raw.includes("ocr returned empty text") ||
-      raw.includes("ocr returned no results")
-    ) {
-      return "detail.ocrReasonNoText";
-    }
-    return null;
-  }
-
-  function ocrFailureReason(error: string | undefined): string {
-    const key = ocrFailureKey(error);
-    return key ? _t(key) : _t("detail.ocrFailed");
-  }
 
   function hasTechnicalOcrError(error: string | undefined): boolean {
     return Boolean(error && !ocrFailureKey(error));
@@ -304,7 +265,7 @@
   {:else if item.ocrStatus === "failed"}
     <div class="ocr-empty ocr-failed">
       <AppIcon name="scan" size={32} strokeWidth={1.5} />
-      <span>{ocrFailureReason(item.ocrError)}</span>
+      <span>{ocrFailureReason(item.ocrError, _t)}</span>
       {#if hasTechnicalOcrError(item.ocrError)}<small>{item.ocrError}</small>{/if}
       <div class="ocr-state-actions">
         <button

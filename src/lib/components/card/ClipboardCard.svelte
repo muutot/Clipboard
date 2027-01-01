@@ -11,6 +11,7 @@
     CARD_ACTION_IDS,
     type ClipboardItem,
     type CardActionId,
+    type OcrItemRecord,
     type SearchMatchField,
   } from "#lib/types/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
@@ -18,13 +19,14 @@
   import { isTauriRuntime } from "#lib/services/runtime.ts";
   import { writeClipboardText, type TextTransformOperation } from "#lib/services/clipboard.ts";
   import { buildTextTransformMenu } from "#lib/utils/content/text-transforms.ts";
+  import { ocrFailureKey, ocrFailureReason } from "#lib/utils/content/ocr-failure.ts";
   import { SOURCE_TONE_COLORS } from "#lib/services/clipboard/mapping.ts";
   import { resolveWebSourceName } from "#lib/services/source-mapping.svelte.ts";
   import { getDisplayRemainingLines, getDisplayTitle } from "#lib/utils/content/display-text.ts";
   import { splitHighlightSegments } from "#lib/utils/search/highlight-terms.ts";
   import { trimTrailingBlankLines } from "#lib/utils/layout/virtual-scroll.ts";
   import { assetUrl as baseAssetUrl } from "#lib/utils/content/format.ts";
-  import { convertFileSrc } from "@tauri-apps/api/core";
+  import { convertFileSrc, invoke } from "@tauri-apps/api/core";
   import { iconsDir } from "#lib/services/paths.ts";
   import {
     onContextMenuOpened,
@@ -196,6 +198,7 @@
 
   let contextMenu = $state<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   let cardElement = $state<HTMLDivElement | null>(null);
+  let copyingOcrText = $state(false);
 
   $effect(() => {
     const unsubscribe = onContextMenuOpened(() => {
@@ -432,6 +435,58 @@
       case "copyPath":
         oncopyPath?.(item.id);
         return;
+      case "copyOcrText":
+        void copyOcrText();
+        return;
+    }
+  }
+
+  async function copyOcrText() {
+    if (copyingOcrText) return;
+    if (!isTauriRuntime()) {
+      showToast(_t("card.ocrNoResult"), "info");
+      return;
+    }
+    copyingOcrText = true;
+    try {
+      let result: OcrItemRecord | null;
+      try {
+        result = await invoke<OcrItemRecord | null>("get_clipboard_item_ocr", { id: item.id });
+      } catch (error) {
+        console.error("Unable to read OCR result", error);
+        showToast(_t("detail.ocrReadFailed"), "error");
+        return;
+      }
+      if (!result) {
+        showToast(_t("card.ocrNoResult"), "info");
+        return;
+      }
+      if (result.status === "pending" || result.status === "processing") {
+        showToast(_t("card.ocrRecognizing"), "info");
+        return;
+      }
+      if (result.status === "failed") {
+        const key = ocrFailureKey(result.errorMessage);
+        showToast(
+          ocrFailureReason(result.errorMessage, _t),
+          key === "detail.ocrReasonNoText" ? "info" : "error",
+        );
+        return;
+      }
+      const text = result.fullText ?? "";
+      if (!text.trim()) {
+        showToast(_t("detail.ocrReasonNoText"), "info");
+        return;
+      }
+      try {
+        await writeClipboardText(text);
+        showToast(_t("toast.copySuccess"), "success");
+      } catch (error) {
+        console.error("Unable to copy OCR text", error);
+        showToast(_t("toast.copyFailed"), "error");
+      }
+    } finally {
+      copyingOcrText = false;
     }
   }
 
@@ -468,6 +523,9 @@
       { id: "copy", label: _t("card.copy"), icon: "copy" },
       ...(item.kind === "image" || item.kind === "file"
         ? [{ id: "copyPath", label: _t("card.copyPath"), icon: "link" as IconName }]
+        : []),
+      ...(item.kind === "image"
+        ? [{ id: "copyOcrText", label: _t("card.copyOcrText"), icon: "scan" as IconName }]
         : []),
       ...(item.kind === "text" || item.kind === "link"
         ? [

@@ -30,6 +30,7 @@ export interface HistoryCursorPayload {
 export const CARD_ACTION_IDS = [
   "copy",
   "copyPath",
+  "copyOcrText",
   "plainpaste",
   "formatpaste",
   "cleanpaste",
@@ -101,7 +102,7 @@ export interface ClipboardItem {
   mimeType?: string;
   ocrText?: string;
   ocrBlocks?: OcrTextBlock[];
-  ocrStatus?: "pending" | "processing" | "completed" | "failed" | "none";
+  ocrStatus?: OcrRecordStatus | "none";
   ocrError?: string;
   contentHash?: string;
   previewPath?: string | null;
@@ -146,6 +147,17 @@ export interface OcrTextBlock {
   top: number;
   width: number;
   height: number;
+}
+
+/** Backend OCR job states; view items add the frontend-only `"none"` sentinel. */
+export type OcrRecordStatus = "pending" | "processing" | "completed" | "failed";
+
+/** Result returned by `get_clipboard_item_ocr` (camelCase `OcrResult`). */
+export interface OcrItemRecord {
+  fullText: string;
+  blocks: OcrTextBlock[];
+  status: OcrRecordStatus;
+  errorMessage: string | null;
 }
 
 export type ThemeMode = "system" | "dark" | "light" | "custom";

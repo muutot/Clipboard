@@ -164,6 +164,9 @@ const en: LocaleDefinition = {
   card: {
     copy: "Copy",
     copyPath: "Copy Path",
+    copyOcrText: "Copy Text from Image",
+    ocrRecognizing: "Recognizing text in the image… try again shortly",
+    ocrNoResult: "No recognized text is available for this image.",
     export: "Export",
     saveAs: "Save As",
     favorite: "Favorite",

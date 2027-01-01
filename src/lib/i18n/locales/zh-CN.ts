@@ -158,6 +158,9 @@ const zhCN: LocaleDefinition = {
   card: {
     copy: "复制",
     copyPath: "复制路径",
+    copyOcrText: "复制图中文字",
+    ocrRecognizing: "正在识别图中文字，请稍候再试",
+    ocrNoResult: "该图片没有可用的识别文字。",
     export: "导出",
     saveAs: "另存为",
     favorite: "收藏",
