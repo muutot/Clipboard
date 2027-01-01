@@ -15,6 +15,9 @@ pub trait OcrRepository {
     fn requeue_interrupted_ocr(&self) -> Result<u64, StorageError>;
     fn save_ocr_result(&self, result: &OcrResult) -> Result<(), StorageError>;
     fn get_ocr_result(&self, item_id: &str) -> Result<Option<OcrResult>, StorageError>;
+    /// Completed OCR rows whose active image item still matches `image_hash`,
+    /// for portable backup metadata.
+    fn list_completed_ocr_for_active_images(&self) -> Result<Vec<OcrResult>, StorageError>;
     fn find_completed_ocr_by_hash(
         &self,
         image_hash: &str,

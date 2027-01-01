@@ -10,8 +10,8 @@ use helpers::*;
 
 pub use auto_tags::{AutoTagHistoryPreview, AutoTagPhase, AutoTagProgress};
 pub use traits::*;
-pub use transactions::TransactionalSaveSummary;
 pub(crate) use transactions::validate_clipboard_text;
+pub use transactions::{RestoreBundleSummary, TransactionalSaveSummary};
 
 #[cfg(test)]
 mod tests;

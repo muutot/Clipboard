@@ -204,6 +204,9 @@ pub trait ClipboardRepository {
     /// Returns every distinct tag name used by active records with its usage
     /// count and any globally assigned color from the `tags` registry.
     fn list_all_tags(&self) -> Result<Vec<TagInfo>, StorageError>;
+    /// Returns non-empty `(name, color)` registry rows for tags currently used
+    /// by active records, for portable backup metadata.
+    fn list_active_tag_colors(&self) -> Result<Vec<(String, String)>, StorageError>;
     /// Renames a tag across every active record and migrates its registry
     /// color. Returns the number of records updated.
     fn rename_tag(&self, old: &str, new: &str) -> Result<u64, StorageError>;

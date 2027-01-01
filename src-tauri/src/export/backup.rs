@@ -1,6 +1,8 @@
-//! Portable active-history bundles. No configuration, credentials, recycle bin or derived previews.
+//! Portable active-history bundles plus a bounded preference/OCR subset.
+//! Credentials, privacy rules, custom CSS, recycle bin and derived previews are excluded.
 use super::{ImportSummary, stream::atomic_output};
 use crate::background_operations::OperationPhase;
+use crate::config::{AutoTagRule, ConfigStore, SavedSearch};
 use crate::{
     domain::{ClipboardItem, ClipboardKind},
     storage::{ClipboardRepository, Database, StorageError, StoragePaths},
@@ -18,6 +20,7 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 mod codec;
 mod encrypted;
+mod metadata;
 
 type Progress<'a> = &'a mut dyn FnMut(OperationPhase, u64, Option<u64>) -> Result<(), String>;
 
@@ -59,6 +62,33 @@ pub struct BackupPreview {
 pub enum BackupFormat {
     Zip,
     Encrypted,
+}
+
+/// Portable preference subset carried by backups: auto-tag rules and saved
+/// searches. Capture this snapshot while holding the config lock, then release
+/// it before touching the database.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BackupPreferences {
+    pub auto_tag_rules: Vec<AutoTagRule>,
+    pub saved_searches: Vec<SavedSearch>,
+}
+
+impl BackupPreferences {
+    pub fn capture(config: &ConfigStore) -> Self {
+        Self {
+            auto_tag_rules: config.auto_tag_rules().to_vec(),
+            saved_searches: config.general_settings().saved_searches(),
+        }
+    }
+}
+
+/// Result of a restore after the database transaction has committed.
+#[derive(Debug)]
+pub struct RestoreOutcome {
+    pub summary: ImportSummary,
+    pub preferences: BackupPreferences,
+    pub restored_ocr_count: u64,
+    pub restored_tag_color_count: u64,
 }
 
 /// Each scratch directory is created exclusively and only its owner removes it.
@@ -325,8 +355,17 @@ fn remap_item(
 pub fn create(database: &Database, target: &Path) -> Result<u64, String> {
     create_with_progress(database, target, &mut |_, _, _| Ok(()))
 }
+#[cfg(test)]
 pub fn create_with_progress(
     database: &Database,
+    target: &Path,
+    progress: Progress<'_>,
+) -> Result<u64, String> {
+    create_zip_with_progress(database, None, target, progress)
+}
+fn create_zip_with_progress(
+    database: &Database,
+    preferences: Option<&BackupPreferences>,
     target: &Path,
     progress: Progress<'_>,
 ) -> Result<u64, String> {
@@ -420,6 +459,44 @@ pub fn create_with_progress(
             bytes,
             sha256,
         });
+        let metadata = metadata::collect(
+            database,
+            preferences
+                .map(|value| value.auto_tag_rules.as_slice())
+                .unwrap_or(&[]),
+            preferences
+                .map(|value| value.saved_searches.as_slice())
+                .unwrap_or(&[]),
+        )?;
+        if !metadata.is_empty() {
+            let mut metadata_file = File::create(scratch.0.join("metadata.jsonl")).map_err(err)?;
+            metadata.visit_lines(|line| {
+                if line.len() as u64 >= MAX_LINE
+                    || record_bytes + line.len() as u64 + 1 > MAX_RECORDS
+                {
+                    return Err("backup record limit exceeded".into());
+                }
+                record_bytes += line.len() as u64 + 1;
+                metadata_file.write_all(line).map_err(err)?;
+                metadata_file.write_all(b"\n").map_err(err)?;
+                Ok(())
+            })?;
+            drop(metadata_file);
+            manifest.version = 2;
+            zip.start_file("metadata.jsonl", SimpleFileOptions::default())
+                .map_err(err)?;
+            let (bytes, sha256) = transfer(
+                File::open(scratch.0.join("metadata.jsonl")).map_err(err)?,
+                &mut zip,
+                MAX_RECORDS,
+                progress,
+            )?;
+            manifest.entries.push(Entry {
+                name: "metadata.jsonl".into(),
+                bytes,
+                sha256,
+            });
+        }
         let encoded = serde_json::to_vec(&manifest).map_err(err)?;
         if encoded.len() as u64 > MAX_MANIFEST {
             return Err("backup manifest exceeds 16 MiB".into());
@@ -438,7 +515,7 @@ pub fn create_with_progress(
 }
 
 fn safe_entry(name: &str) -> bool {
-    if name == "records.jsonl" {
+    if name == "records.jsonl" || name == "metadata.jsonl" {
         return true;
     }
     name.strip_prefix("resources/").is_some_and(|file| {
@@ -453,6 +530,7 @@ struct Validated {
     scratch: Scratch,
     items: Vec<ClipboardItem>,
     resources: HashMap<String, PathBuf>,
+    metadata: metadata::RestoreMetadata,
     preview: BackupPreview,
 }
 enum ValidationMode {
@@ -511,7 +589,7 @@ fn validate(
         progress,
     )?;
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes).map_err(err)?;
-    if manifest.version != 1
+    if !matches!(manifest.version, 1 | 2)
         || manifest.item_count > MAX_ITEMS
         || manifest.entries.len() + 1 != names.len()
     {
@@ -519,6 +597,7 @@ fn validate(
     }
     let mut resources = HashMap::new();
     let mut total = 0;
+    let mut record_entry_bytes = 0;
     let mut seen = HashSet::new();
     for entry in &manifest.entries {
         if !safe_entry(&entry.name) || !seen.insert(entry.name.clone()) {
@@ -526,7 +605,8 @@ fn validate(
         }
         let target = scratch.0.join(format!("entry-{}", seen.len()));
         let mut output = File::create(&target).map_err(err)?;
-        let limit = if entry.name == "records.jsonl" {
+        let is_record_entry = entry.name == "records.jsonl" || entry.name == "metadata.jsonl";
+        let limit = if is_record_entry {
             MAX_RECORDS
         } else {
             MAX_RESOURCE
@@ -543,6 +623,12 @@ fn validate(
         if hash != entry.sha256 || bytes != entry.bytes {
             return Err(format!("checksum mismatch: {}", entry.name));
         }
+        if is_record_entry {
+            record_entry_bytes += bytes;
+            if record_entry_bytes > MAX_RECORDS {
+                return Err("backup record limit exceeded".into());
+            }
+        }
         total += bytes;
         if total > MAX_TOTAL + MAX_RECORDS {
             return Err("backup exceeds total size limit".into());
@@ -552,9 +638,15 @@ fn validate(
     let record_file = resources
         .remove("records.jsonl")
         .ok_or("missing records.jsonl")?;
+    let metadata_file = resources.remove("metadata.jsonl");
+    if (manifest.version == 1 && metadata_file.is_some())
+        || (manifest.version == 2 && metadata_file.is_none())
+    {
+        return Err("unsupported or inconsistent backup manifest".into());
+    }
     let mut reader = BufReader::new(File::open(record_file).map_err(err)?);
     let mut items = Vec::new();
-    let mut ids = HashSet::new();
+    let mut identities = metadata::ItemIdentities::new();
     let mut hashes = std::collections::BTreeSet::new();
     let mut duplicates = 0;
     let mut item_count = 0usize;
@@ -578,7 +670,9 @@ fn validate(
         }
         let mut item: ClipboardItem = serde_json::from_slice(&line).map_err(err)?;
         Database::validate_restore_items(std::slice::from_ref(&item)).map_err(err)?;
-        if !ids.insert(item.id.clone()) || !hashes.insert((item.kind, item.content_hash.clone())) {
+        if identities.contains_key(&item.id)
+            || !hashes.insert((item.kind, item.content_hash.clone()))
+        {
             return Err("duplicate record identity in backup".into());
         }
         // Validate every path reference even when this record is already present locally.
@@ -599,6 +693,13 @@ fn validate(
                 item.id
             ));
         }
+        identities.insert(
+            item.id.clone(),
+            metadata::ItemIdentity {
+                kind: item.kind,
+                content_hash: item.content_hash.clone(),
+            },
+        );
         item_count += 1;
         if item_count > MAX_ITEMS {
             return Err("too many records".into());
@@ -611,23 +712,51 @@ fn validate(
     if item_count != manifest.item_count {
         return Err("record count does not match manifest".into());
     }
+    let mut metadata_validator =
+        metadata::MetadataValidator::new(matches!(mode, ValidationMode::Restore));
+    if let Some(metadata_file) = metadata_file {
+        let mut reader = BufReader::new(File::open(metadata_file).map_err(err)?);
+        let mut metadata_lines = 0usize;
+        loop {
+            let mut line = Vec::new();
+            let bytes = reader
+                .by_ref()
+                .take(MAX_LINE + 1)
+                .read_until(b'\n', &mut line)
+                .map_err(err)?;
+            if bytes == 0 {
+                break;
+            }
+            if bytes as u64 > MAX_LINE {
+                return Err("metadata record exceeds size limit".into());
+            }
+            metadata_validator.accept_line(&line, &identities)?;
+            metadata_lines += 1;
+            if metadata_lines > MAX_ITEMS + 1 {
+                return Err("too many metadata records".into());
+            }
+        }
+    }
+    let metadata = metadata_validator.finish();
     let resource_bytes = manifest
         .entries
         .iter()
-        .filter(|e| e.name != "records.jsonl")
+        .filter(|e| e.name != "records.jsonl" && e.name != "metadata.jsonl")
         .map(|e| e.bytes)
         .sum();
+    let resource_count = resources.len();
     Ok(Validated {
         scratch,
         items,
+        resources,
+        metadata,
         preview: BackupPreview {
             fingerprint,
             item_count: manifest.item_count,
             duplicate_count: duplicates,
-            resource_count: resources.len(),
+            resource_count,
             resource_bytes,
         },
-        resources,
     })
 }
 
@@ -651,6 +780,7 @@ pub fn restore(
     paths: &StoragePaths,
 ) -> Result<ImportSummary, String> {
     restore_with_progress(path, fingerprint, database, paths, &mut |_, _, _| Ok(()))
+        .map(|outcome| outcome.summary)
 }
 pub fn restore_with_progress(
     path: &Path,
@@ -658,7 +788,7 @@ pub fn restore_with_progress(
     database: &Database,
     paths: &StoragePaths,
     progress: Progress<'_>,
-) -> Result<ImportSummary, String> {
+) -> Result<RestoreOutcome, String> {
     let _resource_publication = database.begin_resource_write().map_err(|e| e.to_string())?;
     let mut validated = validate(path, database, ValidationMode::Restore, progress)?;
     if validated.preview.fingerprint != fingerprint {
@@ -714,21 +844,35 @@ pub fn restore_with_progress(
             Ok(path)
         })?;
     }
+    let metadata = validated.metadata;
     let result = database
-        .restore_items_transactional_with_progress(&validated.items, |completed, total| {
-            progress(OperationPhase::Applying, completed, Some(total)).map_err(invalid)
-        })
+        .restore_backup_transactional_with_progress(
+            &validated.items,
+            &metadata.ocr_results,
+            &metadata.tag_colors,
+            |completed, total| {
+                progress(OperationPhase::Applying, completed, Some(total)).map_err(invalid)
+            },
+        )
         .map_err(err)?;
     // Flat managed paths participate in existing orphan cleanup. Any unused duplicate resources
     // are eligible after its grace period; a failed DB transaction removes all newly published files.
-    published.committed = result.imported_count > 0;
+    published.committed = result.items.imported_count > 0;
     drop(validated.scratch);
-    Ok(ImportSummary {
-        imported_count: result.imported_count,
-        skipped_count: result.skipped_count,
-        errors: result.errors,
-        pending_truncation: 0,
-        max_items: 0,
+    Ok(RestoreOutcome {
+        summary: ImportSummary {
+            imported_count: result.items.imported_count,
+            skipped_count: result.items.skipped_count,
+            errors: result.items.errors,
+            pending_truncation: 0,
+            max_items: 0,
+        },
+        preferences: BackupPreferences {
+            auto_tag_rules: metadata.auto_tag_rules,
+            saved_searches: metadata.saved_searches,
+        },
+        restored_ocr_count: result.restored_ocr_count,
+        restored_tag_color_count: result.restored_tag_color_count,
     })
 }
 
@@ -751,14 +895,15 @@ pub fn inspect_backup(path: &Path) -> Result<BackupFormat, String> {
 
 pub fn create_backup_with_progress(
     database: &Database,
+    preferences: Option<&BackupPreferences>,
     target: &Path,
     password: Option<&str>,
     progress: Progress<'_>,
 ) -> Result<u64, String> {
     match password {
-        None => create_with_progress(database, target, progress),
+        None => create_zip_with_progress(database, preferences, target, progress),
         Some("") => Err("a non-empty password is required for encrypted backups".into()),
-        Some(password) => encrypted::create(database, target, password, progress),
+        Some(password) => encrypted::create(database, preferences, target, password, progress),
     }
 }
 
@@ -781,7 +926,7 @@ pub fn restore_backup_with_progress(
     database: &Database,
     paths: &StoragePaths,
     progress: Progress<'_>,
-) -> Result<ImportSummary, String> {
+) -> Result<RestoreOutcome, String> {
     match inspect_backup(path)? {
         BackupFormat::Zip => restore_with_progress(path, fingerprint, database, paths, progress),
         BackupFormat::Encrypted => {
@@ -796,6 +941,8 @@ mod scale_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{OcrResult, OcrStatus, OcrTextBlock};
+    use crate::storage::OcrRepository;
 
     #[cfg(target_os = "windows")]
     #[test]
@@ -1448,5 +1595,519 @@ mod tests {
                 .imported_count,
             2
         );
+    }
+
+    fn image(id: &str, hash: &str, path: &Path) -> ClipboardItem {
+        let mut entry = item(
+            id,
+            ClipboardKind::Image,
+            Some(path.to_string_lossy().into_owned()),
+        );
+        entry.content_hash = hash.into();
+        entry
+    }
+
+    fn ocr(item_id: &str, hash: &str, text: &str) -> OcrResult {
+        OcrResult {
+            item_id: item_id.into(),
+            status: OcrStatus::Completed,
+            engine: "tesseract".into(),
+            model_version: "5.4".into(),
+            language: Some("eng+chi_sim".into()),
+            full_text: text.into(),
+            blocks: vec![OcrTextBlock {
+                text: text.into(),
+                confidence: 0.875,
+                left: 1,
+                top: 2,
+                width: 30,
+                height: 40,
+            }],
+            image_hash: hash.into(),
+            created_at_ms: 100,
+            completed_at_ms: Some(200),
+            error_message: None,
+        }
+    }
+
+    fn rule(pattern: &str, tag: &str) -> AutoTagRule {
+        AutoTagRule {
+            pattern: pattern.into(),
+            tag: tag.into(),
+            ..AutoTagRule::default()
+        }
+    }
+
+    fn search(id: &str, name: &str) -> SavedSearch {
+        SavedSearch {
+            id: id.into(),
+            name: name.into(),
+            query: "needle".into(),
+            active_filter: "text".into(),
+            tag_filter: Some("work".into()),
+            source_app_filter: "Editor".into(),
+            date_filter: "week".into(),
+            sort_rules: vec![crate::config::SavedSearchSortRule {
+                field: "createdAt".into(),
+                direction: "asc".into(),
+            }],
+        }
+    }
+
+    fn write_zip_bundle(
+        path: &Path,
+        version: u32,
+        records: &str,
+        metadata: Option<&str>,
+        resources: &[(&str, &[u8])],
+    ) {
+        let mut entries = vec![("records.jsonl".to_owned(), records.as_bytes().to_vec())];
+        if let Some(metadata) = metadata {
+            entries.push(("metadata.jsonl".to_owned(), metadata.as_bytes().to_vec()));
+        }
+        for (name, bytes) in resources {
+            entries.push(((*name).to_owned(), bytes.to_vec()));
+        }
+        let manifest = Manifest {
+            version,
+            item_count: records.lines().count(),
+            entries: entries
+                .iter()
+                .map(|(name, bytes)| Entry {
+                    name: name.clone(),
+                    bytes: bytes.len() as u64,
+                    sha256: hex::encode(Sha256::digest(bytes)),
+                })
+                .collect(),
+        };
+        let mut zip = ZipWriter::new(File::create(path).unwrap());
+        for (name, bytes) in &entries {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.start_file("manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn portable_backup_roundtrips_ocr_tag_colors_and_preferences_with_local_first_merge() {
+        let root = Scratch::at(&std::env::temp_dir()).unwrap();
+        let source = Database::open_in_memory().unwrap();
+        let write_file = |name: &str, bytes: &[u8]| {
+            let path = root.0.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let dup_path = write_file("dup.png", b"dup-image");
+        let new_path = write_file("new.png", b"new-image-bytes");
+        let keep_path = write_file("keep.png", b"keep-image-bytes");
+        let pending_path = write_file("pending.png", b"pending-image");
+        let dup = image("img-dup", "hash-dup", &dup_path);
+        let new = image("img-new", "hash-new", &new_path);
+        let keep = image("img-keep", "hash-keep", &keep_path);
+        let pending = image("img-pending", "hash-pending", &pending_path);
+        let mut text = item("text-1", ClipboardKind::Text, None);
+        text.content_hash = "hash-text".into();
+        text.metadata_json = Some(r#"{"tags":["work","palette","todo"]}"#.into());
+        for entry in [&dup, &new, &keep, &pending, &text] {
+            source.save_item(entry).unwrap();
+        }
+        source
+            .save_ocr_result(&ocr("img-dup", "hash-dup", "dup ocr"))
+            .unwrap();
+        source
+            .save_ocr_result(&ocr("img-new", "hash-new", "new ocr"))
+            .unwrap();
+        source
+            .save_ocr_result(&ocr("img-keep", "hash-keep", "backup ocr"))
+            .unwrap();
+        source
+            .save_ocr_result(&OcrResult {
+                item_id: "img-pending".into(),
+                status: OcrStatus::Pending,
+                engine: String::new(),
+                model_version: String::new(),
+                language: None,
+                full_text: String::new(),
+                blocks: Vec::new(),
+                image_hash: "hash-pending".into(),
+                created_at_ms: 100,
+                completed_at_ms: None,
+                error_message: None,
+            })
+            .unwrap();
+        for (name, color) in [
+            ("work", "#ff0000"),
+            ("todo", "#00aa00"),
+            ("palette", "#abcdef"),
+            ("unused", "#123456"),
+        ] {
+            assert!(source.set_tag_color(name, color).unwrap());
+        }
+
+        let preferences = BackupPreferences {
+            auto_tag_rules: vec![rule("TODO", "todo"), rule(r"BUG-\d+", "bug")],
+            saved_searches: vec![search("backup-search", "Backup Search")],
+        };
+        let archive = root.0.join("bundle.clipbackup");
+        create_backup_with_progress(
+            &source,
+            Some(&preferences),
+            &archive,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+
+        let mut zip = ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["version"], 2);
+        assert_eq!(manifest["itemCount"], 5);
+        let mut metadata = String::new();
+        zip.by_name("metadata.jsonl")
+            .unwrap()
+            .read_to_string(&mut metadata)
+            .unwrap();
+        let lines: Vec<&str> = metadata.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "one settings line plus three completed OCR records"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with(r#"{"clipboardBackupRecord":""#))
+        );
+        let settings: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(settings["clipboardBackupRecord"], "settings");
+        assert_eq!(
+            settings["data"]["tagColors"],
+            serde_json::json!([
+                {"name": "palette", "color": "#abcdef"},
+                {"name": "todo", "color": "#00aa00"},
+                {"name": "work", "color": "#ff0000"}
+            ]),
+            "unused registry colors are not portable metadata"
+        );
+        assert_eq!(
+            settings["data"]["autoTagRules"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(settings["data"]["savedSearches"][0]["id"], "backup-search");
+        let ocr_ids: Vec<String> = lines[1..]
+            .iter()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(record["clipboardBackupRecord"], "ocr");
+                record["data"]["itemId"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(ocr_ids, ["img-dup", "img-keep", "img-new"]);
+        drop(zip);
+
+        let target = Database::open_in_memory().unwrap();
+        let local_dup_path = write_file("local-dup.png", b"local dup");
+        let local_keep_path = write_file("local-keep.png", b"local keep");
+        target
+            .save_item(&image("local-dup", "hash-dup", &local_dup_path))
+            .unwrap();
+        target
+            .save_item(&image("local-keep", "hash-keep", &local_keep_path))
+            .unwrap();
+        target
+            .save_ocr_result(&ocr("local-keep", "hash-keep", "local ocr"))
+            .unwrap();
+        assert!(target.set_tag_color("work", "#0000ff").unwrap());
+        assert!(target.set_tag_color("todo", "").unwrap());
+        let paths = StoragePaths::initialize(root.0.join("target")).unwrap();
+        let checked = preview(&archive, &target).unwrap();
+        assert_eq!(checked.item_count, 5);
+        assert_eq!(checked.duplicate_count, 2);
+        assert_eq!(checked.resource_count, 4);
+        assert_eq!(
+            checked.resource_bytes,
+            (b"dup-image".len()
+                + b"new-image-bytes".len()
+                + b"keep-image-bytes".len()
+                + b"pending-image".len()) as u64
+        );
+
+        let outcome = restore_backup_with_progress(
+            &archive,
+            &checked.fingerprint,
+            None,
+            &target,
+            &paths,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                outcome.summary.imported_count,
+                outcome.summary.skipped_count
+            ),
+            (3, 2)
+        );
+        assert_eq!(outcome.restored_ocr_count, 2);
+        assert_eq!(outcome.restored_tag_color_count, 2);
+        assert_eq!(
+            outcome.preferences.auto_tag_rules,
+            preferences.auto_tag_rules
+        );
+        assert_eq!(
+            outcome.preferences.saved_searches,
+            preferences.saved_searches
+        );
+
+        let restored_dup = target
+            .get_ocr_result("local-dup")
+            .unwrap()
+            .expect("OCR attaches to a local duplicate by image hash");
+        assert_eq!(restored_dup.status, OcrStatus::Completed);
+        assert_eq!(restored_dup.engine, "tesseract");
+        assert_eq!(restored_dup.model_version, "5.4");
+        assert_eq!(restored_dup.language.as_deref(), Some("eng+chi_sim"));
+        assert_eq!(restored_dup.full_text, "dup ocr");
+        assert_eq!(restored_dup.blocks.len(), 1);
+        assert_eq!(restored_dup.blocks[0].text, "dup ocr");
+        assert_eq!(restored_dup.blocks[0].confidence, 0.875);
+        assert_eq!(restored_dup.image_hash, "hash-dup");
+        assert_eq!(restored_dup.created_at_ms, 100);
+        assert_eq!(restored_dup.completed_at_ms, Some(200));
+        assert!(target.get_ocr_result("img-dup").unwrap().is_none());
+        assert_eq!(
+            target.get_ocr_result("img-new").unwrap().unwrap().full_text,
+            "new ocr"
+        );
+        assert_eq!(
+            target
+                .get_ocr_result("local-keep")
+                .unwrap()
+                .unwrap()
+                .full_text,
+            "local ocr",
+            "existing local OCR is never overwritten"
+        );
+        assert!(target.get_ocr_result("img-keep").unwrap().is_none());
+        assert!(target.get_ocr_result("img-pending").unwrap().is_none());
+        assert_eq!(target.enqueue_missing_ocr().unwrap(), 1);
+        assert_eq!(
+            target
+                .get_ocr_result("img-pending")
+                .unwrap()
+                .unwrap()
+                .status,
+            OcrStatus::Pending
+        );
+
+        let tags = target.list_all_tags().unwrap();
+        let color = |name: &str| {
+            tags.iter()
+                .find(|tag| tag.name == name)
+                .unwrap_or_else(|| panic!("missing tag {name}"))
+                .color
+                .clone()
+        };
+        assert_eq!(color("work"), "#0000ff", "local tag color wins");
+        assert_eq!(color("todo"), "#00aa00", "empty local color is filled");
+        assert_eq!(color("palette"), "#abcdef", "missing color is inserted");
+
+        let config_root = root.0.join("config");
+        let mut config = ConfigStore::load(&config_root).unwrap();
+        config
+            .set_auto_tag_rules(vec![rule("TODO", "todo")])
+            .unwrap();
+        let mut general = config.general_settings().clone();
+        general.set_saved_searches(&[search("shared", "Local Name")]);
+        config.set_general_settings(general).unwrap();
+        let applied = config
+            .merge_restored_preferences(
+                &outcome.preferences.auto_tag_rules,
+                &outcome.preferences.saved_searches,
+            )
+            .unwrap();
+        assert!(applied.auto_tag_rules_changed);
+        assert!(applied.saved_searches_changed);
+        assert_eq!(
+            applied.auto_tag_rules,
+            vec![rule("TODO", "todo"), rule(r"BUG-\d+", "bug")]
+        );
+        let reloaded = ConfigStore::load(&config_root).unwrap();
+        assert_eq!(reloaded.auto_tag_rules(), applied.auto_tag_rules.as_slice());
+        let searches = reloaded.general_settings().saved_searches();
+        assert_eq!(
+            searches
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("shared", "Local Name"), ("backup-search", "Backup Search")]
+        );
+        let repeated = config
+            .merge_restored_preferences(
+                &outcome.preferences.auto_tag_rules,
+                &outcome.preferences.saved_searches,
+            )
+            .unwrap();
+        assert!(!repeated.auto_tag_rules_changed);
+        assert!(!repeated.saved_searches_changed);
+    }
+
+    #[test]
+    fn backup_without_metadata_stays_version_one() {
+        let root = Scratch::at(&std::env::temp_dir()).unwrap();
+        let database = Database::open_in_memory().unwrap();
+        database
+            .save_item(&item("text", ClipboardKind::Text, None))
+            .unwrap();
+        let archive = root.0.join("bundle.clipbackup");
+        create_backup_with_progress(
+            &database,
+            Some(&BackupPreferences::default()),
+            &archive,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let mut zip = ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["version"], 1);
+        assert!(zip.by_name("metadata.jsonl").is_err());
+    }
+
+    #[test]
+    fn backup_validation_rejects_malformed_or_inconsistent_metadata() {
+        let root = Scratch::at(&std::env::temp_dir()).unwrap();
+        let target = Database::open_in_memory().unwrap();
+        let paths = StoragePaths::initialize(root.0.join("target")).unwrap();
+        let resource = b"image-bytes";
+        let image_line = serde_json::to_string(&item(
+            "img",
+            ClipboardKind::Image,
+            Some("resources/a.png".into()),
+        ))
+        .unwrap();
+        let text_line = serde_json::to_string(&item("text", ClipboardKind::Text, None)).unwrap();
+        let records = format!("{image_line}\n{text_line}\n");
+        let valid_ocr = serde_json::json!({
+            "clipboardBackupRecord": "ocr",
+            "data": {
+                "itemId": "img",
+                "engine": "tesseract",
+                "modelVersion": "5.4",
+                "language": "eng",
+                "fullText": "recognized",
+                "blocks": [{"text": "recognized", "confidence": 0.9, "left": 1, "top": 2, "width": 3, "height": 4}],
+                "imageHash": "img",
+                "createdAtMs": 10,
+                "completedAtMs": 20
+            }
+        });
+        let archive = root.0.join("crafted.clipbackup");
+        let valid_settings = r##"{"clipboardBackupRecord":"settings","data":{"tagColors":[{"name":"work","color":"#ff0000"}],"autoTagRules":[],"savedSearches":[]}}"##;
+
+        let check =
+            |version: u32, metadata: Option<&str>, resources: &[(&str, &[u8])], expected: &str| {
+                write_zip_bundle(&archive, version, &records, metadata, resources);
+                let error = preview(&archive, &target).unwrap_err();
+                assert!(
+                    error.contains(expected),
+                    "expected {expected:?}, got {error:?}"
+                );
+            };
+
+        check(2, None, &[("resources/a.png", resource)], "inconsistent");
+        check(
+            1,
+            Some(&format!("{valid_settings}\n")),
+            &[("resources/a.png", resource)],
+            "inconsistent",
+        );
+        check(
+            2,
+            Some("{\"id\":\"not-metadata\"}\n"),
+            &[("resources/a.png", resource)],
+            "metadata record",
+        );
+        check(
+            2,
+            Some("{\"clipboardBackupRecord\":\"settings\",\"data\":{\"credentials\":[]}}\n"),
+            &[("resources/a.png", resource)],
+            "metadata record",
+        );
+        check(
+            2,
+            Some(
+                "{\"clipboardBackupRecord\":\"settings\",\"data\":{\"tagColors\":[{\"name\":\"work\",\"color\":\"red\"}]}}\n",
+            ),
+            &[("resources/a.png", resource)],
+            "tag color",
+        );
+        check(
+            2,
+            Some(&format!("{valid_settings}\n{valid_settings}\n")),
+            &[("resources/a.png", resource)],
+            "duplicate backup settings",
+        );
+        let mut missing_item = valid_ocr.clone();
+        missing_item["data"]["itemId"] = "missing".into();
+        check(
+            2,
+            Some(&format!("{missing_item}\n")),
+            &[("resources/a.png", resource)],
+            "missing item",
+        );
+        let mut non_image = valid_ocr.clone();
+        non_image["data"]["itemId"] = "text".into();
+        check(
+            2,
+            Some(&format!("{non_image}\n")),
+            &[("resources/a.png", resource)],
+            "non-image",
+        );
+        let mut wrong_hash = valid_ocr.clone();
+        wrong_hash["data"]["imageHash"] = "other".into();
+        check(
+            2,
+            Some(&format!("{wrong_hash}\n")),
+            &[("resources/a.png", resource)],
+            "does not match",
+        );
+        check(
+            2,
+            Some(&format!("{valid_ocr}\n{valid_ocr}\n")),
+            &[("resources/a.png", resource)],
+            "duplicate OCR",
+        );
+
+        write_zip_bundle(
+            &archive,
+            2,
+            &records,
+            Some(&format!("{valid_settings}\n{valid_ocr}\n")),
+            &[("resources/a.png", resource)],
+        );
+        let checked = preview(&archive, &target).unwrap();
+        assert_eq!((checked.item_count, checked.resource_count), (2, 1));
+        assert_eq!(target.item_count().unwrap(), 0);
+
+        write_zip_bundle(
+            &archive,
+            2,
+            &records,
+            Some(&format!("{missing_item}\n")),
+            &[("resources/a.png", resource)],
+        );
+        let error =
+            restore_with_progress(&archive, "unused", &target, &paths, &mut |_, _, _| Ok(()))
+                .unwrap_err();
+        assert!(error.contains("missing item"));
+        assert_eq!(target.item_count().unwrap(), 0);
+        assert_no_published_resources(&paths);
     }
 }

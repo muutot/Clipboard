@@ -11,7 +11,15 @@ use sha2::{Digest, Sha256};
 use crate::geometry::WindowPosition;
 use crate::storage::StorageError;
 
+use super::saved_searches::SavedSearch;
 use super::types::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestoredPreferencesOutcome {
+    pub auto_tag_rules_changed: bool,
+    pub saved_searches_changed: bool,
+    pub auto_tag_rules: Vec<AutoTagRule>,
+}
 
 impl ConfigStore {
     /// Read an existing policy without creating or recovering configuration.
@@ -409,6 +417,55 @@ impl ConfigStore {
 
     /// Maximum auto-tag rules kept; bounds config growth and per-capture cost.
     pub const MAX_AUTO_TAG_RULES: usize = 100;
+
+    /// Merge portable-backup preferences without replacing local choices:
+    /// local auto-tag rules and saved searches stay first, backup entries only
+    /// fill gaps, and both lists keep their existing bounds.
+    pub fn merge_restored_preferences(
+        &mut self,
+        auto_tag_rules: &[AutoTagRule],
+        saved_searches: &[SavedSearch],
+    ) -> Result<RestoredPreferencesOutcome, StorageError> {
+        let current_rules = self.config.tags.auto_tag_rules.clone();
+        let mut merged_rules: Vec<AutoTagRule> = Vec::new();
+        for rule in current_rules
+            .iter()
+            .cloned()
+            .chain(auto_tag_rules.iter().cloned())
+        {
+            if merged_rules.len() >= Self::MAX_AUTO_TAG_RULES {
+                break;
+            }
+            let rule = rule.normalized();
+            if (rule.pattern.is_empty() && rule.source_app.is_empty() && rule.kind.is_none())
+                || rule.tag.is_empty()
+                || merged_rules.contains(&rule)
+            {
+                continue;
+            }
+            merged_rules.push(rule);
+        }
+        let auto_tag_rules_changed = merged_rules != current_rules;
+        let current_saved = self.config.general.saved_searches();
+        let merged_saved = super::merge_saved_searches(&current_saved, saved_searches);
+        let saved_searches_changed = merged_saved != current_saved;
+        if auto_tag_rules_changed || saved_searches_changed {
+            let rules_for_save = merged_rules.clone();
+            self.mutate_and_save(|config| {
+                if auto_tag_rules_changed {
+                    config.tags.auto_tag_rules = rules_for_save;
+                }
+                if saved_searches_changed {
+                    config.general.set_saved_searches(&merged_saved);
+                }
+            })?;
+        }
+        Ok(RestoredPreferencesOutcome {
+            auto_tag_rules_changed,
+            saved_searches_changed,
+            auto_tag_rules: merged_rules,
+        })
+    }
 
     /// Persists auto-tag rules after trimming, dropping blanks/duplicates
     /// (first occurrence wins), and enforcing length caps. Invalid regexes

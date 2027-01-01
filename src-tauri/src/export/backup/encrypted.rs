@@ -1,8 +1,9 @@
 //! Encrypted CLIPENC2 portable backups: direct streaming export, authenticated
 //! validation, preview and two-pass restore.
 use super::{
-    BackupPreview, MAX_ITEMS, MAX_LINE, MAX_RECORDS, MAX_RESOURCE, MAX_TOTAL, Progress, Scratch,
-    ValidationMode, codec, err, invalid, remap_item, sanitize_archivable_media, transfer,
+    BackupPreferences, BackupPreview, MAX_ITEMS, MAX_LINE, MAX_RECORDS, MAX_RESOURCE, MAX_TOTAL,
+    Progress, RestoreOutcome, Scratch, ValidationMode, codec, err, invalid, metadata, remap_item,
+    sanitize_archivable_media, transfer,
 };
 use crate::{
     background_operations::OperationPhase,
@@ -12,7 +13,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -57,6 +58,7 @@ fn parse_resource_token(token: &str) -> Option<u32> {
 
 pub(super) fn create(
     database: &Database,
+    preferences: Option<&BackupPreferences>,
     target: &Path,
     password: &str,
     progress: Progress<'_>,
@@ -76,6 +78,7 @@ pub(super) fn create(
         let mut resource_count = 0u32;
         let mut total_resource_bytes = 0u64;
         let mut item_count = 0usize;
+        let mut record_count = 0u64;
         let mut record_bytes = 0u64;
         database
             .visit_active_items(|mut item| {
@@ -163,11 +166,39 @@ pub(super) fn create(
                         .map_err(|error| invalid(encode_error(error)))?;
                 }
                 item_count += 1;
+                record_count += 1;
                 Ok(())
             })
             .map_err(err)?;
+        let metadata = metadata::collect(
+            database,
+            preferences
+                .map(|value| value.auto_tag_rules.as_slice())
+                .unwrap_or(&[]),
+            preferences
+                .map(|value| value.saved_searches.as_slice())
+                .unwrap_or(&[]),
+        )?;
+        if !metadata.is_empty() {
+            metadata.visit_lines(|line| {
+                if line.len() as u64 >= MAX_LINE
+                    || record_bytes + line.len() as u64 + 1 > MAX_RECORDS
+                {
+                    return Err("backup record limit exceeded".into());
+                }
+                record_bytes += line.len() as u64 + 1;
+                let mut data = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+                data.extend_from_slice(line);
+                data.push(b'\n');
+                for chunk in data.chunks(codec::MAX_CHUNK) {
+                    encoder.record_chunk(chunk).map_err(encode_error)?;
+                }
+                record_count += 1;
+                Ok(())
+            })?;
+        }
         progress(OperationPhase::Creating, item_count as u64, None)?;
-        encoder.finish(item_count as u64).map_err(encode_error)?;
+        encoder.finish(record_count).map_err(encode_error)?;
         progress(
             OperationPhase::Creating,
             item_count as u64,
@@ -188,6 +219,8 @@ struct Validated {
     items: Vec<ClipboardItem>,
     resources: HashMap<u32, ResourceInfo>,
     needed: BTreeSet<(bool, u32)>,
+    metadata: metadata::RestoreMetadata,
+    record_count: u64,
     preview: BackupPreview,
 }
 
@@ -196,7 +229,7 @@ struct RecordSink<'a> {
     restore: bool,
     referenced: &'a mut BTreeSet<(bool, u32)>,
     items: &'a mut Vec<ClipboardItem>,
-    ids: &'a mut HashSet<String>,
+    identities: &'a mut metadata::ItemIdentities,
     hashes: &'a mut BTreeSet<(ClipboardKind, String)>,
     duplicates: &'a mut usize,
     item_count: &'a mut usize,
@@ -207,7 +240,7 @@ impl RecordSink<'_> {
         let mut item: ClipboardItem =
             serde_json::from_slice(raw).map_err(|_| "invalid backup record".to_string())?;
         Database::validate_restore_items(std::slice::from_ref(&item)).map_err(err)?;
-        if !self.ids.insert(item.id.clone())
+        if self.identities.contains_key(&item.id)
             || !self.hashes.insert((item.kind, item.content_hash.clone()))
         {
             return Err("duplicate record identity in backup".into());
@@ -231,6 +264,13 @@ impl RecordSink<'_> {
                 item.id
             ));
         }
+        self.identities.insert(
+            item.id.clone(),
+            metadata::ItemIdentity {
+                kind: item.kind,
+                content_hash: item.content_hash.clone(),
+            },
+        );
         *self.item_count += 1;
         if *self.item_count > MAX_ITEMS {
             return Err("too many records".into());
@@ -274,10 +314,13 @@ fn validate(
     let mut referenced = BTreeSet::<(bool, u32)>::new();
     let mut current_resource: Option<u32> = None;
     let mut items = Vec::new();
-    let mut ids = HashSet::new();
+    let mut identities = metadata::ItemIdentities::new();
     let mut hashes = BTreeSet::new();
     let mut duplicates = 0usize;
     let mut item_count = 0usize;
+    let mut record_lines = 0u64;
+    let mut metadata_started = false;
+    let mut metadata_validator = metadata::MetadataValidator::new(restore);
     let mut line = Zeroizing::new(Vec::<u8>::new());
     let mut record_stream_bytes = 0u64;
     let mut resource_stream_bytes = 0u64;
@@ -286,7 +329,7 @@ fn validate(
         .next_frame()
         .map_err(|_| codec::AUTH_FAILED.to_string())?
     {
-        progress(OperationPhase::Validating, item_count as u64, None)?;
+        progress(OperationPhase::Validating, record_lines, None)?;
         match frame {
             codec::Frame::Record { data } => {
                 record_stream_bytes += data.len() as u64;
@@ -297,17 +340,25 @@ fn validate(
                         return Err("record exceeds size limit".into());
                     }
                     line.extend_from_slice(head);
-                    let mut sink = RecordSink {
-                        database,
-                        restore,
-                        referenced: &mut referenced,
-                        items: &mut items,
-                        ids: &mut ids,
-                        hashes: &mut hashes,
-                        duplicates: &mut duplicates,
-                        item_count: &mut item_count,
-                    };
-                    sink.accept(&line)?;
+                    if metadata::is_metadata_line(&line) {
+                        metadata_started = true;
+                        metadata_validator.accept_line(&line, &identities)?;
+                    } else if metadata_started {
+                        return Err("backup metadata must follow records".into());
+                    } else {
+                        let mut sink = RecordSink {
+                            database,
+                            restore,
+                            referenced: &mut referenced,
+                            items: &mut items,
+                            identities: &mut identities,
+                            hashes: &mut hashes,
+                            duplicates: &mut duplicates,
+                            item_count: &mut item_count,
+                        };
+                        sink.accept(&line)?;
+                    }
+                    record_lines += 1;
                     line.clear();
                     rest = &tail[1..];
                 }
@@ -351,11 +402,7 @@ fn validate(
                 record_bytes,
                 resource_bytes,
             } => {
-                progress(
-                    OperationPhase::Validating,
-                    item_count as u64,
-                    Some(record_count),
-                )?;
+                progress(OperationPhase::Validating, record_lines, Some(record_count))?;
                 final_counts = Some((record_count, resource_count, record_bytes, resource_bytes));
             }
         }
@@ -368,7 +415,7 @@ fn validate(
     if !line.is_empty() {
         return Err("backup record stream is truncated".into());
     }
-    if item_count as u64 != record_count {
+    if record_lines != record_count {
         return Err("record count does not match encrypted backup".into());
     }
     if resources.len() as u64 != resource_count {
@@ -390,11 +437,14 @@ fn validate(
         resource_count: resources.len(),
         resource_bytes: resource_stream_bytes,
     };
+    let metadata = metadata_validator.finish();
     Ok(Validated {
         scratch,
         items,
         resources,
         needed,
+        metadata,
+        record_count,
         preview,
     })
 }
@@ -574,7 +624,7 @@ fn publish_resources(
                 record_bytes: final_record_bytes,
                 resource_bytes: final_resource_bytes,
             } => {
-                if record_count != validated.preview.item_count as u64
+                if record_count != validated.record_count
                     || final_resources != resource_count
                     || final_record_bytes != record_bytes
                     || final_resource_bytes != resource_bytes
@@ -598,7 +648,7 @@ pub(super) fn restore(
     database: &Database,
     paths: &StoragePaths,
     progress: Progress<'_>,
-) -> Result<ImportSummary, String> {
+) -> Result<RestoreOutcome, String> {
     let password = require_password(password)?;
     let _resource_publication = database.begin_resource_write().map_err(|e| e.to_string())?;
     let mut validated = validate(path, password, database, ValidationMode::Restore, progress)?;
@@ -632,18 +682,32 @@ pub(super) fn restore(
         })?;
     }
     let result = database
-        .restore_items_transactional_with_progress(&validated.items, |completed, total| {
-            progress(OperationPhase::Applying, completed, Some(total)).map_err(invalid)
-        })
+        .restore_backup_transactional_with_progress(
+            &validated.items,
+            &validated.metadata.ocr_results,
+            &validated.metadata.tag_colors,
+            |completed, total| {
+                progress(OperationPhase::Applying, completed, Some(total)).map_err(invalid)
+            },
+        )
         .map_err(err)?;
-    published.committed = result.imported_count > 0;
-    drop(validated);
-    Ok(ImportSummary {
-        imported_count: result.imported_count,
-        skipped_count: result.skipped_count,
-        errors: result.errors,
-        pending_truncation: 0,
-        max_items: 0,
+    published.committed = result.items.imported_count > 0;
+    let metadata = validated.metadata;
+    drop(validated.scratch);
+    Ok(RestoreOutcome {
+        summary: ImportSummary {
+            imported_count: result.items.imported_count,
+            skipped_count: result.items.skipped_count,
+            errors: result.items.errors,
+            pending_truncation: 0,
+            max_items: 0,
+        },
+        preferences: BackupPreferences {
+            auto_tag_rules: metadata.auto_tag_rules,
+            saved_searches: metadata.saved_searches,
+        },
+        restored_ocr_count: result.restored_ocr_count,
+        restored_tag_color_count: result.restored_tag_color_count,
     })
 }
 
@@ -662,8 +726,14 @@ mod tests {
     const AUTH_FAILED: &str = "wrong password or damaged backup";
 
     fn create_encrypted(database: &Database, target: &Path) -> u64 {
-        create_backup_with_progress(database, target, Some(PASSWORD), &mut |_, _, _| Ok(()))
-            .unwrap()
+        create_backup_with_progress(
+            database,
+            None,
+            target,
+            Some(PASSWORD),
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
     }
 
     fn preview_encrypted(path: &Path, database: &Database) -> BackupPreview {
@@ -685,6 +755,7 @@ mod tests {
             &mut |_, _, _| Ok(()),
         )
         .unwrap()
+        .summary
     }
 
     #[test]
@@ -794,13 +865,14 @@ mod tests {
         let archive = root.0.join("bundle.clipbackup");
         fs::write(&archive, b"previous backup").unwrap();
         let error =
-            create_backup_with_progress(&database, &archive, Some(""), &mut |_, _, _| Ok(()))
+            create_backup_with_progress(&database, None, &archive, Some(""), &mut |_, _, _| Ok(()))
                 .unwrap_err();
         assert!(error.contains("required"));
         assert_eq!(fs::read(&archive).unwrap(), b"previous backup");
         let mut creating_calls = 0;
         let error = create_backup_with_progress(
             &database,
+            None,
             &archive,
             Some(PASSWORD),
             &mut |phase, completed, total| {
@@ -992,6 +1064,7 @@ mod tests {
         fs::write(&archive, b"previous backup").unwrap();
         let error = create_backup_with_progress(
             &source,
+            None,
             &archive,
             Some(PASSWORD),
             &mut |phase, completed, _| {
@@ -1114,7 +1187,7 @@ mod tests {
         create_encrypted(&source, &encrypted);
         assert_eq!(inspect_backup(&encrypted).unwrap(), BackupFormat::Encrypted);
         let legacy_dispatch = root.0.join("legacy-dispatch.clipbackup");
-        create_backup_with_progress(&source, &legacy_dispatch, None, &mut |_, _, _| Ok(()))
+        create_backup_with_progress(&source, None, &legacy_dispatch, None, &mut |_, _, _| Ok(()))
             .unwrap();
         assert_eq!(inspect_backup(&legacy_dispatch).unwrap(), BackupFormat::Zip);
         fs::remove_file(&binary).unwrap();
@@ -1133,7 +1206,7 @@ mod tests {
             &mut |_, _, _| Ok(()),
         )
         .unwrap();
-        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.summary.imported_count, 1);
         let error = preview_backup_with_progress(&encrypted, None, &target, &mut |_, _, _| Ok(()))
             .unwrap_err();
         assert!(error.contains("required"));
@@ -1239,5 +1312,191 @@ mod tests {
         let path = restored.resource_path.as_ref().unwrap();
         assert!(Path::new(path).starts_with(&paths.images));
         assert_eq!(fs::read(path).unwrap(), b"crafted resource");
+    }
+
+    #[test]
+    fn encrypted_backup_roundtrips_metadata_and_validates_record_order() {
+        use crate::config::{AutoTagRule, SavedSearch, SavedSearchSortRule};
+        use crate::domain::{OcrResult, OcrStatus, OcrTextBlock};
+        use crate::storage::OcrRepository;
+
+        let root = Scratch::at(&std::env::temp_dir()).unwrap();
+        let source = Database::open_in_memory().unwrap();
+        let image_path = root.0.join("source.png");
+        fs::write(&image_path, b"synthetic ocr image").unwrap();
+        let mut image = item(
+            "image",
+            ClipboardKind::Image,
+            Some(image_path.to_string_lossy().into()),
+        );
+        image.content_hash = "hash-image".into();
+        image.metadata_json = Some(r#"{"tags":["work"]}"#.into());
+        source.save_item(&image).unwrap();
+        source
+            .save_ocr_result(&OcrResult {
+                item_id: "image".into(),
+                status: OcrStatus::Completed,
+                engine: "tesseract".into(),
+                model_version: "5.4".into(),
+                language: Some("eng".into()),
+                full_text: "encrypted ocr text".into(),
+                blocks: vec![OcrTextBlock {
+                    text: "encrypted ocr text".into(),
+                    confidence: 0.75,
+                    left: 3,
+                    top: 4,
+                    width: 50,
+                    height: 60,
+                }],
+                image_hash: "hash-image".into(),
+                created_at_ms: 10,
+                completed_at_ms: Some(20),
+                error_message: None,
+            })
+            .unwrap();
+        assert!(source.set_tag_color("work", "#123abc").unwrap());
+        let preferences = BackupPreferences {
+            auto_tag_rules: vec![AutoTagRule {
+                pattern: "TODO".into(),
+                tag: "todo".into(),
+                ..AutoTagRule::default()
+            }],
+            saved_searches: vec![SavedSearch {
+                id: "saved".into(),
+                name: "Saved".into(),
+                query: "needle".into(),
+                active_filter: "all".into(),
+                tag_filter: None,
+                source_app_filter: String::new(),
+                date_filter: "all".into(),
+                sort_rules: vec![SavedSearchSortRule {
+                    field: "title".into(),
+                    direction: "asc".into(),
+                }],
+            }],
+        };
+        let archive = root.0.join("encrypted.clipbackup");
+        create_backup_with_progress(
+            &source,
+            Some(&preferences),
+            &archive,
+            Some(PASSWORD),
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        let target = Database::open_in_memory().unwrap();
+        let paths = StoragePaths::initialize(root.0.join("target")).unwrap();
+        let mut validating = Vec::new();
+        let checked = preview_backup_with_progress(
+            &archive,
+            Some(PASSWORD),
+            &target,
+            &mut |phase, completed, total| {
+                if matches!(phase, OperationPhase::Validating) && total.is_some() {
+                    validating.push((completed, total));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(checked.item_count, 1);
+        assert_eq!(checked.resource_count, 1);
+        assert_eq!(
+            validating.last(),
+            Some(&(3, Some(3))),
+            "the final record count includes the item plus metadata lines"
+        );
+        let outcome = restore_backup_with_progress(
+            &archive,
+            &checked.fingerprint,
+            Some(PASSWORD),
+            &target,
+            &paths,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(outcome.summary.imported_count, 1);
+        assert_eq!(outcome.restored_ocr_count, 1);
+        assert_eq!(outcome.restored_tag_color_count, 1);
+        assert_eq!(
+            outcome.preferences.auto_tag_rules,
+            preferences.auto_tag_rules
+        );
+        assert_eq!(
+            outcome.preferences.saved_searches,
+            preferences.saved_searches
+        );
+        let restored = target.get_ocr_result("image").unwrap().unwrap();
+        assert_eq!(restored.status, OcrStatus::Completed);
+        assert_eq!(restored.full_text, "encrypted ocr text");
+        assert_eq!(restored.blocks.len(), 1);
+        assert_eq!(restored.completed_at_ms, Some(20));
+        let tags = target.list_all_tags().unwrap();
+        assert_eq!(
+            tags.iter().find(|tag| tag.name == "work").unwrap().color,
+            "#123abc"
+        );
+
+        let item_line = |id: &str| {
+            let mut line = serde_json::to_vec(&item(id, ClipboardKind::Text, None)).unwrap();
+            line.push(b'\n');
+            line
+        };
+        let settings_line: &[u8] =
+            b"{\"clipboardBackupRecord\":\"settings\",\"data\":{\"tagColors\":[],\"autoTagRules\":[],\"savedSearches\":[]}}\n";
+        let crafted = root.0.join("crafted.clipbackup");
+        let write_stream = |lines: &[&[u8]], count: u64| {
+            let file = File::create(&crafted).unwrap();
+            let mut encoder = codec::Encoder::new(file, PASSWORD).unwrap();
+            for line in lines {
+                encoder.record_chunk(line).unwrap();
+            }
+            encoder.finish(count).unwrap();
+        };
+        let one = item_line("one");
+        let two = item_line("two");
+        write_stream(&[one.as_slice(), settings_line, two.as_slice()], 3);
+        assert!(
+            preview_backup_with_progress(&crafted, Some(PASSWORD), &target, &mut |_, _, _| Ok(()))
+                .unwrap_err()
+                .contains("metadata must follow records")
+        );
+        write_stream(
+            &[b"{\"clipboardBackupRecord\":\"unknown\",\"data\":{}}\n".as_slice()],
+            1,
+        );
+        assert!(
+            preview_backup_with_progress(&crafted, Some(PASSWORD), &target, &mut |_, _, _| Ok(()))
+                .unwrap_err()
+                .contains("invalid backup metadata record")
+        );
+        write_stream(&[one.as_slice(), settings_line], 1);
+        assert!(
+            preview_backup_with_progress(&crafted, Some(PASSWORD), &target, &mut |_, _, _| Ok(()))
+                .unwrap_err()
+                .contains("record count")
+        );
+        write_stream(&[settings_line], 1);
+        let checked = preview_encrypted(&crafted, &target);
+        assert_eq!(checked.item_count, 0);
+        let metadata_paths = StoragePaths::initialize(root.0.join("target-metadata-only")).unwrap();
+        let outcome = restore_backup_with_progress(
+            &crafted,
+            &checked.fingerprint,
+            Some(PASSWORD),
+            &target,
+            &metadata_paths,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                outcome.summary.imported_count,
+                outcome.summary.skipped_count
+            ),
+            (0, 0)
+        );
+        assert!(outcome.preferences.auto_tag_rules.is_empty());
+        assert!(outcome.preferences.saved_searches.is_empty());
     }
 }

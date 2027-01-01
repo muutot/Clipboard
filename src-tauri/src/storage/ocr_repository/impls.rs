@@ -385,6 +385,35 @@ impl OcrRepository for Database {
         })
     }
 
+    fn list_completed_ocr_for_active_images(&self) -> Result<Vec<OcrResult>, StorageError> {
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT o.item_id, o.status, o.engine, o.model_version, o.language,
+                        o.full_text, o.blocks_json, o.image_hash, o.created_at_ms,
+                        o.completed_at_ms, o.error_message
+                 FROM ocr_results o
+                 JOIN clipboard_items ci ON ci.id = o.item_id
+                 WHERE o.status = 'completed'
+                   AND ci.deleted = 0
+                   AND ci.kind = 'image'
+                   AND o.image_hash = ci.content_hash
+                 ORDER BY o.item_id",
+            )?;
+            let rows = statement.query_map([], StoredOcrResult::from_row)?;
+            let mut results = Vec::new();
+            for row in rows {
+                let stored = row?;
+                match OcrResult::try_from(stored) {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        crate::log_warn!("[backup] skipping unreadable OCR result: {error}")
+                    }
+                }
+            }
+            Ok(results)
+        })
+    }
+
     fn find_completed_ocr_by_hash(
         &self,
         image_hash: &str,

@@ -1,6 +1,6 @@
 # 加密可携备份设计
 
-状态（2026-12-28）：CLIPENC2 编解码器、加密流式导出、密文 scratch 预览/恢复、格式探测与 Tauri 命令已实现并有临时数据库/文件测试；前端服务与 BackupPanel 已接入并有 jsdom 组件/生命周期测试；Windows 原生 UI、scratch 与日志检查已完成，过程见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 保持未验证记录。
+状态（2026-12-28）：CLIPENC2 编解码器、加密流式导出、密文 scratch 预览/恢复、格式探测与 Tauri 命令已实现并有临时数据库/文件测试；前端服务与 BackupPanel 已接入并有 jsdom 组件/生命周期测试；Windows 原生 UI、scratch 与日志检查已完成，过程见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 保持未验证记录。2027-01-02 追加语义层元数据记录（OCR 文本、标签色板、自动标签规则、保存搜索），帧语法与编解码器保持不变。
 
 ## 保护范围
 
@@ -12,9 +12,9 @@
 
 ## 现有实现约束
 
-`export/backup.rs::create_with_progress` 将 records.jsonl 写入私有临时目录，再生成 ZIP；`load` 又将完整 ZIP 复制到私有临时 archive.zip。私有权限减少跨用户读取，无法等同于加密。禁止用“创建明文 ZIP，再套加密”的方式宣称没有明文临时备份。
+`export/backup.rs::create_with_progress` 将 records.jsonl（以及存在元数据时的 metadata.jsonl）写入私有临时目录，再生成 ZIP；`load` 又将完整 ZIP 复制到私有临时 archive.zip。私有权限减少跨用户读取，无法等同于加密。禁止用“创建明文 ZIP，再套加密”的方式宣称没有明文临时备份。
 
-现有约束继续保留：100,000 条记录、单条 32 MiB、记录总计 512 MiB、单资源 2 GiB、资源总计 16 GiB、元数据类型验证、受控资源名、预览指纹、恢复事务及维护锁。恢复不携带配置、凭据、回收站或派生预览。
+现有约束继续保留：100,000 条记录、单条 32 MiB、记录总计 512 MiB（records.jsonl 与 metadata.jsonl 合计）、单资源 2 GiB、资源总计 16 GiB、元数据类型验证、受控资源名、预览指纹、恢复事务及维护锁。备份与恢复的可携范围仅限：有效记录与原始资源、已完成 OCR 文本、标签色板、自动标签规则、保存搜索；凭据、隐私/敏感规则、自定义 CSS、其他设置、回收站、失败/待处理 OCR 与派生预览不进入备份。恢复时条目与 OCR/标签色板在同一事务提交，本地已有标签颜色与本地 OCR 优先，偏好按本地优先合并。
 
 ## CLIPENC2 格式（已冻结）
 
@@ -35,6 +35,8 @@
 5. `Final`：`[5] || record_count u64_be || resource_count u64_be || record_bytes u64_be || resource_bytes u64_be`，固定 33 字节载荷；只能在资源外出现。`resource_count`、`record_bytes` 与 `resource_bytes` 必须等于解码器累计值；`record_count` 由语义层核对 JSONL 记录条数。必须有且只有一个 `Final`，随后必须立即 EOF；拒绝截断、尾部追加、乱序、重复、漏块及拼接。
 6. 空备份仍有经过认证的 `Final` 帧（计数与字节数均为 0），不能把空文件或只有头部的文件当作成功。
 
+语义层：全部条目记录之后可追加零条或多条元数据记录，每条为单行 JSON，以固定前缀 `{"clipboardBackupRecord":"` 开头，形如 `{"clipboardBackupRecord":"settings","data":{...}}` 或 `{"clipboardBackupRecord":"ocr","data":{...}}`。`settings` 至多一条，包含标签色板、自动标签规则与保存搜索；`ocr` 每条引用备份内一张图片条目的 ID 与内容哈希，只允许已完成且无错误的结果。元数据记录计入 `Final` 的 `record_count` 与 `record_bytes`，但不计入预览 `itemCount`、`resourceCount` 或 `resourceBytes`；条目记录不得出现在元数据记录之后。不含元数据的旧加密备份保持有效；单条元数据行同样受 32 MiB 限制，总数上限为条目上限加一。
+
 记录与资源帧均加密；类型、内部资源 ID、扩展名与资源内容不泄露到密文外。资源只使用内部 ID，记录内的资源引用使用不含源路径的备份内部 token；不得携带可用于直接落盘的绝对或相对源路径。
 
 ## 直接流式导出
@@ -53,7 +55,7 @@
 
 ## UI 与契约
 
-复用 BackupPanel 的共享设置原语与 BackgroundOperationStatus。加密是显式导出选择；旧版 ZIP 导出保留。新增 command 参数使用可选 password，空口令不能静默产生未加密文件；旧调用不带参数时保留 v1 兼容。
+复用 BackupPanel 的共享设置原语与 BackgroundOperationStatus。加密是显式导出选择；旧版 ZIP 导出保留。新增 command 参数使用可选 password，空口令不能静默产生未加密文件；旧调用不带参数时保留 v1 兼容。ZIP 输出在无元数据时保持 manifest v1，携带元数据时升级为 manifest v2 并新增 `metadata.jsonl`；v1 带元数据文件或 v2 缺元数据文件均视为不一致并拒绝。
 
 预览/恢复按文件魔数决定是否需要口令，不能凭扩展名判断。不得记录敏感 invoke 参数；检查前端及后端错误日志路径。口令值在操作结束、取消或面板卸载时清除，恢复确认保留既有预览门禁。密码输入不读取后台配置，不建立新持久化设置。
 
@@ -64,7 +66,7 @@
 1. 独立有界分块编解码器：认证头部/顺序/长度/终止，密钥清除与取消测试。（已完成：`export/backup/codec.rs` 单元测试覆盖头部与随机化、空流、块边界、记录/资源帧、错误口令、篡改、截断、追加、乱序、重复、漏结束/最终帧、非法类型/ID/计数、超量长度、编码器限制与写入失败毒化。）
 2. 直接流式打包和密文 scratch 恢复：复用现有 metadata 与资源授权契约，禁止新增明文 archive/records spool。（已完成：`export/backup/encrypted.rs` 与 `export::backup` 分发、`inspect_resource_backup` 及可选口令命令；临时数据库/文件测试覆盖正确/错误口令、篡改、截断、追加、空备份、块边界、语义计数/引用校验、取消、目的地保护与失败回滚。启动时按所有权标记回收过期 scratch。）
 3. IPC、服务、双语密码/确认流程：预览指纹和操作生命周期保持一致。（已完成：`storage.ts` 的 `inspectResourceBackup` 与可选 password 参数、BackupPanel 格式选择/创建密码确认/加密文件校验/错误口令本地化/改口令清空预览/结束与卸载清理；`BackupPanel.test.ts` 与 `BackupPanel.lifecycle.test.ts` 覆盖创建校验、旧版 ZIP、加密校验与恢复、错误口令、改口令清空预览及销毁后延迟结果。）
-4. 真实临时数据库/文件测试：旧 ZIP 兼容、正确/错误口令、逐字段篡改、截断、追加、空备份、块边界、过量长度、取消、目的地保护和已有数据保护。（后端临时数据库/文件测试与前端 jsdom 组件/生命周期测试已完成，覆盖旧 ZIP 兼容；Windows 原生交互测试见步骤 5。）
+4. 真实临时数据库/文件测试：旧 ZIP 兼容、正确/错误口令、逐字段篡改、截断、追加、空备份、块边界、过量长度、取消、目的地保护和已有数据保护。（后端临时数据库/文件测试与前端 jsdom 组件/生命周期测试已完成，覆盖旧 ZIP 兼容与元数据记录往返/顺序/计数/校验拒绝；Windows 原生交互测试见步骤 5。）
 5. Windows 原生恢复和 UI 检查；macOS/Linux 仅在匹配环境验收。检查 scratch 及日志中不存在合成秘密正文。（已完成：2026-12-28 在 Windows 11 Pro 用隔离 profile 与嵌入式 debug 构建验证加密备份创建、错误/正确口令校验、改口令清空预览、空 profile 恢复与数据库/资源/metadata 重映射；密文、scratch 与日志无合成秘密正文；详见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 未验证。）
 
 以上验收已完成；参数或备份格式变更必须同时更新本文件和固定格式测试。

@@ -32,8 +32,8 @@ pub use recovery::{
 pub(crate) use repository::validate_clipboard_text;
 pub use repository::{
     AutoTagHistoryPreview, AutoTagPhase, AutoTagProgress, ClipboardRepository, HistoryCursor,
-    HistoryFilter, KindDeleteResult, KindDeleteScope, KindStorageStats, StorageFileReferences,
-    TagInfo, TextItemMerge, TextItemUpdate, TransactionalSaveSummary,
+    HistoryFilter, KindDeleteResult, KindDeleteScope, KindStorageStats, RestoreBundleSummary,
+    StorageFileReferences, TagInfo, TextItemMerge, TextItemUpdate, TransactionalSaveSummary,
 };
 pub use search_repository::{
     SearchDocument, SearchMatchSource, SearchOperation, SearchOutboxEvent, SearchRepository,

@@ -42,7 +42,7 @@ const en: LocaleDefinition = {
   backup: {
     title: "Portable resource backup",
     description:
-      "Includes all active records, rich text, tags and original image/file bytes. Excludes settings, recycle bin and derived previews. Missing resources stop the backup. Restore keeps existing records and skips duplicate content.",
+      "Includes all active records, rich text, tags, original image/file bytes, completed OCR text, tag colors, auto-tag rules and saved searches. Excludes credentials, privacy rules, custom CSS, other settings, recycle bin and derived previews. Missing resources stop the backup. Restore keeps existing records and skips duplicate content, merges preferences after local ones and queues OCR for restored images.",
     mode: "Backup format",
     modeEncrypted: "Encrypted (.clipbackup)",
     modeLegacy: "Legacy ZIP (unencrypted)",

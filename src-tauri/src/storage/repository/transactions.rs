@@ -24,6 +24,14 @@ pub struct TransactionalSaveSummary {
     pub errors: Vec<String>,
 }
 
+/// Outcome of one portable-backup restore transaction.
+#[derive(Debug, Default)]
+pub struct RestoreBundleSummary {
+    pub items: TransactionalSaveSummary,
+    pub restored_ocr_count: u64,
+    pub restored_tag_color_count: u64,
+}
+
 impl Database {
     /// Read the stored upsert result before committing it. Dedup preserves
     /// user fields, rich formats and creation time that the input need not have.
@@ -205,6 +213,98 @@ impl Database {
             progress(entries.len() as u64, entries.len() as u64)?;
             tx.commit()?;
             Ok(summary)
+        })
+    }
+
+    /// Restore validated records plus portable metadata (completed OCR rows and
+    /// tag colors) in one transaction. Local records and local tag colors win;
+    /// OCR is only attached where the local item has no OCR row yet.
+    pub fn restore_backup_transactional_with_progress(
+        &self,
+        entries: &[ClipboardItem],
+        ocr_results: &[crate::domain::OcrResult],
+        tag_colors: &[(String, String)],
+        mut progress: impl FnMut(u64, u64) -> Result<(), StorageError>,
+    ) -> Result<RestoreBundleSummary, StorageError> {
+        self.with_connection(|connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut summary = TransactionalSaveSummary::default();
+            for (index, item) in entries.iter().enumerate() {
+                progress(index as u64, entries.len() as u64)?;
+                validate_imported_item(
+                    item,
+                    current_time_ms().saturating_add(MAX_IMPORT_FUTURE_SKEW_MS),
+                )
+                .map_err(|reason| {
+                    StorageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
+                })?;
+                if content_exists_on_connection(&tx, item.kind, &item.content_hash)? {
+                    summary.skipped_count += 1;
+                    continue;
+                }
+                let size =
+                    i64::try_from(item.size_bytes).map_err(|_| StorageError::ValueOutOfRange {
+                        field: "size_bytes",
+                    })?;
+                insert_item_row(&tx, item, size)?;
+                summary.imported_count += 1;
+            }
+            progress(entries.len() as u64, entries.len() as u64)?;
+            let mut restored_ocr_count = 0u64;
+            for result in ocr_results {
+                let blocks_json = serde_json::to_string(&result.blocks)?;
+                let inserted = tx.execute(
+                    "INSERT INTO ocr_results (
+                        item_id,
+                        status,
+                        engine,
+                        model_version,
+                        language,
+                        full_text,
+                        blocks_json,
+                        image_hash,
+                        created_at_ms,
+                        completed_at_ms,
+                        error_message
+                     )
+                     SELECT ci.id, 'completed', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
+                     FROM clipboard_items ci
+                     WHERE ci.kind = 'image'
+                       AND ci.deleted = 0
+                       AND ci.content_hash = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM ocr_results o WHERE o.item_id = ci.id
+                       )",
+                    params![
+                        result.image_hash,
+                        result.engine,
+                        result.model_version,
+                        result.language,
+                        result.full_text,
+                        blocks_json,
+                        result.image_hash,
+                        result.created_at_ms,
+                        result.completed_at_ms,
+                    ],
+                )?;
+                restored_ocr_count += inserted as u64;
+            }
+            let mut restored_tag_color_count = 0u64;
+            for (name, color) in tag_colors {
+                let changed = tx.execute(
+                    "INSERT INTO tags (name, color) VALUES (?1, ?2)
+                     ON CONFLICT(name) DO UPDATE SET color = excluded.color
+                     WHERE tags.color = ''",
+                    params![name, color],
+                )?;
+                restored_tag_color_count += changed as u64;
+            }
+            tx.commit()?;
+            Ok(RestoreBundleSummary {
+                items: summary,
+                restored_ocr_count,
+                restored_tag_color_count,
+            })
         })
     }
 

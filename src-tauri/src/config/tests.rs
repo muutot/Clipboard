@@ -1680,3 +1680,94 @@ fn upgrades_only_untouched_historical_sensitive_defaults() {
     }
     fs::remove_dir_all(project).unwrap();
 }
+
+#[test]
+fn restored_preferences_merge_local_first_and_keep_bounds() {
+    use super::saved_searches::{SavedSearch, SavedSearchSortRule};
+    use super::types::AutoTagRule;
+
+    let project = temporary_test_directory("restored-preferences");
+    let mut store = ConfigStore::load(&project).unwrap();
+    let rule = |pattern: &str, tag: &str| AutoTagRule {
+        pattern: pattern.to_owned(),
+        tag: tag.to_owned(),
+        ..AutoTagRule::default()
+    };
+    let search = |id: &str, name: &str| SavedSearch {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        query: "needle".to_owned(),
+        active_filter: "all".to_owned(),
+        tag_filter: None,
+        source_app_filter: String::new(),
+        date_filter: "all".to_owned(),
+        sort_rules: vec![SavedSearchSortRule {
+            field: "lastUsedAt".to_owned(),
+            direction: "desc".to_owned(),
+        }],
+    };
+    store
+        .set_auto_tag_rules(vec![rule("LOCAL", "local")])
+        .unwrap();
+    let mut general = store.general_settings().clone();
+    general.set_saved_searches(&[search("shared", "Local Name")]);
+    store.set_general_settings(general).unwrap();
+
+    let outcome = store
+        .merge_restored_preferences(
+            &[rule("TODO", "todo"), rule("LOCAL", "local")],
+            &[search("shared", "Backup Name"), search("backup", "Backup")],
+        )
+        .unwrap();
+    assert!(outcome.auto_tag_rules_changed);
+    assert!(outcome.saved_searches_changed);
+    assert_eq!(
+        outcome.auto_tag_rules,
+        vec![rule("LOCAL", "local"), rule("TODO", "todo")]
+    );
+    let saved = store.general_settings().saved_searches();
+    assert_eq!(
+        saved
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Local Name", "Backup"]
+    );
+
+    let reloaded = ConfigStore::load(&project).unwrap();
+    assert_eq!(reloaded.auto_tag_rules(), outcome.auto_tag_rules.as_slice());
+    assert_eq!(reloaded.general_settings().saved_searches(), saved);
+
+    let repeated = store
+        .merge_restored_preferences(&outcome.auto_tag_rules, &[search("shared", "Backup Name")])
+        .unwrap();
+    assert!(!repeated.auto_tag_rules_changed);
+    assert!(!repeated.saved_searches_changed);
+
+    // The cap is shared by local and restored entries; local entries stay first.
+    let cap_project = temporary_test_directory("restored-preferences-cap");
+    let mut capped = ConfigStore::load(&cap_project).unwrap();
+    let local_rules: Vec<AutoTagRule> = (0..ConfigStore::MAX_AUTO_TAG_RULES - 1)
+        .map(|index| rule(&format!("LOCAL-{index}"), "local"))
+        .collect();
+    capped.set_auto_tag_rules(local_rules.clone()).unwrap();
+    let backup_rules: Vec<AutoTagRule> = (0..3)
+        .map(|index| rule(&format!("BACKUP-{index}"), "backup"))
+        .collect();
+    let outcome = capped
+        .merge_restored_preferences(&backup_rules, &[])
+        .unwrap();
+    assert!(outcome.auto_tag_rules_changed);
+    assert_eq!(
+        outcome.auto_tag_rules.len(),
+        ConfigStore::MAX_AUTO_TAG_RULES
+    );
+    assert_eq!(
+        &outcome.auto_tag_rules[..local_rules.len()],
+        local_rules.as_slice()
+    );
+    assert_eq!(outcome.auto_tag_rules.last().unwrap().pattern, "BACKUP-0");
+
+    fs::remove_dir_all(project).unwrap();
+    fs::remove_dir_all(cap_project).unwrap();
+}

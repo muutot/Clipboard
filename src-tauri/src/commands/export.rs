@@ -5,12 +5,13 @@ use tauri::{Emitter, Manager};
 
 use crate::commands::clipboard::ClipboardHistoryInvalidated;
 use crate::config::ConfigStore;
+use crate::export::backup::{BackupPreferences, RestoreOutcome};
 use crate::export::{
     BACKUP_EXTENSION, ExportFormat, ExportOptions, ImportSummary, export_database,
     export_database_to_file, import_from_csv, import_from_json, import_from_plain_text,
     import_from_ppaste_backup,
 };
-use crate::storage::{ClipboardRepository, Database, StoragePaths};
+use crate::storage::{ClipboardRepository, Database, OcrRepository, StoragePaths};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,8 +39,17 @@ pub async fn create_resource_backup(
     let operation = start_backup(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = (|| {
+            let preferences = {
+                let config_state = app.state::<Mutex<ConfigStore>>();
+                let config = crate::commands::lock::lock_state(
+                    &config_state,
+                    "configuration lock is poisoned",
+                )?;
+                BackupPreferences::capture(&config)
+            };
             let bytes = crate::export::backup::create_backup_with_progress(
                 app.state::<Database>().inner(),
+                Some(&preferences),
                 std::path::Path::new(&path),
                 password.as_ref().map(|value| value.as_str()),
                 &mut |phase, completed, total| operation.progress(phase, completed, total),
@@ -105,7 +115,7 @@ pub async fn restore_resource_backup(
                 "storage maintenance lock is poisoned",
             )?;
             let database = app.state::<Database>();
-            let mut result = crate::export::backup::restore_backup_with_progress(
+            let outcome = crate::export::backup::restore_backup_with_progress(
                 std::path::Path::new(&path),
                 &fingerprint,
                 password.as_ref().map(|value| value.as_str()),
@@ -113,6 +123,12 @@ pub async fn restore_resource_backup(
                 app.state::<StoragePaths>().inner(),
                 &mut |phase, completed, total| operation.progress(phase, completed, total),
             )?;
+            let RestoreOutcome {
+                summary: mut result,
+                preferences,
+                restored_ocr_count,
+                restored_tag_color_count,
+            } = outcome;
             // Import has committed. A failed diagnostic must not present it as a failed restore.
             if let Err(error) = annotate_truncation_risk(
                 &mut result,
@@ -121,19 +137,26 @@ pub async fn restore_resource_backup(
             ) {
                 result.errors.push(error);
             }
-            if result.imported_count > 0 {
+            if let Err(error) = apply_restored_preferences(
+                &app,
+                app.state::<Mutex<ConfigStore>>().inner(),
+                capture.inner(),
+                &preferences,
+            ) {
+                result.errors.push(error);
+            }
+            enqueue_missing_ocr_after_restore(
+                database.inner(),
+                app.state::<crate::ocr::OcrWorkerManager>()
+                    .engine_available(),
+            );
+            if result.imported_count > 0 || restored_ocr_count > 0 {
                 app.state::<crate::commands::clipboard::SearchResultCache>()
                     .clear();
-                for event in ["clipboard-history-invalidated", "tags-changed"] {
-                    if let Err(error) = app.emit(
-                        event,
-                        ClipboardHistoryInvalidated {
-                            deleted_ids: Vec::new(),
-                        },
-                    ) {
-                        crate::log_warn!("[backup] unable to broadcast {event}: {error}");
-                    }
-                }
+                emit_backup_invalidation(&app, "clipboard-history-invalidated");
+            }
+            if result.imported_count > 0 || restored_tag_color_count > 0 {
+                emit_backup_invalidation(&app, "tags-changed");
             }
             Ok(result)
         })();
@@ -404,6 +427,62 @@ pub async fn import_from_file(
     .map_err(|error| format!("import task join failed: {error}"))?
 }
 
+fn emit_backup_invalidation(app: &tauri::AppHandle, event: &str) {
+    if let Err(error) = app.emit(
+        event,
+        ClipboardHistoryInvalidated {
+            deleted_ids: Vec::new(),
+        },
+    ) {
+        crate::log_warn!("[backup] unable to broadcast {event}: {error}");
+    }
+}
+
+fn apply_restored_preferences(
+    app: &tauri::AppHandle,
+    config: &Mutex<ConfigStore>,
+    capture: &crate::state::CaptureState,
+    preferences: &BackupPreferences,
+) -> Result<(), String> {
+    if preferences.auto_tag_rules.is_empty() && preferences.saved_searches.is_empty() {
+        return Ok(());
+    }
+    // Hold the config guard until the running auto-tag rules match the save,
+    // mirroring `apply_auto_tag_rules`; release it before emitting.
+    let mut guard = config
+        .lock()
+        .map_err(|_| "configuration lock is poisoned".to_owned())?;
+    let applied = guard
+        .merge_restored_preferences(&preferences.auto_tag_rules, &preferences.saved_searches)
+        .map_err(|error| error.to_string())?;
+    if applied.auto_tag_rules_changed {
+        capture.set_auto_tag_rules(crate::tags::compile_auto_tag_rules(&applied.auto_tag_rules));
+    }
+    let general = (applied.auto_tag_rules_changed || applied.saved_searches_changed)
+        .then(|| guard.general_settings().clone());
+    drop(guard);
+    if let Some(general) = general
+        && let Err(error) = app.emit("general-settings-changed", &general)
+    {
+        crate::log_error!("[settings] failed to emit general-settings-changed: {error}");
+    }
+    Ok(())
+}
+
+/// Restored images have no OCR row yet; queue them only when the running
+/// worker has a real engine. Engine activation/startup later queues missing
+/// OCR as well, so an unavailable engine is not treated as an error.
+fn enqueue_missing_ocr_after_restore(database: &Database, engine_available: bool) {
+    if !engine_available {
+        return;
+    }
+    match database.enqueue_missing_ocr() {
+        Ok(0) => {}
+        Ok(count) => crate::log_event!("[backup] queued {count} restored image(s) for OCR"),
+        Err(error) => crate::log_error!("[backup] failed to queue restored image OCR: {error}"),
+    }
+}
+
 fn annotate_truncation_risk(
     summary: &mut ImportSummary,
     database: &Database,
@@ -492,7 +571,7 @@ pub struct ImportFormatInfo {
 mod tests {
     use super::*;
     use crate::domain::{ClipboardItem, ClipboardKind};
-    use crate::storage::ClipboardRepository;
+    use crate::storage::{ClipboardRepository, OcrRepository};
 
     #[test]
     fn import_diagnostic_failure_preserves_a_committed_success_summary() {
@@ -817,5 +896,40 @@ mod tests {
         assert_eq!(formats[2].extension, ".csv");
         assert_eq!(formats[3].id, "plainText");
         assert_eq!(formats[3].extension, ".txt");
+    }
+
+    #[test]
+    fn restored_images_are_queued_for_ocr_only_when_an_engine_is_available() {
+        let database = Database::open_in_memory().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "clipboard-restored-ocr-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"synthetic restored image").unwrap();
+        let item = ClipboardItem {
+            id: "restored-image".to_owned(),
+            kind: ClipboardKind::Image,
+            title: "Restored".to_owned(),
+            text_content: None,
+            html_content: None,
+            rtf_content: None,
+            resource_path: Some(path.to_string_lossy().into_owned()),
+            preview_path: None,
+            content_hash: "restored-hash".to_owned(),
+            source_app: None,
+            size_bytes: 24,
+            created_at_ms: 1000,
+            last_used_at_ms: None,
+            is_favorite: false,
+            icon_path: None,
+            metadata_json: None,
+        };
+        database.save_item(&item).unwrap();
+        enqueue_missing_ocr_after_restore(&database, false);
+        assert!(database.get_ocr_result("restored-image").unwrap().is_none());
+        enqueue_missing_ocr_after_restore(&database, true);
+        let queued = database.get_ocr_result("restored-image").unwrap().unwrap();
+        assert_eq!(queued.status, crate::domain::OcrStatus::Pending);
+        std::fs::remove_file(path).unwrap();
     }
 }

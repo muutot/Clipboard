@@ -613,6 +613,32 @@ impl ClipboardRepository for Database {
         })
     }
 
+    fn list_active_tag_colors(&self) -> Result<Vec<(String, String)>, StorageError> {
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT tags.name, tags.color
+                 FROM tags
+                 WHERE tags.color != ''
+                   AND EXISTS (
+                       SELECT 1
+                       FROM item_tags
+                       JOIN clipboard_items ON clipboard_items.id = item_tags.item_id
+                       WHERE item_tags.tag = tags.name
+                         AND clipboard_items.deleted = 0
+                   )
+                 ORDER BY tags.name",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut colors = Vec::new();
+            for row in rows {
+                colors.push(row?);
+            }
+            Ok(colors)
+        })
+    }
+
     fn rename_tag(&self, old: &str, new: &str) -> Result<u64, StorageError> {
         let old = old.trim();
         let new = new.trim();

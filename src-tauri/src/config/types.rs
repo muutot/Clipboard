@@ -7,6 +7,8 @@ use serde_json::Value;
 
 use crate::geometry::WindowPosition;
 
+use super::saved_searches::SavedSearch;
+
 pub(crate) const CONFIG_DIRECTORY_NAME: &str = "conf";
 pub(crate) const CONFIG_FILE_NAME: &str = "conf.json";
 
@@ -187,6 +189,18 @@ impl Default for GeneralConfig {
 }
 
 impl GeneralConfig {
+    /// Normalized saved searches stored in the frontend-owned extension field.
+    pub fn saved_searches(&self) -> Vec<SavedSearch> {
+        super::normalize_saved_searches_value(self.extra.get("savedSearches"))
+    }
+
+    pub(crate) fn set_saved_searches(&mut self, searches: &[SavedSearch]) {
+        self.extra.insert(
+            "savedSearches".to_owned(),
+            serde_json::to_value(searches).unwrap_or_else(|_| Value::Array(Vec::new())),
+        );
+    }
+
     /// Native backdrop for the actual system appearance or an explicit palette.
     ///
     /// `themeColors` lives in the flattened extra map because the frontend owns
