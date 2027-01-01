@@ -5,6 +5,7 @@
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { writeClipboardText } from "#lib/services/clipboard.ts";
   import { resolveWebSourceName } from "#lib/services/source-mapping.svelte.ts";
+  import { formatBytes } from "#lib/utils/content/format.ts";
   import {
     extractEmails,
     extractUrls,
@@ -153,8 +154,19 @@
     </div>
     <div class="detail-row">
       <dt><AppIcon name="ruler" size={14} /> {_t("detail.size")}</dt>
-      <dd>{item.sizeLabel}</dd>
+      <dd>
+        {item.sizeLabel}
+        {#if item.truncated}
+          <span class="truncated-badge">{_t("card.truncated")}</span>
+        {/if}
+      </dd>
     </div>
+    {#if item.truncated && item.originalSizeBytes !== undefined}
+      <div class="detail-row">
+        <dt><AppIcon name="ruler" size={14} /> {_t("detail.originalSize")}</dt>
+        <dd>{formatBytes(item.originalSizeBytes)}</dd>
+      </div>
+    {/if}
     {#if item.mimeType}
       <div class="detail-row">
         <dt><AppIcon name="mime" size={14} /> {_t("detail.mimeInfo")}</dt>
@@ -481,6 +493,17 @@
   .ocr-badge {
     padding: 2px 8px;
     border-radius: 999px;
+    font-size: var(--font-size-tiny);
+  }
+
+  .truncated-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border: 1px solid color-mix(in srgb, var(--warning-color) 35%, transparent);
+    border-radius: 999px;
+    color: var(--warning-text);
+    background: color-mix(in srgb, var(--warning-color) 12%, transparent);
     font-size: var(--font-size-tiny);
   }
 

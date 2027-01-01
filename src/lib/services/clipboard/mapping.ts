@@ -75,6 +75,8 @@ export function toClipboardItem(record: PersistedClipboardItem): ClipboardItem {
     rtfContent: record.rtfContent,
     iconPath: record.iconPath,
     metadataJson: record.metadataJson,
+    truncated: metadata.truncated === true,
+    originalSizeBytes: optionalNumber(metadata.originalSizeBytes),
     tags: parseTags(metadata),
     webSource: parseWebSource(metadata),
   };

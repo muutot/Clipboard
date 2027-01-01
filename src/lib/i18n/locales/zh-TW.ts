@@ -172,6 +172,8 @@ const zhTW: LocaleDefinition = {
     addTag: "新增標籤",
     addTagPlaceholder: "標籤…",
     removeTag: "移除標籤",
+    truncated: "已截斷",
+    truncatedHint: "內容超過擷取上限，僅儲存了前一部分",
   },
   time: {
     justNow: "剛剛",
@@ -900,6 +902,8 @@ const zhTW: LocaleDefinition = {
     noTags: "尚無標籤",
     copyTime: "時間",
     size: "大小",
+    originalSize: "原始大小",
+    truncatedNotice: "內容超過單筆擷取上限，已截斷儲存，僅顯示已儲存部分。",
     dimensions: "尺寸",
     mimeInfo: "MIME 資訊",
     extension: "副檔案名稱",
@@ -1068,7 +1072,8 @@ const zhTW: LocaleDefinition = {
     replayOnboardingDescription: "重新顯示新手引導，快速了解核心功能與快速鍵",
     replayOnboardingAction: "重新觀看",
     maxTextCaptureSize: "文字擷取大小上限",
-    maxTextCaptureSizeDescription: "純文字、HTML 和 RTF 內容超過此大小時不會擷取儲存",
+    maxTextCaptureSizeDescription:
+      "純文字超過此大小時會截斷儲存並標記「已截斷」；HTML 和 RTF 超過此大小時不會儲存",
     toastNotifications: "操作通知",
     toastNotificationsDescription: "複製、收藏、刪除等操作完成後顯示 Toast 通知",
     useSystemTitleBar: "使用系統標題列",

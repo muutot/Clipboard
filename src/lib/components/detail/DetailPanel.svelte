@@ -694,6 +694,12 @@
               onclose={closeFind}
             />
           {/if}
+          {#if item.truncated && !editing}
+            <p class="truncated-notice" role="status">
+              <AppIcon name="info" size={14} />
+              <span>{_t("detail.truncatedNotice")}</span>
+            </p>
+          {/if}
           {#if item.kind === "image"}
             <DetailImagePreview {item} {onimagefullscreen} query={searchQuery} />
           {:else if item.kind === "file"}
@@ -970,6 +976,19 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .truncated-notice {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 8px 10px;
+    border: 1px solid color-mix(in srgb, var(--warning-color) 35%, transparent);
+    border-radius: 6px;
+    color: var(--warning-text);
+    background: color-mix(in srgb, var(--warning-color) 12%, transparent);
+    font-size: var(--font-size-secondary, 11px);
   }
 
   /* While editing, the editor fills the whole body edge-to-edge: negative

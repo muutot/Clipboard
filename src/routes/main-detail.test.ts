@@ -403,4 +403,41 @@ describe("main window detail requests", () => {
     expect(target.querySelector(".detail-panel")?.textContent).toContain(item.title);
     expect(target.querySelector('[data-id="float-only-record"]')).toBeNull();
   });
+
+  it("marks truncated text records on the card", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const target = document.createElement("div");
+    document.body.append(target);
+    const app = mount(MainPage, { target });
+    cleanups.push(async () => {
+      await unmount(app);
+      target.remove();
+    });
+    flushSync();
+    const record = {
+      id: "truncated-card",
+      kind: "text",
+      title: "Truncated body",
+      textContent: "Truncated body",
+      sourceApp: "test",
+      sizeBytes: 14,
+      contentHash: "truncated-hash",
+      createdAtMs: 1,
+      lastUsedAtMs: 1,
+      isFavorite: false,
+      metadataJson: JSON.stringify({ truncated: true, originalSizeBytes: 900_000 }),
+    } as PersistedClipboardItem;
+    bridge.listeners.get("clipboard-item-added")?.({ payload: record });
+    flushSync();
+
+    const card = target.querySelector(`[data-id="${record.id}"]`);
+    expect(card?.querySelector(".truncated-badge")?.textContent?.trim()).toBe(t("card.truncated"));
+  });
 });

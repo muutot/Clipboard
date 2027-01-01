@@ -805,6 +805,11 @@
           {/if}
         </span>
         <span class="source-name" title={item.sourceApp}>{sourceDisplayName}</span>
+        {#if item.truncated}
+          <span class="truncated-badge" title={_t("card.truncatedHint")}>
+            {_t("card.truncated")}
+          </span>
+        {/if}
         <span>{item.sizeLabel}</span>
         <span>{formatRelativeTime(item.createdAt, now)}</span>
         {#if item.kind === "file"}<span class="file-count">{item.preview}</span>{/if}
@@ -1209,6 +1214,18 @@
   }
   .source-name {
     color: var(--text-muted);
+  }
+  .meta-row .truncated-badge {
+    flex: 0 0 auto;
+    overflow: visible;
+    padding: 0 5px;
+    border: 1px solid color-mix(in srgb, var(--warning-color) 35%, transparent);
+    border-radius: 3px;
+    color: var(--warning-text);
+    background: color-mix(in srgb, var(--warning-color) 12%, transparent);
+    font-size: var(--font-size-tiny);
+    line-height: 1.5;
+    text-overflow: clip;
   }
   .file-count {
     overflow: hidden;

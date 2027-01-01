@@ -5,6 +5,9 @@ use super::{ClipboardImageData, PlatformClipboard};
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClipboardSnapshot {
     pub text: Option<String>,
+    /// Original UTF-8 byte length when `text` was cut to the read limit.
+    /// `None` when the plain text is complete (or absent).
+    pub text_truncated_bytes: Option<usize>,
     pub html: Option<String>,
     pub rtf: Option<String>,
     pub image: Option<(ClipboardImageData, u32, u32)>,
@@ -16,16 +19,12 @@ pub struct ClipboardSnapshot {
 
 impl ClipboardSnapshot {
     fn read(platform: &dyn PlatformClipboard, limit: usize) -> Self {
+        let (text, text_truncated_bytes) = bounded_text(platform.read_clipboard_text(), limit);
         Self {
-            text: platform
-                .read_clipboard_text()
-                .filter(|s| !s.trim().is_empty() && s.len() <= limit),
-            html: platform
-                .read_clipboard_html()
-                .filter(|s| !s.trim().is_empty() && s.len() <= limit),
-            rtf: platform
-                .read_clipboard_rtf()
-                .filter(|s| !s.trim().is_empty() && s.len() <= limit),
+            text,
+            text_truncated_bytes,
+            html: bounded_rich_format(platform.read_clipboard_html(), limit),
+            rtf: bounded_rich_format(platform.read_clipboard_rtf(), limit),
             image: platform.read_clipboard_image(),
             files: platform.read_clipboard_file_paths(),
             source_url: platform
@@ -33,6 +32,35 @@ impl ClipboardSnapshot {
                 .filter(|s| !s.trim().is_empty() && s.len() <= limit),
         }
     }
+}
+
+/// Plain text above the configured capture limit is truncated on a UTF-8
+/// character boundary (and flagged with its original byte length) so a huge
+/// copy is still retained instead of silently dropped.
+fn bounded_text(value: Option<String>, limit: usize) -> (Option<String>, Option<usize>) {
+    let Some(value) = value.filter(|text| !text.trim().is_empty()) else {
+        return (None, None);
+    };
+    if value.len() <= limit {
+        return (Some(value), None);
+    }
+    let original_len = value.len();
+    let mut end = limit.min(original_len);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = value[..end].to_owned();
+    if truncated.trim().is_empty() {
+        return (None, None);
+    }
+    (Some(truncated), Some(original_len))
+}
+
+/// Rich HTML/RTF fragments are never truncated: a partial CP_HTML header or
+/// RTF group would be invalid payload for paste, so over-limit rich formats
+/// are still dropped (plain text still captures when present).
+fn bounded_rich_format(value: Option<String>, limit: usize) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty() && text.len() <= limit)
 }
 
 /// Retry immediately: a polling monitor may already have consumed the change
@@ -168,9 +196,25 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_drops_string_formats_above_the_length_limit() {
+    fn snapshot_truncates_plain_text_and_drops_oversized_rich_formats() {
         let snapshot = read_consistent_snapshot(&Oversized, 100).unwrap();
-        assert_eq!(snapshot.text, None);
+        assert_eq!(snapshot.text, Some("x".repeat(100)));
+        assert_eq!(snapshot.text_truncated_bytes, Some(200));
         assert_eq!(snapshot.html, None);
+    }
+
+    #[test]
+    fn bounded_text_respects_utf8_boundaries_and_exact_limit() {
+        let (text, truncated) = bounded_text(Some("你好世界".to_owned()), 4);
+        assert_eq!(text.as_deref(), Some("你"));
+        assert_eq!(truncated, Some(12));
+
+        let (text, truncated) = bounded_text(Some("abcd".to_owned()), 4);
+        assert_eq!(text.as_deref(), Some("abcd"));
+        assert_eq!(truncated, None);
+
+        let (text, truncated) = bounded_text(Some("   ".to_owned()), 100);
+        assert_eq!(text, None);
+        assert_eq!(truncated, None);
     }
 }

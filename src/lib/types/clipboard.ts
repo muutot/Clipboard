@@ -111,6 +111,10 @@ export interface ClipboardItem {
   rtfContent?: string | null;
   iconPath?: string | null;
   metadataJson?: string | null;
+  /** True when capture cut an oversized text record at the configured limit. */
+  truncated?: boolean;
+  /** Original UTF-8 byte length before capture truncation, when reported. */
+  originalSizeBytes?: number;
   tags?: string[];
   /** Web-page attribution written by the capture worker for browser copies. */
   webSource?: WebSourceMetadata;

@@ -162,6 +162,8 @@ export interface LocaleDefinition {
     addTag: string;
     addTagPlaceholder: string;
     removeTag: string;
+    truncated: string;
+    truncatedHint: string;
   };
   time: {
     justNow: string;
@@ -854,6 +856,8 @@ export interface LocaleDefinition {
     noTags: string;
     copyTime: string;
     size: string;
+    originalSize: string;
+    truncatedNotice: string;
     dimensions: string;
     mimeInfo: string;
     extension: string;

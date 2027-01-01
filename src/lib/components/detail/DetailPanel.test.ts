@@ -560,3 +560,35 @@ describe("DetailPanel editor trailing break", () => {
     expect(onsaveedit).toHaveBeenCalledWith("record", "const a = 1;");
   });
 });
+
+describe("DetailPanel truncated captures", () => {
+  it("shows the truncation notice and the original size", async () => {
+    const target = mountPanel(
+      item({
+        textContent: "prefix body",
+        truncated: true,
+        originalSizeBytes: 1_572_864,
+        sizeLabel: "11 chars",
+      }),
+    );
+    await settle();
+    expect(target.querySelector(".truncated-notice")?.textContent?.trim()).toBe(
+      t("detail.truncatedNotice"),
+    );
+
+    [...target.querySelectorAll<HTMLButtonElement>(".detail-tabs button")]
+      .find((button) => button.textContent?.trim() === t("detail.details"))!
+      .click();
+    flushSync();
+
+    expect(target.querySelector(".truncated-badge")?.textContent?.trim()).toBe(t("card.truncated"));
+    expect(target.textContent).toContain(t("detail.originalSize"));
+    expect(target.textContent).toContain("1.5 MB");
+  });
+
+  it("omits the truncation notice for complete records", async () => {
+    const target = mountPanel(item({ textContent: "complete body" }));
+    await settle();
+    expect(target.querySelector(".truncated-notice")).toBeNull();
+  });
+});

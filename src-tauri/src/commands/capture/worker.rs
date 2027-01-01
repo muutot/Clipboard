@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::commands::signal::{stop_signal_requested, wait_for_stop};
 
+use super::capture_text::{prepare_capture_text, text_capture_metadata};
 use super::files::{captured_file_metadata, store_captured_file_references};
 use super::helpers::{
     apply_capture_auto_tags, foreground_app_name, normalize_platform_image_to_png,
@@ -181,6 +182,7 @@ pub(crate) fn run_capture_loop(
                 };
                 let platform::clipboard_snapshot::ClipboardSnapshot {
                     text,
+                    text_truncated_bytes,
                     html,
                     rtf,
                     image: image_data,
@@ -188,7 +190,14 @@ pub(crate) fn run_capture_loop(
                     source_url,
                 } = snapshot;
 
-                if capture_state.should_skip(source_app.as_deref(), text.as_deref()) {
+                // Prepare text before the privacy checks so a rich-only
+                // capture's derived plain fallback is also scanned for
+                // sensitive content. Image/file branches keep using their
+                // payload and never require this preparation to succeed.
+                let prepared = prepare_capture_text(text, text_truncated_bytes, html, rtf);
+                let privacy_text = prepared.as_ref().map(|item| item.text.as_str());
+
+                if capture_state.should_skip(source_app.as_deref(), privacy_text) {
                     continue;
                 }
 
@@ -207,7 +216,7 @@ pub(crate) fn run_capture_loop(
                     continue;
                 }
                 if source_app_after != source_app
-                    && capture_state.should_skip(source_app_after.as_deref(), text.as_deref())
+                    && capture_state.should_skip(source_app_after.as_deref(), privacy_text)
                 {
                     continue;
                 }
@@ -491,14 +500,13 @@ pub(crate) fn run_capture_loop(
                     continue;
                 }
 
-                let text = match text {
-                    Some(t) => t,
-                    None => continue,
-                };
-
-                if text.is_empty() || text.len() > max_text_capture_bytes {
+                let Some(prepared) = prepared else {
                     continue;
-                }
+                };
+                let text = prepared.text;
+                let html = prepared.html;
+                let rtf = prepared.rtf;
+                let truncated_original_bytes = prepared.truncated_original_bytes;
 
                 // Only the is_link flag is consumed on the capture path. The
                 // full marker scan would run every regex over the entire text
@@ -555,10 +563,13 @@ pub(crate) fn run_capture_loop(
                     created_at_ms: now_ms,
                     last_used_at_ms: Some(now_ms),
                     is_favorite: false,
-                    metadata_json: web_source::web_source_metadata(
-                        &app_info.exe_path,
-                        &app_info.window_title,
-                        source_url.as_deref(),
+                    metadata_json: text_capture_metadata(
+                        web_source::web_source_metadata(
+                            &app_info.exe_path,
+                            &app_info.window_title,
+                            source_url.as_deref(),
+                        ),
+                        truncated_original_bytes,
                     ),
                 };
 

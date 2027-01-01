@@ -176,6 +176,8 @@ const en: LocaleDefinition = {
     addTag: "Add tag",
     addTagPlaceholder: "Tag…",
     removeTag: "Remove tag",
+    truncated: "Truncated",
+    truncatedHint: "Content exceeded the capture limit; only the first part was saved",
   },
   time: {
     justNow: "just now",
@@ -940,6 +942,9 @@ const en: LocaleDefinition = {
     noTags: "No tags yet",
     copyTime: "Copy Time",
     size: "Size",
+    originalSize: "Original Size",
+    truncatedNotice:
+      "Content exceeded the capture limit, so it was truncated. Only the saved part is shown.",
     dimensions: "Dimensions",
     mimeInfo: "MIME Info",
     extension: "Extension",
@@ -1115,7 +1120,7 @@ const en: LocaleDefinition = {
     replayOnboardingAction: "Replay",
     maxTextCaptureSize: "Text Capture Size Limit",
     maxTextCaptureSizeDescription:
-      "Plain text, HTML, and RTF content larger than this size is not captured",
+      "Plain text larger than this size is truncated and marked as truncated; HTML and RTF larger than this size are not saved",
     toastNotifications: "Action Notifications",
     toastNotificationsDescription:
       "Show Toast feedback after copy, favorite, delete, and other actions",
