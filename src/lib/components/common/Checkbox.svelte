@@ -3,6 +3,7 @@
 
   interface Props {
     checked: boolean;
+    indeterminate?: boolean;
     onchange?: (checked: boolean) => void;
     disabled?: boolean;
     size?: number;
@@ -10,10 +11,25 @@
     onclick?: (event: MouseEvent) => void;
   }
 
-  let { checked, onchange, disabled = false, size = 15, ariaLabel = "", onclick }: Props = $props();
+  let {
+    checked,
+    indeterminate = false,
+    onchange,
+    disabled = false,
+    size = 15,
+    ariaLabel = "",
+    onclick,
+  }: Props = $props();
+
+  let inputEl: HTMLInputElement | undefined = $state();
+
+  $effect(() => {
+    if (inputEl) inputEl.indeterminate = indeterminate;
+  });
 </script>
 
 <input
+  bind:this={inputEl}
   type="checkbox"
   {checked}
   {disabled}
@@ -35,6 +51,7 @@
   }
 
   .check-mark {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -51,10 +68,24 @@
       color 100ms ease;
   }
 
-  input:checked + .check-mark {
+  input:checked + .check-mark,
+  input:indeterminate + .check-mark {
     border-color: var(--selection-solid);
     background: var(--selection-solid);
     color: #fff;
+  }
+
+  input:indeterminate + .check-mark :global(svg) {
+    opacity: 0;
+  }
+
+  input:indeterminate + .check-mark::after {
+    position: absolute;
+    width: 55%;
+    height: 2px;
+    border-radius: 1px;
+    background: currentColor;
+    content: "";
   }
 
   input:disabled + .check-mark {

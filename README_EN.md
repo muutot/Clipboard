@@ -92,7 +92,7 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 - **Ignore apps**: automatic detection of password managers (1Password, Bitwarden, KeePass, …)
 - **Sensitive content**: configurable regex patterns
 - **Clipboard auto-clear** (Windows): clears the system clipboard 1/5/15/30 minutes after each copy, off by default; history and favorites are kept
-- **Clear history & recycle bin**: clear active history or empty the recycle bin from Storage limits; a matching system clipboard is cleared too; recycled multi-selection supports bulk restore / permanent delete
+- **Clear history & recycle bin**: clear active history or empty the recycle bin from Storage limits, or empty it from the recycle-bin header; a matching system clipboard is cleared too; the list header offers select-all and selected counts, and recycled multi-selection supports bulk restore / permanent delete
 - **End-to-end sync** (optional): S3 bucket + AES-256-GCM with password-derived keys, see `docs/SYNC_V1.md`
 
 </td>

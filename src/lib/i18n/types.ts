@@ -934,8 +934,9 @@ export interface LocaleDefinition {
     delete: string;
     restore: string;
     permanentDelete: string;
+    selectAll: string;
     deselectAll: string;
-    totalN: string;
+    selectedN: string;
     tag: string;
     tagTitle: string;
     tagDescription: string;

@@ -1,10 +1,15 @@
 <script lang="ts">
   import AppIcon from "#lib/components/card/AppIcon.svelte";
   import ClipboardCard from "#lib/components/card/ClipboardCard.svelte";
+  import Checkbox from "#lib/components/common/Checkbox.svelte";
+  import { messages, resolvePath } from "#lib/i18n/index.ts";
   import type { ClipboardItem } from "#lib/types/clipboard.ts";
   import type { TextTransformOperation } from "#lib/services/clipboard.ts";
   import type { VirtualListResult } from "#lib/utils/layout/virtual-scroll.ts";
   import { selectionOrder } from "#lib/utils/store/selection-order.ts";
+
+  const _t = (path: string, params?: Record<string, string | number>) =>
+    resolvePath($messages, path, params);
 
   interface Props {
     items: ClipboardItem[];
@@ -20,6 +25,12 @@
     indexById: Map<string, number>;
     currentTime: number;
     selectedIds: Set<string>;
+    allSelected: boolean;
+    someSelected: boolean;
+    onselectall: (checked: boolean) => void;
+    recycleBinMode?: boolean;
+    emptyRecycleBinBusy?: boolean;
+    onemptyrecycle?: () => void;
     selectedId: string;
     splitDetail: boolean;
     cardPaddingTop: number;
@@ -78,6 +89,12 @@
     indexById,
     currentTime,
     selectedIds,
+    allSelected,
+    someSelected,
+    onselectall,
+    recycleBinMode = false,
+    emptyRecycleBinBusy = false,
+    onemptyrecycle,
     selectedId,
     splitDetail,
     cardPaddingTop,
@@ -133,7 +150,39 @@
 </script>
 
 <section class="history-panel" aria-label={panelLabel}>
-  <div class="section-heading"></div>
+  {#if hasItems}
+    <div class="section-heading">
+      <div class="selection-controls">
+        <label class="select-all-label">
+          <Checkbox
+            checked={allSelected}
+            indeterminate={someSelected && !allSelected}
+            onchange={(checked) => onselectall(checked)}
+            size={14}
+          />
+          <span>{_t("bulk.selectAll")}</span>
+        </label>
+        <span class="selected-count" aria-live="polite">
+          {_t("bulk.selectedN", { count: selectedIds.size })}
+        </span>
+      </div>
+      {#if recycleBinMode && onemptyrecycle}
+        <button
+          type="button"
+          class="empty-recycle-btn"
+          disabled={emptyRecycleBinBusy}
+          onclick={onemptyrecycle}
+        >
+          <AppIcon name="trash" size={13} />
+          <span>
+            {emptyRecycleBinBusy
+              ? _t("storage.emptyRecycleBinEmptying")
+              : _t("storage.emptyRecycleBinAction")}
+          </span>
+        </button>
+      {/if}
+    </div>
+  {/if}
   {#snippet historyCard(item: ClipboardItem)}
     <ClipboardCard
       {item}
@@ -142,7 +191,7 @@
       selected={selectedIds.has(item.id) || item.id === selectedId}
       checked={selectedIds.has(item.id)}
       selectIndex={selectOrder.get(item.id)}
-      showCheckbox={false}
+      showCheckbox={selectedIds.size > 0}
       hideActions={selectedIds.size > 0 || splitDetail}
       hideMetaRow={splitDetail}
       {cardPaddingTop}
@@ -232,9 +281,68 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px;
+    min-height: 26px;
+    padding: 2px 6px 4px;
     color: var(--text-muted);
     font-size: var(--font-size-small);
+  }
+
+  .selection-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .select-all-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .selected-count {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-muted);
+    font-size: var(--font-size-small);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .empty-recycle-btn {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid color-mix(in srgb, var(--danger-color) 30%, transparent);
+    border-radius: 6px;
+    color: var(--danger-text);
+    background: transparent;
+    cursor: pointer;
+    font-size: var(--font-size-small);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    transition:
+      background 100ms ease,
+      border-color 100ms ease;
+  }
+
+  .empty-recycle-btn:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--danger-color) 50%, transparent);
+    background: color-mix(in srgb, var(--danger-color) 10%, transparent);
+  }
+
+  .empty-recycle-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 
   .history-list {

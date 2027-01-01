@@ -36,6 +36,7 @@ afterEach(async () => {
 
 it("keeps the active-selection actions unchanged", () => {
   render({});
+  expect(target.querySelector(".bulk-count")?.textContent).toBe(t("bulk.selectedN", { count: 2 }));
   expect(labels()).toEqual([
     t("bulk.copy"),
     t("bulk.pasteAll"),

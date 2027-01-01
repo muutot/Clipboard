@@ -1019,6 +1019,12 @@
     pointer-events: none;
   }
 
+  /* Selection mode renders the checkbox on every card; keep it visible so
+     individual rows can be toggled without hunting for a hover target. */
+  .clip-card:has(.card-checkbox) .card-checkbox {
+    opacity: 1;
+  }
+
   .clip-card:hover .card-checkbox,
   .clip-card.selected .card-checkbox,
   .clip-card.checked .card-checkbox {
@@ -1049,8 +1055,13 @@
     pointer-events: none;
   }
 
+  .clip-card:has(.card-checkbox) .card-order {
+    left: 32px;
+    top: 15px;
+  }
+
   .clip-card:has(.card-checkbox) .content {
-    padding-left: 28px;
+    padding-left: 54px;
   }
 
   .clip-card.no-meta .content {

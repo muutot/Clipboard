@@ -410,6 +410,7 @@
   let savedSearchDialog = $state(false);
   let bulkTagDialogOpen = $state(false);
   let bulkTagCount = $state(0);
+  let emptyRecycleBinBusy = $state(false);
   let onboardingOpen = $state(false);
 
   function completeOnboarding() {
@@ -759,6 +760,17 @@
       selectedLoadedItems.length === bulk.selectedIds.size &&
       selectedLoadedItems.every((item) => !item.deleted),
   );
+  const selectedFilteredCount = $derived(
+    filteredItems.reduce((count, item) => count + (bulk.selectedIds.has(item.id) ? 1 : 0), 0),
+  );
+  const allFilteredSelected = $derived(
+    filteredItems.length > 0 && selectedFilteredCount === filteredItems.length,
+  );
+  const someFilteredSelected = $derived(selectedFilteredCount > 0);
+
+  function setAllFilteredSelected(checked: boolean) {
+    bulk.selectedIds = checked ? new Set(filteredItems.map((item) => item.id)) : new Set();
+  }
   function openBulkTagDialog() {
     if (!canBulkTag) return;
     bulkTagCount = bulk.selectedIds.size;
@@ -1512,6 +1524,54 @@
       }
     } else {
       void invalidateActiveHistoryPagination();
+    }
+  }
+
+  function requestEmptyRecycleBin() {
+    if (emptyRecycleBinBusy || activeFilter !== "deleted") return;
+    void confirmDialog({
+      title: _t("confirm.title"),
+      message: _t("storage.emptyRecycleBinConfirm"),
+      confirmLabel: _t("confirm.permanentDelete"),
+      cancelLabel: _t("confirm.cancel"),
+      danger: true,
+    }).then((confirmed) => {
+      if (confirmed) void performEmptyRecycleBin();
+    });
+  }
+
+  async function performEmptyRecycleBin() {
+    if (emptyRecycleBinBusy) return;
+    if (!isTauriRuntime()) {
+      showToast(_t("storage.emptyRecycleBinNothing"), "info");
+      return;
+    }
+    emptyRecycleBinBusy = true;
+    try {
+      const count = await invoke<number>("empty_recycle_bin");
+      // Reconcile every loaded deleted row even when the backend reports an
+      // empty bin: a stale page must not keep showing rows that no longer exist.
+      const removed = new Set(
+        [...itemStore.current.byId.values()].filter((item) => item.deleted).map((item) => item.id),
+      );
+      if (removed.size > 0) {
+        for (const id of removed) addSuppressedId(id);
+        itemStore.current = removeItems(itemStore.current, removed);
+        bulk.selectedIds = new Set([...bulk.selectedIds].filter((id) => !removed.has(id)));
+        if (removed.has(selectedId)) selectedId = items[0]?.id ?? "";
+      }
+      invalidateActiveHistoryPagination();
+      invalidateDeletedHistoryPagination();
+      if (count <= 0) {
+        showToast(_t("storage.emptyRecycleBinNothing"), "info");
+        return;
+      }
+      showToast(_t("storage.emptyRecycleBinSuccess", { count }), "success");
+    } catch (error) {
+      console.error("Unable to empty recycle bin", error);
+      showToast(_t("app.deleteFailed"), "error");
+    } finally {
+      emptyRecycleBinBusy = false;
     }
   }
 
@@ -2308,7 +2368,7 @@
         if (bulk.selectedIds.size > 0) bulk.selectedIds = new Set();
         break;
       case "select-all":
-        bulk.selectedIds = new Set(filteredItems.map((i) => i.id));
+        setAllFilteredSelected(true);
         break;
       case "escape-hide-window":
         void hideMainWindow().catch(() => {});
@@ -2665,6 +2725,12 @@
       indexById={filteredItemIndexById}
       {currentTime}
       selectedIds={bulk.selectedIds}
+      allSelected={allFilteredSelected}
+      someSelected={someFilteredSelected}
+      onselectall={setAllFilteredSelected}
+      recycleBinMode={activeFilter === "deleted"}
+      {emptyRecycleBinBusy}
+      onemptyrecycle={requestEmptyRecycleBin}
       {selectedId}
       splitDetail={detailDisplayMode === "split" && detailItem != null}
       {cardPaddingTop}

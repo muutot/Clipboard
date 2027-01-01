@@ -39,7 +39,7 @@
 
 {#if selectedCount > 0}
   <div class="bulk-bar">
-    <span class="bulk-count">{_t("bulk.totalN", { count: selectedCount })}</span>
+    <span class="bulk-count">{_t("bulk.selectedN", { count: selectedCount })}</span>
     <div class="bulk-actions">
       <button type="button" onclick={oncopy}>
         <AppIcon name="copy" size={14} />
