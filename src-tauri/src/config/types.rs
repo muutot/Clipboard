@@ -568,10 +568,154 @@ impl Default for WindowConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// Offered intervals for scheduled local encrypted backups, in hours.
+pub const AUTO_BACKUP_INTERVAL_HOURS: [u32; 6] = [1, 6, 12, 24, 72, 168];
+pub const AUTO_BACKUP_DEFAULT_INTERVAL_HOURS: u32 = 24;
+pub const AUTO_BACKUP_MIN_KEEP_COUNT: u32 = 1;
+pub const AUTO_BACKUP_MAX_KEEP_COUNT: u32 = 20;
+pub const AUTO_BACKUP_DEFAULT_KEEP_COUNT: u32 = 3;
+/// Mirrors `export::backup::codec::MAX_PASSWORD_BYTES`; the codec remains the
+/// final authority when the backup is written.
+pub const AUTO_BACKUP_MAX_PASSWORD_BYTES: usize = 1024;
+
+/// Normalizes a stored or submitted interval to one of the offered presets.
+/// Hand-edited configs fall back to the daily default instead of a tiny
+/// interval that would rotate backups continuously.
+pub fn normalize_auto_backup_interval_hours(value: u32) -> u32 {
+    if AUTO_BACKUP_INTERVAL_HOURS.contains(&value) {
+        value
+    } else {
+        AUTO_BACKUP_DEFAULT_INTERVAL_HOURS
+    }
+}
+
+/// Scheduled local encrypted backup settings. Disabled by default; nothing
+/// runs until the user sets a folder, a password and enables the schedule.
+/// `password` is stored through the platform secret-store envelope (or
+/// plaintext with a logged warning when no backend is available), while
+/// `ConfigStore::auto_backup_config` decrypts it for in-memory use.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutoBackupConfig {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub directory: Option<String>,
+    pub keep_count: u32,
+    pub password: Option<String>,
+    /// Anchor set when the schedule is enabled; the first backup is due one
+    /// interval later (or immediately when an old config has no anchor).
+    pub enabled_at_ms: Option<i64>,
+    pub last_run_ms: Option<i64>,
+    /// `success` or `failed`; unknown values normalize to `None`.
+    pub last_status: Option<String>,
+    pub last_path: Option<String>,
+    pub last_error: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl Default for AutoBackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: AUTO_BACKUP_DEFAULT_INTERVAL_HOURS,
+            directory: None,
+            keep_count: AUTO_BACKUP_DEFAULT_KEEP_COUNT,
+            password: None,
+            enabled_at_ms: None,
+            last_run_ms: None,
+            last_status: None,
+            last_path: None,
+            last_error: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl AutoBackupConfig {
+    pub fn normalized(&self) -> Self {
+        let mut normalized = self.clone();
+        normalized.interval_hours = normalize_auto_backup_interval_hours(self.interval_hours);
+        normalized.keep_count = self
+            .keep_count
+            .clamp(AUTO_BACKUP_MIN_KEEP_COUNT, AUTO_BACKUP_MAX_KEEP_COUNT);
+        normalized.directory = self
+            .directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        normalized.password = self.password.clone().filter(|value| !value.is_empty());
+        normalized.last_status = self.last_status.as_deref().and_then(|status| match status {
+            "success" | "failed" => Some(status.to_owned()),
+            _ => None,
+        });
+        normalized.last_path = self
+            .last_path
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        normalized.last_error = self
+            .last_error
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        normalized
+    }
+
+    pub fn interval_ms(&self) -> i64 {
+        i64::from(normalize_auto_backup_interval_hours(self.interval_hours)) * 3_600_000
+    }
+
+    /// Next scheduled attempt, or `None` while disabled. An enabled schedule
+    /// without an anchor (hand-edited config) is due immediately so the first
+    /// worker tick establishes one.
+    pub fn next_run_ms(&self, now_ms: i64) -> Option<i64> {
+        if !self.enabled {
+            return None;
+        }
+        Some(match self.last_run_ms.or(self.enabled_at_ms) {
+            Some(anchor) => anchor.saturating_add(self.interval_ms()),
+            None => now_ms,
+        })
+    }
+
+    pub fn is_due(&self, now_ms: i64) -> bool {
+        self.next_run_ms(now_ms).is_some_and(|next| now_ms >= next)
+    }
+
+    /// Validates values a hand-edited config or a settings update could get
+    /// wrong. Used both when saving settings and right before a run.
+    pub fn validate(&self) -> Result<(), String> {
+        let normalized = self.normalized();
+        if let Some(directory) = normalized.directory.as_deref() {
+            let path = std::path::Path::new(directory);
+            if !path.is_absolute() {
+                return Err("scheduled backup folder must be an absolute path".into());
+            }
+            if path.exists() && !path.is_dir() {
+                return Err("scheduled backup folder is not a directory".into());
+            }
+        }
+        if let Some(password) = normalized.password.as_deref()
+            && password.len() > AUTO_BACKUP_MAX_PASSWORD_BYTES
+        {
+            return Err("backup password is too long".into());
+        }
+        if normalized.enabled {
+            if normalized.directory.is_none() {
+                return Err("scheduled backup folder is required".into());
+            }
+            if normalized.password.is_none() {
+                return Err("scheduled backup password is required".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ExportConfig {
-    pub schedule_auto_export: Option<String>,
+    pub auto_backup: AutoBackupConfig,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }

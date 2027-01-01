@@ -34,6 +34,12 @@ pub fn stop_runtime_services(app: &tauri::AppHandle) {
     if let Some(worker) = app.try_state::<Mutex<crate::commands::sync::AutoSyncWorker>>() {
         lock_or_recover(&worker, "auto-sync worker").stop();
     }
+    if let Some(worker) =
+        app.try_state::<Mutex<Option<crate::commands::export::AutoBackupWorker>>>()
+        && let Some(worker) = lock_or_recover(&worker, "auto-backup worker").as_mut()
+    {
+        worker.stop();
+    }
 
     if let Some(cleanup) = app.try_state::<Mutex<crate::CleanupWorker>>() {
         lock_or_recover(&cleanup, "history cleanup").stop();

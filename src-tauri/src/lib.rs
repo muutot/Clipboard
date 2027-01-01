@@ -961,6 +961,21 @@ pub fn run() {
             };
             app.manage(Mutex::new(auto_sync_worker));
 
+            // Scheduled local encrypted backups. Disabled by default; the
+            // worker re-reads the managed config on every tick, so changing
+            // the schedule in settings applies without a restart.
+            let auto_backup_worker =
+                match commands::export::AutoBackupWorker::start(app.handle().clone()) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        crate::log_error!(
+                            "[auto-backup] failed to start scheduled backup worker: {error}"
+                        );
+                        None
+                    }
+                };
+            app.manage(Mutex::new(auto_backup_worker));
+
             if let Err(error) = sync_autostart(app.handle(), launch_at_startup) {
                 crate::log_error!("[autostart] failed to synchronize startup registration: {error}");
             }
@@ -1162,6 +1177,7 @@ pub fn run() {
             preview_resource_backup,
             inspect_resource_backup,
             restore_resource_backup,
+            run_auto_backup_now,
             import_clipboard_items,
             import_from_file,
             get_export_formats,

@@ -21,6 +21,8 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod codec;
 mod encrypted;
 mod metadata;
+mod schedule;
+pub(crate) use schedule::{auto_backup_file_name, prune_auto_backups};
 
 type Progress<'a> = &'a mut dyn FnMut(OperationPhase, u64, Option<u64>) -> Result<(), String>;
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
+  import AutoBackupPanel from "#lib/components/settings/AutoBackupPanel.svelte";
   import BackupPanel from "#lib/components/settings/BackupPanel.svelte";
   import Checkbox from "#lib/components/common/Checkbox.svelte";
   import CustomSelect from "#lib/components/common/CustomSelect.svelte";
@@ -206,6 +207,7 @@
 </script>
 
 <BackupPanel {onfeedback} {onadjustlimit} />
+<AutoBackupPanel {onfeedback} />
 <section class="setting-card" data-settings-search-id="storage.import-data">
   <div class="transfer-row">
     <EntryHeading

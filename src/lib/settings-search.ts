@@ -928,6 +928,23 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     ["资源备份", "校验", "恢复", "加密", "backup", "restore", "checksum", "encrypted"],
   ),
   entry(
+    "storage.auto-backup",
+    { section: "storage_tools" },
+    i18n("backup.autoTitle"),
+    i18n("backup.autoDescription"),
+    [
+      "定时备份",
+      "自动备份",
+      "轮转",
+      "scheduled",
+      "automatic",
+      "rotation",
+      "encrypted",
+      "backup now",
+      "本地备份",
+    ],
+  ),
+  entry(
     "storage.export-data",
     { section: "storage_tools" },
     i18n("storage.exportTitle"),

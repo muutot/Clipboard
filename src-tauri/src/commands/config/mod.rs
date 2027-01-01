@@ -7,9 +7,9 @@ mod privacy_auto_clear;
 pub mod settings;
 pub mod storage;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::config::GeneralConfig;
+use crate::config::{AutoBackupConfig, GeneralConfig};
 use crate::storage::KindStorageStats;
 
 pub use misc::*;
@@ -107,8 +107,68 @@ pub struct WindowConfigInfo {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AutoBackupConfigInfo {
+    enabled: bool,
+    interval_hours: u32,
+    directory: Option<String>,
+    keep_count: u32,
+    has_password: bool,
+    last_run_ms: Option<i64>,
+    last_status: Option<String>,
+    last_path: Option<String>,
+    last_error: Option<String>,
+    next_run_ms: Option<i64>,
+}
+
+impl AutoBackupConfigInfo {
+    /// Projects the decrypted in-memory configuration into the write-only
+    /// frontend view: the password itself never crosses IPC.
+    pub fn from_config(config: &AutoBackupConfig, now_ms: i64) -> Self {
+        let config = config.normalized();
+        Self {
+            enabled: config.enabled,
+            interval_hours: config.interval_hours,
+            directory: config.directory.clone(),
+            keep_count: config.keep_count,
+            has_password: config
+                .password
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()),
+            last_run_ms: config.last_run_ms,
+            last_status: config.last_status.clone(),
+            last_path: config.last_path.clone(),
+            last_error: config.last_error.clone(),
+            next_run_ms: config.next_run_ms(now_ms),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportConfigInfo {
-    schedule_auto_export: Option<String>,
+    auto_backup: AutoBackupConfigInfo,
+}
+
+impl ExportConfigInfo {
+    pub fn from_config(config: &AutoBackupConfig, now_ms: i64) -> Self {
+        Self {
+            auto_backup: AutoBackupConfigInfo::from_config(config, now_ms),
+        }
+    }
+}
+
+/// Settings-panel update for the scheduled local encrypted backup. The
+/// password is write-only: `None`/blank keeps the stored password, and any
+/// other value replaces it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportConfigUpdate {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub directory: Option<String>,
+    pub keep_count: u32,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

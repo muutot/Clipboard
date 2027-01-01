@@ -128,6 +128,12 @@ impl BackgroundOperations {
             .get(&kind)
             .map(|slot| slot.snapshot.clone())
     }
+    /// True once shutdown started cancelling active operations. Background
+    /// workers use this to avoid persisting a shutdown cancellation as a
+    /// user-visible failure.
+    pub fn is_closing(&self) -> bool {
+        lock(&self.0).closing
+    }
     /// An old window must never cancel a newer run of the same operation.
     pub fn cancel(&self, kind: OperationKind, id: &str) -> bool {
         let mut state = lock(&self.0);

@@ -25,7 +25,7 @@ Read this file and `css-theming.md` before changing settings markup or CSS.
 | Appearance       | Theme, Font (interface + card sub-tabs; interface also carries the search-box font size), Layout (card metrics + detail display mode), Icons → `ThemeSettingsPanel`, `FontSizeSettingsPanel`, `LayoutSettingsPanel`, `IconColorsSettingsPanel`                                                                                                                                                                                                  |
 | Capture          | Filter (ignored apps, max file copy / text capture size) → `IgnoredAppsSettingsPanel`; Web source (domain/title-keyword display-name mapping rules) → `SourceMappingSettingsPanel`; Sensitive content (local-only mode, sensitive patterns, recording pause/indefinite, timed 15/30/60 minutes and one-shot skip next, Windows clipboard auto-clear 1/5/15/30 minutes) → `SensitiveContentSettingsPanel`; Icon cache → `IconCacheSettingsPanel` |
 | Tags             | Manage tags → `TagManagementSettingsPanel`; Auto-tag rules → `TagRulesSettingsPanel`                                                                                                                                                                                                                                                                                                                                                            |
-| Storage          | Paths → `StoragePathsPanel`; Limits (retention, item count, recycle bin, clear active history and empty recycle bin) → `StorageLimitsPanel`; Tools (search index, database repair, import/export) → `StorageToolsPanel`                                                                                                                                                                                                                         |
+| Storage          | Paths → `StoragePathsPanel`; Limits (retention, item count, recycle bin, clear active history and empty recycle bin) → `StorageLimitsPanel`; Tools (search index, database repair, import/export, portable backup, scheduled local encrypted backup) → `StorageToolsPanel`                                                                                                                                                                      |
 | Cloud            | Secondary tabs Cloud (off/S3, endpoint/prefix/credentials, encryption, plaintext-upload confirmation, auto/manual sync with skipped-resource count), Advanced (immutable segment and resource limits), and S3 (endpoint/region/bucket/credentials, plus the destructive namespace-rotation section — `<dialog>` confirm with a new-password field, wrapped in the shared `BackgroundOperationStatus` for the Sync-kind operation) → `SyncPanel` |
 | Keyboard         | Global, Item, Quick, Switch → `KeyboardSettingsPanel` with category prop                                                                                                                                                                                                                                                                                                                                                                        |
 | OCR              | Single current section → `OcrSettingsPanel`                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -133,9 +133,9 @@ Use `generalSettings.flush()` before a close/restart boundary when the UI must g
 Every settings panel is a lazy import that `StorageSettingsDialog` destroys and recreates on each section switch, so a value fetched in a mount `$effect` is re-fetched on every visit. A control seeded with a hardcoded default (`$state(false)`, `$state(90)`, `$state("")`) and corrected after the fetch resolves will flash the wrong value on **every** visit — and an animated control (`.toggle-switch`, `.transparency-slider`) visibly animates the correction. Use one of the two approved hydration patterns instead:
 
 - **Shared store (preferred for app-global config):** load once into a module-level writable store in the owning service (`generalSettings`, `windowConfig`) and subscribe in the panel. The value is ready before first paint and cached across remounts. Keep `ensureLoaded()` idempotent and `update()` optimistic with rollback on failure.
-- **Load gate:** while the async value is pending, render the shared `.settings-state` line (e.g. `storage.readingConfig`) instead of the control, then render the control with the real value once it resolves. This is what `KeyboardSettingsPanel`, `TagManagementSettingsPanel`, `IconCacheSettingsPanel`, `IgnoredAppsSettingsPanel`, `OcrSettingsPanel`, `StorageLimitsPanel`, `SyncPanel`, `SensitiveContentSettingsPanel`, `TagRulesSettingsPanel`, and `LocalApiSettingsPanel` do for backend-loaded config.
+- **Load gate:** while the async value is pending, render the shared `.settings-state` line (e.g. `storage.readingConfig`) instead of the control, then render the control with the real value once it resolves. This is what `KeyboardSettingsPanel`, `TagManagementSettingsPanel`, `IconCacheSettingsPanel`, `IgnoredAppsSettingsPanel`, `OcrSettingsPanel`, `StorageLimitsPanel`, `SyncPanel`, `SensitiveContentSettingsPanel`, `TagRulesSettingsPanel`, `LocalApiSettingsPanel`, and `AutoBackupPanel` do for backend-loaded config.
 
-A rejected or empty configuration response must keep the load gate closed. `OcrSettingsPanel`, history limits in `StorageLimitsPanel`, the file-copy limit in `IgnoredAppsSettingsPanel`, `TagRulesSettingsPanel`, and `SourceMappingSettingsPanel` show the shared failure state with an explicit retry; readiness is set only after successful hydration. Tag-rule and source-mapping saves remain unavailable until their authoritative lists load because an empty fallback would overwrite stored rules. Late results after unmount are ignored. History retry preserves the independent per-kind deletion board and hydrates all three policy fields before edits can submit them. OCR task polling never reloads editable detection thresholds.
+A rejected or empty configuration response must keep the load gate closed. `OcrSettingsPanel`, history limits in `StorageLimitsPanel`, the file-copy limit in `IgnoredAppsSettingsPanel`, `TagRulesSettingsPanel`, `SourceMappingSettingsPanel`, and `AutoBackupPanel` show the shared failure state with an explicit retry; readiness is set only after successful hydration. Tag-rule and source-mapping saves remain unavailable until their authoritative lists load because an empty fallback would overwrite stored rules. Late results after unmount are ignored. History retry preserves the independent per-kind deletion board and hydrates all three policy fields before edits can submit them. OCR task polling never reloads editable detection thresholds.
 
 Do not fetch per mount and correct later. When only part of a panel is async, gate just the affected control (or the smallest wrapping block) so the rest stays visible.
 
@@ -246,6 +246,26 @@ backend until completion or explicit cancellation.
   restore and on unmount, and drops an encrypted preview when its restore
   password changes. Only the backup file is encrypted; local history, index,
   previews and restore staging in the managed folder stay plaintext.
+- `AutoBackupPanel` (`storage.auto-backup`, rendered by `TransferPanel` after
+  `BackupPanel`) gates all controls on `get_export_config` with the shared
+  reading/failure+retry states and keeps its `export-config-changed` listener
+  registered before the initial load; teardown releases even a late listener
+  registration and ignores late load/save/run results. Controls auto-save
+  through `set_export_config` via one FIFO queue: enable, interval and keep-count
+  changes save immediately, directory and password inputs save on blur/Enter,
+  the folder picker saves the chosen path, and blank password input keeps the
+  stored password. The password is write-only (placeholder reflects
+  `hasPassword`, cleared after a successful save unless edited again) and the
+  backend never returns it. Enabling validates a non-empty directory and a
+  stored or drafted password locally before saving; backend save failures map
+  stable messages to localized feedback and roll back only drafts still equal
+  to the submitted values while keeping the password draft. “Back up now” saves
+  pending edits first, calls `run_auto_backup_now` through the shared Backup
+  operation slot, reports `backup.autoRunSuccess` with size and path, and
+  reloads config on success or failure so last-run status is current. Worker
+  events refresh only `saved` run metadata, leaving unsaved drafts untouched;
+  the last run line shows success/failed plus mapped failure detail, and the
+  next run line shows while enabled.
 - IconCacheSettingsPanel applies the same boundary to cache listing, deletion,
   replacement and the image picker. A dialog that resolves after teardown must
   not start a replacement from the disposed panel.

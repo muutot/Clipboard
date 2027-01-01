@@ -531,13 +531,89 @@ impl ConfigStore {
         Ok(normalized)
     }
 
-    pub fn schedule_auto_export(&self) -> Option<&str> {
-        self.config.export.schedule_auto_export.as_deref()
+    /// Cheap worker-side view of the scheduled backup settings with the
+    /// password left in its at-rest form, so the poll loop never touches the
+    /// OS credential store. Use [`Self::auto_backup_config`] before a run.
+    pub fn auto_backup_settings(&self) -> AutoBackupConfig {
+        self.config.export.auto_backup.normalized()
     }
 
-    pub fn set_schedule_auto_export(&mut self, value: Option<String>) -> Result<(), StorageError> {
-        self.mutate_and_save(|config| {
-            config.export.schedule_auto_export = value;
+    /// Scheduled backup settings with the password decrypted for in-memory
+    /// use. Legacy plaintext passes through; an envelope that cannot be opened
+    /// on this machine/user is dropped with a warning.
+    pub fn auto_backup_config(&self) -> AutoBackupConfig {
+        let mut auto = self.auto_backup_settings();
+        auto.password =
+            decrypt_stored_secret(auto.password.as_deref(), "export.autoBackup.password");
+        auto
+    }
+
+    pub fn set_auto_backup_config(
+        &mut self,
+        mut next: AutoBackupConfig,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        use crate::platform::secret_store::{SecretAccount, discard_secret};
+        let previous = self.config.export.auto_backup.normalized();
+        next = next.normalized();
+        // The last-run report is owned by the worker; a settings save only
+        // changes the schedule and never erases that report.
+        next.enabled_at_ms = if next.enabled {
+            if previous.enabled {
+                previous.enabled_at_ms
+            } else {
+                Some(now_ms)
+            }
+        } else {
+            None
+        };
+        next.last_run_ms = previous.last_run_ms;
+        next.last_status = previous.last_status.clone();
+        next.last_path = previous.last_path.clone();
+        next.last_error = previous.last_error.clone();
+        let mut prepared = Vec::new();
+        next.password = protect_stored_secret(
+            previous.password.as_deref(),
+            next.password.as_deref(),
+            SecretAccount::AutoBackupPassword,
+            "export.autoBackup.password",
+            &mut prepared,
+        );
+        self.config.export.auto_backup = next;
+        if let Err(error) = self.save() {
+            for stored in &prepared {
+                discard_secret(stored);
+            }
+            self.config.export.auto_backup = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Persists the outcome of a scheduled or manually triggered auto-backup
+    /// run without touching the user's schedule or stored password.
+    pub fn record_auto_backup_result(
+        &mut self,
+        run_ms: i64,
+        status: &str,
+        path: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), StorageError> {
+        if !matches!(status, "success" | "failed") {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid scheduled backup status",
+            )));
+        }
+        let status = status.to_owned();
+        let path = path.map(str::to_owned);
+        let error = error.map(str::to_owned);
+        self.mutate_and_save(move |config| {
+            let auto = &mut config.export.auto_backup;
+            auto.last_run_ms = Some(run_ms);
+            auto.last_status = Some(status);
+            auto.last_path = path;
+            auto.last_error = error;
         })
     }
 
@@ -773,9 +849,10 @@ impl ConfigStore {
         let mut sync = self.config.sync.clone();
         // Secrets are stored as secret-store envelopes; decrypt on read so callers
         // (S3 client, retain_secret) always work with plaintext in memory.
-        sync.s3_secret_key = decrypt_sync_secret(sync.s3_secret_key.as_deref(), "sync.s3SecretKey");
+        sync.s3_secret_key =
+            decrypt_stored_secret(sync.s3_secret_key.as_deref(), "sync.s3SecretKey");
         sync.sync_password =
-            decrypt_sync_secret(sync.sync_password.as_deref(), "sync.syncPassword");
+            decrypt_stored_secret(sync.sync_password.as_deref(), "sync.syncPassword");
         sync
     }
 
@@ -784,55 +861,23 @@ impl ConfigStore {
         // (unreachable OS store), the previous plaintext behavior is kept and
         // logged so the fallback is visible instead of silent; legacy
         // plaintext values are upgraded on their next save.
-        use crate::platform::secret_store::{
-            SecretAccount, discard_secret, is_protected, protect_secret, unprotect_secret,
-        };
+        use crate::platform::secret_store::{SecretAccount, discard_secret};
         let previous = self.config.sync.clone();
         let mut prepared = Vec::new();
-        if let Some(secret) = &sync.s3_secret_key
-            && !secret.is_empty()
-            && !is_protected(secret)
-        {
-            let retained = previous
-                .s3_secret_key
-                .as_ref()
-                .filter(|stored| unprotect_secret(stored).as_deref() == Some(secret))
-                .cloned();
-            match retained.or_else(|| {
-                let protected = protect_secret(SecretAccount::S3SecretKey, secret);
-                if let Some(stored) = &protected {
-                    prepared.push(stored.clone());
-                }
-                protected
-            }) {
-                Some(protected) => sync.s3_secret_key = Some(protected),
-                None => crate::log_warn!(
-                    "[config] credential store unavailable; keeping sync.s3SecretKey in plaintext"
-                ),
-            }
-        }
-        if let Some(password) = &sync.sync_password
-            && !password.is_empty()
-            && !is_protected(password)
-        {
-            let retained = previous
-                .sync_password
-                .as_ref()
-                .filter(|stored| unprotect_secret(stored).as_deref() == Some(password))
-                .cloned();
-            match retained.or_else(|| {
-                let protected = protect_secret(SecretAccount::SyncPassword, password);
-                if let Some(stored) = &protected {
-                    prepared.push(stored.clone());
-                }
-                protected
-            }) {
-                Some(protected) => sync.sync_password = Some(protected),
-                None => crate::log_warn!(
-                    "[config] credential store unavailable; keeping sync.syncPassword in plaintext"
-                ),
-            }
-        }
+        sync.s3_secret_key = protect_stored_secret(
+            previous.s3_secret_key.as_deref(),
+            sync.s3_secret_key.as_deref(),
+            SecretAccount::S3SecretKey,
+            "sync.s3SecretKey",
+            &mut prepared,
+        );
+        sync.sync_password = protect_stored_secret(
+            previous.sync_password.as_deref(),
+            sync.sync_password.as_deref(),
+            SecretAccount::SyncPassword,
+            "sync.syncPassword",
+            &mut prepared,
+        );
         self.config.sync = sync;
         if let Err(error) = self.save() {
             for stored in &prepared {
@@ -974,19 +1019,53 @@ fn config_write_lock(path: &Path) -> Result<fs::File, StorageError> {
     Ok(lock)
 }
 
-/// Decrypts one stored sync secret for in-memory use. Legacy plaintext values
+/// Replaces a plaintext secret with a protected envelope, reusing an existing
+/// envelope that already stores the same value so re-saving unrelated settings
+/// never rotates an unchanged credential. Returns the stored form, or the
+/// plaintext unchanged when no credential backend can protect it (logged).
+fn protect_stored_secret(
+    previous: Option<&str>,
+    candidate: Option<&str>,
+    account: crate::platform::secret_store::SecretAccount,
+    label: &str,
+    prepared: &mut Vec<String>,
+) -> Option<String> {
+    use crate::platform::secret_store::{is_protected, protect_secret, unprotect_secret};
+    let secret = candidate?;
+    if secret.is_empty() || is_protected(secret) {
+        return Some(secret.to_owned());
+    }
+    let retained = previous
+        .filter(|stored| unprotect_secret(stored).as_deref() == Some(secret))
+        .map(str::to_owned);
+    match retained.or_else(|| {
+        let protected = protect_secret(account, secret);
+        if let Some(stored) = &protected {
+            prepared.push(stored.clone());
+        }
+        protected
+    }) {
+        Some(protected) => Some(protected),
+        None => {
+            crate::log_warn!("[config] credential store unavailable; keeping {label} in plaintext");
+            Some(secret.to_owned())
+        }
+    }
+}
+
+/// Decrypts one stored secret for in-memory use. Legacy plaintext values
 /// pass through untouched; an envelope that cannot be decrypted on this
 /// machine/user (e.g. the config was copied from another profile) is dropped
-/// with a prominent log line instead of handing ciphertext to the S3 client,
+/// with a prominent log line instead of handing ciphertext to the consumer,
 /// which would only surface later as a baffling authentication failure.
-fn decrypt_sync_secret(stored: Option<&str>, label: &str) -> Option<String> {
+fn decrypt_stored_secret(stored: Option<&str>, label: &str) -> Option<String> {
     let stored = stored?;
     if crate::platform::secret_store::is_protected(stored) {
         return match crate::platform::secret_store::unprotect_secret(stored) {
             Some(plain) => Some(plain),
             None => {
                 crate::log_warn!(
-                    "[config] {label} is encrypted and cannot be decrypted on this machine or user profile; re-enter the credential in sync settings"
+                    "[config] {label} is encrypted and cannot be decrypted on this machine or user profile; re-enter the credential in settings"
                 );
                 None
             }

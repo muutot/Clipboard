@@ -12,6 +12,7 @@ const bridge = vi.hoisted(() => ({
   adjustLimit: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: bridge.invoke }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("#lib/services/runtime.ts", () => ({ isTauriRuntime: () => true }));
 vi.mock("#lib/services/settings.ts", async () => {
   const { writable } = await import("svelte/store");
@@ -27,6 +28,22 @@ vi.mock("#lib/services/storage.ts", () => ({
   previewResourceBackup: vi.fn(),
   restoreResourceBackup: vi.fn(),
   inspectResourceBackup: vi.fn(),
+  getExportConfig: vi.fn(async () => ({
+    autoBackup: {
+      enabled: false,
+      intervalHours: 24,
+      directory: null,
+      keepCount: 3,
+      hasPassword: false,
+      lastRunMs: null,
+      lastStatus: null,
+      lastPath: null,
+      lastError: null,
+      nextRunMs: null,
+    },
+  })),
+  setExportConfig: vi.fn(),
+  runAutoBackupNow: vi.fn(),
   rebuildSearchIndex: vi.fn(),
   repairDatabase: vi.fn(),
 }));

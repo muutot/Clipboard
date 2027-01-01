@@ -1,6 +1,6 @@
 # 加密可携备份设计
 
-状态（2026-12-28）：CLIPENC2 编解码器、加密流式导出、密文 scratch 预览/恢复、格式探测与 Tauri 命令已实现并有临时数据库/文件测试；前端服务与 BackupPanel 已接入并有 jsdom 组件/生命周期测试；Windows 原生 UI、scratch 与日志检查已完成，过程见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 保持未验证记录。2027-01-02 追加语义层元数据记录（OCR 文本、标签色板、自动标签规则、保存搜索），帧语法与编解码器保持不变。
+状态（2026-12-28）：CLIPENC2 编解码器、加密流式导出、密文 scratch 预览/恢复、格式探测与 Tauri 命令已实现并有临时数据库/文件测试；前端服务与 BackupPanel 已接入并有 jsdom 组件/生命周期测试；Windows 原生 UI、scratch 与日志检查已完成，过程见 `docs/NATIVE_VERIFICATION.md` Item 7。macOS/Linux 保持未验证记录。2027-01-02 追加语义层元数据记录（OCR 文本、标签色板、自动标签规则、保存搜索），帧语法与编解码器保持不变；同日追加默认关闭的定时本地加密导出（轮转、上次/下次显示与“立即备份”，复用同一加密写入路径，不改变 CLIPENC2 格式）。
 
 ## 保护范围
 
@@ -8,7 +8,9 @@
 
 不保护已解锁进程的内存、操作系统剪贴板、本地 SQLite/WAL、Tantivy、现有资源目录、交换文件或用户明确导出的未加密文件。S3 密码和平台密钥存储不能自动保护这些本地内容。
 
-口令仅由用户输入，不复用同步口令，不持久化、不进入日志、操作事件或错误文本。UI 使用密码输入，不提供默认口令；加密导出必须确认口令，恢复使用同一用户口令。丢失口令无法恢复，没有后门或账户重置。用户仍可显式选择旧版未加密备份。
+手动导出与恢复的口令仅由用户输入，不复用同步口令、不进入日志、操作事件或错误文本，也不持久化。UI 使用密码输入，不提供默认口令；加密导出必须确认口令，恢复使用同一用户口令。丢失口令无法恢复，没有后门或账户重置。用户仍可显式选择旧版未加密备份。
+
+定时本地导出需要无人值守运行，其独立设置 `export.autoBackup.password` 通过 `platform/secret_store` 保护后保存在配置中（与同步凭据相同的 DPAPI/OS 凭据库封装；凭据库不可用时记录显著日志并退回明文存储，不阻断用户），密码不返回前端、不写入日志/事件/诊断包。定时设置默认关闭，不迁移或自动启用旧版 `scheduleAutoExport` 字段。
 
 ## 现有实现约束
 
@@ -57,7 +59,7 @@
 
 复用 BackupPanel 的共享设置原语与 BackgroundOperationStatus。加密是显式导出选择；旧版 ZIP 导出保留。新增 command 参数使用可选 password，空口令不能静默产生未加密文件；旧调用不带参数时保留 v1 兼容。ZIP 输出在无元数据时保持 manifest v1，携带元数据时升级为 manifest v2 并新增 `metadata.jsonl`；v1 带元数据文件或 v2 缺元数据文件均视为不一致并拒绝。
 
-预览/恢复按文件魔数决定是否需要口令，不能凭扩展名判断。不得记录敏感 invoke 参数；检查前端及后端错误日志路径。口令值在操作结束、取消或面板卸载时清除，恢复确认保留既有预览门禁。密码输入不读取后台配置，不建立新持久化设置。
+预览/恢复按文件魔数决定是否需要口令，不能凭扩展名判断。不得记录敏感 invoke 参数；检查前端及后端错误日志路径。手动 BackupPanel 的口令值在操作结束、取消或面板卸载时清除，恢复确认保留既有预览门禁；该面板的密码输入不读取后台配置。定时导出由独立的 `AutoBackupPanel`（`storage.auto-backup`）管理，经 `get_export_config` 读取不含口令的设置快照，`set_export_config` 写入（空白口令保留已存值），`run_auto_backup_now` 立即执行并复用 Backup 后台操作槽；`AutoBackupWorker` 每 30 秒检查是否到期，以 `lastRunMs`（否则 `enabledAtMs`）加间隔作为下次运行时间，启用但无锚点时立即到期。每次运行写入 `clipboard-auto-YYYYMMDD-HHMMSS[-N].clipbackup`（本地时间，冲突追加 `-2`、`-3`…），成功后只轮转同命名规则的旧定时备份，保留最新 `keepCount` 个，不删除目录中的其他备份；失败与成功都记录上次状态，正常关机的取消不记为失败以便下次启动重试。定时设置默认关闭；诊断包仅包含启用状态、间隔、保留数量及目录/口令/状态是否配置的布尔与白名单枚举，不含目录路径、上次文件路径或错误详情。
 
 英语提示语义：Encrypted backup protects this backup file only. Local history remains unencrypted. A lost password cannot be recovered. Restore errors must say Wrong password or damaged backup without exposing content.
 

@@ -303,7 +303,12 @@ pub struct DiagnosticRuleCountSummary {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticExportSummary {
-    pub auto_export_schedule_configured: bool,
+    pub auto_backup_enabled: bool,
+    pub auto_backup_interval_hours: u32,
+    pub auto_backup_keep_count: u32,
+    pub auto_backup_directory_configured: bool,
+    pub auto_backup_password_configured: bool,
+    pub auto_backup_last_status: Option<String>,
 }
 
 impl DiagnosticConfigSummary {
@@ -448,9 +453,26 @@ impl DiagnosticConfigSummary {
                 count: config.source_mapping.rules.len(),
             },
             export: DiagnosticExportSummary {
-                auto_export_schedule_configured: configured(
-                    config.export.schedule_auto_export.as_deref(),
+                auto_backup_enabled: config.export.auto_backup.enabled,
+                auto_backup_interval_hours: crate::config::normalize_auto_backup_interval_hours(
+                    config.export.auto_backup.interval_hours,
                 ),
+                auto_backup_keep_count: config.export.auto_backup.keep_count.clamp(
+                    crate::config::AUTO_BACKUP_MIN_KEEP_COUNT,
+                    crate::config::AUTO_BACKUP_MAX_KEEP_COUNT,
+                ),
+                auto_backup_directory_configured: configured(
+                    config.export.auto_backup.directory.as_deref(),
+                ),
+                auto_backup_password_configured: configured(
+                    config.export.auto_backup.password.as_deref(),
+                ),
+                auto_backup_last_status: config
+                    .export
+                    .auto_backup
+                    .last_status
+                    .as_deref()
+                    .map(|status| known_or_other(status, &["success", "failed"])),
             },
         }
     }
@@ -827,6 +849,13 @@ mod tests {
         value["ocr"]["engine"] = json!("OCR_ENGINE_SENTINEL");
         value["ocr"]["ppocrModelVariant"] = json!("VARIANT_SENTINEL");
         value["export"]["scheduleAutoExport"] = json!("EXPORT_SCHEDULE_SENTINEL");
+        value["export"]["autoBackup"]["enabled"] = json!(true);
+        value["export"]["autoBackup"]["directory"] =
+            json!(r"C:\Users\secret\AUTO_BACKUP_DIR_SENTINEL");
+        value["export"]["autoBackup"]["password"] = json!("AUTO_BACKUP_PASSWORD_SENTINEL");
+        value["export"]["autoBackup"]["lastPath"] = json!("/secret/AUTO_BACKUP_PATH_SENTINEL");
+        value["export"]["autoBackup"]["lastError"] = json!("AUTO_BACKUP_ERROR_SENTINEL");
+        value["export"]["autoBackup"]["lastStatus"] = json!("AUTO_BACKUP_STATUS_SENTINEL");
         value["tags"]["autoTagRules"] = json!([{
             "pattern": "TAG_PATTERN_SENTINEL",
             "tag": "TAG_SENTINEL",
@@ -874,6 +903,11 @@ mod tests {
             "OCR_ENGINE_SENTINEL",
             "VARIANT_SENTINEL",
             "EXPORT_SCHEDULE_SENTINEL",
+            "AUTO_BACKUP_DIR_SENTINEL",
+            "AUTO_BACKUP_PASSWORD_SENTINEL",
+            "AUTO_BACKUP_PATH_SENTINEL",
+            "AUTO_BACKUP_ERROR_SENTINEL",
+            "AUTO_BACKUP_STATUS_SENTINEL",
             "TAG_PATTERN_SENTINEL",
             "TAG_SENTINEL",
             "APP_SENTINEL",
@@ -896,7 +930,12 @@ mod tests {
         assert!(text.contains("\"count\": 1"));
         assert!(text.contains("\"theme\": \"other\""));
         assert!(text.contains("\"logLevel\": \"info\""));
-        assert!(text.contains("\"autoExportScheduleConfigured\": true"));
+        assert!(text.contains("\"autoBackupEnabled\": true"));
+        assert!(text.contains("\"autoBackupDirectoryConfigured\": true"));
+        assert!(text.contains("\"autoBackupPasswordConfigured\": true"));
+        assert!(text.contains("\"autoBackupLastStatus\": \"other\""));
+        assert!(text.contains("\"autoBackupIntervalHours\": 24"));
+        assert!(text.contains("\"autoBackupKeepCount\": 3"));
     }
 
     #[test]

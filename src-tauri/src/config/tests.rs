@@ -1066,19 +1066,131 @@ fn legacy_config_with_removed_telemetry_flag_still_loads() {
 }
 
 #[test]
-fn persists_export_settings() {
-    let project = temporary_test_directory("export");
-    let mut store = ConfigStore::load(&project).unwrap();
+fn persists_scheduled_backup_settings_and_protects_password() {
+    use crate::config::AutoBackupConfig;
+    use crate::platform::secret_store::is_protected;
 
-    assert!(store.schedule_auto_export().is_none());
+    let project = temporary_test_directory("auto-backup");
+    let mut store = ConfigStore::load(&project).unwrap();
+    let defaults = store.auto_backup_config();
+    assert!(!defaults.enabled);
+    assert_eq!(defaults.interval_hours, 24);
+    assert_eq!(defaults.keep_count, 3);
+    assert!(defaults.directory.is_none());
+    assert!(defaults.password.is_none());
+    assert!(defaults.next_run_ms(1_000).is_none());
+
+    let directory = project.join("scheduled");
+    let mut next = AutoBackupConfig::default();
+    next.enabled = true;
+    next.interval_hours = 6;
+    next.directory = Some(directory.to_string_lossy().into_owned());
+    next.keep_count = 5;
+    next.password = Some("scheduled fixture password".into());
+    store.set_auto_backup_config(next.clone(), 10_000).unwrap();
+    let saved = store.auto_backup_config();
+    assert!(saved.enabled);
+    assert_eq!(saved.interval_hours, 6);
+    assert_eq!(saved.directory, next.directory);
+    assert_eq!(saved.keep_count, 5);
+    assert_eq!(
+        saved.password.as_deref(),
+        Some("scheduled fixture password")
+    );
+    assert_eq!(saved.enabled_at_ms, Some(10_000));
+    assert_eq!(saved.next_run_ms(10_000), Some(10_000 + 6 * 3_600_000));
+
+    let first_bytes = fs::read(store.path()).unwrap();
+    let raw: Value = serde_json::from_slice(&first_bytes).unwrap();
+    let stored_password = raw["export"]["autoBackup"]["password"]
+        .as_str()
+        .expect("stored password envelope");
+    assert!(is_protected(stored_password));
+    assert_ne!(stored_password, "scheduled fixture password");
+
+    // A failed save restores the previous schedule and password envelope.
+    let mut changed = saved.clone();
+    changed.password = Some("changed fixture password".into());
+    changed.keep_count = 9;
+    fs::rename(project.join("conf"), project.join("saved-conf")).unwrap();
+    assert!(store.set_auto_backup_config(changed, 30_000).is_err());
+    assert_eq!(
+        store.auto_backup_config().password.as_deref(),
+        Some("scheduled fixture password")
+    );
+    assert_eq!(store.auto_backup_config().keep_count, 5);
+    fs::rename(project.join("saved-conf"), project.join("conf")).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), first_bytes);
+
+    // Re-saving with the same password reuses the stored envelope, and an
+    // enabled schedule keeps its original anchor.
+    let mut resaved = store.auto_backup_config();
+    resaved.keep_count = 4;
+    store.set_auto_backup_config(resaved, 20_000).unwrap();
+    let raw_again: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(
+        raw_again["export"]["autoBackup"]["password"],
+        raw["export"]["autoBackup"]["password"]
+    );
+    let resaved = store.auto_backup_config();
+    assert_eq!(resaved.enabled_at_ms, Some(10_000));
+    assert_eq!(resaved.keep_count, 4);
+
+    // The worker records results without touching the schedule or password.
+    store
+        .record_auto_backup_result(50_000, "success", Some("/tmp/backup.clipbackup"), None)
+        .unwrap();
+    let after = store.auto_backup_config();
+    assert_eq!(after.last_run_ms, Some(50_000));
+    assert_eq!(after.last_status.as_deref(), Some("success"));
+    assert_eq!(after.last_path.as_deref(), Some("/tmp/backup.clipbackup"));
+    assert!(after.last_error.is_none());
+    assert_eq!(
+        after.password.as_deref(),
+        Some("scheduled fixture password")
+    );
+    assert_eq!(after.next_run_ms(50_000), Some(50_000 + 6 * 3_600_000));
 
     store
-        .set_schedule_auto_export(Some("0 */6 * * *".to_owned()))
+        .record_auto_backup_result(60_000, "failed", None, Some("disk full"))
         .unwrap();
-    assert_eq!(store.schedule_auto_export(), Some("0 */6 * * *"));
+    let failed = store.auto_backup_config();
+    assert_eq!(failed.last_status.as_deref(), Some("failed"));
+    assert!(failed.last_path.is_none());
+    assert_eq!(failed.last_error.as_deref(), Some("disk full"));
 
-    store.set_schedule_auto_export(None).unwrap();
-    assert!(store.schedule_auto_export().is_none());
+    // Disabling clears the anchor and next run, keeping the last report.
+    let mut disabled = failed;
+    disabled.enabled = false;
+    store.set_auto_backup_config(disabled, 70_000).unwrap();
+    let off = store.auto_backup_config();
+    assert!(!off.enabled);
+    assert!(off.enabled_at_ms.is_none());
+    assert!(off.next_run_ms(70_000).is_none());
+    assert_eq!(off.last_run_ms, Some(60_000));
+    fs::remove_dir_all(project).unwrap();
+}
+
+#[test]
+fn scheduled_backup_settings_normalize_invalid_values() {
+    let project = temporary_test_directory("auto-backup-normalize");
+    let config_directory = project.join("conf");
+    fs::create_dir_all(&config_directory).unwrap();
+    fs::write(
+        config_directory.join("conf.json"),
+        r#"{"export":{"autoBackup":{"enabled":true,"intervalHours":0,"keepCount":999,"directory":"  ","password":"","lastStatus":"weird"}}}"#,
+    )
+    .unwrap();
+    let store = ConfigStore::load(&project).unwrap();
+    let auto = store.auto_backup_config();
+    assert_eq!(auto.interval_hours, 24);
+    assert_eq!(auto.keep_count, 20);
+    assert!(auto.directory.is_none());
+    assert!(auto.password.is_none());
+    assert!(auto.last_status.is_none());
+    // Enabled without an anchor is due immediately; the first tick establishes one.
+    assert_eq!(auto.next_run_ms(5_000), Some(5_000));
+    assert!(auto.is_due(5_000));
     fs::remove_dir_all(project).unwrap();
 }
 

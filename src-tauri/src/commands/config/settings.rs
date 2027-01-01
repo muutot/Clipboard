@@ -4,14 +4,16 @@ use std::time::Duration;
 use tauri::{Emitter, Manager};
 
 use crate::commands::clipboard::SearchResultCache;
-use crate::config::{ConfigStore, GeneralConfig, SearchIndexSyncMode};
+use crate::config::{AutoBackupConfig, ConfigStore, GeneralConfig, SearchIndexSyncMode};
 use crate::geometry::{WindowPosition, WindowWorkArea, clamp_window_position_to_work_areas};
 use crate::platform::{WindowManager, autostart::persist_autostart};
 use crate::search::{SearchIndex, SearchSyncWorker};
 use crate::state::CaptureState;
 use crate::storage::{Database, StoragePaths};
 
-use super::{ExportConfigInfo, GeneralSettingsInfo, HistoryConfigInfo, WindowConfigInfo};
+use super::{
+    ExportConfigInfo, ExportConfigUpdate, GeneralSettingsInfo, HistoryConfigInfo, WindowConfigInfo,
+};
 use crate::commands::lock::lock_state;
 
 #[tauri::command]
@@ -553,19 +555,49 @@ pub fn get_export_config(
     config: tauri::State<'_, Mutex<ConfigStore>>,
 ) -> Result<ExportConfigInfo, String> {
     let config = lock_state(&config, "configuration lock is poisoned")?;
-    Ok(ExportConfigInfo {
-        schedule_auto_export: config.schedule_auto_export().map(|s| s.to_owned()),
-    })
+    Ok(ExportConfigInfo::from_config(
+        &config.auto_backup_config(),
+        current_time_ms(),
+    ))
 }
 
 #[tauri::command]
 pub fn set_export_config(
+    app: tauri::AppHandle,
     config: tauri::State<'_, Mutex<ConfigStore>>,
-    schedule_auto_export: Option<String>,
-) -> Result<(), String> {
-    lock_state(&config, "configuration lock is poisoned")?
-        .set_schedule_auto_export(schedule_auto_export)
-        .map_err(|e| e.to_string())
+    update: ExportConfigUpdate,
+) -> Result<ExportConfigInfo, String> {
+    let now_ms = current_time_ms();
+    let mut guard = lock_state(&config, "configuration lock is poisoned")?;
+    let previous = guard.auto_backup_config();
+    let password = match update.password {
+        Some(value) if !value.is_empty() => Some(value),
+        _ => previous.password,
+    };
+    let mut next = AutoBackupConfig::default();
+    next.enabled = update.enabled;
+    next.interval_hours = update.interval_hours;
+    next.directory = update.directory;
+    next.keep_count = update.keep_count;
+    next.password = password;
+    next.validate()?;
+    guard
+        .set_auto_backup_config(next, now_ms)
+        .map_err(|error| error.to_string())?;
+    let saved = guard.auto_backup_config();
+    drop(guard);
+    if let Err(error) = app.emit("export-config-changed", ()) {
+        crate::log_warn!("[auto-backup] failed to emit export-config-changed: {error}");
+    }
+    Ok(ExportConfigInfo::from_config(&saved, now_ms))
+}
+
+fn current_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 #[tauri::command]

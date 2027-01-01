@@ -324,6 +324,54 @@ export const restoreResourceBackup = (path: string, fingerprint: string, passwor
     "Backup requires the desktop app",
   );
 
+export type AutoBackupLastStatus = "success" | "failed";
+export interface AutoBackupConfigInfo {
+  enabled: boolean;
+  intervalHours: number;
+  directory: string | null;
+  keepCount: number;
+  hasPassword: boolean;
+  lastRunMs: number | null;
+  lastStatus: AutoBackupLastStatus | null;
+  lastPath: string | null;
+  lastError: string | null;
+  nextRunMs: number | null;
+}
+export interface ExportConfigInfo {
+  autoBackup: AutoBackupConfigInfo;
+}
+export interface ExportConfigUpdate {
+  enabled: boolean;
+  intervalHours: number;
+  directory: string | null;
+  keepCount: number;
+  password?: string | null;
+}
+export interface AutoBackupRunResult {
+  path: string;
+  byteCount: number;
+  rotatedCount: number;
+  ranAtMs: number;
+}
+export const getExportConfig = () =>
+  invokeTauriRequired<ExportConfigInfo>(
+    "get_export_config",
+    undefined,
+    "Scheduled backup requires the desktop app",
+  );
+export const setExportConfig = (update: ExportConfigUpdate) =>
+  invokeTauriRequired<ExportConfigInfo>(
+    "set_export_config",
+    { update },
+    "Scheduled backup requires the desktop app",
+  );
+export const runAutoBackupNow = () =>
+  invokeTauriRequired<AutoBackupRunResult>(
+    "run_auto_backup_now",
+    undefined,
+    "Scheduled backup requires the desktop app",
+  );
+
 export interface SyncConfig {
   provider: "off" | "s3";
   endpoint: string | null;

@@ -1,5 +1,5 @@
 //! Platform secret storage for sync credentials (`s3_secret_key`,
-//! `sync_password`).
+//! `sync_password`) and the scheduled local backup password.
 //!
 //! This facade owns the at-rest scheme so `config::ConfigStore` never talks
 //! to a platform backend directly:
@@ -17,11 +17,12 @@
 //! never a lockout. Legacy plaintext values keep loading, and the next save
 //! transparently upgrades them.
 
-/// Slot for each sync secret persisted through this facade.
+/// Slot for each persisted secret routed through this facade.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretAccount {
     S3SecretKey,
     SyncPassword,
+    AutoBackupPassword,
 }
 
 impl SecretAccount {
@@ -32,6 +33,7 @@ impl SecretAccount {
         match self {
             Self::S3SecretKey => "sync.s3SecretKey",
             Self::SyncPassword => "sync.syncPassword",
+            Self::AutoBackupPassword => "export.autoBackup.password",
         }
     }
 
@@ -49,6 +51,7 @@ impl SecretAccount {
         match name {
             "sync.s3SecretKey" => Some(Self::S3SecretKey),
             "sync.syncPassword" => Some(Self::SyncPassword),
+            "export.autoBackup.password" => Some(Self::AutoBackupPassword),
             _ => None,
         }
     }
@@ -224,8 +227,12 @@ mod tests {
     }
 
     #[test]
-    fn markers_cover_both_accounts_and_reject_unknown_values() {
-        for account in [SecretAccount::S3SecretKey, SecretAccount::SyncPassword] {
+    fn markers_cover_all_accounts_and_reject_unknown_values() {
+        for account in [
+            SecretAccount::S3SecretKey,
+            SecretAccount::SyncPassword,
+            SecretAccount::AutoBackupPassword,
+        ] {
             let marker = format!("{OS_MARKER_PREFIX}{}", account.as_str());
             assert!(is_protected(&marker));
             assert_eq!(SecretAccount::from_marker(&marker), Some(account));

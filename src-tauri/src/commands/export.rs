@@ -13,6 +13,9 @@ use crate::export::{
 };
 use crate::storage::{ClipboardRepository, Database, OcrRepository, StoragePaths};
 
+mod auto_backup;
+pub use auto_backup::{AutoBackupRunResult, AutoBackupWorker, run_auto_backup_now};
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportFileResult {

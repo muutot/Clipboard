@@ -187,6 +187,25 @@ The float panel click actions (`floatPanelLeftClick` / `floatPanelRightClick` / 
 
 When backend startup, validation, or native behavior needs one of these fields, add a typed Rust field with a default and tests instead of parsing it opportunistically from `extra`.
 
+## Export settings
+
+Scheduled local encrypted backups live in the separate `export.autoBackup` config group (`ConfigStore` + `get_export_config`/`set_export_config`/`run_auto_backup_now`), not in `GeneralSettings`. Defaults come from `AutoBackupConfig::default`; the legacy `scheduleAutoExport` key is ignored and preserved through flattened extras, with no migration or auto-enable.
+
+| Field                             | Type             | Default | Range / normalization                     | Description                                                                                                                                                  |
+| --------------------------------- | ---------------- | ------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `export.autoBackup.enabled`       | `bool`           | `false` | boolean                                   | Run an encrypted local backup on the configured interval; enabling requires a directory and password                                                         |
+| `export.autoBackup.intervalHours` | `u32`            | `24`    | `1`/`6`/`12`/`24`/`72`/`168`              | Allowed presets only; any other stored or submitted value normalizes to `24`                                                                                 |
+| `export.autoBackup.directory`     | `Option<String>` | `None`  | absolute path; trimmed, blank → `None`    | Destination folder; created on first run; an existing non-directory path is rejected                                                                         |
+| `export.autoBackup.keepCount`     | `u32`            | `3`     | 1–20                                      | Number of scheduled backups kept in the folder; older matching files are rotated after a successful run                                                      |
+| `export.autoBackup.password`      | `Option<String>` | `None`  | non-empty, ≤1,024 UTF-8 bytes; write-only | Encrypts each backup; stored protected through `platform/secret_store` (`export.autoBackup.password`) and never returned; blank input keeps the stored value |
+| `export.autoBackup.enabledAtMs`   | `Option<i64>`    | `None`  | epoch ms (auto-managed)                   | Schedule anchor set on disabled→enabled, cleared on disable                                                                                                  |
+| `export.autoBackup.lastRunMs`     | `Option<i64>`    | `None`  | epoch ms (auto-managed)                   | Last completed or failed run; used as the schedule anchor when present                                                                                       |
+| `export.autoBackup.lastStatus`    | `Option<String>` | `None`  | `success`/`failed` (unknown → `None`)     | Outcome of the last run                                                                                                                                      |
+| `export.autoBackup.lastPath`      | `Option<String>` | `None`  | path (auto-managed)                       | Backup file written by the last successful run                                                                                                               |
+| `export.autoBackup.lastError`     | `Option<String>` | `None`  | diagnostic text (auto-managed)            | Failure detail of the last failed run; never contains the password                                                                                           |
+
+`get_export_config` returns the camelCase `AutoBackupConfigInfo` projection with `hasPassword` and `nextRunMs` instead of the password; `nextRunMs` is `lastRunMs ?? enabledAtMs` plus the interval while enabled and `null` while disabled (an enabled schedule without an anchor reports the current time as due immediately). `AutoBackupPanel` (`storage.auto-backup`) gates its controls on that load, auto-saves changes through `set_export_config` with a FIFO queue, keeps the password write-only, validates enable prerequisites locally, and refreshes last/next run status from `export-config-changed` without overwriting unsaved drafts. The manual “Back up now” action saves pending edits first and runs through the shared Backup background-operation slot.
+
 ## Sync settings
 
 These defaults come from `SyncConfig::default` and are also the values serialized for a fresh `conf.json`; `get_sync_config` returns the complete effective policy so the settings UI does not have to reconstruct missing backend fields.
