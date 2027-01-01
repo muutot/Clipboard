@@ -22,11 +22,12 @@ const FLOAT_IDLE_DESTROY_AFTER: Duration = Duration::from_secs(10 * 60);
 const FLOAT_IDLE_POLL: Duration = Duration::from_secs(60);
 
 /// Shows or hides the float panel, mirroring the main-window toggle: a
-/// visible and focused panel is hidden, otherwise it is shown (built on
-/// first use) and focused. Only the float panel's own visibility changes;
-/// the main window is never touched. Every entry point (tray, global
-/// hotkey, in-app shortcut) funnels through this single toggle so
-/// behavior is uniform.
+/// visible panel is hidden even when the focus moved back to another window
+/// (pressing the toggle chord from the main window should close the panel it
+/// opened), otherwise it is shown (built on first use) and focused. Only the
+/// float panel's own visibility changes; the main window is never touched.
+/// Every entry point (tray, global hotkey, in-app shortcut) funnels through
+/// this single toggle so behavior is uniform.
 #[tauri::command]
 pub fn toggle_float_panel<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
     crate::log_debug!("[float] toggle requested");
@@ -34,7 +35,7 @@ pub fn toggle_float_panel<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result
         let is_visible = window.is_visible().unwrap_or(false);
         let is_focused = window.is_focused().unwrap_or(false);
         crate::log_debug!("[float] existing visible: {is_visible}, focused: {is_focused}");
-        if is_visible && is_focused {
+        if is_visible {
             window
                 .hide()
                 .map_err(|error| format!("failed to hide the float panel: {error}"))?;

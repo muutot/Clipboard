@@ -79,7 +79,7 @@ reply cannot undo a subsequent favorite change or hide a restored record.
 Favorite IPC rejections and false results show the same localized failure toast
 and retain the current row for retry; click dispatch must not leak a rejected promise.
 
-`src/routes/float/+page.svelte` tracks in-flight copy and copy/paste actions with a reactive set of item IDs. Each row remains disabled until its own request completes; starting or finishing another row's operation must not release that guard. The mounted route tests in `src/routes/float/float-page.test.ts` cover concurrent completion as well as cross-window history reconciliation.
+`src/routes/float/+page.svelte` tracks in-flight copy and copy/paste actions with a reactive set of item IDs. Each row remains disabled until its own request completes; starting or finishing another row's operation must not release that guard. The default `copyPaste` click action hides the panel through its own `WebviewWindow` handle once `pasteClipboardItem` returns a non-`failed` outcome, and stops `Escape` (unless already handled) the same way; a `failed` paste keeps the panel open for retry. The mounted route tests in `src/routes/float/float-page.test.ts` cover concurrent completion, cross-window history reconciliation, and both hide/keep-open outcomes.
 
 The `detail` click action shows the main window and sends `clipboard-open-detail` with the view record. The main route reuses its detail/materialization path even when that record is absent from its current history filter; opening details must never overwrite the clipboard. `src/routes/main-detail.test.ts` mounts the real main route and verifies that a float-only record opens without being added to history.
 

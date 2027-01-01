@@ -8,6 +8,7 @@ import type {
 import { generalSettings } from "#lib/services/settings.ts";
 import { onToast, type ToastEntry } from "#lib/services/toast.ts";
 import { t } from "#lib/i18n/index.ts";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import FloatPage from "./+page.svelte";
 
 const bridge = vi.hoisted(() => ({
@@ -18,6 +19,7 @@ const bridge = vi.hoisted(() => ({
   softDelete: vi.fn(),
   hardDelete: vi.fn(),
   copy: vi.fn(),
+  paste: vi.fn(),
   emit: vi.fn(),
   showMain: vi.fn(),
 }));
@@ -63,6 +65,7 @@ vi.mock("#lib/services/clipboard.ts", async (original) => ({
   persistDelete: bridge.softDelete,
   persistHardDelete: bridge.hardDelete,
   copyClipboardItem: bridge.copy,
+  pasteClipboardItem: bridge.paste,
 }));
 
 function item(id: string, favorite = false): ClipboardItem {
@@ -92,8 +95,10 @@ beforeEach(() => {
   bridge.softDelete.mockReset().mockResolvedValue(true);
   bridge.hardDelete.mockReset().mockResolvedValue(true);
   bridge.copy.mockReset();
+  bridge.paste.mockReset().mockResolvedValue("pasted");
   bridge.emit.mockReset().mockResolvedValue(undefined);
   bridge.showMain.mockReset().mockResolvedValue(undefined);
+  vi.mocked(WebviewWindow.getByLabel).mockReset().mockResolvedValue(null);
 });
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
@@ -328,6 +333,37 @@ describe("float history reconciliation", () => {
       expect.objectContaining({ id: "a" }),
     );
     expect(bridge.showMain).toHaveBeenCalledOnce();
+  });
+
+  it("hides the panel after a successful copy-and-paste click", async () => {
+    generalSettings.update((settings) => ({ ...settings, floatPanelLeftClick: "copyPaste" }));
+    bridge.load.mockResolvedValue([item("a")]);
+    const hide = vi.fn(async () => {});
+    const page = await render();
+    // Only the hide path needs a window handle; startup reveal already ran
+    // against the null lookup above.
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({ hide } as never);
+    page.rows()[0].click();
+    await settle();
+    expect(bridge.paste).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }), "auto");
+    expect(hide).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the panel open when copy-and-paste fails so the user can retry", async () => {
+    generalSettings.update((settings) => ({ ...settings, floatPanelLeftClick: "copyPaste" }));
+    bridge.load.mockResolvedValue([item("a")]);
+    bridge.paste.mockResolvedValueOnce("failed").mockResolvedValueOnce("pasted");
+    const hide = vi.fn(async () => {});
+    const page = await render();
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({ hide } as never);
+    page.rows()[0].click();
+    await settle();
+    expect(hide).not.toHaveBeenCalled();
+    // The failed row is usable again and a successful retry hides the panel.
+    page.rows()[0].click();
+    await settle();
+    expect(bridge.paste).toHaveBeenCalledTimes(2);
+    expect(hide).toHaveBeenCalledOnce();
   });
 
   it("keeps each copying row disabled until its own operation completes", async () => {

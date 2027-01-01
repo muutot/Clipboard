@@ -127,7 +127,12 @@
         // pasteClipboardItem already stages the clipboard content and
         // restores the previous app with a single toast; copying first
         // would write the clipboard twice and pop a second toast.
-        await pasteClipboardItem(item, "auto");
+        const outcome = await pasteClipboardItem(item, "auto");
+        // Copy-and-paste is the panel's quick action: once the content was
+        // delivered (or staged for pasting in browser preview), get the panel
+        // out of the way so the target window is unobstructed. A failed
+        // attempt keeps it open so the user can retry without reopening.
+        if (outcome !== "failed") await hideFloatPanel();
       } finally {
         copyingIds.delete(id);
       }
@@ -192,7 +197,7 @@
       void runClickAction(id, $generalSettings.floatPanelMiddleClick ?? "none");
       return;
     }
-    void runClickAction(id, $generalSettings.floatPanelLeftClick ?? "copy");
+    void runClickAction(id, $generalSettings.floatPanelLeftClick ?? "copyPaste");
   }
 
   function rowTitle(item: ClipboardItem): string {
@@ -213,12 +218,7 @@
     // has none.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
-      void resolveFloatWindow().then((win) => {
-        if (disposed || !win) return;
-        void win.hide().catch((error) => {
-          console.error("Unable to hide the float panel", error);
-        });
-      });
+      void hideFloatPanel();
     };
     window.addEventListener("keydown", onKeyDown);
     let unlistenAdded: (() => void) | undefined;
@@ -318,6 +318,17 @@
       unlistenFocus?.();
     };
   });
+
+  /** Hides the panel through its own window handle; failures are logged only. */
+  async function hideFloatPanel() {
+    const win = await resolveFloatWindow();
+    if (!win) return;
+    try {
+      await win.hide();
+    } catch (error) {
+      console.error("Unable to hide the float panel", error);
+    }
+  }
 
   function close() {
     void resolveFloatWindow().then((win) => {

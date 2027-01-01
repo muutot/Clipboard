@@ -42,7 +42,7 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   viewerBackdropOpacity: 92,
   searchSuggestionMode: "off",
   floatPanelPosition: "bottomRight",
-  floatPanelLeftClick: "copy",
+  floatPanelLeftClick: "copyPaste",
   floatPanelRightClick: "none",
   floatPanelMiddleClick: "none",
   searchHistoryEnabled: false,
