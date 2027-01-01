@@ -317,12 +317,14 @@ pub async fn install_ppocr(
 
     // Model download is an explicit, user-initiated network fetch — the one
     // OCR exception to "fully offline". It must still respect the stricter
-    // local-only privacy switch (same policy as update checks).
+    // local-only privacy switch (same policy as update checks). The frontend
+    // matches the "local-only mode is on" marker to show a localized message.
     {
         let config = lock_state(&config, "config lock poisoned")?;
         if config.privacy_local_only() {
             return Err(
-                "本地模式已开启：下载 OCR 模型需要访问网络，请先在隐私设置中关闭“仅本地模式”"
+                "local-only mode is on: downloading OCR models requires network access; \
+                 turn it off in Settings -> Privacy"
                     .to_owned(),
             );
         }

@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { locale } from "#lib/i18n/index.ts";
+import { locale, t } from "#lib/i18n/index.ts";
 import * as storage from "#lib/services/storage.ts";
 import SyncPanel from "./SyncPanel.svelte";
 
@@ -11,7 +11,7 @@ const bridge = vi.hoisted(() => ({
   testConnection: vi.fn(),
   runSync: vi.fn(),
   rotate: vi.fn(),
-  invoke: vi.fn(async (command: string) =>
+  invoke: vi.fn(async (command: string): Promise<unknown> =>
     command === "get_background_operation" ? null : undefined,
   ),
 }));
@@ -252,6 +252,37 @@ it("hides the rotation section while sync is off", async () => {
   render();
   await settle();
   expect(button("Rotate Sync Password")).toBeUndefined();
+});
+
+it("shows the local-only hint and localizes a blocked sync run", async () => {
+  const defaultInvoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (command: string) =>
+    command === "get_privacy_settings"
+      ? { paused: false, localOnly: true, sensitivePatterns: [] }
+      : defaultInvoke(command),
+  );
+  bridge.runSync.mockRejectedValueOnce(
+    new Error("network access is disabled by local-only privacy mode"),
+  );
+  render("cloud");
+  await settle();
+  expect(target.querySelector(".settings-platform-note")?.textContent).toContain(
+    t("localOnly.syncBlocked"),
+  );
+  button("Sync Now").click();
+  await settle();
+  expect(feedback).toHaveBeenCalledWith(t("localOnly.syncBlocked"), false);
+});
+
+it("localizes a blocked S3 connection test", async () => {
+  bridge.testConnection.mockRejectedValueOnce(
+    new Error("network access is disabled by local-only privacy mode"),
+  );
+  render("s3");
+  await settle();
+  button("Test Connection").click();
+  await settle();
+  expect(feedback).toHaveBeenCalledWith(t("localOnly.syncBlocked"), false);
 });
 
 it("tags every sync card with the settings-search id it is indexed under", async () => {

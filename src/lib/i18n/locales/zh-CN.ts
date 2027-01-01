@@ -771,7 +771,8 @@ const zhCN: LocaleDefinition = {
     sensitivePatternsSaved: "已保存敏感内容规则",
     sensitivePatternsInvalid: "第 {line} 行正则无效：{error}",
     localOnly: "仅本地模式",
-    localOnlyDescription: "开启后应用不进行任何出站网络请求（如版本检查）。",
+    localOnlyDescription:
+      "开启后应用不会发起任何出站网络请求：版本检查、OCR 模型下载与 S3 同步（手动、自动、连接测试及远端下载）都会被阻止。采集、搜索、OCR 识别和本地备份仍可离线使用；已上传的内容不会自动撤回。",
     pauseTitle: "剪切板记录",
     pauseDescription: "暂停期间不会采集新的剪贴板内容，已有历史记录不受影响。",
     pollingNote:
@@ -978,6 +979,16 @@ const zhCN: LocaleDefinition = {
     permanentDelete: "永久删除",
     permanentDeleteMessage: "永久删除这条记录？删除后无法恢复。",
     permanentDeleteBulkMessage: "永久删除选中的 {count} 条记录？删除后无法恢复。",
+  },
+  localOnly: {
+    updateBlocked:
+      "仅本地模式已开启：版本检查已停用。如需检查更新，请在 设置 → 隐私 中关闭仅本地模式。",
+    releaseBlocked:
+      "仅本地模式已开启：无法加载版本说明。如需查看，请在 设置 → 隐私 中关闭仅本地模式。",
+    ocrBlocked:
+      "仅本地模式已开启：OCR 模型下载已停用。如需下载模型，请在 设置 → 隐私 中关闭仅本地模式。",
+    syncBlocked:
+      "仅本地模式已开启：S3 同步、连接测试和远端下载已停用。如需同步，请在 设置 → 隐私 中关闭仅本地模式。",
   },
   copy: {
     plainText: "纯文本粘贴",

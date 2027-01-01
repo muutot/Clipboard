@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import AppIcon from "#lib/components/card/AppIcon.svelte";
   import CustomSelect from "#lib/components/common/CustomSelect.svelte";
   import UpdateDialog from "#lib/components/settings/UpdateDialog.svelte";
   import EntryHeading from "#lib/components/settings/settings-entries/EntryHeading.svelte";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
+  import { getPrivacySettings, isLocalOnlyBlockedError } from "#lib/services/capture.ts";
   import { generalSettings } from "#lib/services/settings.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
   import { exportDiagnosticBundle } from "#lib/services/diagnostics.ts";
@@ -26,10 +27,22 @@
 
   let checkingUpdate = $state(false);
   let exportingDiagnostics = $state(false);
+  let localOnly = $state(false);
   let disposed = false;
 
   onDestroy(() => {
     disposed = true;
+  });
+
+  onMount(() => {
+    if (!isTauriRuntime()) return;
+    // Read-only hint only; the update controls stay usable and report the
+    // localized local-only message if the user still triggers a check.
+    void getPrivacySettings()
+      .then((settings) => {
+        if (!disposed && settings) localOnly = settings.localOnly;
+      })
+      .catch((error) => console.warn("Unable to read privacy settings", error));
   });
   let updateResult = $state<UpdateInfo | null>(null);
   let updateError = $state("");
@@ -55,7 +68,11 @@
       showUpdateDialog = true;
     } catch (error) {
       if (request === dialogRequest) {
-        releaseError = error instanceof Error ? error.message : String(error);
+        releaseError = isLocalOnlyBlockedError(error)
+          ? _t("localOnly.releaseBlocked")
+          : _t("about.releaseNotesFailed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
       }
     } finally {
       loadingRelease = false;
@@ -78,7 +95,11 @@
         showUpdateDialog = true;
       }
     } catch (error) {
-      updateError = error instanceof Error ? error.message : String(error);
+      updateError = isLocalOnlyBlockedError(error)
+        ? _t("localOnly.updateBlocked")
+        : _t("about.checkFailed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
     } finally {
       checkingUpdate = false;
     }
@@ -237,16 +258,22 @@
       </div>
     {/if}
   {/if}
+  {#if localOnly}
+    <div class="about-update-state about-update-state--note" role="status">
+      <AppIcon name="lock" size={14} />
+      <span>{_t("localOnly.updateBlocked")}</span>
+    </div>
+  {/if}
   {#if updateError}
     <div class="about-update-state about-update-state--fail" role="alert">
       <AppIcon name="x" size={14} />
-      <span>{_t("about.checkFailed", { error: updateError })}</span>
+      <span>{updateError}</span>
     </div>
   {/if}
   {#if releaseError}
     <div class="about-update-state about-update-state--fail" role="alert">
       <AppIcon name="x" size={14} />
-      <span>{_t("about.releaseNotesFailed", { error: releaseError })}</span>
+      <span>{releaseError}</span>
     </div>
   {/if}
   {#if showUpdateDialog && dialogResult}
@@ -302,5 +329,11 @@
     border-color: color-mix(in srgb, var(--danger-color) 35%, transparent);
     color: var(--danger-text);
     background: color-mix(in srgb, var(--danger-color) 12%, var(--surface-bg));
+  }
+
+  .about-update-state--note {
+    border-color: var(--border-color);
+    color: var(--text-secondary);
+    background: var(--input-bg);
   }
 </style>

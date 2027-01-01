@@ -936,6 +936,12 @@ export interface LocaleDefinition {
     permanentDeleteMessage: string;
     permanentDeleteBulkMessage: string;
   };
+  localOnly: {
+    updateBlocked: string;
+    releaseBlocked: string;
+    ocrBlocked: string;
+    syncBlocked: string;
+  };
   copy: {
     plainText: string;
     withFormat: string;

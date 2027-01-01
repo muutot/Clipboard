@@ -1,7 +1,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { t } from "#lib/i18n/index.ts";
-import { invokeTauriRequired } from "#lib/services/runtime.ts";
+import { invokeTauri, invokeTauriRequired } from "#lib/services/runtime.ts";
 import type { UpdateInfo } from "#lib/services/update.ts";
 import AboutSettingsPanel from "./AboutSettingsPanel.svelte";
 
@@ -9,6 +9,7 @@ const dialog = vi.hoisted(() => ({ save: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: dialog.save }));
 vi.mock("#lib/services/runtime.ts", () => ({
   isTauriRuntime: () => true,
+  invokeTauri: vi.fn(),
   invokeTauriRequired: vi.fn(),
 }));
 vi.mock("#lib/services/settings.ts", async () => {
@@ -225,6 +226,45 @@ it("clears current-notes failure on a successful retry", async () => {
   expect(target.querySelector('[role="alert"]')).toBeNull();
   expect(target.querySelector('[role="status"]')).toBeNull();
   expect(target.querySelector(".update-dialog")?.textContent).toContain("CURRENT_NOTES");
+});
+
+it("shows the local-only hint and localizes a blocked update check", async () => {
+  vi.mocked(invokeTauri).mockResolvedValue({
+    paused: false,
+    localOnly: true,
+    sensitivePatterns: [],
+  } as never);
+  vi.mocked(invokeTauriRequired).mockRejectedValueOnce(
+    new Error("update check is disabled: local-only mode is on"),
+  );
+  const target = render();
+  await settle();
+  expect(target.querySelector(".about-update-state--note")?.textContent).toContain(
+    t("localOnly.updateBlocked"),
+  );
+  click(target, "about.checkUpdate");
+  await settle();
+  expect(target.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    t("localOnly.updateBlocked"),
+  );
+});
+
+it("localizes blocked release notes while generic failures keep the wrapped error", async () => {
+  vi.mocked(invokeTauriRequired).mockRejectedValueOnce(
+    new Error("release notes are unavailable: local-only mode is on"),
+  );
+  const target = render();
+  click(target, "about.releaseNotes");
+  await settle();
+  expect(target.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    t("localOnly.releaseBlocked"),
+  );
+  vi.mocked(invokeTauriRequired).mockRejectedValueOnce(new Error("network down"));
+  click(target, "about.releaseNotes");
+  await settle();
+  expect(target.querySelector('[role="alert"]')?.textContent).toContain(
+    t("about.releaseNotesFailed", { error: "network down" }),
+  );
 });
 
 it("exports a diagnostic bundle and reports the saved path", async () => {

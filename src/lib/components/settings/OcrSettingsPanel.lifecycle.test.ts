@@ -431,3 +431,33 @@ it("keeps the latest full OCR refresh when saves overlap", async () => {
     ),
   ).toBe(true);
 });
+it("shows the local-only hint and localizes a blocked model download", async () => {
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+  try {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "get_ocr_status") return { ...status };
+      if (command === "get_ocr_config") return { ...config };
+      if (command === "get_privacy_settings")
+        return { paused: false, localOnly: true, sensitivePatterns: [] };
+      if (command === "install_ppocr")
+        return Promise.reject(
+          new Error(
+            "local-only mode is on: downloading OCR models requires network access; turn it off in Settings -> Privacy",
+          ),
+        );
+      return undefined;
+    });
+    await render();
+    expect(target.textContent).toContain(t("localOnly.ocrBlocked"));
+    choose(".ocr-model-select button", "medium (~135MB)");
+    const download = [...target.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent?.trim() === t("storage.ocrModelDownload"),
+    );
+    expect(download).toBeDefined();
+    download!.click();
+    await settle();
+    expect(feedback).toHaveBeenCalledWith(t("localOnly.ocrBlocked"), false);
+  } finally {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+  }
+});

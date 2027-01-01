@@ -811,7 +811,7 @@ const en: LocaleDefinition = {
     sensitivePatternsInvalid: "Line {line} has an invalid regex: {error}",
     localOnly: "Local-only mode",
     localOnlyDescription:
-      "When enabled the app makes no outbound network requests (such as version checks).",
+      "When enabled the app makes no outbound network requests: version checks, OCR model downloads and S3 sync (manual, automatic, connection tests and remote downloads) are blocked. Capture, search, OCR recognition and local backups keep working offline; content already uploaded is not recalled.",
     pauseTitle: "Clipboard Recording",
     pauseDescription:
       "No new clipboard content is captured while paused; existing history is unchanged.",
@@ -1022,6 +1022,16 @@ const en: LocaleDefinition = {
     permanentDeleteMessage: "Permanently delete this record? It cannot be recovered.",
     permanentDeleteBulkMessage:
       "Permanently delete {count} selected records? They cannot be recovered.",
+  },
+  localOnly: {
+    updateBlocked:
+      "Local-only mode is on: update checks are disabled. Turn it off in Settings → Privacy.",
+    releaseBlocked:
+      "Local-only mode is on: release notes are unavailable. Turn it off in Settings → Privacy.",
+    ocrBlocked:
+      "Local-only mode is on: OCR model downloads are disabled. Turn it off in Settings → Privacy.",
+    syncBlocked:
+      "Local-only mode is on: S3 sync, connection tests and remote downloads are disabled. Turn it off in Settings → Privacy.",
   },
   copy: {
     plainText: "Paste as plain text",

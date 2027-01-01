@@ -773,7 +773,8 @@ const zhTW: LocaleDefinition = {
     sensitivePatternsSaved: "已儲存敏感內容規則",
     sensitivePatternsInvalid: "第 {line} 行正規表示式無效：{error}",
     localOnly: "僅限本機模式",
-    localOnlyDescription: "開啟後應用程式不會發出任何對外網路請求（如版本檢查）。",
+    localOnlyDescription:
+      "開啟後應用程式不會發出任何對外網路請求：版本檢查、OCR 模型下載與 S3 同步（手動、自動、連線測試及遠端下載）都會被封鎖。擷取、搜尋、OCR 辨識與本機備份仍可離線使用；已上傳的內容不會自動撤回。",
     pauseTitle: "剪貼簿記錄",
     pauseDescription: "暫停期間不會擷取新的剪貼簿內容，現有歷史記錄不受影響。",
     pollingNote:
@@ -980,6 +981,16 @@ const zhTW: LocaleDefinition = {
     permanentDelete: "永久刪除",
     permanentDeleteMessage: "永久刪除這筆記錄？刪除後無法復原。",
     permanentDeleteBulkMessage: "永久刪除選取的 {count} 筆記錄？刪除後無法復原。",
+  },
+  localOnly: {
+    updateBlocked:
+      "僅限本機模式已開啟：版本檢查已停用。如需檢查更新，請在 設定 → 隱私 中關閉僅限本機模式。",
+    releaseBlocked:
+      "僅限本機模式已開啟：無法載入版本資訊。如需查看，請在 設定 → 隱私 中關閉僅限本機模式。",
+    ocrBlocked:
+      "僅限本機模式已開啟：OCR 模型下載已停用。如需下載模型，請在 設定 → 隱私 中關閉僅限本機模式。",
+    syncBlocked:
+      "僅限本機模式已開啟：S3 同步、連線測試與遠端下載已停用。如需同步，請在 設定 → 隱私 中關閉僅限本機模式。",
   },
   copy: {
     plainText: "純文字貼上",

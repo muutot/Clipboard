@@ -8,6 +8,8 @@
   import SliderEntry from "#lib/components/settings/settings-entries/SliderEntry.svelte";
   import EntryHeading from "#lib/components/settings/settings-entries/EntryHeading.svelte";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
+  import { getPrivacySettings, isLocalOnlyBlockedError } from "#lib/services/capture.ts";
+  import { isTauriRuntime } from "#lib/services/runtime.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -55,6 +57,7 @@
   let detBoxThreshold = $state(0.6);
   let detUnclipRatio = $state(1.5);
   let idleReleaseSecs = $state(600);
+  let localOnly = $state(false);
   let ocrConfigSaveTail: Promise<void> = Promise.resolve();
 
   function queueOcrConfigWrite<T>(write: () => Promise<T>): Promise<T> {
@@ -126,10 +129,25 @@
     // loading and data state that would otherwise register a self-dependency,
     // re-running this effect after every IPC round-trip and collapsing the
     // 2 s task poll into an IPC-speed reload loop.
-    untrack(() => void loadOcrStatus());
+    untrack(() => {
+      void loadOcrStatus();
+      void loadLocalOnly();
+    });
     const interval = setInterval(() => void loadOcrTaskStatus(), 2000);
     return () => clearInterval(interval);
   });
+
+  async function loadLocalOnly(): Promise<void> {
+    if (destroyed || !isTauriRuntime()) return;
+    try {
+      const settings = await getPrivacySettings();
+      if (!destroyed && settings) localOnly = settings.localOnly;
+    } catch (error) {
+      // The hint is optional; model installation still reports the
+      // localized local-only error from its own request.
+      console.warn("Unable to read privacy settings", error);
+    }
+  }
 
   function clearFailedTasks(): void {
     failedTasksGeneration += 1;
@@ -339,7 +357,12 @@
       await loadOcrStatus();
     } catch (e) {
       if (!destroyed && requestId === ocrInstallRequestId) {
-        onfeedback(_t("storage.ocrModelInstallFailed", { error: String(e) }), false);
+        onfeedback(
+          isLocalOnlyBlockedError(e)
+            ? _t("localOnly.ocrBlocked")
+            : _t("storage.ocrModelInstallFailed", { error: String(e) }),
+          false,
+        );
       }
     } finally {
       if (requestId === ocrInstallRequestId) {
@@ -543,6 +566,10 @@
         </button>
       {/if}
     </section>
+
+    {#if localOnly}
+      <p class="settings-platform-note" role="status">{_t("localOnly.ocrBlocked")}</p>
+    {/if}
 
     <section class="setting-card">
       <EntryHeading

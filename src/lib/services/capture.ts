@@ -47,3 +47,23 @@ export async function setPrivacySettings(settings: {
     "Privacy settings are only available in the desktop app",
   );
 }
+
+// Backend markers for network features blocked by local-only mode. Update,
+// sync and OCR commands return English sentences; the legacy Chinese OCR
+// message is matched too so older backends still localize in the UI.
+const LOCAL_ONLY_ERROR_MARKERS = [
+  "local-only mode is on",
+  "local-only privacy mode",
+  "本地模式已开启",
+];
+
+/** True when a backend error reports that local-only mode blocked a network action. */
+export function isLocalOnlyBlockedError(error: unknown): boolean {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : String(error ?? "");
+  return LOCAL_ONLY_ERROR_MARKERS.some((marker) => text.includes(marker));
+}

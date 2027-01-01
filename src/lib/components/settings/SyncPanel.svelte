@@ -9,6 +9,7 @@
   import HeadingEntry from "#lib/components/settings/settings-entries/HeadingEntry.svelte";
   import EntryHeading from "#lib/components/settings/settings-entries/EntryHeading.svelte";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
+  import { getPrivacySettings, isLocalOnlyBlockedError } from "#lib/services/capture.ts";
   import { isTauriRuntime } from "#lib/services/runtime.ts";
   import { fromDisplaySize, toDisplaySize } from "#lib/utils/content/size.ts";
   import {
@@ -73,6 +74,7 @@
   // in-code defaults would let one stray blur save those defaults on top of
   // the user's real sync configuration.
   let syncConfigError = $state(false);
+  let localOnly = $state(false);
   // Namespace rotation state. The run itself is a Sync-kind background
   // operation, so `operation` drives its progress and cancel button.
   let rotateDialogEl = $state<HTMLDialogElement | null>(null);
@@ -112,7 +114,7 @@
       // the panel stays valid; surface the reason and keep the dialog open
       // for a retry.
       console.error("Namespace rotation failed", e);
-      onfeedback(String(e), false);
+      onfeedback(isLocalOnlyBlockedError(e) ? _t("localOnly.syncBlocked") : String(e), false);
     } finally {
       if (!disposed) rotating = false;
     }
@@ -120,7 +122,20 @@
 
   $effect(() => {
     void loadSyncConfig();
+    void loadLocalOnly();
   });
+
+  async function loadLocalOnly(): Promise<void> {
+    if (disposed || !isTauriRuntime()) return;
+    try {
+      const settings = await getPrivacySettings();
+      if (!disposed && settings) localOnly = settings.localOnly;
+    } catch (error) {
+      // The inline hint is optional; sync actions still report the localized
+      // local-only error when the backend rejects them.
+      console.warn("Unable to read privacy settings", error);
+    }
+  }
 
   function updateSyncMaxImageFromDisplay() {
     syncMaxImageBytes = fromDisplaySize(syncMaxImageDisplay, syncMaxImageUnit);
@@ -264,7 +279,7 @@
       onfeedback(result.message, result.success);
     } catch (e) {
       if (disposed) return;
-      onfeedback(String(e), false);
+      onfeedback(isLocalOnlyBlockedError(e) ? _t("localOnly.syncBlocked") : String(e), false);
     } finally {
       if (!disposed) syncTesting = false;
     }
@@ -313,7 +328,11 @@
       if (disposed) return;
       const cancelled = isOperationCancelled(e);
       onfeedback(
-        cancelled ? _t("operations.cancelled") : _t("storage.syncRunFailed") + `: ${String(e)}`,
+        cancelled
+          ? _t("operations.cancelled")
+          : isLocalOnlyBlockedError(e)
+            ? _t("localOnly.syncBlocked")
+            : _t("storage.syncRunFailed") + `: ${String(e)}`,
         cancelled,
       );
       syncStatus = cancelled ? "cancelled" : "failed";
@@ -332,6 +351,9 @@
   {:else if syncConfigError}
     <div class="settings-state" role="alert">{_t("storage.storageUnavailable")}</div>
   {:else if tab === "cloud"}
+    {#if localOnly}
+      <p class="settings-platform-note" role="status">{_t("localOnly.syncBlocked")}</p>
+    {/if}
     <SelectEntry
       config={{
         type: "select",
@@ -512,6 +534,9 @@
       searchId="sync.max-file-bytes"
     />
   {:else if tab === "s3"}
+    {#if localOnly}
+      <p class="settings-platform-note" role="status">{_t("localOnly.syncBlocked")}</p>
+    {/if}
     <section class="setting-card setting-card-row" data-settings-search-id="sync.test-connection">
       <span class="setting-icon"><AppIcon name="link" size={17} /></span>
       <span class="setting-label">{_t("storage.syncTest")}</span>
