@@ -43,7 +43,8 @@ export type KeyAction =
   | { type: "save-item"; id: string; prevent: boolean }
   | { type: "toggle-float"; prevent: boolean }
   | { type: "bulk-paste"; prevent: boolean }
-  | { type: "quick-paste"; id: string; prevent: boolean };
+  | { type: "quick-paste"; id: string; prevent: boolean }
+  | { type: "plain-paste"; id: string; prevent: boolean };
 
 export interface KeyActionItem {
   id: string;
@@ -97,6 +98,10 @@ export interface KeyActionContext {
   /** Bindings for the quick-paste action (canonical default Enter, empty
    * disables). */
   quickPasteBindings: string[];
+  /** Bindings for the plain-text paste action (canonical default
+   * Ctrl+Shift+V, empty disables). Non-editable targets only, so native
+   * plain-text paste inside inputs keeps working. */
+  plainPasteBindings: string[];
   /** Bindings for the clear-selection action (canonical default Backspace,
    * empty disables). Previously Backspace was hardcoded here, so rebinding
    * or disabling clearSelection in settings silently did nothing. */
@@ -334,6 +339,18 @@ export function resolveKeyAction(event: KeyboardEvent, ctx: KeyActionContext): K
   if (matchesAny(ctx.itemBindings.selectAll)) {
     if (isTextInput(event.target)) return { type: "none", prevent: false };
     return { type: "select-all", prevent: true };
+  }
+
+  // Plain-text paste mirrors quick paste's selection healing but stays
+  // outside editable targets (the early return above already yielded), so
+  // Ctrl+Shift+V inside inputs keeps its native plain-text paste behavior.
+  if (ctx.plainPasteBindings.some((binding) => shortcutMatchesEvent(binding, event))) {
+    let item = ctx.filteredItems.find((i) => i.id === ctx.selectedId);
+    if (!item && ctx.filteredItems.length > 0) {
+      item = ctx.filteredItems[0];
+    }
+    if (item) return { type: "plain-paste", id: item.id, prevent: true };
+    return { type: "none", prevent: false };
   }
 
   {

@@ -40,6 +40,7 @@ describe("keyboard-registry", () => {
     expect(isGlobalAction("toggleWindow")).toBe(true);
     expect(isGlobalAction("toggleFloatPanel")).toBe(true);
     expect(isGlobalAction("quickPaste")).toBe(false);
+    expect(isGlobalAction("plainPaste")).toBe(false);
   });
 
   it("resolves categories used by the settings panel", () => {

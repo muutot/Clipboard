@@ -631,6 +631,7 @@ export interface LocaleDefinition {
     shortcutConfigDesc: string;
     toggleWindow: string;
     quickPaste: string;
+    plainPaste: string;
     copyItem: string;
     deleteItem: string;
     favoriteItem: string;
@@ -702,6 +703,7 @@ export interface LocaleDefinition {
     saveItemDesc: string;
     selectAllDesc: string;
     pasteToWindowDesc: string;
+    plainPasteDesc: string;
     quickCopyDesc: string;
     toggleWindowDesc: string;
     focusSearchDesc: string;

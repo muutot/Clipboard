@@ -513,6 +513,10 @@
     resolveActionBindings(keyboardShortcuts, "quickPaste", defaultShortcutsFor("quickPaste")),
   );
 
+  const plainPasteBindings = $derived(
+    resolveActionBindings(keyboardShortcuts, "plainPaste", defaultShortcutsFor("plainPaste")),
+  );
+
   // Detail-find shortcut (canonical default Ctrl+F). Claimed unconditionally
   // by the decision table (prevent) so the WebView2 native find bar can never
   // appear; the action is a no-op here unless a text-like detail is open.
@@ -2239,6 +2243,9 @@
         }
         break;
       }
+      case "plain-paste":
+        void plainPaste(action.id);
+        break;
     }
   }
 
@@ -2284,6 +2291,7 @@
         findInDetailBindings,
         hideWindowBindings,
         quickPasteBindings,
+        plainPasteBindings,
         clearSelectionBindings,
         itemBindings: itemShortcutBindings,
         quickCopyBindings: quickCopyShortcutBindings,

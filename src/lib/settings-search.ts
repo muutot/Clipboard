@@ -1030,6 +1030,13 @@ export const SETTINGS_SEARCH_ITEM_TEMPLATES: readonly SettingsSearchItemTemplate
     ["quickPaste", "快速粘贴"],
   ),
   entry(
+    "keyboard.plain-paste",
+    { section: "keyboard_item" },
+    i18n("keyboard.plainPaste"),
+    i18n("keyboard.plainPasteDesc"),
+    ["Ctrl+Shift+V", "plainPaste", "plain", "纯文本", "純文字"],
+  ),
+  entry(
     "keyboard.toggle-window",
     { section: "keyboard_system" },
     i18n("keyboard.toggleWindow"),

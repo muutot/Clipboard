@@ -260,6 +260,14 @@ Window-only (main window focused):
   instead of pasting only the anchor row. A config that explicitly keeps Enter
   on `copyItem` (with `quickPaste` cleared) still resolves through the
   Enter/copyItem fallback branch below the editable guards.
+- `plainPaste` (default `Ctrl+Shift+V`, window scope) is a non-editable item
+  action that mirrors `quickPaste`'s selection healing (stale selection falls
+  back to the first visible row) and dispatches to the route's existing
+  `plainPaste` path (`pasteClipboardItem(item, "plain")`), keeping plain paste's
+  write-failure toast and copied fallback. Its branch sits after the
+  editable-target early return, so `Ctrl+Shift+V` inside inputs,
+  textareas and contenteditable hosts stays native plain-text paste; an empty
+  binding disables it and custom chords follow the same non-editable rule.
 - Legacy default migrations run inside `load_and_validate` **before** the
   default backfill: `migrate_legacy_favorite_default` rewrites a favoriteItem
   still equal to the old Ctrl+F default to Ctrl+G (only when Ctrl+G is not

@@ -58,6 +58,7 @@ function ctx(overrides: Partial<KeyActionContext> = {}): KeyActionContext {
     findInDetailBindings: defaultShortcutsFor("findInDetail"),
     hideWindowBindings: defaultShortcutsFor("hideWindow"),
     quickPasteBindings: defaultShortcutsFor("quickPaste"),
+    plainPasteBindings: defaultShortcutsFor("plainPaste"),
     clearSelectionBindings: defaultShortcutsFor("clearSelection"),
     itemBindings: {
       copyItem: defaultShortcutsFor("copyItem"),
@@ -540,6 +541,61 @@ describe("resolveKeyAction — Enter, Space, Backspace, select-all", () => {
       id: "a",
       prevent: true,
     });
+  });
+
+  it("routes Ctrl+Shift+V to plain-text paste outside editables only", () => {
+    expect(resolveKeyAction(keyEvent({ key: "v", ctrlKey: true, shiftKey: true }), ctx())).toEqual({
+      type: "plain-paste",
+      id: "a",
+      prevent: true,
+    });
+    // Stale selection heals to the first visible row, like quick paste.
+    expect(
+      resolveKeyAction(
+        keyEvent({ key: "v", ctrlKey: true, shiftKey: true }),
+        ctx({ selectedId: "gone" }),
+      ),
+    ).toEqual({
+      type: "plain-paste",
+      id: "a",
+      prevent: true,
+    });
+    // Rebinding and explicit disabling follow the same binding contract.
+    const rebound = ctx({ plainPasteBindings: ["Alt+Shift+V"] });
+    expect(
+      resolveKeyAction(keyEvent({ key: "v", ctrlKey: true, shiftKey: true }), rebound).type,
+    ).toBe("none");
+    expect(
+      resolveKeyAction(keyEvent({ key: "v", altKey: true, shiftKey: true }), rebound).type,
+    ).toBe("plain-paste");
+    expect(
+      resolveKeyAction(
+        keyEvent({ key: "v", ctrlKey: true, shiftKey: true }),
+        ctx({ plainPasteBindings: [] }),
+      ).type,
+    ).toBe("none");
+  });
+
+  it("keeps Ctrl+Shift+V native inside editable fields", () => {
+    const input = targetOn("input");
+    const onInput = Object.defineProperty(
+      keyEvent({ key: "v", ctrlKey: true, shiftKey: true }),
+      "target",
+      { value: input },
+    );
+    expect(resolveKeyAction(onInput, ctx({ isSearchInput: true }))).toEqual({
+      type: "none",
+      prevent: false,
+    });
+    const editor = targetOn("div", { contenteditable: "true" });
+    const onEditor = Object.defineProperty(
+      keyEvent({ key: "v", ctrlKey: true, shiftKey: true }),
+      "target",
+      { value: editor },
+    );
+    expect(resolveKeyAction(onEditor, ctx())).toEqual({ type: "none", prevent: false });
+    input.remove();
+    editor.remove();
   });
 
   it("routes Space through the openDetail binding (disable contract)", () => {

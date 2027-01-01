@@ -23,6 +23,7 @@
     "downloadItem": ["Ctrl+S"],
     "selectAll": ["Ctrl+A"],
     "quickPaste": ["Enter"],
+    "plainPaste": ["Ctrl+Shift+V"],
     "quickCopy1": ["Ctrl+1"],
     "quickCopy2": ["Ctrl+2"],
     "quickCopy3": ["Ctrl+3"],

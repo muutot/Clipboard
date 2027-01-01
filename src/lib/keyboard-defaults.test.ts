@@ -23,6 +23,7 @@ describe("keyboard defaults (single source: keyboard-defaults.json)", () => {
     expect(defaultShortcutsFor("downloadItem")).toEqual(["Ctrl+S"]);
     expect(defaultShortcutsFor("selectAll")).toEqual(["Ctrl+A"]);
     expect(defaultShortcutsFor("quickPaste")).toEqual(["Enter"]);
+    expect(defaultShortcutsFor("plainPaste")).toEqual(["Ctrl+Shift+V"]);
     expect(defaultShortcutsFor("quickCopy1")).toEqual(["Ctrl+1"]);
     expect(defaultShortcutsFor("quickCopy9")).toEqual(["Ctrl+9"]);
     expect(defaultShortcutsFor("hideWindow")).toEqual(["Escape"]);

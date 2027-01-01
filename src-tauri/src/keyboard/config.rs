@@ -596,6 +596,7 @@ mod tests {
         assert_eq!(saved["shortcuts"]["openDetail"], json!(["Space", "Ctrl+E"]));
         assert_eq!(saved["shortcuts"]["selectAll"], json!(["Ctrl+A"]));
         assert_eq!(saved["shortcuts"]["quickPaste"], json!(["Enter"]));
+        assert_eq!(saved["shortcuts"]["plainPaste"], json!(["Ctrl+Shift+V"]));
         assert_eq!(saved["shortcuts"]["quickCopy1"], json!(["Ctrl+1"]));
         assert_eq!(saved["shortcuts"]["quickCopy9"], json!(["Ctrl+9"]));
         assert_eq!(saved["shortcuts"]["hideWindow"], json!(["Escape"]));
@@ -629,14 +630,14 @@ mod tests {
             .set_action_shortcuts(
                 "toggleWindow".to_owned(),
                 vec![
-                    "shift + ctrl + v".to_owned(),
+                    "shift + ctrl + y".to_owned(),
                     "Shift+Shift".to_owned(),
-                    "Ctrl+Shift+V".to_owned(),
+                    "Ctrl+Shift+Y".to_owned(),
                 ],
             )
             .unwrap();
 
-        assert_eq!(saved, vec!["Ctrl+Shift+V", "Shift+Shift"]);
+        assert_eq!(saved, vec!["Ctrl+Shift+Y", "Shift+Shift"]);
         let reopened = KeyboardConfigStore::load(&project).unwrap();
         assert_eq!(reopened.config().shortcuts["toggleWindow"], saved);
         fs::remove_dir_all(project).unwrap();
