@@ -888,10 +888,21 @@ const zhCN: LocaleDefinition = {
     week: "本周",
     month: "本月",
     custom: "自定义",
+    clear: "清除时间筛选",
   },
   sourceApp: {
     all: "应用",
     placeholder: "搜索来源应用…",
+    clear: "清除来源应用筛选",
+  },
+  tagFilter: {
+    all: "标签",
+    active: "标签筛选：{tag}",
+    allOption: "全部标签",
+    placeholder: "搜索标签…",
+    clear: "清除标签筛选",
+    empty: "暂无标签",
+    noMatches: "没有匹配的标签",
   },
   search: {
     regex: "正则",

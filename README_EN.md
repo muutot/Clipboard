@@ -83,7 +83,7 @@ Two English UI galleries with colorful icons and compact spacing, rendered in br
 
 - Tag any item; tags participate in full-text search and list filtering
 - Tag management panel: batch rename / delete / color, presets + custom colors
-- Card tags: click to filter, right-click to rename / recolor
+- Card tags: click to filter, right-click to rename / recolor; the toolbar Tags filter supports search and one-click clear
 
 ### 🔒 Privacy & security
 

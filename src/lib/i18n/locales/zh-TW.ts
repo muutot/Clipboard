@@ -890,10 +890,21 @@ const zhTW: LocaleDefinition = {
     week: "本週",
     month: "本月",
     custom: "自訂",
+    clear: "清除時間篩選",
   },
   sourceApp: {
     all: "應用程式",
     placeholder: "搜尋來源應用程式…",
+    clear: "清除來源應用程式篩選",
+  },
+  tagFilter: {
+    all: "標籤",
+    active: "標籤篩選：{tag}",
+    allOption: "全部標籤",
+    placeholder: "搜尋標籤…",
+    clear: "清除標籤篩選",
+    empty: "尚無標籤",
+    noMatches: "沒有符合的標籤",
   },
   search: {
     regex: "正規表示式",

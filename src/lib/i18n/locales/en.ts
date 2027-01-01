@@ -934,10 +934,21 @@ const en: LocaleDefinition = {
     week: "This week",
     month: "This month",
     custom: "Custom",
+    clear: "Clear time filter",
   },
   sourceApp: {
     all: "Apps",
     placeholder: "Search source apps…",
+    clear: "Clear source app filter",
+  },
+  tagFilter: {
+    all: "Tags",
+    active: "Tag filter: {tag}",
+    allOption: "All tags",
+    placeholder: "Search tags…",
+    clear: "Clear tag filter",
+    empty: "No tags yet",
+    noMatches: "No matching tags",
   },
   search: {
     regex: "Regex",

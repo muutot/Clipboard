@@ -13,7 +13,17 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function mountToolbar(): HTMLElement {
+interface ToolbarOverrides {
+  sourceAppFilter?: string;
+  onsourceapp?: (app: string) => void;
+  dateFilter?: string;
+  ondatefilter?: (id: string) => void;
+  tags?: string[];
+  tagFilter?: string | null;
+  ontagfilter?: (tag: string | null) => void;
+}
+
+function mountToolbar(overrides: ToolbarOverrides = {}): HTMLElement {
   generalSettings.set({ ...DEFAULT_GENERAL_SETTINGS, language: "en" });
   const target = document.createElement("div");
   document.body.append(target);
@@ -25,11 +35,14 @@ function mountToolbar(): HTMLElement {
       filterShortcutBindings: {},
       onselectfilter: () => {},
       sourceApps: ["Browser"],
-      sourceAppFilter: "",
-      onsourceapp: () => {},
-      dateFilter: "all",
+      sourceAppFilter: overrides.sourceAppFilter ?? "",
+      onsourceapp: overrides.onsourceapp ?? (() => {}),
+      dateFilter: overrides.dateFilter ?? "all",
       dateFilterOptions: [{ id: "today", label: "Today" }],
-      ondatefilter: () => {},
+      ondatefilter: overrides.ondatefilter ?? (() => {}),
+      tags: overrides.tags ?? ["urgent", "work"],
+      tagFilter: overrides.tagFilter ?? null,
+      ontagfilter: overrides.ontagfilter ?? (() => {}),
       onsettings: () => {},
     },
   });
@@ -46,6 +59,12 @@ function pressEscape(): void {
     new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
   );
   flushSync();
+}
+
+async function unmountCleanup(target: HTMLElement): Promise<void> {
+  const cleanup = cleanups.pop();
+  if (cleanup) await cleanup();
+  target.remove();
 }
 
 describe("Toolbar dropdowns", () => {
@@ -78,11 +97,133 @@ describe("Toolbar dropdowns", () => {
     expect(document.activeElement).toBe(dateToggle);
   });
 
+  it("Escape closes the open tag dropdown and refocuses the toggle", () => {
+    const target = mountToolbar();
+    const toggles = target.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn");
+    const tagToggle = toggles[2]!;
+    expect(tagToggle.getAttribute("aria-expanded")).toBe("false");
+
+    tagToggle.click();
+    flushSync();
+    expect(tagToggle.getAttribute("aria-expanded")).toBe("true");
+
+    pressEscape();
+    expect(tagToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(tagToggle);
+  });
+
   it("Escape with the dropdown closed is ignored", () => {
     const target = mountToolbar();
     const toggle = target.querySelector<HTMLButtonElement>(".filter-dropdown-btn")!;
     pressEscape();
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+});
+
+describe("Toolbar tag filter", () => {
+  it("opens the tag menu, searches tags, and applies a selection", () => {
+    const ontagfilter = vi.fn();
+    const target = mountToolbar({ tags: ["urgent", "work"], ontagfilter });
+    const tagToggle = target.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn")[2]!;
+    expect(tagToggle.getAttribute("aria-label")).toBe("Tags");
+
+    tagToggle.click();
+    flushSync();
+    const options = () =>
+      [...target.querySelectorAll<HTMLButtonElement>(".dropdown-popover [role='menuitem']")].map(
+        (item) => item.textContent?.trim(),
+      );
+    expect(options()).toEqual(["All tags", "urgent", "work"]);
+
+    const search = target.querySelector<HTMLInputElement>(".dropdown-search input")!;
+    search.value = "wo";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(options()).toEqual(["All tags", "work"]);
+
+    const work = [
+      ...target.querySelectorAll<HTMLButtonElement>(".dropdown-popover [role='menuitem']"),
+    ][1]!;
+    work.click();
+    flushSync();
+    expect(ontagfilter).toHaveBeenCalledWith("work");
+    expect(tagToggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("shows the active tag and clears it with one click", () => {
+    const ontagfilter = vi.fn();
+    const target = mountToolbar({ tags: ["work"], tagFilter: "work", ontagfilter });
+    const tagToggle = target.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn")[2]!;
+    expect(tagToggle.textContent?.trim()).toBe("work");
+    expect(tagToggle.getAttribute("aria-label")).toBe("Tag filter: work");
+    expect(tagToggle.classList.contains("active")).toBe(true);
+
+    const clear = target.querySelector<HTMLButtonElement>(".filter-clear-btn")!;
+    expect(clear.getAttribute("aria-label")).toBe("Clear tag filter");
+    clear.click();
+    flushSync();
+    expect(ontagfilter).toHaveBeenCalledWith(null);
+    expect(document.activeElement).toBe(tagToggle);
+  });
+
+  it("keeps an active tag selectable when it is missing from the tag list", () => {
+    const target = mountToolbar({ tags: ["work"], tagFilter: "legacy" });
+    const tagToggle = target.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn")[2]!;
+    tagToggle.click();
+    flushSync();
+    const labels = [
+      ...target.querySelectorAll<HTMLButtonElement>(".dropdown-popover [role='menuitem']"),
+    ].map((item) => item.textContent?.trim());
+    expect(labels).toEqual(["All tags", "legacy", "work"]);
+  });
+
+  it("shows empty and no-match states in the tag menu", async () => {
+    const target = mountToolbar({ tags: [] });
+    const tagToggle = target.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn")[2]!;
+    tagToggle.click();
+    flushSync();
+    expect(target.querySelector(".dropdown-empty")?.textContent?.trim()).toBe("No tags yet");
+
+    await unmountCleanup(target);
+    const searchTarget = mountToolbar({ tags: ["work"] });
+    const searchToggle =
+      searchTarget.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn")[2]!;
+    searchToggle.click();
+    flushSync();
+    const search = searchTarget.querySelector<HTMLInputElement>(".dropdown-search input")!;
+    search.value = "missing";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(searchTarget.querySelector(".dropdown-empty")?.textContent?.trim()).toBe(
+      "No matching tags",
+    );
+  });
+
+  it("offers one-click clear for active source app and date filters", () => {
+    const onsourceapp = vi.fn();
+    const ondatefilter = vi.fn();
+    const target = mountToolbar({
+      sourceAppFilter: "Browser",
+      onsourceapp,
+      dateFilter: "today",
+      ondatefilter,
+    });
+    const toggles = target.querySelectorAll<HTMLButtonElement>(".filter-dropdown-btn");
+    expect(toggles[0]!.classList.contains("active")).toBe(true);
+    expect(toggles[1]!.classList.contains("active")).toBe(true);
+    const clears = target.querySelectorAll<HTMLButtonElement>(".filter-clear-btn");
+    expect(clears.length).toBe(2);
+    expect(clears[0]!.getAttribute("aria-label")).toBe("Clear source app filter");
+    expect(clears[1]!.getAttribute("aria-label")).toBe("Clear time filter");
+
+    clears[0]!.click();
+    flushSync();
+    expect(onsourceapp).toHaveBeenCalledWith("");
+    expect(document.activeElement).toBe(toggles[0]);
+    clears[1]!.click();
+    flushSync();
+    expect(ondatefilter).toHaveBeenCalledWith("all");
+    expect(document.activeElement).toBe(toggles[1]);
   });
 });
 
@@ -105,6 +246,9 @@ describe("Toolbar recording status", () => {
         dateFilter: "all",
         dateFilterOptions: [],
         ondatefilter: () => {},
+        tags: [],
+        tagFilter: null,
+        ontagfilter: () => {},
         onsettings: () => {},
         recordingStatus: null,
         onrecordingstatus,
@@ -132,6 +276,9 @@ describe("Toolbar recording status", () => {
         dateFilter: "all",
         dateFilterOptions: [],
         ondatefilter: () => {},
+        tags: [],
+        tagFilter: null,
+        ontagfilter: () => {},
         onsettings: () => {},
         recordingStatus: { tone: "paused", label: "Paused · 14:59", title: "Paused until 14:32" },
         onrecordingstatus,

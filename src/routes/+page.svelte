@@ -388,6 +388,7 @@
   let sourceAppFilter = $state("");
   let tagFilter = $state<string | null>(null);
   let tagColors = $state<Record<string, string>>({});
+  let availableTags = $state<string[]>([]);
   let tagEditDialog = $state<string | null>(null);
   let savedSearchDialog = $state(false);
   let bulkTagDialogOpen = $state(false);
@@ -1944,10 +1945,15 @@
       });
   }
 
-  function toggleTagFilter(tag: string) {
-    tagFilter = tagFilter === tag ? null : tag;
+  function setTagFilter(tag: string | null) {
+    if (tagFilter === tag) return;
+    tagFilter = tag;
     resetHistoryScroll();
     void invalidateActiveHistoryPagination();
+  }
+
+  function toggleTagFilter(tag: string) {
+    setTagFilter(tagFilter === tag ? null : tag);
   }
 
   function openTagEdit(tag: string) {
@@ -1972,6 +1978,7 @@
         if (tag.color) map[tag.name] = tag.color;
       }
       tagColors = map;
+      availableTags = tags.map((tag) => tag.name);
     } catch (error) {
       // Fire-and-forget callers rely on this never rejecting.
       console.error("Unable to refresh tag colors", error);
@@ -2554,6 +2561,9 @@
       resetHistoryScroll();
       void invalidateActiveHistoryPagination();
     }}
+    tags={availableTags}
+    {tagFilter}
+    ontagfilter={setTagFilter}
     onsettings={openSettings}
     onsavedsearches={() => (savedSearchDialog = true)}
     {recordingStatus}

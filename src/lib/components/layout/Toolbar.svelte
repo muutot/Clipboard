@@ -38,6 +38,9 @@
     dateFilter: string;
     dateFilterOptions: DateFilterOption[];
     ondatefilter: (id: string) => void;
+    tags: string[];
+    tagFilter: string | null;
+    ontagfilter: (tag: string | null) => void;
     onsettings: () => void;
     onsavedsearches?: () => void;
     recordingStatus?: ToolbarRecordingStatus | null;
@@ -55,6 +58,9 @@
     dateFilter,
     dateFilterOptions,
     ondatefilter,
+    tags,
+    tagFilter,
+    ontagfilter,
     onsettings,
     onsavedsearches,
     recordingStatus = null,
@@ -64,15 +70,28 @@
   let sourceAppDropdownOpen = $state(false);
   let sourceAppSearch = $state("");
   let dateDropdownOpen = $state(false);
+  let tagDropdownOpen = $state(false);
+  let tagSearch = $state("");
   let sourceAppDropdownEl: HTMLDivElement | undefined = $state();
   let dateDropdownEl: HTMLDivElement | undefined = $state();
+  let tagDropdownEl: HTMLDivElement | undefined = $state();
   let sourceAppButtonEl: HTMLButtonElement | undefined = $state();
   let dateButtonEl: HTMLButtonElement | undefined = $state();
+  let tagButtonEl: HTMLButtonElement | undefined = $state();
 
   const filteredSourceApps = $derived(
     sourceAppSearch
       ? sourceApps.filter((a) => a.toLowerCase().includes(sourceAppSearch.toLowerCase()))
       : sourceApps,
+  );
+
+  // Keep a filter that came from a saved search or a renamed registry entry
+  // selectable even when the backend tag list no longer contains it.
+  const tagOptions = $derived(tagFilter && !tags.includes(tagFilter) ? [tagFilter, ...tags] : tags);
+  const filteredTags = $derived(
+    tagSearch
+      ? tagOptions.filter((tag) => tag.toLowerCase().includes(tagSearch.toLowerCase()))
+      : tagOptions,
   );
 
   // Escape closes the open dropdown before the route's Escape chain can hide
@@ -93,7 +112,30 @@
       event.preventDefault();
       dateDropdownOpen = false;
       dateButtonEl?.focus();
+    } else if (tagDropdownOpen) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      tagDropdownOpen = false;
+      tagButtonEl?.focus();
     }
+  }
+
+  function clearSourceAppFilter() {
+    onsourceapp("");
+    sourceAppDropdownOpen = false;
+    sourceAppButtonEl?.focus();
+  }
+
+  function clearDateFilter() {
+    ondatefilter("all");
+    dateDropdownOpen = false;
+    dateButtonEl?.focus();
+  }
+
+  function clearTagFilter() {
+    ontagfilter(null);
+    tagDropdownOpen = false;
+    tagButtonEl?.focus();
   }
 
   $effect(() => {
@@ -107,6 +149,13 @@
   $effect(() => {
     if (!dateDropdownOpen || !dateDropdownEl) return;
     const el = dateDropdownEl;
+    tick().then(() => alignDropdownOptionText(el));
+  });
+
+  $effect(() => {
+    if (!tagDropdownOpen || !tagDropdownEl) return;
+    const el = tagDropdownEl;
+    void filteredTags;
     tick().then(() => alignDropdownOptionText(el));
   });
 </script>
@@ -165,116 +214,247 @@
     {/if}
     <div class="filter-dropdowns">
       <!-- Source app filter -->
-      <div class="dropdown-wrapper">
-        <button
-          type="button"
-          class="filter-dropdown-btn"
-          bind:this={sourceAppButtonEl}
-          onclick={() => (sourceAppDropdownOpen = !sourceAppDropdownOpen)}
-          aria-label={_t("sourceApp.all")}
-          aria-haspopup="menu"
-          aria-expanded={sourceAppDropdownOpen}
-          title={_t("sourceApp.all")}
-        >
-          {#if !sourceAppFilter}
-            <AppIcon name="filter" size={15} />
-          {/if}
-          <span class="dropdown-label">{sourceAppFilter || _t("sourceApp.all")}</span>
-          {#if !sourceAppFilter}
-            <AppIcon name="chevron-down" size={12} strokeWidth={2.5} />
-          {/if}
-        </button>
-        {#if sourceAppDropdownOpen}
-          <div class="dropdown-popover popover-surface" role="menu" bind:this={sourceAppDropdownEl}>
+      <div class="filter-control">
+        <div class="dropdown-wrapper">
+          <button
+            type="button"
+            class="filter-dropdown-btn"
+            class:active={sourceAppFilter !== ""}
+            bind:this={sourceAppButtonEl}
+            onclick={() => {
+              sourceAppDropdownOpen = !sourceAppDropdownOpen;
+              dateDropdownOpen = false;
+              tagDropdownOpen = false;
+            }}
+            aria-label={_t("sourceApp.all")}
+            aria-haspopup="menu"
+            aria-expanded={sourceAppDropdownOpen}
+            title={_t("sourceApp.all")}
+          >
+            {#if !sourceAppFilter}
+              <AppIcon name="filter" size={15} />
+            {/if}
+            <span class="dropdown-label">{sourceAppFilter || _t("sourceApp.all")}</span>
+            {#if !sourceAppFilter}
+              <AppIcon name="chevron-down" size={12} strokeWidth={2.5} />
+            {/if}
+          </button>
+          {#if sourceAppDropdownOpen}
             <div
-              class="dropdown-backdrop"
-              onclick={() => (sourceAppDropdownOpen = false)}
-              aria-hidden="true"
-            ></div>
-            <div class="dropdown-search">
-              <AppIcon name="search" size={13} />
-              <input
-                type="text"
-                bind:value={sourceAppSearch}
-                placeholder={_t("sourceApp.placeholder")}
-                autocomplete="off"
-              />
-            </div>
-            <div class="dropdown-items">
-              <button
-                type="button"
-                role="menuitem"
-                class:selected={sourceAppFilter === ""}
-                onclick={() => {
-                  onsourceapp("");
-                  sourceAppDropdownOpen = false;
-                }}
-              >
-                <span>{_t("sourceApp.all")}</span>
-              </button>
-              {#each filteredSourceApps as app}
+              class="dropdown-popover popover-surface"
+              role="menu"
+              bind:this={sourceAppDropdownEl}
+            >
+              <div
+                class="dropdown-backdrop"
+                onclick={() => (sourceAppDropdownOpen = false)}
+                aria-hidden="true"
+              ></div>
+              <div class="dropdown-search">
+                <AppIcon name="search" size={13} />
+                <input
+                  type="text"
+                  bind:value={sourceAppSearch}
+                  placeholder={_t("sourceApp.placeholder")}
+                  autocomplete="off"
+                />
+              </div>
+              <div class="dropdown-items">
                 <button
                   type="button"
                   role="menuitem"
-                  class:selected={sourceAppFilter === app}
+                  class:selected={sourceAppFilter === ""}
                   onclick={() => {
-                    onsourceapp(app);
+                    onsourceapp("");
                     sourceAppDropdownOpen = false;
                   }}
                 >
-                  <span>{app}</span>
+                  <span>{_t("sourceApp.all")}</span>
                 </button>
-              {/each}
+                {#each filteredSourceApps as app}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class:selected={sourceAppFilter === app}
+                    onclick={() => {
+                      onsourceapp(app);
+                      sourceAppDropdownOpen = false;
+                    }}
+                  >
+                    <span>{app}</span>
+                  </button>
+                {/each}
+              </div>
             </div>
-          </div>
+          {/if}
+        </div>
+        {#if sourceAppFilter}
+          <button
+            type="button"
+            class="filter-clear-btn"
+            aria-label={_t("sourceApp.clear")}
+            title={_t("sourceApp.clear")}
+            onclick={clearSourceAppFilter}
+          >
+            <AppIcon name="x" size={12} strokeWidth={2.5} />
+          </button>
         {/if}
       </div>
 
       <!-- Date filter -->
-      <div class="dropdown-wrapper">
-        <button
-          type="button"
-          class="filter-dropdown-btn"
-          bind:this={dateButtonEl}
-          onclick={() => (dateDropdownOpen = !dateDropdownOpen)}
-          aria-label={_t("dateFilter.all")}
-          aria-haspopup="menu"
-          aria-expanded={dateDropdownOpen}
-          title={_t("dateFilter.all")}
-        >
-          {#if dateFilter === "all"}
-            <AppIcon name="calendar" size={15} />
+      <div class="filter-control">
+        <div class="dropdown-wrapper">
+          <button
+            type="button"
+            class="filter-dropdown-btn"
+            class:active={dateFilter !== "all"}
+            bind:this={dateButtonEl}
+            onclick={() => {
+              dateDropdownOpen = !dateDropdownOpen;
+              sourceAppDropdownOpen = false;
+              tagDropdownOpen = false;
+            }}
+            aria-label={_t("dateFilter.all")}
+            aria-haspopup="menu"
+            aria-expanded={dateDropdownOpen}
+            title={_t("dateFilter.all")}
+          >
+            {#if dateFilter === "all"}
+              <AppIcon name="calendar" size={15} />
+            {/if}
+            <span class="dropdown-label">
+              {dateFilter === "all"
+                ? _t("dateFilter.all")
+                : (dateFilterOptions.find((o) => o.id === dateFilter)?.label ??
+                  _t("dateFilter.all"))}
+            </span>
+            {#if dateFilter === "all"}
+              <AppIcon name="chevron-down" size={12} strokeWidth={2.5} />
+            {/if}
+          </button>
+          {#if dateDropdownOpen}
+            <div class="dropdown-popover popover-surface" role="menu" bind:this={dateDropdownEl}>
+              <div
+                class="dropdown-backdrop"
+                onclick={() => (dateDropdownOpen = false)}
+                aria-hidden="true"
+              ></div>
+              {#each dateFilterOptions as option}
+                <button
+                  type="button"
+                  role="menuitem"
+                  class:selected={dateFilter === option.id}
+                  onclick={() => {
+                    ondatefilter(option.id);
+                    dateDropdownOpen = false;
+                  }}
+                >
+                  <span>{option.label}</span>
+                </button>
+              {/each}
+            </div>
           {/if}
-          <span class="dropdown-label">
-            {dateFilter === "all"
-              ? _t("dateFilter.all")
-              : (dateFilterOptions.find((o) => o.id === dateFilter)?.label ?? _t("dateFilter.all"))}
-          </span>
-          {#if dateFilter === "all"}
-            <AppIcon name="chevron-down" size={12} strokeWidth={2.5} />
+        </div>
+        {#if dateFilter !== "all"}
+          <button
+            type="button"
+            class="filter-clear-btn"
+            aria-label={_t("dateFilter.clear")}
+            title={_t("dateFilter.clear")}
+            onclick={clearDateFilter}
+          >
+            <AppIcon name="x" size={12} strokeWidth={2.5} />
+          </button>
+        {/if}
+      </div>
+
+      <!-- Tag filter -->
+      <div class="filter-control">
+        <div class="dropdown-wrapper">
+          <button
+            type="button"
+            class="filter-dropdown-btn"
+            class:active={tagFilter !== null}
+            bind:this={tagButtonEl}
+            onclick={() => {
+              tagDropdownOpen = !tagDropdownOpen;
+              sourceAppDropdownOpen = false;
+              dateDropdownOpen = false;
+            }}
+            aria-label={tagFilter
+              ? _t("tagFilter.active", { tag: tagFilter })
+              : _t("tagFilter.all")}
+            aria-haspopup="menu"
+            aria-expanded={tagDropdownOpen}
+            title={tagFilter ? _t("tagFilter.active", { tag: tagFilter }) : _t("tagFilter.all")}
+          >
+            {#if !tagFilter}
+              <AppIcon name="tag" size={15} />
+            {/if}
+            <span class="dropdown-label">{tagFilter ?? _t("tagFilter.all")}</span>
+            {#if !tagFilter}
+              <AppIcon name="chevron-down" size={12} strokeWidth={2.5} />
+            {/if}
+          </button>
+          {#if tagDropdownOpen}
+            <div class="dropdown-popover popover-surface" role="menu" bind:this={tagDropdownEl}>
+              <div
+                class="dropdown-backdrop"
+                onclick={() => (tagDropdownOpen = false)}
+                aria-hidden="true"
+              ></div>
+              <div class="dropdown-search">
+                <AppIcon name="search" size={13} />
+                <input
+                  type="text"
+                  bind:value={tagSearch}
+                  placeholder={_t("tagFilter.placeholder")}
+                  autocomplete="off"
+                />
+              </div>
+              <div class="dropdown-items">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class:selected={tagFilter === null}
+                  onclick={() => {
+                    ontagfilter(null);
+                    tagDropdownOpen = false;
+                  }}
+                >
+                  <span>{_t("tagFilter.allOption")}</span>
+                </button>
+                {#each filteredTags as tag (tag)}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class:selected={tagFilter === tag}
+                    onclick={() => {
+                      ontagfilter(tag);
+                      tagDropdownOpen = false;
+                    }}
+                  >
+                    <span>{tag}</span>
+                  </button>
+                {:else}
+                  <div class="dropdown-empty">
+                    {tags.length === 0 ? _t("tagFilter.empty") : _t("tagFilter.noMatches")}
+                  </div>
+                {/each}
+              </div>
+            </div>
           {/if}
-        </button>
-        {#if dateDropdownOpen}
-          <div class="dropdown-popover popover-surface" role="menu" bind:this={dateDropdownEl}>
-            <div
-              class="dropdown-backdrop"
-              onclick={() => (dateDropdownOpen = false)}
-              aria-hidden="true"
-            ></div>
-            {#each dateFilterOptions as option}
-              <button
-                type="button"
-                role="menuitem"
-                class:selected={dateFilter === option.id}
-                onclick={() => {
-                  ondatefilter(option.id);
-                  dateDropdownOpen = false;
-                }}
-              >
-                <span>{option.label}</span>
-              </button>
-            {/each}
-          </div>
+        </div>
+        {#if tagFilter}
+          <button
+            type="button"
+            class="filter-clear-btn"
+            aria-label={_t("tagFilter.clear")}
+            title={_t("tagFilter.clear")}
+            onclick={clearTagFilter}
+          >
+            <AppIcon name="x" size={12} strokeWidth={2.5} />
+          </button>
         {/if}
       </div>
     </div>
@@ -426,6 +606,12 @@
     gap: 6px;
   }
 
+  .filter-control {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
   .dropdown-wrapper {
     position: relative;
   }
@@ -453,6 +639,37 @@
 
   .filter-dropdown-btn:hover {
     color: var(--text-secondary);
+    border-color: var(--border-color);
+    background: var(--hover-bg);
+  }
+
+  .filter-dropdown-btn.active,
+  .filter-dropdown-btn.active:hover {
+    color: var(--text-primary);
+    background: var(--hover-bg);
+  }
+
+  .filter-clear-btn {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 29px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: var(--text-muted);
+    background: transparent;
+    cursor: pointer;
+    transition:
+      color 100ms ease,
+      border-color 100ms ease,
+      background 100ms ease;
+  }
+
+  .filter-clear-btn:hover {
+    color: var(--text-primary);
     border-color: var(--border-color);
     background: var(--hover-bg);
   }
@@ -504,6 +721,14 @@
   .dropdown-items {
     max-height: 180px;
     overflow-y: auto;
+  }
+
+  .dropdown-empty {
+    padding: 7px 12px;
+    color: var(--text-muted);
+    font-size: var(--font-size-small);
+    text-align: center;
+    white-space: nowrap;
   }
 
   .toolbar-actions {

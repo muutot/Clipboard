@@ -843,10 +843,21 @@ export interface LocaleDefinition {
     week: string;
     month: string;
     custom: string;
+    clear: string;
   };
   sourceApp: {
     all: string;
     placeholder: string;
+    clear: string;
+  };
+  tagFilter: {
+    all: string;
+    active: string;
+    allOption: string;
+    placeholder: string;
+    clear: string;
+    empty: string;
+    noMatches: string;
   };
   search: {
     regex: string;
