@@ -6,8 +6,12 @@
   import { getStorageStatus, type StorageStatus } from "#lib/services/storage.ts";
   import { isTauriRuntime, getRuntimeInfo } from "#lib/services/runtime.ts";
   import { getVersion } from "@tauri-apps/api/app";
+  import { listen } from "@tauri-apps/api/event";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import {
+    isSettingsSection,
+    SETTINGS_NAVIGATE_EVENT,
+    settingsSectionFromSearch,
     SETTINGS_NAV_GROUP_DEFINITIONS,
     type FontSubsection,
     type SettingsNavGroupId,
@@ -77,7 +81,11 @@
   function handleDialogKeydown(event: KeyboardEvent) {
     if (!standalone) trapTabFocus(dialogEl, event);
   }
-  let activeSection = $state<SettingsSection>("general_general");
+  let activeSection = $state<SettingsSection>(
+    (typeof window !== "undefined"
+      ? settingsSectionFromSearch(window.location.search)
+      : undefined) ?? "general_general",
+  );
   let activeStatisticsTab = $state<StatisticsTab>("storage");
   // The font panel splits interface vs. card sliders. The dialog owns the
   // selected sub-tab so a settings-search jump can land on the right one.
@@ -223,6 +231,30 @@
       if (statisticsTab !== undefined) activeStatisticsTab = statisticsTab;
     },
     selectFontSection: (section) => (activeFontSection = section),
+  });
+
+  // The main window can ask an already-open settings window to jump to a
+  // section (e.g. the detail OCR tab's "Open OCR Settings" button).
+  $effect(() => {
+    if (!open || !standalone || !isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ section?: unknown }>(SETTINGS_NAVIGATE_EVENT, (event) => {
+      if (disposed) return;
+      const section = event.payload?.section;
+      if (!isSettingsSection(section)) return;
+      settingsSearch.clear();
+      activeSection = section;
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch((error) => console.error("Unable to listen for settings navigation", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   });
 
   let appVersion = $state("");

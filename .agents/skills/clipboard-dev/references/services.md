@@ -33,6 +33,10 @@ When changing settings, update normalization, valid unions, numeric ranges, clon
 
 `local-api.ts` is the desktop-only wrapper for the local loopback API settings: `getLocalApiSettings()` (`get_local_api_settings`), `setLocalApiEnabled(enabled)` (`set_local_api_enabled`), and `resetLocalApiToken()` (`reset_local_api_token`), each returning `LocalApiSettingsInfo {enabled, running, port, token}`. All three use `invokeTauriRequired` with a desktop-only error, so browser preview rejects instead of fabricating a token or endpoint. See `backend-architecture.md` for the listener and credential lifecycle.
 
+## `settings-window.ts`
+
+`settings-window.ts::openSettingsWindow(section?)` is the shared opener for the standalone settings window, used by the main toolbar and detail panels. Outside the desktop runtime or while a call is already in flight it returns immediately. It looks up the existing window by the `settings` label: when present, it emits `settings-navigate-section` with `{ section }` (when a section was requested), logs navigation failures without aborting, and focuses the window; otherwise it creates the same `760×640` frameless window at `/settings` or `/settings?section=<encoded section>`, with the existing 3 s reveal fallback and `app.settingsOpenFailed` error toast. Focused tests live in `settings-window.test.ts`.
+
 ## `clipboard.ts`
 
 `clipboard.ts` is the IPC-facing service module. Pure display-text helpers

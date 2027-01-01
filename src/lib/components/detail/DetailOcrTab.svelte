@@ -5,15 +5,29 @@
   import { ocrBlockMatches, selectedOcrText } from "#lib/utils/content/ocr-blocks.ts";
   import { assetUrl } from "#lib/utils/content/format.ts";
   import { showToast } from "#lib/services/toast.ts";
-  import type { ClipboardItem } from "#lib/types/clipboard.ts";
+  import type { ClipboardItem, OcrTextBlock } from "#lib/types/clipboard.ts";
   import { messages, resolvePath } from "#lib/i18n/index.ts";
   import { writeClipboardText } from "#lib/services/clipboard.ts";
+  import { isTauriRuntime } from "#lib/services/runtime.ts";
+  import { openSettingsWindow } from "#lib/services/settings-window.ts";
   import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
 
   interface Props {
     item: ClipboardItem;
     onocrupdate: (id: string, patch: Partial<ClipboardItem>) => void;
     query?: string;
+  }
+
+  interface OcrItemRecord {
+    fullText: string;
+    blocks: OcrTextBlock[];
+    status: "pending" | "processing" | "completed" | "failed";
+    errorMessage: string | null;
+  }
+
+  interface OcrStatusSnapshot {
+    usableEngine?: boolean;
   }
 
   let { item, onocrupdate, query = "" }: Props = $props();
@@ -24,7 +38,14 @@
   let ocrFeedbackTimer: ReturnType<typeof setTimeout> | undefined;
   let regeneratingOcr = $state(false);
   let ocrFeedback = $state("");
+  let ocrUsable = $state<boolean | null>(null);
+  let openingOcrSettings = $state(false);
   let selected = $state<Set<number>>(new Set());
+  const showOcrToolbar = $derived(
+    item.kind === "image" &&
+      ((item.ocrStatus === "completed" && Boolean(item.ocrText)) ||
+        (item.ocrStatus !== "failed" && ocrUsable !== false)),
+  );
   $effect(() => {
     void item.id;
     void item.ocrBlocks;
@@ -35,6 +56,119 @@
     if (next.has(index)) next.delete(index);
     else next.add(index);
     selected = next;
+  }
+
+  async function loadOcrEngineAvailability() {
+    if (!isTauriRuntime()) return;
+    try {
+      const status = await invoke<OcrStatusSnapshot>("get_ocr_status");
+      ocrUsable = typeof status?.usableEngine === "boolean" ? status.usableEngine : null;
+    } catch (error) {
+      console.warn("Unable to read OCR engine status", error);
+    }
+  }
+
+  async function refreshOcrResult(targetId: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const result = await invoke<OcrItemRecord | null>("get_clipboard_item_ocr", { id: targetId });
+      if (item.id !== targetId) return;
+      if (result) {
+        onocrupdate(targetId, {
+          ocrStatus: result.status,
+          ocrError: result.errorMessage ?? undefined,
+          ocrText: result.fullText || undefined,
+          ocrBlocks: result.blocks ?? [],
+        });
+      } else if (item.ocrStatus !== "completed") {
+        onocrupdate(targetId, {
+          ocrStatus: "none",
+          ocrText: undefined,
+          ocrBlocks: undefined,
+          ocrError: undefined,
+        });
+      }
+    } catch (error) {
+      console.warn("Unable to refresh OCR result", error);
+    }
+  }
+
+  $effect(() => {
+    const targetId = item.id;
+    if (item.kind !== "image") {
+      ocrUsable = null;
+      return;
+    }
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void loadOcrEngineAvailability();
+    void listen("ocr-config-changed", () => {
+      if (disposed) return;
+      void (async () => {
+        await loadOcrEngineAvailability();
+        if (!disposed) await refreshOcrResult(targetId);
+      })();
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch((error) => console.error("Unable to listen for OCR config changes", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
+
+  function ocrFailureKey(error: string | undefined): string | null {
+    const raw = (error ?? "").toLowerCase();
+    if (!raw) return null;
+    if (raw.includes("no ocr engine configured") || raw.includes("ocr engine unavailable")) {
+      return "detail.ocrReasonNoEngine";
+    }
+    if (raw.includes("model files are not installed")) return "detail.ocrReasonModelMissing";
+    if (raw.includes("tesseract is not available") || raw.includes("failed to run tesseract")) {
+      return "detail.ocrReasonTesseractUnavailable";
+    }
+    if (
+      raw.includes("image file not found") ||
+      raw.includes("failed to load image") ||
+      raw.includes("failed to open image")
+    ) {
+      return "detail.ocrReasonImageUnreadable";
+    }
+    if (raw.includes("timed out")) return "detail.ocrReasonTimeout";
+    if (
+      raw.includes("ocr returned no text") ||
+      raw.includes("ocr returned empty text") ||
+      raw.includes("ocr returned no results")
+    ) {
+      return "detail.ocrReasonNoText";
+    }
+    return null;
+  }
+
+  function ocrFailureReason(error: string | undefined): string {
+    const key = ocrFailureKey(error);
+    return key ? _t(key) : _t("detail.ocrFailed");
+  }
+
+  function hasTechnicalOcrError(error: string | undefined): boolean {
+    return Boolean(error && !ocrFailureKey(error));
+  }
+
+  async function openOcrSettings() {
+    if (openingOcrSettings) return;
+    openingOcrSettings = true;
+    try {
+      await openSettingsWindow("ocr");
+    } catch (error) {
+      console.error("Unable to open OCR settings", error);
+      showToast(_t("app.settingsOpenFailed"), "error");
+    } finally {
+      openingOcrSettings = false;
+    }
   }
 
   function copyText(text: string) {
@@ -54,7 +188,11 @@
     ocrFeedback = "";
     try {
       const queued = await invoke<boolean>("regenerate_clipboard_item_ocr", { id: targetId });
-      if (!queued) throw new Error(_t("detail.ocrUnavailable"));
+      if (!queued) {
+        throw new Error(
+          ocrUsable === false ? _t("detail.ocrReasonNoEngine") : _t("detail.ocrUnavailable"),
+        );
+      }
 
       // Route the patch through the parent so every copy of the entry
       // (items/indexedItems/searchCache/detailItem) stays in sync instead of
@@ -95,7 +233,7 @@
 </script>
 
 <div class="ocr-section">
-  {#if item.kind === "image"}
+  {#if showOcrToolbar}
     <div class="ocr-toolbar">
       {#if item.ocrStatus === "completed" && item.ocrText}
         <div class="ocr-status ocr-completed">
@@ -104,16 +242,18 @@
         </div>
       {/if}
       <div class="ocr-actions">
-        <button
-          type="button"
-          class="ocr-regenerate-btn"
-          disabled={regeneratingOcr ||
-            item.ocrStatus === "pending" ||
-            item.ocrStatus === "processing"}
-          onclick={regenerateOcr}
-        >
-          {regeneratingOcr ? _t("detail.regenerating") : _t("detail.regenerate")}
-        </button>
+        {#if item.ocrStatus !== "failed" && ocrUsable !== false}
+          <button
+            type="button"
+            class="ocr-regenerate-btn"
+            disabled={regeneratingOcr ||
+              item.ocrStatus === "pending" ||
+              item.ocrStatus === "processing"}
+            onclick={regenerateOcr}
+          >
+            {regeneratingOcr ? _t("detail.regenerating") : _t("detail.regenerate")}
+          </button>
+        {/if}
         {#if item.ocrStatus === "completed" && item.ocrText}
           <button type="button" class="ocr-copy-btn" onclick={() => copyText(item.ocrText ?? "")}>
             {_t("detail.copyOcrText")}
@@ -131,9 +271,9 @@
         {/if}
       </div>
     </div>
-    {#if ocrFeedback}
-      <div class="ocr-feedback">{ocrFeedback}</div>
-    {/if}
+  {/if}
+  {#if item.kind === "image" && ocrFeedback}
+    <div class="ocr-feedback">{ocrFeedback}</div>
   {/if}
   {#if item.ocrStatus === "completed" && item.ocrText}
     {#if item.ocrBlocks?.length}
@@ -156,7 +296,7 @@
     {:else}
       <pre class="ocr-content">{item.ocrText}</pre>
     {/if}
-  {:else if item.ocrStatus === "pending" || item.ocrStatus === "processing"}
+  {:else if (item.ocrStatus === "pending" || item.ocrStatus === "processing") && ocrUsable !== false}
     <div class="ocr-status ocr-pending">
       <span class="ocr-dot"></span>
       {_t("detail.pending")}
@@ -164,8 +304,39 @@
   {:else if item.ocrStatus === "failed"}
     <div class="ocr-empty ocr-failed">
       <AppIcon name="scan" size={32} strokeWidth={1.5} />
-      <span>{_t("detail.ocrFailed")}</span>
-      {#if item.ocrError}<small>{item.ocrError}</small>{/if}
+      <span>{ocrFailureReason(item.ocrError)}</span>
+      {#if hasTechnicalOcrError(item.ocrError)}<small>{item.ocrError}</small>{/if}
+      <div class="ocr-state-actions">
+        <button
+          type="button"
+          class="ocr-regenerate-btn"
+          disabled={regeneratingOcr || ocrUsable === false}
+          onclick={regenerateOcr}
+        >
+          {regeneratingOcr ? _t("detail.regenerating") : _t("detail.retryOcr")}
+        </button>
+        <button
+          type="button"
+          class="ocr-regenerate-btn"
+          disabled={openingOcrSettings}
+          onclick={() => void openOcrSettings()}
+        >
+          {_t("detail.openOcrSettings")}
+        </button>
+      </div>
+    </div>
+  {:else if ocrUsable === false}
+    <div class="ocr-empty ocr-no-engine">
+      <AppIcon name="scan" size={32} strokeWidth={1.5} />
+      <span>{_t("detail.ocrNoEngine")}</span>
+      <button
+        type="button"
+        class="ocr-regenerate-btn"
+        disabled={openingOcrSettings}
+        onclick={() => void openOcrSettings()}
+      >
+        {_t("detail.openOcrSettings")}
+      </button>
     </div>
   {:else}
     <div class="ocr-empty">
@@ -337,5 +508,23 @@
     color: var(--danger-text);
     text-align: center;
     overflow-wrap: anywhere;
+  }
+
+  .ocr-failed > span,
+  .ocr-no-engine > span {
+    max-width: 340px;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  .ocr-no-engine > span {
+    color: var(--text-secondary);
+  }
+
+  .ocr-state-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
   }
 </style>

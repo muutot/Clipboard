@@ -13,6 +13,10 @@ impl OcrEngine for NoopOcrEngine {
         "0"
     }
 
+    fn is_ready(&self) -> bool {
+        false
+    }
+
     fn recognize(&self, _input: &OcrInput) -> Result<OcrOutput, OcrEngineError> {
         Err(OcrEngineError::new(
             "no OCR engine configured — install tesseract or configure PP-OCR",
@@ -34,5 +38,6 @@ mod tests {
         };
         assert!(engine.recognize(&input).is_err());
         assert_eq!(engine.name(), "none");
+        assert!(!engine.is_ready());
     }
 }

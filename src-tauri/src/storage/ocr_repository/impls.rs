@@ -44,6 +44,58 @@ impl OcrRepository for Database {
         })
     }
 
+    fn enqueue_missing_ocr(&self) -> Result<u64, StorageError> {
+        self.with_connection(|connection| {
+            let inserted = connection.execute(
+                "INSERT INTO ocr_results (
+                    item_id,
+                    status,
+                    image_hash,
+                    created_at_ms
+                 )
+                 SELECT clipboard_items.id, 'pending', clipboard_items.content_hash,
+                        clipboard_items.created_at_ms
+                 FROM clipboard_items
+                 LEFT JOIN ocr_results ON ocr_results.item_id = clipboard_items.id
+                 WHERE clipboard_items.kind = 'image'
+                   AND clipboard_items.deleted = 0
+                   AND clipboard_items.resource_path IS NOT NULL
+                   AND ocr_results.item_id IS NULL",
+                [],
+            )?;
+            Ok(inserted as u64)
+        })
+    }
+
+    fn requeue_unavailable_engine_ocr(&self) -> Result<u64, StorageError> {
+        self.with_connection(|connection| {
+            let requeued = connection.execute(
+                "UPDATE ocr_results
+                 SET status = 'pending',
+                     error_message = NULL,
+                     completed_at_ms = NULL
+                 WHERE status = 'failed'
+                   AND EXISTS (
+                       SELECT 1
+                       FROM clipboard_items
+                       WHERE clipboard_items.id = ocr_results.item_id
+                         AND clipboard_items.kind = 'image'
+                         AND clipboard_items.deleted = 0
+                         AND clipboard_items.resource_path IS NOT NULL
+                   )
+                   AND (
+                       LOWER(COALESCE(error_message, '')) LIKE '%no ocr engine configured%'
+                       OR LOWER(COALESCE(error_message, '')) LIKE '%ocr engine unavailable%'
+                       OR LOWER(COALESCE(error_message, '')) LIKE '%model files are not installed%'
+                       OR LOWER(COALESCE(error_message, '')) LIKE '%tesseract is not available%'
+                       OR LOWER(COALESCE(error_message, '')) LIKE '%failed to run tesseract%'
+                   )",
+                [],
+            )?;
+            Ok(requeued as u64)
+        })
+    }
+
     fn claim_next_ocr(&self) -> Result<Option<OcrInput>, StorageError> {
         self.with_connection(|connection| {
             let transaction =

@@ -4,6 +4,8 @@ use crate::storage::StorageError;
 
 pub trait OcrRepository {
     fn enqueue_ocr(&self, item_id: &str) -> Result<bool, StorageError>;
+    fn enqueue_missing_ocr(&self) -> Result<u64, StorageError>;
+    fn requeue_unavailable_engine_ocr(&self) -> Result<u64, StorageError>;
     fn claim_next_ocr(&self) -> Result<Option<OcrInput>, StorageError>;
     fn mark_ocr_failed(&self, item_id: &str, error_message: &str) -> Result<bool, StorageError>;
     fn retry_ocr(&self, item_id: &str) -> Result<bool, StorageError>;

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  isSettingsSection,
   resolveSettingsNavPath,
   SETTINGS_NAV_GROUP_DEFINITIONS,
+  SETTINGS_NAVIGATE_EVENT,
+  settingsSectionFromSearch,
   SETTINGS_SECTIONS,
 } from "./settings-navigation";
 
@@ -99,5 +102,16 @@ describe("resolveSettingsNavPath", () => {
       const path = resolveSettingsNavPath(t, section);
       expect(path.join("/")).not.toContain("storage.storagePathsTab");
     }
+  });
+
+  it("validates settings sections and parses the section query parameter", () => {
+    expect(isSettingsSection("ocr")).toBe(true);
+    expect(isSettingsSection("not-a-section")).toBe(false);
+    expect(isSettingsSection(null)).toBe(false);
+    expect(settingsSectionFromSearch("?section=ocr")).toBe("ocr");
+    expect(settingsSectionFromSearch("section=capture_privacy&foo=1")).toBe("capture_privacy");
+    expect(settingsSectionFromSearch("?section=bogus")).toBeUndefined();
+    expect(settingsSectionFromSearch("")).toBeUndefined();
+    expect(SETTINGS_NAVIGATE_EVENT).toBe("settings-navigate-section");
   });
 });

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::signal::{stop_signal_requested, wait_for_stop};
 
@@ -330,11 +330,23 @@ pub(crate) fn run_capture_loop(
                         Ok(saved) => {
                             consecutive_errors = 0;
                             let saved_id = saved.id.clone();
-                            if let Err(e) = database.enqueue_ocr(&saved_id) {
-                                // A missed enqueue means the screenshot never
-                                // becomes searchable text; at least log it.
-                                crate::log_error!(
-                                    "[clipboard-worker] failed to enqueue OCR for {saved_id}: {e}"
+                            let ocr_available = app_handle
+                                .try_state::<crate::ocr::OcrWorkerManager>()
+                                .is_some_and(|worker| worker.engine_available());
+                            if ocr_available {
+                                if let Err(e) = database.enqueue_ocr(&saved_id) {
+                                    // A missed enqueue means the screenshot never
+                                    // becomes searchable text; at least log it.
+                                    crate::log_error!(
+                                        "[clipboard-worker] failed to enqueue OCR for {saved_id}: {e}"
+                                    );
+                                }
+                            } else {
+                                // No engine installed: don't create an OCR row that
+                                // can only fail. Installing or switching an engine
+                                // requeues missing image OCR automatically.
+                                crate::log_event!(
+                                    "[clipboard-worker] skipped OCR enqueue for {saved_id}: no engine available"
                                 );
                             }
                             thumbnail_queue.enqueue(saved_id.clone(), img_path.clone());

@@ -122,6 +122,7 @@
   import { generalSettings } from "#lib/services/settings.ts";
   import { iconsDir } from "#lib/services/paths.ts";
   import { getStorageStatus } from "#lib/services/storage.ts";
+  import { openSettingsWindow } from "#lib/services/settings-window.ts";
 
   const _t = (path: string, params?: Record<string, string | number>) =>
     resolvePath($messages, path, params);
@@ -1297,7 +1298,6 @@
     searchSuggestionIndex = -1;
     searchSuggestionsOpen = false;
   }
-  let settingsWindowOpening = $state(false);
   let floatWindowOpening = $state(false);
 
   async function toggleFloatPanel() {
@@ -1314,44 +1314,7 @@
     }
   }
   async function openSettings() {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    if (settingsWindowOpening) return;
-    settingsWindowOpening = true;
-    try {
-      const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
-      const existing = await WebviewWindow.getByLabel("settings");
-      if (existing) {
-        existing.setFocus();
-        return;
-      }
-      const settingsBg =
-        getComputedStyle(document.documentElement).getPropertyValue("--bg-settings").trim() ||
-        "#1b1b1b";
-      const settingsWindow = new WebviewWindow("settings", {
-        url: "/settings",
-        title: "Settings",
-        width: 760,
-        height: 640,
-        minWidth: 730,
-        minHeight: 480,
-        center: true,
-        resizable: true,
-        decorations: false,
-        focus: true,
-        visible: false,
-        backgroundColor: settingsBg,
-      });
-      const revealFallback = setTimeout(() => {
-        void settingsWindow.show().catch(() => {});
-      }, 3000);
-      settingsWindow.once("tauri://error", (event) => {
-        clearTimeout(revealFallback);
-        console.error("settings window creation failed:", event.payload);
-        showToast(_t("app.settingsOpenFailed"), "error");
-      });
-    } finally {
-      settingsWindowOpening = false;
-    }
+    await openSettingsWindow();
   }
 
   function setFilter(filter: ClipboardFilter) {

@@ -115,6 +115,112 @@ fn claims_queued_images_in_creation_order() {
 }
 
 #[test]
+fn enqueues_only_active_images_missing_an_ocr_row() {
+    let database = Database::open_in_memory().unwrap();
+    let mut missing = image_item("missing", "missing-hash");
+    missing.created_at_ms = 150;
+    database.save_item(&missing).unwrap();
+    database
+        .save_item(&image_item("completed", "completed-hash"))
+        .unwrap();
+    database
+        .save_ocr_result(&completed_result("completed", "completed-hash"))
+        .unwrap();
+    database
+        .save_item(&image_item("pending", "pending-hash"))
+        .unwrap();
+    database.enqueue_ocr("pending").unwrap();
+    let mut text = image_item("text", "text-hash");
+    text.kind = ClipboardKind::Text;
+    database.save_item(&text).unwrap();
+    database
+        .save_item(&image_item("deleted", "deleted-hash"))
+        .unwrap();
+    database.soft_delete("deleted").unwrap();
+    let mut no_resource = image_item("no-resource", "no-resource-hash");
+    no_resource.resource_path = None;
+    database.save_item(&no_resource).unwrap();
+
+    assert_eq!(database.enqueue_missing_ocr().unwrap(), 1);
+    let enqueued = database.get_ocr_result("missing").unwrap().unwrap();
+    assert_eq!(enqueued.status, OcrStatus::Pending);
+    assert_eq!(enqueued.created_at_ms, 150);
+    assert!(database.get_ocr_result("deleted").unwrap().is_none());
+    assert!(database.get_ocr_result("no-resource").unwrap().is_none());
+    assert_eq!(database.enqueue_missing_ocr().unwrap(), 0);
+}
+
+#[test]
+fn requeues_failed_ocr_rows_caused_by_an_unavailable_engine() {
+    let database = Database::open_in_memory().unwrap();
+    for (id, error) in [
+        (
+            "noop",
+            "no OCR engine configured — install tesseract or configure PP-OCR",
+        ),
+        (
+            "missing-model",
+            "PP-OCR small model files are not installed",
+        ),
+        ("decoder", "decoder unavailable"),
+    ] {
+        database
+            .save_item(&image_item(id, &format!("{id}-hash")))
+            .unwrap();
+        database
+            .save_ocr_result(&OcrResult {
+                item_id: id.to_owned(),
+                status: OcrStatus::Failed,
+                engine: String::new(),
+                model_version: String::new(),
+                language: None,
+                full_text: String::new(),
+                blocks: Vec::new(),
+                image_hash: format!("{id}-hash"),
+                created_at_ms: 100,
+                completed_at_ms: None,
+                error_message: Some(error.to_owned()),
+            })
+            .unwrap();
+    }
+    database
+        .save_item(&image_item("deleted", "deleted-hash"))
+        .unwrap();
+    database.soft_delete("deleted").unwrap();
+    database
+        .save_ocr_result(&OcrResult {
+            item_id: "deleted".to_owned(),
+            status: OcrStatus::Failed,
+            engine: String::new(),
+            model_version: String::new(),
+            language: None,
+            full_text: String::new(),
+            blocks: Vec::new(),
+            image_hash: "deleted-hash".to_owned(),
+            created_at_ms: 100,
+            completed_at_ms: None,
+            error_message: Some("no OCR engine configured".to_owned()),
+        })
+        .unwrap();
+
+    assert_eq!(database.requeue_unavailable_engine_ocr().unwrap(), 2);
+    for id in ["noop", "missing-model"] {
+        let row = database.get_ocr_result(id).unwrap().unwrap();
+        assert_eq!(row.status, OcrStatus::Pending);
+        assert_eq!(row.error_message, None);
+    }
+    assert_eq!(
+        database.get_ocr_result("decoder").unwrap().unwrap().status,
+        OcrStatus::Failed
+    );
+    assert_eq!(
+        database.get_ocr_result("deleted").unwrap().unwrap().status,
+        OcrStatus::Failed
+    );
+    assert_eq!(database.requeue_unavailable_engine_ocr().unwrap(), 0);
+}
+
+#[test]
 fn requeues_jobs_interrupted_by_shutdown() {
     let database = Database::open_in_memory().unwrap();
     database

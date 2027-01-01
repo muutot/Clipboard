@@ -68,13 +68,16 @@ pub struct OcrWorker {
 pub struct OcrWorkerManager {
     worker: Arc<Mutex<OcrWorker>>,
     settings_apply: Arc<Mutex<()>>,
+    engine_available: Arc<AtomicBool>,
 }
 
 impl OcrWorkerManager {
     pub fn start(engine: Arc<dyn OcrEngine>, database: Arc<Database>) -> Result<Self, String> {
+        let engine_available = engine.is_ready();
         Ok(Self {
             worker: Arc::new(Mutex::new(OcrWorker::start(engine, database)?)),
             settings_apply: Arc::new(Mutex::new(())),
+            engine_available: Arc::new(AtomicBool::new(engine_available)),
         })
     }
 
@@ -87,10 +90,28 @@ impl OcrWorkerManager {
         engine: Arc<dyn OcrEngine>,
         database: Arc<Database>,
     ) -> Result<(), String> {
+        let engine_available = engine.is_ready();
         let mut worker = lock_unpoisoned(&self.worker);
         worker.stop();
-        *worker = OcrWorker::start(engine, database)?;
-        Ok(())
+        match OcrWorker::start(engine, database) {
+            Ok(started) => {
+                *worker = started;
+                self.engine_available
+                    .store(engine_available, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => {
+                self.engine_available.store(false, Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the currently running worker has a real OCR engine. The
+    /// placeholder engine reports false, letting capture and detail commands
+    /// avoid enqueueing work that can only fail while no engine is installed.
+    pub fn engine_available(&self) -> bool {
+        self.engine_available.load(Ordering::SeqCst)
     }
 
     pub fn stop(&self) {
@@ -223,6 +244,15 @@ impl OcrWorker {
             // previous task.  `try_recv` also notices a dropped sender.
             if stop_requested(&stop_receiver) {
                 break;
+            }
+            // Without a real engine, keep pending rows untouched instead of
+            // claiming and failing them. Installing or switching an engine
+            // restarts the worker with a ready engine that picks them up.
+            if !engine.is_ready() {
+                if wait_for_stop(&stop_receiver, poll_interval) {
+                    break;
+                }
+                continue;
             }
 
             // A due retry runs before a fresh claim so a transient failure is
@@ -481,7 +511,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::domain::{ClipboardItem, ClipboardKind, OcrResult, OcrStatus};
-    use crate::ocr::{OcrEngine, OcrEngineError, OcrInput, OcrOutput};
+    use crate::ocr::{NoopOcrEngine, OcrEngine, OcrEngineError, OcrInput, OcrOutput};
     use crate::storage::{ClipboardRepository, Database, OcrRepository};
 
     use super::{MAX_RECOGNITION_ATTEMPTS, OcrWorker, OcrWorkerManager, retry_backoff};
@@ -722,6 +752,40 @@ mod tests {
         }
 
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn unavailable_engine_does_not_claim_pending_ocr_rows() {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        database.save_item(&image_item("image")).unwrap();
+        assert!(database.enqueue_ocr("image").unwrap());
+        let worker = OcrWorker::start(Arc::new(NoopOcrEngine), Arc::clone(&database)).unwrap();
+
+        std::thread::sleep(Duration::from_millis(700));
+        worker.stop();
+
+        let result = database.get_ocr_result("image").unwrap().unwrap();
+        assert_eq!(result.status, OcrStatus::Pending);
+        assert_eq!(result.error_message, None);
+    }
+
+    #[test]
+    fn manager_tracks_engine_availability_across_restart() {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let manager =
+            OcrWorkerManager::start(Arc::new(NoopOcrEngine), Arc::clone(&database)).unwrap();
+        assert!(!manager.engine_available());
+
+        manager
+            .restart(
+                Arc::new(SuccessfulEngine {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+                database,
+            )
+            .unwrap();
+        assert!(manager.engine_available());
+        manager.stop();
     }
 
     #[test]

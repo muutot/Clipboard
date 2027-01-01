@@ -44,6 +44,18 @@ pub trait OcrEngine: Send + Sync {
     fn model_version(&self) -> &str;
     fn recognize(&self, input: &OcrInput) -> Result<OcrOutput, OcrEngineError>;
 
+    /// Whether this engine can process queued work at all.
+    ///
+    /// Only the placeholder engine used when no real engine is configured
+    /// returns `false`; real engines keep the default so the worker loop can
+    /// check this cheaply on every poll without spawning probes or touching
+    /// model files. Callers use it to leave pending rows untouched while no
+    /// engine is installed and to avoid enqueueing new OCR tasks that would
+    /// only fail.
+    fn is_ready(&self) -> bool {
+        true
+    }
+
     /// Best-effort release of engine-held resources (model sessions, caches)
     /// when the OCR worker has been idle for `idle_for`. Implementations that
     /// hold nothing may keep the default no-op.

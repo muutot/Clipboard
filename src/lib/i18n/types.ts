@@ -890,6 +890,15 @@ export interface LocaleDefinition {
     ocrUnavailable: string;
     ocrReadFailed: string;
     noOcr: string;
+    retryOcr: string;
+    openOcrSettings: string;
+    ocrNoEngine: string;
+    ocrReasonNoEngine: string;
+    ocrReasonModelMissing: string;
+    ocrReasonTesseractUnavailable: string;
+    ocrReasonImageUnreadable: string;
+    ocrReasonTimeout: string;
+    ocrReasonNoText: string;
     pending: string;
     processing: string;
     completed: string;

@@ -118,8 +118,35 @@ fn apply_ocr_runtime_settings_with(
         ocr_config_response(&cfg)
     };
 
+    requeue_ocr_after_engine_ready(&database);
     restart(runtime_engine, Arc::new(database))?;
     Ok(response)
+}
+
+fn emit_ocr_config_changed(app: &tauri::AppHandle) {
+    if let Err(error) = app.emit("ocr-config-changed", ()) {
+        crate::log_error!("[ocr] failed to emit ocr-config-changed: {error}");
+    }
+}
+
+/// Requeues images that could not be queued or retried while no OCR engine
+/// was available. Best-effort: a bookkeeping failure must not block engine
+/// activation.
+fn requeue_ocr_after_engine_ready(database: &Database) {
+    match database.enqueue_missing_ocr() {
+        Ok(0) => {}
+        Ok(count) => crate::log_event!("[ocr] queued {count} image(s) with no OCR task"),
+        Err(error) => crate::log_error!("[ocr] failed to queue missing image OCR tasks: {error}"),
+    }
+    match database.requeue_unavailable_engine_ocr() {
+        Ok(0) => {}
+        Ok(count) => {
+            crate::log_event!("[ocr] requeued {count} OCR task(s) after engine became available")
+        }
+        Err(error) => {
+            crate::log_error!("[ocr] failed to requeue engine-unavailable OCR tasks: {error}")
+        }
+    }
 }
 
 fn prepare_runtime_engine(
@@ -165,6 +192,14 @@ pub async fn get_ocr_status(app: tauri::AppHandle) -> Result<OcrStatusInfo, Stri
     .map_err(|error| format!("OCR status task join failed: {error}"))?
 }
 
+/// Whether the running OCR worker has a usable engine with the saved
+/// settings. Mirrors the startup fallback: the configured PP-OCR model or any
+/// available Tesseract installation. Another installed PP-OCR variant does
+/// not help when a different variant is selected and Tesseract is missing.
+fn engine_is_usable(engine: &str, ppocr_available: bool, tesseract_available: bool) -> bool {
+    (engine == "ppocr" && ppocr_available) || tesseract_available
+}
+
 fn get_ocr_status_blocking(
     database: &Database,
     config: &Mutex<ConfigStore>,
@@ -191,6 +226,7 @@ fn get_ocr_status_blocking(
         "tesseract" => tesseract_available,
         _ => false,
     };
+    let usable_engine = engine_is_usable(&engine, ppocr_available, tesseract_available);
 
     Ok(OcrStatusInfo {
         total_tasks: pending.saturating_add(completed).saturating_add(failed),
@@ -201,6 +237,7 @@ fn get_ocr_status_blocking(
         ppocr_available,
         has_engine: tesseract_available || !installed_variants.is_empty(),
         engine_available,
+        usable_engine,
         engine,
         ppocr_model_variant: model.id.to_owned(),
         installed_variants,
@@ -274,10 +311,14 @@ pub async fn set_ocr_config(
         return Err("OCR engine is required".to_owned());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let config = app.state::<Mutex<ConfigStore>>();
-        let paths = app.state::<StoragePaths>();
-        let worker = app.state::<OcrWorkerManager>();
-        apply_ocr_runtime_settings(config.inner(), paths.inner(), worker.inner(), settings)
+        let response = {
+            let config = app.state::<Mutex<ConfigStore>>();
+            let paths = app.state::<StoragePaths>();
+            let worker = app.state::<OcrWorkerManager>();
+            apply_ocr_runtime_settings(config.inner(), paths.inner(), worker.inner(), settings)?
+        };
+        emit_ocr_config_changed(&app);
+        Ok::<OcrConfigResponse, String>(response)
     })
     .await
     .map_err(|error| format!("OCR config task join failed: {error}"))?
@@ -286,15 +327,18 @@ pub async fn set_ocr_config(
 #[tauri::command]
 pub async fn restart_ocr_engine(app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let config = app.state::<Mutex<ConfigStore>>();
-        let paths = app.state::<StoragePaths>();
-        let worker = app.state::<OcrWorkerManager>();
-        apply_ocr_runtime_settings(
-            config.inner(),
-            paths.inner(),
-            worker.inner(),
-            OcrConfigUpdate::default(),
-        )?;
+        {
+            let config = app.state::<Mutex<ConfigStore>>();
+            let paths = app.state::<StoragePaths>();
+            let worker = app.state::<OcrWorkerManager>();
+            apply_ocr_runtime_settings(
+                config.inner(),
+                paths.inner(),
+                worker.inner(),
+                OcrConfigUpdate::default(),
+            )?;
+        }
+        emit_ocr_config_changed(&app);
         Ok::<(), String>(())
     })
     .await
@@ -355,19 +399,23 @@ pub async fn install_ppocr(
     // the blocking pool like set_ocr_config / restart_ocr_engine, not on the
     // tokio async worker.
     tauri::async_runtime::spawn_blocking(move || {
-        let config = app.state::<Mutex<ConfigStore>>();
-        let paths = app.state::<StoragePaths>();
-        let worker = app.state::<OcrWorkerManager>();
-        apply_ocr_runtime_settings(
-            config.inner(),
-            paths.inner(),
-            worker.inner(),
-            OcrConfigUpdate {
-                engine: Some("ppocr".to_owned()),
-                ppocr_model_variant: Some(model.id.to_owned()),
-                ..Default::default()
-            },
-        )
+        let response = {
+            let config = app.state::<Mutex<ConfigStore>>();
+            let paths = app.state::<StoragePaths>();
+            let worker = app.state::<OcrWorkerManager>();
+            apply_ocr_runtime_settings(
+                config.inner(),
+                paths.inner(),
+                worker.inner(),
+                OcrConfigUpdate {
+                    engine: Some("ppocr".to_owned()),
+                    ppocr_model_variant: Some(model.id.to_owned()),
+                    ..Default::default()
+                },
+            )?
+        };
+        emit_ocr_config_changed(&app);
+        Ok::<OcrConfigResponse, String>(response)
     })
     .await
     .map_err(|error| format!("OCR activation task join failed: {error}"))??;
@@ -629,6 +677,7 @@ pub struct OcrStatusInfo {
     ppocr_available: bool,
     has_engine: bool,
     engine_available: bool,
+    usable_engine: bool,
     engine: String,
     ppocr_model_variant: String,
     installed_variants: Vec<&'static str>,
@@ -1088,6 +1137,75 @@ mod tests {
             status.has_engine, status.tesseract_available,
             "with no installed variants the fallback flag is exactly tesseract availability"
         );
+        assert_eq!(status.usable_engine, status.tesseract_available);
+        drop(database);
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn usable_engine_mirrors_startup_engine_fallback() {
+        assert!(engine_is_usable("ppocr", true, false));
+        assert!(engine_is_usable("ppocr", false, true));
+        assert!(!engine_is_usable("ppocr", false, false));
+        assert!(engine_is_usable("tesseract", false, true));
+        assert!(
+            !engine_is_usable("tesseract", true, false),
+            "installed PP-OCR models do not make a missing Tesseract engine usable"
+        );
+    }
+
+    #[test]
+    fn activating_an_engine_requeues_missing_and_engine_failed_images() {
+        use crate::domain::OcrStatus;
+        use crate::storage::ClipboardRepository;
+        let fixture = fixture("requeue-on-ready");
+        fixture.worker.stop();
+        let database = Database::open(&fixture.paths.database).unwrap();
+        database
+            .save_item(&image_item_with("missing", "missing.png", 100))
+            .unwrap();
+        database
+            .save_item(&image_item_with("noop-failed", "noop-failed.png", 200))
+            .unwrap();
+        database
+            .save_ocr_result(&failed_ocr_result(
+                "noop-failed",
+                "no OCR engine configured — install tesseract or configure PP-OCR",
+                200,
+            ))
+            .unwrap();
+        drop(database);
+
+        let worker = fixture.worker.clone();
+        apply_ocr_runtime_settings_with(
+            &fixture.config,
+            &fixture.paths,
+            &fixture.worker,
+            score_update(0.4),
+            settings_engine,
+            |engine, database| worker.restart(engine, database),
+        )
+        .unwrap();
+
+        let database = Database::open(&fixture.paths.database).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let completed = ["missing", "noop-failed"].into_iter().all(|id| {
+                database
+                    .get_ocr_result(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|result| result.status == OcrStatus::Completed)
+            });
+            if completed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "engine activation did not requeue both OCR rows"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         drop(database);
         fixture.cleanup();
     }

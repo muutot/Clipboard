@@ -81,6 +81,25 @@ error_message
 - **失败列表与批量重试**：设置 → OCR 的「识别失败任务」卡片通过 `list_failed_ocr` 展示失败图片标题与最后一次错误（按任务创建时间倒序，默认最多 50 条、后端上限 200 条）；单个「重试」或「全部重试」调用 `retry_failed_ocr`，在单个事务内把命中的 `failed` 行重置为 `pending` 并清空错误与完成时间，不影响 `pending` / `processing` / `completed` 行。「全部重试」使用 `ids: null`，覆盖未显示在截断列表中的失败任务。
 - 预算耗尽后才把最后一次的错误信息落为 `failed`，因此失败原因始终是最后一次尝试的真实原因。
 
+## 未配置引擎时的行为
+
+不安装引擎也能正常使用应用其余功能，OCR 不应产生误导性的失败记录：
+
+- `OcrEngine::is_ready()` 对真实引擎默认返回 `true`，`NoopOcrEngine` 返回 `false`；
+  worker 在没有可用引擎时只等待停止信号，不领取 `pending` 行，因此旧待办不会被批量标成失败。
+- 采集线程在新图片入库前检查 `OcrWorkerManager::engine_available()`；没有可用引擎时跳过
+  `enqueue_ocr`，`regenerate_clipboard_item_ocr` 也直接返回 `false`。
+- `get_ocr_status` 返回 `usableEngine`：已配置的 PP-OCR 模型已安装或 Tesseract 可用，与启动时的
+  引擎回退规则一致。详情 OCR 标签页据此显示「未安装 OCR 引擎」提示与「打开 OCR 设置」按钮。
+- 启动时引擎可用，以及 `set_ocr_config` / `restart_ocr_engine` / `install_ppocr` 成功应用后，
+  数据库会补齐缺失的图片 OCR 行（仅限未删除且带资源路径的图片），并把因引擎不可用而失败的行
+  （无引擎、模型文件未安装、Tesseract 不可用等错误）重置为 `pending`，随后重启 worker 自动补识别。
+- 成功应用配置后发送 `ocr-config-changed` 空载荷事件；已打开的详情 OCR 标签页会刷新引擎可用性
+  和当前条目的识别结果，无需关闭重开。
+- 详情页把已知的后端失败原因映射为本地化文案（无引擎、模型缺失、Tesseract 不可用、图片不可读、
+  超时、未识别到文字），未知错误保留原始诊断文本；失败状态提供「重试 OCR」和「打开 OCR 设置」，
+  无可用引擎时禁用重试。
+
 ## 界面状态
 
 图片项目应能显示以下状态：
@@ -96,6 +115,8 @@ error_message
 并按识别顺序复制所选区块；无几何数据的引擎继续显示纯文本和复制全部。
 `OcrImageOverlay` 使用原图尺寸将坐标转换为显示区域百分比，校验并裁剪越界框。
 重新识别时清除旧区块；状态从终态回到 pending 会恢复详情轮询。
+未配置可用引擎时，详情 OCR 标签页显示本地化说明与「打开 OCR 设置」入口；识别失败时显示
+本地化原因并提供重试与设置入口，不再把英文后端错误直接当作唯一提示。
 
 ## 引擎内存空闲释放（`ocr/ppocr.rs`）
 

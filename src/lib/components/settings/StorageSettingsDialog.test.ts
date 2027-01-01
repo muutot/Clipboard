@@ -2,18 +2,37 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import StorageSettingsDialog from "./StorageSettingsDialog.svelte";
 import { t } from "#lib/i18n/index.ts";
+import { SETTINGS_NAVIGATE_EVENT } from "#lib/settings-navigation.ts";
+
+const bridge = vi.hoisted(() => ({
+  desktop: false,
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+}));
 
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ label: "main" }),
 }));
+vi.mock("@tauri-apps/api/app", () => ({
+  getVersion: vi.fn(async () => "1.9.0"),
+}));
+vi.mock("#lib/services/runtime.ts", async (original) => ({
+  ...(await original<typeof import("#lib/services/runtime.ts")>()),
+  isTauriRuntime: () => bridge.desktop,
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(async (name: string, callback: (event: { payload: unknown }) => void) => {
+    bridge.listeners.set(name, callback);
+    return () => bridge.listeners.delete(name);
+  }),
   emit: vi.fn(async () => {}),
 }));
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
+  bridge.desktop = false;
+  bridge.listeners.clear();
+  window.history.replaceState({}, "", "/");
   vi.unstubAllGlobals();
 });
 
@@ -161,6 +180,45 @@ describe("StorageSettingsDialog tags section", () => {
     rulesTab.click();
     await settle();
     expect(target.querySelector(".settings-tag-search")).toBeNull();
+  });
+});
+
+describe("StorageSettingsDialog section navigation", () => {
+  function mountStandalone(standalone: boolean) {
+    const target = document.createElement("div");
+    document.body.append(target);
+    const app = mount(StorageSettingsDialog, {
+      target,
+      props: { open: true, onclose: () => {}, standalone },
+    });
+    cleanups.push(async () => {
+      await unmount(app);
+      target.remove();
+    });
+    return target;
+  }
+
+  it("starts on the section named by the settings route query", async () => {
+    window.history.replaceState({}, "", "/settings?section=ocr");
+    const target = mountStandalone(false);
+    await settle();
+    expect(target.querySelector("#settings-title")?.textContent?.trim()).toBe("OCR");
+  });
+
+  it("switches sections when the main window requests settings navigation", async () => {
+    bridge.desktop = true;
+    const target = mountStandalone(true);
+    flushSync();
+    await vi.waitFor(() => expect(bridge.listeners.has(SETTINGS_NAVIGATE_EVENT)).toBe(true));
+    expect(target.querySelector("#settings-title")?.textContent?.trim()).not.toBe("OCR");
+
+    bridge.listeners.get(SETTINGS_NAVIGATE_EVENT)?.({ payload: { section: "ocr" } });
+    flushSync();
+    expect(target.querySelector("#settings-title")?.textContent?.trim()).toBe("OCR");
+
+    bridge.listeners.get(SETTINGS_NAVIGATE_EVENT)?.({ payload: { section: "unknown" } });
+    flushSync();
+    expect(target.querySelector("#settings-title")?.textContent?.trim()).toBe("OCR");
   });
 });
 

@@ -541,7 +541,18 @@ pub fn run() {
                 Arc::new(NoopOcrEngine)
             };
             let ocr_database = Database::open(&paths.database)?;
+            if ocr_engine.is_ready() {
+                if let Err(error) = ocr_database.enqueue_missing_ocr() {
+                    crate::log_error!("[ocr] failed to queue missing image OCR tasks: {error}");
+                }
+                if let Err(error) = ocr_database.requeue_unavailable_engine_ocr() {
+                    crate::log_error!("[ocr] failed to requeue engine-unavailable OCR tasks: {error}");
+                }
+            }
             let ocr_worker = OcrWorkerManager::start(ocr_engine, Arc::new(ocr_database))?;
+            // Managed before the capture worker starts so image captures can
+            // check engine availability when deciding whether to enqueue OCR.
+            app.manage(ocr_worker);
 
             let thumbnail_database = Database::open(&paths.database)?;
             let thumbnail_worker =
@@ -747,7 +758,6 @@ pub fn run() {
             app.manage(Mutex::new(search_sync_worker));
             app.manage(Mutex::new(privacy_manager));
             app.manage(Mutex::new(clipboard_monitor));
-            app.manage(ocr_worker);
             app.manage(Mutex::new(thumbnail_worker));
             app.manage(Mutex::new(cleanup_worker));
             app.manage(Mutex::new(LocalApiServer::new(0)));

@@ -35,6 +35,19 @@ export const SETTINGS_SECTIONS = [
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
+/** Cross-window event that asks an open settings window to switch sections. */
+export const SETTINGS_NAVIGATE_EVENT = "settings-navigate-section";
+
+export function isSettingsSection(value: unknown): value is SettingsSection {
+  return typeof value === "string" && (SETTINGS_SECTIONS as readonly string[]).includes(value);
+}
+
+/** Reads a validated `?section=` parameter from a settings route search string. */
+export function settingsSectionFromSearch(search: string): SettingsSection | undefined {
+  const value = new URLSearchParams(search).get("section");
+  return isSettingsSection(value) ? value : undefined;
+}
+
 export const STATISTICS_TABS = ["storage", "performance", "memory"] as const;
 
 export type StatisticsTab = (typeof STATISTICS_TABS)[number];
