@@ -187,6 +187,7 @@ export interface LocaleDefinition {
     searchPlaceholder: string;
     loadMore: string;
     close: string;
+    closePreview: string;
     openFailed: string;
     detailFailed: string;
     toggleFailed: string;

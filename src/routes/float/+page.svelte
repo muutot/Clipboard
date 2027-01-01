@@ -21,6 +21,7 @@
     searchClipboardHistory,
   } from "#lib/services/clipboard.ts";
   import { getDisplayTitle } from "#lib/utils/content/display-text.ts";
+  import { assetUrl } from "#lib/utils/content/format.ts";
   import { splitHighlightSegments } from "#lib/utils/search/highlight-terms.ts";
   import { generalSettings } from "#lib/services/settings.ts";
   import { applyGeneralSettingsToDocument } from "#lib/services/settings-bootstrap.ts";
@@ -62,7 +63,9 @@
   let searchFocused = $state(false);
   let composing = $state(false);
   let activeIndex = $state(0);
+  let previewOpen = $state(false);
   let searchInput = $state<HTMLInputElement>();
+  const brokenImages = new SvelteSet<string>();
   // The panel is a second window, so it cannot share the main route's store
   // instance — but it uses the same one so its mutations go through the same
   // funnel, and `clipboard-items-changed` keeps the two copies from drifting.
@@ -73,6 +76,10 @@
   const searching = $derived(query.trim().length > 0);
   const items = $derived(searching ? (itemStore.indexed ?? []) : historyItems);
   const selectedIndex = $derived(Math.min(activeIndex, Math.max(0, items.length - 1)));
+  const previewItem = $derived(previewOpen ? (items[selectedIndex] ?? null) : null);
+  const previewImageUrl = $derived(
+    previewItem && previewItem.kind === "image" ? imageUrl(previewItem) : undefined,
+  );
   let loading = $state(true);
   let historyHasMore = $state(false);
   let historyLoadingMore = $state(false);
@@ -184,6 +191,7 @@
 
   function applyQuery() {
     clearSearchTimer();
+    previewOpen = false;
     activeIndex = 0;
     const term = query.trim();
     if (!term) {
@@ -229,6 +237,7 @@
 
   function switchFilter(next: FloatFilter) {
     if (filter === next) return;
+    previewOpen = false;
     filter = next;
     activeIndex = 0;
     if (query.trim()) {
@@ -378,6 +387,18 @@
     return getDisplayTitle(item.title) || item.preview || item.id;
   }
 
+  function imageUrl(item: ClipboardItem): string | undefined {
+    return assetUrl(item.previewPath || item.resourcePath);
+  }
+
+  function previewText(item: ClipboardItem): string {
+    if (item.kind === "text" || item.kind === "link") {
+      return item.textContent?.trim() || item.preview?.trim() || "";
+    }
+    if (item.kind === "file") return item.preview?.trim() || "";
+    return "";
+  }
+
   const SEARCH_MATCH_FIELD_KEYS: Record<SearchMatchField, string> = {
     title: "card.searchMatchTitle",
     text: "card.searchMatchText",
@@ -399,12 +420,21 @@
     const isEditableTarget = (target: EventTarget | null) =>
       target instanceof HTMLElement &&
       (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+    const isNonRowButton = (target: EventTarget | null) =>
+      target instanceof HTMLElement &&
+      target.closest("button") !== null &&
+      !target.closest(".float-row");
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       // Let the IME consume keys while composing; Enter confirms the
       // candidate and Escape cancels the composition instead of hiding.
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
+        if (previewItem) {
+          previewOpen = false;
+          event.preventDefault();
+          return;
+        }
         void hideFloatPanel();
         return;
       }
@@ -428,15 +458,20 @@
         }
         return;
       }
-      if (event.key === "Enter") {
-        const target = event.target;
-        if (
-          target instanceof HTMLElement &&
-          target.closest("button") &&
-          !target.closest(".float-row")
-        ) {
+      if (event.key === " ") {
+        if (isEditableTarget(event.target) || isNonRowButton(event.target)) return;
+        if (previewItem) {
+          event.preventDefault();
+          previewOpen = false;
           return;
         }
+        if (items.length === 0) return;
+        event.preventDefault();
+        previewOpen = true;
+        return;
+      }
+      if (event.key === "Enter") {
+        if (isNonRowButton(event.target)) return;
         if (items.length === 0) return;
         event.preventDefault();
         const selected = items[selectedIndex];
@@ -561,6 +596,7 @@
 
   /** Hides the panel through its own window handle; failures are logged only. */
   async function hideFloatPanel() {
+    previewOpen = false;
     const win = await resolveFloatWindow();
     if (!win) return;
     try {
@@ -571,6 +607,7 @@
   }
 
   function close() {
+    previewOpen = false;
     void resolveFloatWindow().then((win) => {
       if (!win) {
         showToast(_t("float.closeFailed"), "error");
@@ -846,6 +883,7 @@
       </div>
     {:else}
       {#each items as item, index (item.id)}
+        {@const thumb = item.kind === "image" ? imageUrl(item) : undefined}
         <button
           type="button"
           class="float-row"
@@ -865,7 +903,18 @@
             }
           }}
         >
-          <AppIcon name={item.kind} size={14} />
+          {#if thumb && !brokenImages.has(thumb)}
+            <img
+              class="float-row-thumb"
+              src={thumb}
+              alt=""
+              loading="lazy"
+              decoding="async"
+              onerror={() => brokenImages.add(thumb)}
+            />
+          {:else}
+            <AppIcon name={item.kind} size={14} />
+          {/if}
           <span class="float-row-body">
             <span class="float-row-title">
               {@render highlightedText(rowTitle(item), item.searchMatch?.terms)}
@@ -901,12 +950,58 @@
       {/if}
     {/if}
   </main>
+
+  {#if previewItem}
+    <div class="float-preview-layer">
+      <div
+        class="float-preview-backdrop"
+        aria-hidden="true"
+        onclick={() => (previewOpen = false)}
+      ></div>
+      <div class="float-preview" role="dialog" aria-modal="true" aria-label={_t("detail.preview")}>
+        <header class="float-preview-header">
+          <span class="float-preview-title" title={rowTitle(previewItem)}>
+            {rowTitle(previewItem)}
+          </span>
+          <button
+            type="button"
+            class="float-preview-close"
+            aria-label={_t("float.closePreview")}
+            onclick={() => (previewOpen = false)}
+          >
+            ×
+          </button>
+        </header>
+        {#if previewItem.kind === "image"}
+          {#if previewImageUrl && !brokenImages.has(previewImageUrl)}
+            <img
+              class="float-preview-image"
+              src={previewImageUrl}
+              alt={previewItem.preview || rowTitle(previewItem)}
+              onerror={() => brokenImages.add(previewImageUrl)}
+            />
+          {:else}
+            <div class="float-preview-placeholder">
+              <AppIcon name="image" size={28} strokeWidth={1.5} />
+            </div>
+          {/if}
+        {:else if previewText(previewItem)}
+          <pre class="float-preview-text">{previewText(previewItem)}</pre>
+        {:else}
+          <p class="float-preview-empty">
+            {previewItem.sourceApp} · {previewItem.sizeLabel}
+          </p>
+        {/if}
+      </div>
+    </div>
+  {/if}
 </div>
 
 <Toast />
 
 <style>
   .float-shell {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100vh;
@@ -1081,6 +1176,16 @@
     cursor: default;
   }
 
+  .float-row-thumb {
+    flex: 0 0 auto;
+    width: 28px;
+    height: 22px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    background: var(--input-bg);
+    object-fit: cover;
+  }
+
   .float-row-title {
     min-width: 0;
     overflow: hidden;
@@ -1159,5 +1264,113 @@
   .float-load-more:disabled {
     opacity: 0.6;
     cursor: default;
+  }
+
+  .float-preview-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+  }
+
+  .float-preview-backdrop {
+    position: absolute;
+    inset: 0;
+    background: color-mix(in srgb, var(--bg-app) 88%, transparent);
+    backdrop-filter: blur(2px);
+  }
+
+  .float-preview {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    max-height: 100%;
+    padding: 10px;
+    overflow: hidden;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--surface-bg);
+    box-shadow: var(--shadow-float);
+  }
+
+  .float-preview-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .float-preview-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-primary);
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .float-preview-close {
+    flex: 0 0 auto;
+    padding: 2px 8px;
+    border: none;
+    border-radius: 6px;
+    color: var(--text-muted);
+    background: transparent;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1.4;
+  }
+
+  .float-preview-close:hover {
+    color: var(--text-primary);
+    background: var(--hover-bg);
+  }
+
+  .float-preview-image {
+    display: block;
+    max-width: 100%;
+    max-height: calc(100vh - 108px);
+    margin: 0 auto;
+    border-radius: 6px;
+    background: var(--input-bg);
+    object-fit: contain;
+  }
+
+  .float-preview-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 120px;
+    border: 1px dashed var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-muted);
+  }
+
+  .float-preview-text {
+    margin: 0;
+    padding: 8px;
+    max-height: calc(100vh - 108px);
+    overflow: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--input-bg);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: var(--font-size-small);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .float-preview-empty {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: var(--font-size-small);
   }
 </style>

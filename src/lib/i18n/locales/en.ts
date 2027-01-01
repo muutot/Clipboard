@@ -201,6 +201,7 @@ const en: LocaleDefinition = {
     searchPlaceholder: "Search clipboard...",
     loadMore: "Load more",
     close: "Close float panel",
+    closePreview: "Close preview",
     openFailed: "Could not open the float panel",
     detailFailed: "Could not open record details",
     toggleFailed: "Could not switch the float panel",

@@ -293,7 +293,7 @@ V03 复核记录（2026-12-29，最终验证树 @ 8cd22aa6 + 本轮仅 `TODO.md`
 - [x] 9. 搜索框 IME 组合态守卫（组合期间不搜索/不弹建议）。证据：`13e1002d`。
 - [x] 10. 搜索命中片段与高亮（含 OCR 命中行）。证据：`src-tauri/src/search/snippet.rs`、`storage/search_repository.rs::get_search_match_sources`、`commands/clipboard/operations/listing.rs::attach_search_matches`；`src/lib/components/card/ClipboardCard.svelte` 与 `src/routes/float/+page.svelte` 展示字段标签与高亮；后端 `snippet::tests`（5）、存储与列表相关测试、前端 `ClipboardCard`/`float-page`/`card-height`/`mapping`/`highlight-terms`（43 项）与 `npm run check` 通过。
 - [x] 11. 纯文本粘贴键盘入口（非编辑态快捷键，复用 plain 粘贴与失败回退）。证据：`keyboard-defaults.json` 新增 `plainPaste: ["Ctrl+Shift+V"]`，`src/lib/keyboard-registry.ts`/`settings-search.ts`/三语 i18n/`keyboard-actions.ts` 接入非编辑态分支并复用入口 `plainPaste`（`pasteClipboardItem(item, "plain")`）；`keyboard-actions.test.ts`、`main-plain-paste.test.ts`（真实主路由派发与搜索框原生回退）、`clipboard-paste.test.ts`、后端 `keyboard::config::tests` 全部通过。
-- [ ] 12. 浮窗图片缩略图与 Space 轻量预览。
+- [x] 12. 浮窗图片缩略图与 Space 轻量预览。证据：`src/routes/float/+page.svelte` 行内 `.float-row-thumb`（`previewPath || resourcePath`，懒加载与失败图标回退）和 `.float-preview` 轻量预览（Space 开关、方向键跟随、Esc/按钮/遮罩关闭且先于隐藏浮窗、输入框/非行按钮保留原生 Space）；`src/routes/float/float-page.test.ts`（30 项）与 `npm run check` 通过。
 - [ ] 13. Windows 图片条目复制同时写入 CF_DIB/CF_BITMAP（并保留现有文件引用）。
 - [ ] 14. 文本转换补齐常用项 + 失败明确报错且不写剪贴板 + 转换并粘贴与详情入口。
 - [ ] 15. Windows 采集事件驱动（AddClipboardFormatListener/WM_CLIPBOARDUPDATE，保留轮询兜底）+ 单次持锁读多格式。

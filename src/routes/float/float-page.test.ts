@@ -87,8 +87,25 @@ function item(id: string, favorite = false): ClipboardItem {
   };
 }
 
+function imageItem(id: string): ClipboardItem {
+  return {
+    ...item(id),
+    kind: "image",
+    preview: "Image record",
+    previewPath: "config/previews/thumb.png",
+    resourcePath: "config/images/full.png",
+    imageMeta: { width: 100, height: 100 },
+  };
+}
+
 const cleanups: (() => Promise<void>)[] = [];
 beforeEach(() => {
+  Object.defineProperty(window, "__TAURI_INTERNALS__", {
+    configurable: true,
+    value: {
+      convertFileSrc: (path: string) => `asset://${path.replace(/\\/g, "/")}`,
+    },
+  });
   generalSettings.update((settings) => ({ ...settings, floatPanelLeftClick: "favorite" }));
   bridge.listeners.clear();
   bridge.listen.mockReset().mockImplementation(async (name, callback) => {
@@ -108,6 +125,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
+  Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
 });
 
 async function settle() {
@@ -591,5 +609,81 @@ describe("float search and keyboard navigation", () => {
     await flushSearch();
     expect(bridge.load).toHaveBeenLastCalledWith(100, 100, { favorite: true });
     expect(page.rows()).toHaveLength(101);
+  });
+
+  it("renders image thumbnails in rows and falls back when loading fails", async () => {
+    bridge.load.mockResolvedValue([imageItem("img"), item("txt")]);
+    const page = await render();
+    const imageRow = page.rows()[0];
+    const thumb = imageRow.querySelector<HTMLImageElement>("img.float-row-thumb")!;
+    expect(thumb.getAttribute("src")).toBe("asset://config/previews/thumb.png");
+    expect(thumb.getAttribute("loading")).toBe("lazy");
+    expect(page.rows()[1].querySelector("img.float-row-thumb")).toBeNull();
+
+    thumb.dispatchEvent(new Event("error"));
+    flushSync();
+    expect(imageRow.querySelector("img.float-row-thumb")).toBeNull();
+    expect(imageRow.querySelector("svg")).not.toBeNull();
+  });
+
+  it("toggles a lightweight Space preview for the selected item", async () => {
+    const text = { ...item("txt"), textContent: "full body\nsecond line" };
+    bridge.load.mockResolvedValue([imageItem("img"), text]);
+    const page = await render();
+    const hide = vi.fn(async () => {});
+    vi.mocked(WebviewWindow.getByLabel).mockResolvedValue({ hide } as never);
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    flushSync();
+    let preview = page.target.querySelector<HTMLElement>(".float-preview")!;
+    expect(preview.querySelector(".float-preview-title")?.textContent?.trim()).toBe("img");
+    expect(
+      preview.querySelector<HTMLImageElement>(".float-preview-image")?.getAttribute("src"),
+    ).toBe("asset://config/previews/thumb.png");
+    expect(bridge.copy).not.toHaveBeenCalled();
+    expect(bridge.paste).not.toHaveBeenCalled();
+
+    // Arrow keys keep the preview open and follow the selected row.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    flushSync();
+    preview = page.target.querySelector<HTMLElement>(".float-preview")!;
+    expect(preview.querySelector(".float-preview-title")?.textContent?.trim()).toBe("txt");
+    expect(preview.querySelector(".float-preview-text")?.textContent).toBe(
+      "full body\nsecond line",
+    );
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    flushSync();
+    expect(page.target.querySelector(".float-preview")).toBeNull();
+    expect(hide).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    flushSync();
+    expect(page.target.querySelector(".float-preview")).not.toBeNull();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(page.target.querySelector(".float-preview")).toBeNull();
+    expect(hide).not.toHaveBeenCalled();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(hide).toHaveBeenCalledOnce();
+  });
+
+  it("keeps Space native in the search input and closes the preview from its backdrop", async () => {
+    bridge.load.mockResolvedValue([item("a")]);
+    const page = await render();
+    const input = page.target.querySelector<HTMLInputElement>(".float-search input")!;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    flushSync();
+    expect(page.target.querySelector(".float-preview")).toBeNull();
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    flushSync();
+    expect(page.target.querySelector(".float-preview")).not.toBeNull();
+    page.target
+      .querySelector<HTMLElement>(".float-preview-backdrop")!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    flushSync();
+    expect(page.target.querySelector(".float-preview")).toBeNull();
   });
 });

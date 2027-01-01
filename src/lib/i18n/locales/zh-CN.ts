@@ -196,6 +196,7 @@ const zhCN: LocaleDefinition = {
     searchPlaceholder: "搜索剪贴板…",
     loadMore: "加载更多",
     close: "关闭悬浮窗",
+    closePreview: "关闭预览",
     openFailed: "悬浮窗口打开失败",
     detailFailed: "记录详情打开失败",
     toggleFailed: "悬浮窗口切换失败",
