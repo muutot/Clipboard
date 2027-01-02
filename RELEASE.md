@@ -1,52 +1,65 @@
-# Clipboard Desktop v1.9.0
+# Clipboard Desktop v2.0.0
 
-> 繁体中文界面、加密可携带备份 `.clipbackup`、批量标签与文本变换、本地 API 设置面板、OCR 失败重试、Sync V2 收尾与发布工程加固。
+> 更快、更安全的日常剪贴板工作流：快速粘贴与浮窗检索、验证码与图片文字识别、隐私与清空控制、定时加密备份、启动恢复提示，以及 Windows 采集与图片复制改进。
 >
-> Released: 2026-12-29
+> Released: 2027-01-02
 
 ---
 
-## 国际化
+## 核心体验与效率
 
-- **新增繁体中文（zh-TW）语言** — 完整繁体中文词典，支持系统语言识别（zh-TW / zh-HK / zh-MO / zh-Hant）、语言设置、托盘菜单、内容映射与日期选择器。 | [`5d561064`](https://github.com/muutot/Clipboard/commit/5d561064)
-- **支持繁体相对日期搜索** — 识别本週、這週、上週、這個月、上個月等繁体日期别名。 | [`b318c4d7`](https://github.com/muutot/Clipboard/commit/b318c4d7)
+- **Enter 默认快速粘贴** — 选中条目按 Enter 即可粘贴到上一应用，同时保留复制入口并修正相关中文标签、引导与文档。 | [`b786468e`](https://github.com/muutot/Clipboard/commit/b786468e)
+- **纯文本粘贴快捷键** — 新增 `Ctrl+Shift+V` 非编辑态快捷键，复用纯文本粘贴与失败回退逻辑。 | [`508d25d3`](https://github.com/muutot/Clipboard/commit/508d25d3)
+- **可编辑字段快捷键隔离** — 搜索框、详情编辑区等输入场景不再被全局条目快捷键劫持，原生复制与编辑快捷键恢复正常。 | [`1473ce30`](https://github.com/muutot/Clipboard/commit/1473ce30)
+- **浮窗检索与键盘导航** — 浮窗支持后端搜索、防抖、IME 组合态守卫、↑↓/Home/End/Enter 粘贴、空搜索时 1–9 快速粘贴及分页。 | [`3646cc49`](https://github.com/muutot/Clipboard/commit/3646cc49) [`13e1002d`](https://github.com/muutot/Clipboard/commit/13e1002d)
+- **浮窗快捷交互与预览** — 左键默认复制并粘贴，成功后自动收起；新增图片缩略图与 Space 轻量预览；面板位置与尺寸跨关闭/重启持久化并夹取到最近显示器。 | [`c1ca048c`](https://github.com/muutot/Clipboard/commit/c1ca048c) [`43ef9f01`](https://github.com/muutot/Clipboard/commit/43ef9f01) [`633c0b48`](https://github.com/muutot/Clipboard/commit/633c0b48)
+- **验证码识别** — 自动识别常见验证码并提供一键复制。 | [`6585818f`](https://github.com/muutot/Clipboard/commit/6585818f)
+- **图片文件缩略图与预览** — 为常见图片文件条目生成缩略图和详情预览，同时支持从卡片直接复制图中文字并显示 OCR 状态提示。 | [`bdbd5609`](https://github.com/muutot/Clipboard/commit/bdbd5609) [`607c59b0`](https://github.com/muutot/Clipboard/commit/607c59b0)
+- **文本转换增强** — 新增 JSON 压缩、去 HTML/Markdown、去空行、行排序、行去重、时间戳等转换；失败时明确报错且不写剪贴板，支持转换并粘贴与详情入口。 | [`b660458e`](https://github.com/muutot/Clipboard/commit/b660458e)
+- **标签筛选与搜索增强** — 工具栏新增标签筛选下拉及已激活筛选的一键清除；搜索结果展示命中片段与关键词高亮；支持英文 `today`/`yesterday`/`this week`/`last week`/`this month`/`last month` 及中文上周/上月日期查询。 | [`f0d81c7e`](https://github.com/muutot/Clipboard/commit/f0d81c7e) [`e0bcd6f0`](https://github.com/muutot/Clipboard/commit/e0bcd6f0) [`2e42e8af`](https://github.com/muutot/Clipboard/commit/2e42e8af)
+- **多选与回收站批量操作** — 补齐多选可见性，并在回收站中支持批量复制、恢复和彻底删除。 | [`c83638ae`](https://github.com/muutot/Clipboard/commit/c83638ae)
 
-## 加密可携带备份
+## 采集、平台与 OCR
 
-- **新增加密备份格式 `.clipbackup`** — 基于有界 CLIPENC2 认证流（AES-256-GCM 分块、固定迭代口令派生），导出密文直接写入、恢复前预览校验并在两遍恢复中重映射记录与资源路径；推理与校验期间使用受控 scratch 目录并在成功后清理。 | [`0d2120f6`](https://github.com/muutot/Clipboard/commit/0d2120f6) [`a62867f2`](https://github.com/muutot/Clipboard/commit/a62867f2)
-- **备份面板接入加密流程** — BackupPanel 默认创建加密 `.clipbackup`，保留显式旧版未加密 ZIP 选项；错误口令或损坏备份显示本地化提示且不暴露恢复按钮；Windows 原生隔离环境验证已完成。 | [`e8119596`](https://github.com/muutot/Clipboard/commit/e8119596) [`60815880`](https://github.com/muutot/Clipboard/commit/60815880)
+- **Windows 事件驱动采集** — 使用剪贴板格式监听替代纯轮询（保留安全轮询兜底），并在单次持锁内读取文本、HTML、RTF、图片与文件列表。 | [`b5ec53e1`](https://github.com/muutot/Clipboard/commit/b5ec53e1)
+- **Windows 图片复制兼容性** — 复制图片条目时同时写入 `CF_DIB`/`CF_BITMAP` 并保留文件引用，解码失败时回退仅文件写入。 | [`53719aa3`](https://github.com/muutot/Clipboard/commit/53719aa3)
+- **采集提示与超限处理** — 捕获跳过/失败原因以轻量提示展示（不弹窗、不显示原文）；超限文本按 UTF-8 边界截断保存并标注「已截断」，纯 HTML/RTF 内容保留富文本并提取可读文本回退。 | [`d67afb64`](https://github.com/muutot/Clipboard/commit/d67afb64) [`f52383cc`](https://github.com/muutot/Clipboard/commit/f52383cc)
+- **编辑保存保留富文本** — 编辑纯文本保存时保留原有 HTML/RTF 内容，正文变化时重建基础富文本。 | [`7c7e1759`](https://github.com/muutot/Clipboard/commit/7c7e1759)
+- **OCR 开箱流程与 Windows OS OCR** — 无可用引擎时不再入队制造失败，详情页提供本地化提示与设置入口；安装/切换引擎后自动补排历史缺失任务；新增零下载 `Windows.Media.Ocr` 兜底引擎。 | [`134f9e03`](https://github.com/muutot/Clipboard/commit/134f9e03) [`03cde3e7`](https://github.com/muutot/Clipboard/commit/03cde3e7)
+- **快速粘贴失败说明** — 针对管理员窗口/UIPI、焦点丢失、修饰键占用、辅助功能权限与不支持桌面等情况显示本地化原因，不暴露目标应用名。 | [`e0552bb4`](https://github.com/muutot/Clipboard/commit/e0552bb4)
+- **热键注册失败提示与回滚** — 全局快捷键注册失败时给出全局提示，并回滚到上一可用绑定或内置默认/停用方案。 | [`29273d2d`](https://github.com/muutot/Clipboard/commit/29273d2d)
 
-## 新功能与改进
+## 隐私、清理与同步
 
-- **批量打标签** — BulkBar 与 `Ctrl+T` 打开批量标签对话框，支持已有标签建议、原子追加与失败回滚。 | [`9ad95324`](https://github.com/muutot/Clipboard/commit/9ad95324)
-- **卡片菜单暴露文本变换** — 直接从卡片操作菜单执行去空白、大小写转换、JSON 格式化、Base64/URL 编解码等文本变换。 | [`bf0d572f`](https://github.com/muutot/Clipboard/commit/bf0d572f)
-- **本地 API 设置面板** — 在设置中启停环回 API、查看端点、复制并在线轮换 bearer token，持久化失败时回滚运行状态。 | [`2e7dacb5`](https://github.com/muutot/Clipboard/commit/2e7dacb5)
-- **OCR 失败任务列表与重试** — OCR 设置面板列出失败图片及最近错误，支持单条或批量重试。 | [`c2946dad`](https://github.com/muutot/Clipboard/commit/c2946dad)
+- **定时暂停与单次忽略** — 支持暂停 15/30/60 分钟并持久化，主窗口与托盘显示暂停状态与倒计时，支持仅忽略下一次复制。 | [`64703a1b`](https://github.com/muutot/Clipboard/commit/64703a1b)
+- **精准敏感内容检测** — 增加 Luhn 卡号、常见 API key 前缀、JWT 等结构化扫描，命中时显示原因；不引入高熵误报检测。 | [`4dfd8dac`](https://github.com/muutot/Clipboard/commit/4dfd8dac)
+- **清空历史与自动清空** — 设置面板提供清空历史/清空回收站，并同步清理匹配的系统剪贴板；支持默认关闭的定时自动清空剪贴板。 | [`a6d82f0a`](https://github.com/muutot/Clipboard/commit/a6d82f0a)
+- **默认忽略 Apple Passwords** — 将 Apple Passwords 加入默认忽略应用，减少密码管理器内容被采集。 | [`48f1e8cd`](https://github.com/muutot/Clipboard/commit/48f1e8cd)
+- **仅本地模式说明** — 补全同步、连接测试、OCR 下载、更新检查等仅本地模式限制说明，错误文案本地化并在面板内联提示。 | [`c59b39ff`](https://github.com/muutot/Clipboard/commit/c59b39ff)
+- **S3 同步隐私与状态** — 明文上传需显式确认，否则拒绝运行；同步完成/失败/取消事件推送到面板，并显示上次跳过的资源数。 | [`418fcf72`](https://github.com/muutot/Clipboard/commit/418fcf72)
+- **浏览期间延迟清理** — 主窗/浮窗可见时延迟自动清理并设置最大延迟兜底；清理后广播刷新，已清理条目在操作时显示友好提示。 | [`1656c6bc`](https://github.com/muutot/Clipboard/commit/1656c6bc)
+- **永久删除确认** — 单条与批量彻底删除前确认不可恢复，恢复失败文案改为恢复失败。 | [`30f7ba65`](https://github.com/muutot/Clipboard/commit/30f7ba65)
 
-## 隐私、可靠性与同步
+## 备份、恢复与启动可靠性
 
-- **仅本地诊断包导出** — 新增不含剪贴板正文、凭据、token 与本地路径的白名单诊断包，仅保存到用户选择的位置，不自动上传。 | [`f80ec0b7`](https://github.com/muutot/Clipboard/commit/f80ec0b7)
-- **粘贴降级原因反馈** — 单条与批量粘贴在平台能力不支持或恢复原应用失败时显示明确原因提示，并在 Keyboard 设置面板说明快速粘贴降级。 | [`30ed7b3c`](https://github.com/muutot/Clipboard/commit/30ed7b3c)
-- **Windows 原子替换共享冲突重试** — 配置文件等 JSON 原子替换在并发 reader 或元数据查询短暂持有目标时按有界退避重试，避免 `MOVEFILE_WRITE_THROUGH` 的瞬时 `Access is denied` 直接失败；补充 Windows reader 持锁回归。 | [`07431978`](https://github.com/muutot/Clipboard/commit/07431978)
-- **Sync V2 收尾证据与测试** — 覆盖命名空间轮换取消边界 failure-injection，并记录 WAN 中断重试与活动传输中退出的原生时序证据。 | [`0625368a`](https://github.com/muutot/Clipboard/commit/0625368a) [`5b31cb5f`](https://github.com/muutot/Clipboard/commit/5b31cb5f)
+- **定时本地加密备份** — 支持按间隔自动导出 `.clipbackup`，按保留数量轮转，显示上次/下次运行时间，默认关闭。 | [`e0f43738`](https://github.com/muutot/Clipboard/commit/e0f43738)
+- **备份范围补全** — 备份/恢复补充 OCR 文本、标签色板、自动标签规则与保存搜索（不含凭据、敏感规则与自定义 CSS），恢复后自动补排 OCR。 | [`5b400e6a`](https://github.com/muutot/Clipboard/commit/5b400e6a)
+- **启动恢复可见** — 数据库损坏、缺失、schema 重置或启动失败时显示原因、恢复来源、旧库位置与隔离目录入口，不再静默退出。 | [`84fd0f62`](https://github.com/muutot/Clipboard/commit/84fd0f62)
 
-## 修复与兼容
+## 界面、主题与国际化
 
-- **注册富文本剪贴板写入命令** — `write_clipboard_html` 重新注册到 Tauri handler，恢复富文本 HTML 写入。 | [`113ad2d4`](https://github.com/muutot/Clipboard/commit/113ad2d4)
-- **不支持 HTML 写入时回退浏览器剪贴板** — 仅在 Tauri 返回 unsupported 消息时回退 `navigator.clipboard.write`，桌面路径保持原样。 | [`edca29b8`](https://github.com/muutot/Clipboard/commit/edca29b8)
-- **GitCode 更新检查选择最高稳定版本** — 读取发布列表并在本地按 SemVer 选择最高稳定版本，规避 `/releases/latest` 返回旧镜像的问题。 | [`75a483dc`](https://github.com/muutot/Clipboard/commit/75a483dc)
-- **Rust 1.101 Clippy 兼容** — 调整同步上传路径的惰性求值写法，消除 `unnecessary_lazy_evaluations` 警告。 | [`a40585bf`](https://github.com/muutot/Clipboard/commit/a40585bf)
+- **托盘与快捷操作三语化** — 托盘菜单、暂停状态与快捷操作标签支持 English / 简体中文 / 繁體中文。 | [`88a8e819`](https://github.com/muutot/Clipboard/commit/88a8e819)
+- **主题与可访问性修复** — 提升浅色主题低强调文字与状态栏对比度，修复选中文本、实心强调色标签、收藏/警告图标可读性，恢复可见键盘焦点环，并解耦设置标题字号与导航稳定性。 | [`f9661c74`](https://github.com/muutot/Clipboard/commit/f9661c74) [`835885d2`](https://github.com/muutot/Clipboard/commit/835885d2) [`0d9ff3f8`](https://github.com/muutot/Clipboard/commit/0d9ff3f8) [`153aa859`](https://github.com/muutot/Clipboard/commit/153aa859) [`633ba837`](https://github.com/muutot/Clipboard/commit/633ba837) [`57f9f200`](https://github.com/muutot/Clipboard/commit/57f9f200) [`fc9737d4`](https://github.com/muutot/Clipboard/commit/fc9737d4) [`9eb10203`](https://github.com/muutot/Clipboard/commit/9eb10203)
+- **设置与布局修复** — 修复嵌套编辑器 Escape 关闭、标签筛选恢复、云同步与网页来源设置导航、分栏详情列表与批量操作栏布局，以及窗口创建背景与原生玻璃效果。 | [`10d04536`](https://github.com/muutot/Clipboard/commit/10d04536) [`20fa3e3c`](https://github.com/muutot/Clipboard/commit/20fa3e3c) [`9e36fc06`](https://github.com/muutot/Clipboard/commit/9e36fc06) [`fc82a702`](https://github.com/muutot/Clipboard/commit/fc82a702) [`980a0035`](https://github.com/muutot/Clipboard/commit/980a0035) [`b5c230e7`](https://github.com/muutot/Clipboard/commit/b5c230e7) [`c7672679`](https://github.com/muutot/Clipboard/commit/c7672679)
 
-## 工程与文档
+## 工程与测试
 
-- **Cargo.lock 防漂移与 `--locked`** — 发布脚本只同步根包版本行并通过 `cargo metadata --locked` 校验；CI、发布、同步与本机流水线全部使用 `--locked`，并提高 `cargo metadata` 输出缓冲以避免大锁文件导致 ENOBUFS。 | [`855fcd12`](https://github.com/muutot/Clipboard/commit/855fcd12) [`16945832`](https://github.com/muutot/Clipboard/commit/16945832)
-- **IPC 契约测试** — 新增前端调用命令与 Tauri handler 注册一致性的自动检查。 | [`7517022c`](https://github.com/muutot/Clipboard/commit/7517022c)
-- **CI 与发布加固** — 固定 Rust 工具链、将发布/安装器脚本纳入 CI、扩展 Sync S3 路径过滤、并行化发布验证并补充 issue/PR 模板与安全策略。 | [`5cbbf638`](https://github.com/muutot/Clipboard/commit/5cbbf638) [`aa2925bc`](https://github.com/muutot/Clipboard/commit/aa2925bc) [`2392540c`](https://github.com/muutot/Clipboard/commit/2392540c) [`2e287df2`](https://github.com/muutot/Clipboard/commit/2e287df2) [`3322cdf0`](https://github.com/muutot/Clipboard/commit/3322cdf0)
-- **依赖与文档治理** — 刷新依赖审计结论，归档 v1.8 历史文档并明确 `core` 与 `vX.Y.Z` 发布分支模型，记录繁体中文契约、主题矩阵、派生数据清理与最终集成验证证据。 | [`15b4013a`](https://github.com/muutot/Clipboard/commit/15b4013a) [`fa02605d`](https://github.com/muutot/Clipboard/commit/fa02605d) [`dc6e03cb`](https://github.com/muutot/Clipboard/commit/dc6e03cb) [`2c8f15ee`](https://github.com/muutot/Clipboard/commit/2c8f15ee) [`8e759120`](https://github.com/muutot/Clipboard/commit/8e759120) [`ea3a8c90`](https://github.com/muutot/Clipboard/commit/ea3a8c90) [`5072be02`](https://github.com/muutot/Clipboard/commit/5072be02)
+- **依赖与 Clippy 清理** — 将 `keyring-core` 作用域收窄到非 Windows 构建与测试依赖，并清理基线 Clippy 告警，工作区 `-D warnings` 门禁通过。 | [`874669e5`](https://github.com/muutot/Clipboard/commit/874669e5) [`c34c4b2c`](https://github.com/muutot/Clipboard/commit/c34c4b2c)
+- **时间敏感测试稳定化** — OCR 大输出排空测试改用自启动子进程夹具，搜索同步 worker 测试改为等待完成信号，避免全量测试负载下偶发失败。 | [`dc49ceed`](https://github.com/muutot/Clipboard/commit/dc49ceed) [`3ae4a922`](https://github.com/muutot/Clipboard/commit/3ae4a922)
 
 ---
 
 ## 构建产物
 
-- **MSI 安装包**: `Clipboard_1.9.0_x64_en-US.msi`
-- **NSIS 安装包**: `Clipboard_1.9.0_x64-setup.exe`
+- **MSI 安装包**: `Clipboard_2.0.0_x64_en-US.msi`
+- **NSIS 安装包**: `Clipboard_2.0.0_x64-setup.exe`

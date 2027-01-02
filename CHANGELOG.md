@@ -1,5 +1,90 @@
 # Changelog
 
+## 2.0.0 (2027-01-02)
+
+### ✨ Features
+
+- **files**: generate thumbnails and previews for image files (bdbd5609)
+- **actions**: recognize verification codes with one-click copy (6585818f)
+- **backup**: run scheduled local encrypted exports with rotation (e0f43738)
+- **selection**: surface multi-select controls and recycle-bin bulk actions (c83638ae)
+- **backup**: include OCR, tag palette, auto-tag rules and saved searches (5b400e6a)
+- **startup**: surface database recovery and startup failures (84fd0f62)
+- **privacy**: ignore Apple Passwords by default (48f1e8cd)
+- **cleanup**: defer cleanup while browsing and report auto-cleaned items (1656c6bc)
+- **sync**: require plaintext upload confirmation and surface sync run events (418fcf72)
+- **hotkey**: add global notice and rollback for registration failures (29273d2d)
+- **i18n**: localize tray menu and quick actions in three languages (88a8e819)
+- **toolbar**: add tag filter dropdown and one-click active-filter clear (f0d81c7e)
+- **card**: add copy text from image action with OCR status hints (607c59b0)
+- **ocr**: add zero-download Windows OS OCR fallback (03cde3e7)
+- **privacy**: add history clear UI, matching clipboard clear and auto-clear timer (a6d82f0a)
+- **search**: support English, last week and last month date queries (2e42e8af)
+- **privacy**: add timed pause, visible pause status and skip-next capture (64703a1b)
+- **float**: persist panel bounds across restarts (633c0b48)
+- **privacy**: add precise sensitive-content detection with match reasons (4dfd8dac)
+- **capture**: show lightweight skip and failure notices (d67afb64)
+- **platform**: add event-driven Windows capture and single-lock snapshot reads (b5ec53e1)
+- **transform**: expand text transforms with error handling and paste (b660458e)
+- **platform**: write CF_DIB and CF_BITMAP for Windows image copies (53719aa3)
+- **float**: add image thumbnails and Space preview (43ef9f01)
+- **hotkeys**: add plain-text paste shortcut (508d25d3)
+- **search**: add hit excerpts and keyword highlighting (e0bcd6f0)
+- **float**: add search, keyboard navigation, and pagination (3646cc49)
+- **ocr**: skip queueing without an engine and guide setup (134f9e03)
+- **capture**: truncate oversized text and keep rich-only captures (f52383cc)
+- **privacy**: explain and localize local-only mode blocks (c59b39ff)
+- **float**: make left click copy and paste and hide after success (c1ca048c)
+- **keyboard**: make Enter quick paste the selected item by default (b786468e)
+
+### 🐛 Bug Fixes
+
+- **paste**: explain quick paste failure reasons (e0552bb4)
+- **editor**: preserve rich content when saving text edits (7c7e1759)
+- **recycle**: confirm permanent deletion and fix restore failure toast (30f7ba65)
+- **search**: hold IME composition text out of the search query (13e1002d)
+- **keyboard**: stop item shortcuts hijacking editable fields (1473ce30)
+- **window**: remove the main window creation brush (b5c230e7)
+- **window**: align native glass with theme and capabilities (c7672679)
+- **i18n**: ignore sync search ids in the locale key scan (bd046efa)
+- **settings**: index cloud sync tabs in settings search (9e36fc06)
+- **settings**: keep Escape inside nested editors and dialogs (10d04536)
+- **settings**: restore tag filter in the multi-tab tags section (20fa3e3c)
+- **settings**: register web source tab in capture navigation (fc82a702)
+- **theme**: keep favorite and warning icons readable in light mode (633ba837)
+- **tags**: keep accent tag labels readable across presets (57f9f200)
+- **theme**: raise low-emphasis text and status bar contrast (835885d2)
+- **theme**: tune light semantic presets and use semantic text tokens (f9661c74)
+- **theme**: keep white labels readable on solid accent and danger fills (153aa859)
+- **theme**: keep selected text legible with a selection-color wash (0d9ff3f8)
+- **layout**: keep split detail list usable and bulk bar in its own grid row (980a0035)
+
+### ♻️ Refactoring
+
+- **detail**: read probe seed through untrack (692573b8)
+- **lint**: resolve baseline clippy warnings (c34c4b2c)
+
+### 🎨 Styling
+
+- **settings**: decouple heading size and stabilize shell navigation (9eb10203)
+- **a11y**: restore visible keyboard focus rings (fc9737d4)
+
+### 📝 Documentation
+
+- **roadmap**: track confirmed user-value improvements (2c7b8d30)
+- **verify**: record native multi-window and keyboard checks (7b5fcbca)
+- **skill**: add merge-pr skill (8cd22aa6)
+- **release**: record v1.9.0 re-release verification (dfca51a1)
+
+### ✅ Testing
+
+- **search**: wait on the worker completion signal (3ae4a922)
+- **ocr**: drain large output from a subprocess fixture (dc49ceed)
+
+### 🔧 Chores
+
+- **deps**: scope keyring-core to non-Windows builds and tests (874669e5)
+
 ## 1.9.0 (2026-12-29)
 
 ### ✨ Features
