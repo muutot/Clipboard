@@ -299,6 +299,7 @@ fn cached_availability() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::path::PathBuf;
 
     #[test]
@@ -350,31 +351,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess fixture, invoked by the large-output drain test"]
+    fn large_output_child_fixture() {
+        let chunk = [b'x'; 16 * 1024];
+        let mut stdout = std::io::stdout().lock();
+        for _ in 0..64 {
+            stdout.write_all(&chunk).unwrap();
+        }
+        stdout.flush().unwrap();
+        let mut stderr = std::io::stderr().lock();
+        for _ in 0..8 {
+            stderr.write_all(&chunk).unwrap();
+        }
+        stderr.flush().unwrap();
+    }
+
+    #[test]
     fn drains_child_output_larger_than_the_pipe_buffer() {
-        // A child whose stdout exceeds the OS pipe buffer would deadlock in
+        // A child whose pipes exceed the OS pipe buffer would deadlock in
         // `write` if the parent only polled `try_wait`. Draining both pipes
-        // must let it finish and preserve the full output.
+        // must let it finish and preserve the full output. Re-launching this
+        // test binary avoids depending on the speed of a shell loop under
+        // suite load.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "ocr::tesseract::tests::large_output_child_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "for /L %i in (1,1,20000) do @echo 0123456789"]);
-            command
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.args(["-c", "yes 0123456789 | head -n 20000"]);
-            command
-        };
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         let child = command.spawn().expect("spawn large-output child");
         let output =
             wait_for_child_with_drain(child, Duration::from_secs(30)).expect("child completes");
         assert!(output.status.success());
+        let x_count = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'x').count();
         assert!(
-            output.stdout.len() > 64 * 1024,
-            "expected drained output above the pipe buffer, got {} bytes",
+            x_count(&output.stdout) >= 64 * 16 * 1024,
+            "expected drained stdout above the pipe buffer, got {} bytes",
             output.stdout.len()
+        );
+        assert!(
+            x_count(&output.stderr) >= 8 * 16 * 1024,
+            "expected drained stderr above the pipe buffer, got {} bytes",
+            output.stderr.len()
         );
     }
 }
