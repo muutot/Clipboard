@@ -534,8 +534,7 @@ mod tests {
 
     #[test]
     fn background_worker_drains_the_outbox_and_stops() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
         use std::time::{Duration, SystemTime};
 
         let unique = SystemTime::now()
@@ -551,15 +550,14 @@ mod tests {
         // through a second connection to the same database file.
         let database = Database::open(&db_path).unwrap();
         let index = Arc::new(SearchIndex::in_memory().unwrap());
-        let notifications = Arc::new(AtomicUsize::new(0));
-        let worker_notifications = Arc::clone(&notifications);
+        let (changed_tx, changed_rx) = mpsc::channel();
         let worker_database = Database::open(&db_path).unwrap();
         let mut worker = SearchSyncWorker::start(
             worker_database,
             index.clone(),
             Duration::from_millis(20),
             Arc::new(move || {
-                worker_notifications.fetch_add(1, Ordering::SeqCst);
+                let _ = changed_tx.send(());
             }),
         )
         .unwrap();
@@ -567,24 +565,17 @@ mod tests {
         database.save_item(&item("bg", "后台同步可见")).unwrap();
 
         // Wait for the worker to complete a drain (apply + acknowledge), which
-        // it signals through the notification callback. Polling the index alone
-        // can observe the applied document before the outbox ack commits,
-        // making the ack assertion below flaky on a loaded machine.
-        for _ in 0..100 {
-            if notifications.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // it signals through the notification callback. Wait on the callback
+        // instead of a fixed polling deadline so suite load cannot make the
+        // assertion race the worker.
+        changed_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker must notify after draining the outbox");
 
         assert_eq!(index.search("后台", 20).unwrap().len(), 1);
         assert!(
             database.read_search_outbox(100).unwrap().is_empty(),
             "worker must acknowledge the outbox events it applied"
-        );
-        assert!(
-            notifications.load(Ordering::SeqCst) >= 1,
-            "worker must notify the caller after applying changes"
         );
 
         worker.stop();
