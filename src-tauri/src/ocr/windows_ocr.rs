@@ -8,7 +8,7 @@ const WINDOWS_OCR_MODEL_VERSION: &str = "";
 /// accepts up to `OcrEngine::MaxImageDimension()` (10,000 on current Windows),
 /// but capping at 4000 keeps memory bounded and matches the primary engine's
 /// preprocessing scale while still covering 4K screenshots at native size.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 const WINDOWS_OCR_MAX_SIDE: u32 = 4000;
 
 /// Zero-download OCR fallback backed by the Windows.Media.Ocr system API.
