@@ -39,6 +39,7 @@
 
 ### 🐛 Bug Fixes
 
+- **ocr**: scope Windows OCR max side constant to Windows (06df70df)
 - **paste**: explain quick paste failure reasons (e0552bb4)
 - **editor**: preserve rich content when saving text edits (7c7e1759)
 - **recycle**: confirm permanent deletion and fix restore failure toast (30f7ba65)
@@ -83,6 +84,7 @@
 
 ### 🔧 Chores
 
+- **release**: bump version to 2.0.0 (55c82840)
 - **deps**: scope keyring-core to non-Windows builds and tests (874669e5)
 
 ## 1.9.0 (2026-12-29)
