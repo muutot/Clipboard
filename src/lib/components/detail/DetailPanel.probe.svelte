@@ -17,7 +17,9 @@
     initial: ClipboardItem;
     save: (id: string, content: string) => Promise<boolean>;
   } = $props();
-  let item = $state.raw<ClipboardItem | null>(initial);
+  // The initial item seeds the probe once; tests replace it through `setItem`,
+  // so reading the prop untracked is intentional.
+  let item = $state.raw<ClipboardItem | null>(untrack(() => initial));
   untrack(
     () =>
       (out.setItem = (next) => {
