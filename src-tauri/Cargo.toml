@@ -53,7 +53,6 @@ chrono = "0.4"
 rand = "0.10"
 uuid = { version = "1", features = ["v4"] }
 bincode = { version = "2", features = ["serde"] }
-keyring-core = "1"
 zeroize = "1"
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 hmac = "0.13"
@@ -94,6 +93,8 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 global-hotkey = "0.10"
+# OS credential-store facade (platform/secret_store.rs); Windows production uses DPAPI.
+keyring-core = "1"
 
 [dev-dependencies]
 # Exercise calendar boundaries in real DST zones without changing the host timezone.
@@ -102,6 +103,10 @@ global-hotkey = "0.10"
 x11rb = { version = "0.14", features = ["xtest"] }
 clipboard-sync = { path = "crates/clipboard-sync", features = ["engine-test-support"] }
 rusqlite = { version = "0.43", features = ["hooks"] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# secret_store.rs unit tests exercise the OS-store facade with a mock store on every platform.
+keyring-core = "1"
 
 # Dev-profile tuning for the fastest possible local `tauri dev` builds:
 # - dependencies stay unoptimized (opt-level 0) with no debug symbols, so the
